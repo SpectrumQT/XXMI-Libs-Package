@@ -1081,6 +1081,36 @@ private:
 };
 
 
+// A resource and how to read it: the view it came from,
+// plus the buffer layout that neither of them always knows on its own.
+// A structured buffer's stride comes from the resource,
+// a typed buffer's from the view's format,
+// a constant buffer's region from the call that bound it.
+// The copy pipeline passes all of this around as one value:
+// every stage either forwards it untouched, or fills in what was still unknown.
+struct ResourceCopyInfo {
+	ID3D11Resource *resource = nullptr;
+	ID3D11View *view = nullptr;
+	UINT stride = 0;
+	UINT offset = 0; // In bytes
+	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+	UINT size = 0;   // In bytes
+
+	ResourceCopyInfo() {}
+	ResourceCopyInfo(ID3D11Resource *resource, ID3D11View *view) :
+		resource(resource), view(view)
+	{}
+
+	// Adopts the layout of the other side of the copy;
+	// keeps the resource, view and size of this one:
+	void TakeLayoutFrom(const ResourceCopyInfo &other)
+	{
+		stride = other.stride;
+		offset = other.offset;
+		format = other.format;
+	}
+};
+
 class ResourceCopyTarget : public SyntaxTarget
 {
 public:
@@ -1171,6 +1201,15 @@ public:
 	D3D11_BIND_FLAG BindFlags(CommandListState *state, D3D11_RESOURCE_MISC_FLAG *misc_flags=NULL);
 
 private:
+	// What every <target>->Property accessor shares.
+	// ResourceProperty() resolves the target, hands read() the resource, and releases what it resolved;
+	// PropertyCustomResource() is the metadata a custom resource answers from first;
+	// BufferRegionOffset() is where in a buffer slot the contents start.
+	template <typename ReadProperty>
+	float ResourceProperty(CommandListState *state, ReadProperty read);
+	bool PropertyCustomResource(CommandListState *state, CustomResource **custom_resource);
+	UINT BufferRegionOffset(CommandListState *state, const ResourceCopyInfo &info);
+
 	bool AcceptParsedTarget(IniParserResult ret, bool allow_range) const;
 	bool ParseRangeBounds(const wstring& text, size_t colon, const wstring* ini_namespace, CommandListScope* scope);
 	IniParserResult ParseTargetPrefix(const wchar_t*& target, size_t& length);
@@ -1323,36 +1362,6 @@ struct DeferredBinding {
 enum class BatchDirection {
 	Bind,
 	Fetch,
-};
-
-// A resource and how to read it: the view it came from,
-// plus the buffer layout that neither of them always knows on its own.
-// A structured buffer's stride comes from the resource,
-// a typed buffer's from the view's format,
-// a constant buffer's region from the call that bound it.
-// The copy pipeline passes all of this around as one value:
-// every stage either forwards it untouched, or fills in what was still unknown.
-struct ResourceCopyInfo {
-	ID3D11Resource *resource = nullptr;
-	ID3D11View *view = nullptr;
-	UINT stride = 0;
-	UINT offset = 0; // In bytes
-	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	UINT size = 0;   // In bytes
-
-	ResourceCopyInfo() {}
-	ResourceCopyInfo(ID3D11Resource *resource, ID3D11View *view) :
-		resource(resource), view(view)
-	{}
-
-	// Adopts the layout of the other side of the copy;
-	// keeps the resource, view and size of this one:
-	void TakeLayoutFrom(const ResourceCopyInfo &other)
-	{
-		stride = other.stride;
-		offset = other.offset;
-		format = other.format;
-	}
 };
 
 // Where a copy keeps the resource and view it creates between runs.

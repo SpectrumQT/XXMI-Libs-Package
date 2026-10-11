@@ -10,6 +10,7 @@
 #include "IniConfig.h"
 #include "Globals.h"
 #include "IniHandler.h"
+#include "SoundEngine.h"
 #include "ReShadeRuntime.hpp"
 
 // The Log file and the Globals are both used globally, and these are the actual
@@ -203,6 +204,9 @@ BOOL WINAPI DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpvReserved)
 			// Process termination: Windows will reclaim process resources.
 			if (lpvReserved != nullptr)
 				break;
+
+			// Silence anything still playing before the process tears down:
+			SoundEngine::sound_engine_shutdown();
 			UninstallGraphicsHooks();
 			break;
 

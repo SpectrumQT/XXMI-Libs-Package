@@ -59,6 +59,6 @@ public:
 	LONG _ref = 1;
 	unsigned short _interface_version = 0;
 
-private:
-	D3D12CommandQueueDownlevel *_downlevel = nullptr;
+//private:
+//	D3D12CommandQueueDownlevel *_downlevel = nullptr;
 };

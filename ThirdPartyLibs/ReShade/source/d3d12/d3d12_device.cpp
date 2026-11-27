@@ -4,7 +4,8 @@
  */
 
 #include "d3d12_device.hpp"
-#include "d3d12_device_downlevel.hpp"
+ // XXMI: Drop Win 7 support (not planned).
+//#include "d3d12_device_downlevel.hpp"
 #include "d3d12_device_extensions.hpp"
 #include "d3d12_command_list.hpp"
 #include "d3d12_command_queue.hpp"
@@ -123,24 +124,24 @@ HRESULT STDMETHODCALLTYPE D3D12Device::QueryInterface(REFIID riid, void **ppvObj
 		return S_OK;
 	}
 
-	// Special case for d3d12on7
-	if (riid == __uuidof(ID3D12DeviceDownlevel)) // {74EAEE3F-2F4B-476D-82BA-2B85CB49E310}
-	{
-		if (nullptr == _downlevel)
-		{
-			// Not a 'com_ptr' since D3D12DeviceDownlevel will take ownership
-			ID3D12DeviceDownlevel *downlevel = nullptr;
-			if (SUCCEEDED(_orig->QueryInterface(&downlevel)))
-				_downlevel = new D3D12DeviceDownlevel(this, downlevel);
-		}
+	//// Special case for d3d12on7
+	//if (riid == __uuidof(ID3D12DeviceDownlevel)) // {74EAEE3F-2F4B-476D-82BA-2B85CB49E310}
+	//{
+	//	if (nullptr == _downlevel)
+	//	{
+	//		// Not a 'com_ptr' since D3D12DeviceDownlevel will take ownership
+	//		ID3D12DeviceDownlevel *downlevel = nullptr;
+	//		if (SUCCEEDED(_orig->QueryInterface(&downlevel)))
+	//			_downlevel = new D3D12DeviceDownlevel(this, downlevel);
+	//	}
 
-		if (_downlevel == nullptr)
-			return E_NOINTERFACE;
+	//	if (_downlevel == nullptr)
+	//		return E_NOINTERFACE;
 
-		_downlevel->AddRef();
-		*ppvObj = _downlevel;
-		return S_OK;
-	}
+	//	_downlevel->AddRef();
+	//	*ppvObj = _downlevel;
+	//	return S_OK;
+	//}
 
 #if RESHADE_ADDON >= 2
 	// Hook vkd3d device extension interfaces if they exist, to properly convert descriptor handles
@@ -209,8 +210,8 @@ ULONG   STDMETHODCALLTYPE D3D12Device::Release()
 
 	if (_downlevel != nullptr)
 	{
-		// Release the reference that was added when the downlevel interface was first queried in 'QueryInterface' above
-		_downlevel->_orig->Release();
+		//// Release the reference that was added when the downlevel interface was first queried in 'QueryInterface' above
+		//_downlevel->_orig->Release();
 		delete _downlevel;
 	}
 
@@ -1042,8 +1043,6 @@ HRESULT STDMETHODCALLTYPE D3D12Device::MakeResident(UINT NumObjects, ID3D12Pagea
 	temp_mem<ID3D12Pageable *> objects(NumObjects);
 	for (UINT i = 0; i < NumObjects; ++i)
 	{
-		assert(ppObjects != nullptr && ppObjects[i] != nullptr);
-
 		if (com_ptr<D3D12DescriptorHeap> descriptor_heap_proxy;
 			SUCCEEDED(ppObjects[i]->QueryInterface(&descriptor_heap_proxy)))
 			objects[i] = descriptor_heap_proxy->_orig;
@@ -1061,8 +1060,6 @@ HRESULT STDMETHODCALLTYPE D3D12Device::Evict(UINT NumObjects, ID3D12Pageable *co
 	temp_mem<ID3D12Pageable *> objects(NumObjects);
 	for (UINT i = 0; i < NumObjects; ++i)
 	{
-		assert(ppObjects != nullptr && ppObjects[i] != nullptr);
-
 		if (com_ptr<D3D12DescriptorHeap> descriptor_heap_proxy;
 			SUCCEEDED(ppObjects[i]->QueryInterface(&descriptor_heap_proxy)))
 			objects[i] = descriptor_heap_proxy->_orig;
@@ -1198,8 +1195,6 @@ HRESULT STDMETHODCALLTYPE D3D12Device::SetResidencyPriority(UINT NumObjects, ID3
 	temp_mem<ID3D12Pageable *> objects(NumObjects);
 	for (UINT i = 0; i < NumObjects; ++i)
 	{
-		assert(ppObjects != nullptr && ppObjects[i] != nullptr);
-
 		if (com_ptr<D3D12DescriptorHeap> descriptor_heap_proxy;
 			SUCCEEDED(ppObjects[i]->QueryInterface(&descriptor_heap_proxy)))
 			objects[i] = descriptor_heap_proxy->_orig;
@@ -1258,8 +1253,6 @@ HRESULT STDMETHODCALLTYPE D3D12Device::EnqueueMakeResident(D3D12_RESIDENCY_FLAGS
 	temp_mem<ID3D12Pageable *> objects(NumObjects);
 	for (UINT i = 0; i < NumObjects; ++i)
 	{
-		assert(ppObjects != nullptr && ppObjects[i] != nullptr);
-
 		if (com_ptr<D3D12DescriptorHeap> descriptor_heap_proxy;
 			SUCCEEDED(ppObjects[i]->QueryInterface(&descriptor_heap_proxy)))
 			objects[i] = descriptor_heap_proxy->_orig;

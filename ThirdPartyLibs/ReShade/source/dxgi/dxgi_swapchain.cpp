@@ -4,18 +4,21 @@
  */
 
 #include "dxgi_swapchain.hpp"
-#include "d3d10/d3d10_device.hpp"
-#include "d3d10/d3d10_impl_swapchain.hpp"
+// XXMI: Disable DX10 swapchain (no plans for support).
+//#include "d3d10/d3d10_device.hpp"
+//#include "d3d10/d3d10_impl_swapchain.hpp"
 #include "d3d11/d3d11_device.hpp"
 #include "d3d11/d3d11_device_context.hpp"
-#include "d3d11/d3d11_impl_swapchain.hpp"
+// XXMI: Disable DX11 swapchain (implemented via HackerSwapchain).
+//#include "d3d11/d3d11_impl_swapchain.hpp"
 #include "d3d12/d3d12_device.hpp"
 #include "d3d12/d3d12_command_queue.hpp"
 #include "d3d12/d3d12_impl_swapchain.hpp"
 #include "dll_log.hpp" // Include late to get 'hr_to_string' helper function
 #include "com_utils.hpp"
 #include "addon_manager.hpp"
-#include "runtime_manager.hpp"
+// XXMI: No runtime_manager available.
+//#include "runtime_manager.hpp"
 
 #if RESHADE_ADDON
 extern bool modify_swapchain_desc(reshade::api::device_api api, DXGI_SWAP_CHAIN_DESC &desc, UINT &sync_interval);
@@ -27,6 +30,7 @@ extern reshade::api::device_api get_device_proxy_d3dx(IUnknown *&device, com_ptr
 // Needs to be set whenever a DXGI call can end up in 'CDXGISwapChain::EnsureChildDeviceInternal', to avoid hooking internal D3D device creation
 thread_local bool g_in_dxgi_runtime = false;
 
+/* XXMI: Disable DX10 swapchain (no plans for support).
 DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D10Device *device, IDXGISwapChain  *original) :
 	_orig(original),
 	_interface_version(0),
@@ -52,6 +56,9 @@ DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D10Device *device, IDXGISw
 {
 	_interface_version = 1;
 }
+*/
+
+/* XXMI: Disable DX11 swapchain (implemented vua HackerSwapchain).
 DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D11Device *device, IDXGISwapChain  *original) :
 	_orig(original),
 	_interface_version(0),
@@ -75,6 +82,8 @@ DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D11Device *device, IDXGISw
 {
 	_interface_version = 1;
 }
+*/
+
 DXGISwapChain::DXGISwapChain(IDXGIFactory *factory, D3D12CommandQueue *command_queue, IDXGISwapChain3 *original) :
 	_orig(original),
 	_interface_version(3),
@@ -108,12 +117,14 @@ DXGISwapChain::~DXGISwapChain()
 	// Destroy effect runtime first to release all internal references to device objects
 	switch (_direct3d_version)
 	{
-	case reshade::api::device_api::d3d10:
-		delete static_cast<reshade::d3d10::swapchain_impl *>(_impl);
-		break;
-	case reshade::api::device_api::d3d11:
-		delete static_cast<reshade::d3d11::swapchain_impl *>(_impl);
-		break;
+	// XXMI: Disable DX10 swapchain
+	//case reshade::api::device_api::d3d10:
+	//	delete static_cast<reshade::d3d10::swapchain_impl *>(_impl);
+	//	break;
+	// XXMI: Disable DX11 swapchain
+	//case reshade::api::device_api::d3d11:
+	//	delete static_cast<reshade::d3d11::swapchain_impl *>(_impl);
+	//	break;
 	case reshade::api::device_api::d3d12:
 		delete static_cast<reshade::d3d12::swapchain_impl *>(_impl);
 		break;
@@ -852,10 +863,11 @@ public:
 	{
 		switch (direct3d_version)
 		{
-		case reshade::api::device_api::d3d10:
-			// 'ID3D10Multithread' and 'ID3D11Multithread' are the same interface
-			static_cast<D3D10Device *>(static_cast<ID3D10Device *>(direct3d_device))->_orig->QueryInterface(&multithread);
-			break;
+		// XXMI: Disable DX10 swapchain
+		//case reshade::api::device_api::d3d10:
+		//	// 'ID3D10Multithread' and 'ID3D11Multithread' are the same interface
+		//	static_cast<D3D10Device *>(static_cast<ID3D10Device *>(direct3d_device))->_orig->QueryInterface(&multithread);
+		//	break;
 		case reshade::api::device_api::d3d11:
 			static_cast<D3D11Device *>(static_cast<ID3D11Device *>(direct3d_device))->_immediate_context->_orig->QueryInterface(&multithread);
 			break;
@@ -889,9 +901,10 @@ void DXGISwapChain::on_init(bool resize)
 	reshade::api::command_queue *graphics_queue = nullptr;
 	switch (_direct3d_version)
 	{
-	case reshade::api::device_api::d3d10:
-		graphics_queue = static_cast<D3D10Device *>(static_cast<ID3D10Device *>(_direct3d_device));
-		break;
+	// XXMI: Disable DX10 swapchain
+	//case reshade::api::device_api::d3d10:
+	//	graphics_queue = static_cast<D3D10Device *>(static_cast<ID3D10Device *>(_direct3d_device));
+	//	break;
 	case reshade::api::device_api::d3d11:
 		graphics_queue = static_cast<D3D11Device *>(static_cast<ID3D11Device *>(_direct3d_device))->_immediate_context;
 		break;
@@ -902,10 +915,11 @@ void DXGISwapChain::on_init(bool resize)
 
 	const unique_direct3d_device_lock lock(_direct3d_device, _direct3d_version, _direct3d_version == reshade::api::device_api::d3d12 ? static_cast<D3D12CommandQueue *>(_direct3d_command_queue)->_mutex : _impl_mutex);
 
+	// XXMI: Disable ReShade effect runtime traces
 	// Some games (like Mass Effect: Andromeda) use the D3D11 immediate device context in a worker thread while the main thread is creating a swap chain
 	// Since it is also accessed during effect runtime creation, this has to happen while multi-thread protection is enabled
-	if (!resize)
-		reshade::create_effect_runtime(_impl, graphics_queue);
+	//if (!resize)
+	//	reshade::create_effect_runtime(_impl, graphics_queue);
 
 #if RESHADE_ADDON
 	reshade::invoke_addon_event<reshade::addon_event::init_swapchain>(_impl, resize);
@@ -926,7 +940,8 @@ void DXGISwapChain::on_init(bool resize)
 	reshade::invoke_addon_event<reshade::addon_event::set_fullscreen_state>(_impl, fullscreen != FALSE, hmonitor);
 #endif
 
-	reshade::init_effect_runtime(_impl);
+	// XXMI: Disable ReShade effect runtime traces
+	//reshade::init_effect_runtime(_impl);
 
 	_is_initialized = true;
 }
@@ -936,7 +951,8 @@ void DXGISwapChain::on_reset(bool resize)
 
 	if (_is_initialized)
 	{
-		reshade::reset_effect_runtime(_impl);
+		// XXMI: Disable ReShade effect runtime traces
+		//reshade::reset_effect_runtime(_impl);
 
 #if RESHADE_ADDON
 		reshade::invoke_addon_event<reshade::addon_event::destroy_swapchain>(_impl, resize);
@@ -945,8 +961,9 @@ void DXGISwapChain::on_reset(bool resize)
 		_is_initialized = false;
 	}
 
-	if (!resize)
-		reshade::destroy_effect_runtime(_impl);
+	// XXMI: Disable ReShade effect runtime traces
+	//if (!resize)
+		//reshade::destroy_effect_runtime(_impl);
 }
 
 void DXGISwapChain::on_present(UINT flags, [[maybe_unused]] const DXGI_PRESENT_PARAMETERS *params)
@@ -985,7 +1002,8 @@ void DXGISwapChain::on_present(UINT flags, [[maybe_unused]] const DXGI_PRESENT_P
 			params != nullptr ? params->DirtyRectsCount : 0,
 			params != nullptr ? reinterpret_cast<const reshade::api::rect *>(params->pDirtyRects) : nullptr);
 #endif
-		reshade::present_effect_runtime(_impl);
+		// XXMI: Disable ReShade effect runtime traces
+		//reshade::present_effect_runtime(_impl);
 		break;
 	case reshade::api::device_api::d3d11:
 #if RESHADE_ADDON
@@ -1001,7 +1019,8 @@ void DXGISwapChain::on_present(UINT flags, [[maybe_unused]] const DXGI_PRESENT_P
 			params != nullptr ? params->DirtyRectsCount : 0,
 			params != nullptr ? reinterpret_cast<const reshade::api::rect *>(params->pDirtyRects) : nullptr);
 #endif
-		reshade::present_effect_runtime(_impl);
+		// XXMI: Disable ReShade effect runtime traces
+		//reshade::present_effect_runtime(_impl);
 		break;
 	case reshade::api::device_api::d3d12:
 #if RESHADE_ADDON
@@ -1013,7 +1032,8 @@ void DXGISwapChain::on_present(UINT flags, [[maybe_unused]] const DXGI_PRESENT_P
 			params != nullptr ? params->DirtyRectsCount : 0,
 			params != nullptr ? reinterpret_cast<const reshade::api::rect *>(params->pDirtyRects) : nullptr);
 #endif
-		reshade::present_effect_runtime(_impl);
+		// XXMI: Disable ReShade effect runtime traces
+		//reshade::present_effect_runtime(_impl);
 		static_cast<D3D12CommandQueue *>(_direct3d_command_queue)->flush_immediate_command_list();
 		break;
 	}

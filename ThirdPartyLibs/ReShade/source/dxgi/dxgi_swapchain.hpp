@@ -31,10 +31,12 @@ MIDL_INTERFACE("8C803E30-9E41-4DDF-B206-46F28E90E405") IDXGISwapChainTest : IUnk
 class DECLSPEC_UUID("1F445F9F-9887-4C4C-9055-4E3BADAFCCA8") DXGISwapChain final : public IDXGISwapChain4
 {
 public:
-	DXGISwapChain(IDXGIFactory *factory, D3D10Device *device, IDXGISwapChain  *original);
-	DXGISwapChain(IDXGIFactory *factory, D3D10Device *device, IDXGISwapChain1 *original);
-	DXGISwapChain(IDXGIFactory *factory, D3D11Device *device, IDXGISwapChain  *original);
-	DXGISwapChain(IDXGIFactory *factory, D3D11Device *device, IDXGISwapChain1 *original);
+	// XXMI: Disable DX10 swapchain (no plans for support).
+	//DXGISwapChain(IDXGIFactory *factory, D3D10Device *device, IDXGISwapChain  *original);
+	//DXGISwapChain(IDXGIFactory *factory, D3D10Device *device, IDXGISwapChain1 *original);
+	// XXMI: Disable DX11 swapchain (implemented via HackerSwapchain).
+	//DXGISwapChain(IDXGIFactory *factory, D3D11Device *device, IDXGISwapChain  *original);
+	//DXGISwapChain(IDXGIFactory *factory, D3D11Device *device, IDXGISwapChain1 *original);
 	DXGISwapChain(IDXGIFactory *factory, D3D12CommandQueue *command_queue, IDXGISwapChain3 *original);
 	~DXGISwapChain();
 

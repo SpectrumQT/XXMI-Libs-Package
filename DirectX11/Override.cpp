@@ -40,7 +40,7 @@ void Override::ParseIniSection(LPCWSTR section)
 			val = GetIniFloat(section, entry->first.c_str(), FLT_MAX, NULL);
 			if (val != FLT_MAX) {
 				// Reserve space in IniParams for this variable:
-				G->iniParamsReserved = max(G->iniParamsReserved, param_idx + 1);
+				G->iniParamsReserved = std::max(G->iniParamsReserved, param_idx + 1);
 
 				mOverrideParams[OverrideParam(param_idx, param_component)] = val;
 			}
@@ -259,7 +259,7 @@ void KeyOverrideCycle::ParseIniSection(LPCWSTR section)
 	for (entry = section_vec->begin(); entry < section_vec->end(); entry++) {
 		if (ParseIniParamName(entry->first.c_str(), &param_idx, &param_component)) {
 			// Reserve space in IniParams for this variable:
-			G->iniParamsReserved = max(G->iniParamsReserved, param_idx + 1);
+			G->iniParamsReserved = std::max(G->iniParamsReserved, param_idx + 1);
 
 			GetIniString(section, entry->first.c_str(), 0, &param_bufs[OverrideParam(param_idx, param_component)].buf);
 		} else if (entry->first.c_str()[0] == L'$') {

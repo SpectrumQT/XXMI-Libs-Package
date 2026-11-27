@@ -1846,11 +1846,11 @@ static void ConstructInitialDataNorm(CustomResource *custom_resource, std::istri
 		} else if (snorm) {
 			if (val < -1.0 || val > 1.0)
 				IniWarning("Value out of [-1, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), -1.0f);
+			val = std::max(std::min(val, 1.0f), -1.0f);
 		} else {
 			if (val < 0.0 || val > 1.0)
 				IniWarning("Value out of [0, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), 0.0f);
+			val = std::max(std::min(val, 1.0f), 0.0f);
 		}
 
 		if (bytes == 2) {
@@ -2238,7 +2238,7 @@ static ResourceFilter* ParseFilterSection(const wchar_t* section_name)
 		filter->is_empty = false;
 
 	filter->match_confidence = GetIniFloat(section_name, L"match_confidence", 0.75f, &found);
-	filter->match_confidence = min(max(0.0f, filter->match_confidence), 1.0f);
+	filter->match_confidence = std::min(std::max(0.0f, filter->match_confidence), 1.0f);
 	if (found)
 		filter->is_empty = false;
 

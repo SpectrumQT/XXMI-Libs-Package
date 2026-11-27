@@ -193,7 +193,13 @@
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
+<<<<<<< HEAD
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
+=======
+        $(SolutionDir)ThirdPartyLibs\utfcpp\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\include;
+        $(SolutionDir)ThirdPartyLibs\ReShade\res;
+>>>>>>> ebe596f2 (Fixup: Add utfcpp)
 		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
@@ -252,7 +258,8 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\utfcpp\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
@@ -311,7 +318,13 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
+<<<<<<< HEAD
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
+=======
+        $(SolutionDir)ThirdPartyLibs\utfcpp\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\include;
+        $(SolutionDir)ThirdPartyLibs\ReShade\res;
+>>>>>>> ebe596f2 (Fixup: Add utfcpp)
 		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>

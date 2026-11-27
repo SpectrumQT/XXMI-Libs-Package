@@ -183,6 +183,7 @@
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <AdditionalIncludeDirectories>
 		$(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+		$(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
 		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
@@ -240,6 +241,7 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
 		$(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+		$(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
 		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
@@ -299,6 +301,7 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
 		$(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+		$(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
 		$(SolutionDir)ThirdPartyLibs\Nektra-lib;

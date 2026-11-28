@@ -4664,14 +4664,6 @@ void LoadConfigFile()
 	GetIniStringAndLog(L"System", L"proxy_d3d11", 0, G->CHAIN_DLL_PATH, MAX_PATH);	
 	G->load_library_redirect = GetIniInt(L"System", L"load_library_redirect", 2, NULL);
 
-	if (GetIniStringAndLog(L"System", L"hook", 0, setting, MAX_PATH))
-	{
-		G->enable_hooks = parse_enum_option_string<wchar_t *, EnableHooks>
-			(EnableHooksNames, setting, NULL);
-
-		if (G->enable_hooks & EnableHooks::DEPRECATED)
-			LogOverlay(LOG_NOTICE, "Deprecated hook options: Please remove \"except\" and \"skip\" options\n");
-	}
 	G->enable_check_interface = GetIniBool(L"System", L"allow_check_interface", false, NULL);
 	G->enable_create_device = GetIniInt(L"System", L"allow_create_device", 0, NULL);
 	G->enable_platform_update = GetIniBool(L"System", L"allow_platform_update", false, NULL);

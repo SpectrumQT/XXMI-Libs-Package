@@ -59,7 +59,6 @@
 #include "lock.h"
 
 #include "HackerDXGI.h"
-#include "HookedDevice.h"
 #include "HookedDXGI.h"
 
 #include "log.h"

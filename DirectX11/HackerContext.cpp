@@ -12,8 +12,6 @@
 
 #include "Hunting.h"
 
-//#include "HookedContext.h"
-
 #include "log.h"
 #include "Globals.h"
 
@@ -67,7 +65,6 @@ HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pCon
 {
 	mOrigDevice1 = pDevice1;
 	mOrigContext1 = pContext1;
-	mRealOrigContext1 = pContext1;
 	mHackerDevice = NULL;
 
 	memset(mCurrentVertexBuffers, 0, sizeof(mCurrentVertexBuffers));
@@ -126,34 +123,12 @@ HackerDevice* HackerContext::GetHackerDevice()
 	return mHackerDevice;
 }
 
-// Returns the "real" DirectX object. Note that if hooking is enabled calls
-// through this object will go back into 3DMigoto, which would then subject
-// them to extra logging and any processing 3DMigoto applies, which may be
-// undesirable in some cases. This used to cause a crash if a command list
-// issued a draw call, since that would then trigger the command list and
-// recurse until the stack ran out:
-ID3D11DeviceContext1* HackerContext::GetPossiblyHookedOrigContext1(void)
-{
-	return mRealOrigContext1;
-}
-
 // Use this one when you specifically don't want calls through this object to
 // ever go back into 3DMigoto. If hooking is disabled this is identical to the
 // above, but when hooking this will be the trampoline object instead:
 ID3D11DeviceContext1* HackerContext::GetPassThroughOrigContext1(void)
 {
 	return mOrigContext1;
-}
-
-void HackerContext::HookContext()
-{
-	// This will install hooks in the original context (if they have not
-	// already been installed from a prior context) which will call the
-	// equivalent function in this HackerContext. It returns a trampoline
-	// interface which we use in place of mOrigContext1 to call the real
-	// original context, thereby side stepping the problem that calling the
-	// old mOrigContext1 would be hooked and call back into us endlessly:
-	mOrigContext1 = hook_context(mOrigContext1, this);
 }
 
 // -----------------------------------------------------------------------------
@@ -1251,8 +1226,7 @@ STDMETHODIMP_(void) HackerContext::GetDevice(THIS_
 	mOrigContext1->GetDevice(ppDevice);
 
 	// Return our wrapped device though.
-	if (!(G->enable_hooks & EnableHooks::DEVICE))
-		*ppDevice = mHackerDevice;
+	*ppDevice = mHackerDevice;
 }
 
 STDMETHODIMP HackerContext::GetPrivateData(THIS_

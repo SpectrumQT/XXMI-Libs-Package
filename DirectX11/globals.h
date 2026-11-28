@@ -450,8 +450,6 @@ struct Globals
 
 	std::wstring user_config;
 	bool user_config_dirty;
-
-	EnableHooks enable_hooks;
 	
 	bool enable_check_interface;
 	int enable_create_device;
@@ -754,7 +752,6 @@ struct Globals
 		SCISSOR_DISABLE(0),
 
 		load_library_redirect(2),
-		enable_hooks(EnableHooks::INVALID),
 		enable_check_interface(false),
 		enable_create_device(0),
 		enable_platform_update(false),

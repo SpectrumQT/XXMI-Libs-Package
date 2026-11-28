@@ -13,7 +13,6 @@
 #include "lock.h"
 
 #include "HackerDevice.h"
-#include "HookedDevice.h"
 #include "FrameAnalysis.h"
 
 #include <D3Dcompiler.h>
@@ -464,11 +463,6 @@ ID3D11Device1* HackerDevice::GetPassThroughOrigDevice1()
 	return mOrigDevice1;
 }
 
-ID3D11DeviceContext1* HackerDevice::GetPossiblyHookedOrigContext1()
-{
-	return mOrigContext1;
-}
-
 ID3D11DeviceContext1* HackerDevice::GetPassThroughOrigContext1()
 {
 	if (mHackerContext)
@@ -482,16 +476,6 @@ IUnknown* HackerDevice::GetIUnknown()
 	return mUnknown;
 }
 
-void HackerDevice::HookDevice()
-{
-	// This will install hooks in the original device (if they have not
-	// already been installed from a prior device) which will call the
-	// equivalent function in this HackerDevice. It returns a trampoline
-	// interface which we use in place of mOrigDevice1 to call the real
-	// original device, thereby side stepping the problem that calling the
-	// old mOrigDevice1 would be hooked and call back into us endlessly:
-	mOrigDevice1 = hook_device(mOrigDevice1, this);
-}
 
 
 
@@ -1566,10 +1550,7 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 
 	if (riid == __uuidof(ID3D11Device))
 	{
-		if (!(G->enable_hooks & EnableHooks::DEVICE)) {
-			// If we are hooking we don't return the wrapped device
-			*ppvObject = this;
-		}
+		*ppvObject = this;
 		LogDebug("  return HackerDevice(%s@%p) wrapper of %p\n", type_name(this), this, mRealOrigDevice1);
 	}
 	else if (riid == __uuidof(ID3D11Device1))
@@ -1598,10 +1579,7 @@ HRESULT STDMETHODCALLTYPE HackerDevice::QueryInterface(
 			return E_NOINTERFACE;
 		}
 
-		if (!(G->enable_hooks & EnableHooks::DEVICE)) {
-			// If we are hooking we don't return the wrapped device
-			*ppvObject = this;
-		}
+		*ppvObject = this;
 		LogDebug("  return HackerDevice(%s@%p) wrapper of %p\n", type_name(this), this, mRealOrigDevice1);
 	}
 
@@ -2860,10 +2838,7 @@ STDMETHODIMP HackerDevice::CreateDeferredContext(THIS_
 		hackerContext->SetHackerDevice(this);
 		hackerContext->Bind3DMigotoResources();
 
-		if (G->enable_hooks & EnableHooks::DEFERRED_CONTEXTS)
-			hackerContext->HookContext();
-		else
-			*ppDeferredContext = hackerContext;
+		*ppDeferredContext = hackerContext;
 
 		LogInfo("  created HackerContext(%s@%p) wrapper of %p\n", type_name(hackerContext), hackerContext, origContext1);
 	}
@@ -2935,18 +2910,10 @@ STDMETHODIMP_(void) HackerDevice::GetImmediateContext(THIS_
 		mHackerContext->Bind3DMigotoResources();
 		if (!G->constants_run)
 			mHackerContext->InitIniParams();
-		if (G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT)
-			mHackerContext->HookContext();
 		LogInfo("  HackerContext %p created to wrap %p\n", mHackerContext, *ppImmediateContext);
 	}
-	else if (mHackerContext->GetPossiblyHookedOrigContext1() != *ppImmediateContext)
-	{
-		LogInfo("WARNING: mHackerContext %p found to be wrapping %p instead of %p at HackerDevice::GetImmediateContext!\n",
-				mHackerContext, mHackerContext->GetPossiblyHookedOrigContext1(), *ppImmediateContext);
-	}
 
-	if (!(G->enable_hooks & EnableHooks::IMMEDIATE_CONTEXT))
-		*ppImmediateContext = mHackerContext;
+	*ppImmediateContext = mHackerContext;
 	LogDebug("  returns handle = %p\n", *ppImmediateContext);
 }
 
@@ -2995,11 +2962,6 @@ STDMETHODIMP_(void) HackerDevice::GetImmediateContext1(
 		mHackerContext->SetHackerDevice(this);
 		LogInfo("  mHackerContext %p created to wrap %p\n", mHackerContext, *ppImmediateContext);
 	}
-	else if (mHackerContext->GetPossiblyHookedOrigContext1() != *ppImmediateContext)
-	{
-		LogInfo("WARNING: mHackerContext %p found to be wrapping %p instead of %p at HackerDevice::GetImmediateContext1!\n",
-			mHackerContext, mHackerContext->GetPossiblyHookedOrigContext1(), *ppImmediateContext);
-	}
 
 	*ppImmediateContext = reinterpret_cast<ID3D11DeviceContext1*>(mHackerContext);
 	LogInfo("  returns handle = %p\n", *ppImmediateContext);
@@ -3031,10 +2993,7 @@ STDMETHODIMP HackerDevice::CreateDeferredContext1(
 		hackerContext->SetHackerDevice(this);
 		hackerContext->Bind3DMigotoResources();
 
-		if (G->enable_hooks & EnableHooks::DEFERRED_CONTEXTS)
-			hackerContext->HookContext();
-		else
-			*ppDeferredContext = hackerContext;
+		*ppDeferredContext = hackerContext;
 
 		LogInfo("  created HackerContext(%s@%p) wrapper of %p\n", type_name(hackerContext), hackerContext, *ppDeferredContext);
 	}

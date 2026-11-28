@@ -22,10 +22,6 @@ static decltype(&::DefWindowProcW) trampoline_DefWindowProcW = ::DefWindowProcW;
 static decltype(&::SetCursor) trampoline_SetCursor = ::SetCursor;
 static decltype(&::GetCursor) trampoline_GetCursor = ::GetCursor;
 static decltype(&::GetCursorInfo) trampoline_GetCursorInfo = ::GetCursorInfo;
-static decltype(&::SetCursorPos) trampoline_SetCursorPos = ::SetCursorPos;
-static decltype(&::GetCursorPos) trampoline_GetCursorPos = ::GetCursorPos;
-static decltype(&::ScreenToClient) trampoline_ScreenToClient = ::ScreenToClient;
-static decltype(&::GetClientRect) trampoline_GetClientRect = ::GetClientRect;
 
 #pragma endregion
 
@@ -52,22 +48,6 @@ static HCURSOR InvisibleCursor()
 	}();
 
 	return cursor;
-}
-
-#pragma endregion
-
-#pragma region Coordinate Helpers
-
-static bool GetUpscalingClientRect(RECT* lpRect)
-{
-	return G->SCREEN_UPSCALING > 0 && lpRect
-		&& trampoline_GetClientRect && trampoline_GetClientRect(G->hWnd, lpRect)
-		&& lpRect->right && lpRect->bottom;
-}
-
-static LONG ScaleCoordinate(LONG value, LONG numerator, LONG denominator)
-{
-	return static_cast<LONG>(static_cast<long long>(value) * numerator / denominator);
 }
 
 #pragma endregion
@@ -117,111 +97,7 @@ static BOOL WINAPI HideCursor_GetCursorInfo(
 static BOOL WINAPI Hooked_GetCursorInfo(
 	_Inout_ PCURSORINFO pci)
 {
-	BOOL rc = HideCursor_GetCursorInfo(pci);
-	RECT client;
-
-	if (rc && GetUpscalingClientRect(&client))
-	{
-		pci->ptScreenPos.x = ScaleCoordinate(pci->ptScreenPos.x, G->GAME_INTERNAL_WIDTH, client.right);
-		pci->ptScreenPos.y = ScaleCoordinate(pci->ptScreenPos.y, G->GAME_INTERNAL_HEIGHT, client.bottom);
-	}
-
-	return rc;
-}
-
-BOOL WINAPI CursorUpscalingBypass_GetCursorInfo(
-	_Inout_ PCURSORINFO pci)
-{
-	if (G->cursor_upscaling_bypass)
-	{
-		// Bypass coordinate upscaling, but preserve cursor-hiding behavior.
-		return HideCursor_GetCursorInfo(pci);
-	}
-	return ::GetCursorInfo(pci);
-}
-
-static BOOL WINAPI Hooked_ScreenToClient(_In_ HWND hWnd, LPPOINT lpPoint)
-{
-	BOOL rc;
-	RECT client;
-	bool translate = lpPoint
-		&& GetUpscalingClientRect(&client)
-		&& G->GAME_INTERNAL_WIDTH && G->GAME_INTERNAL_HEIGHT;
-
-	if (translate)
-	{
-		// Convert fake game coordinates back to the actual client coordinates.
-		lpPoint->x = ScaleCoordinate(lpPoint->x, client.right, G->GAME_INTERNAL_WIDTH);
-		lpPoint->y = ScaleCoordinate(lpPoint->y, client.bottom, G->GAME_INTERNAL_HEIGHT);
-	}
-
-	rc = trampoline_ScreenToClient(hWnd, lpPoint);
-
-	if (translate)
-	{
-		// Convert the rc back to the game's internal resolution.
-		lpPoint->x = ScaleCoordinate(lpPoint->x, G->GAME_INTERNAL_WIDTH, client.right);
-		lpPoint->y = ScaleCoordinate(lpPoint->y, G->GAME_INTERNAL_HEIGHT, client.bottom);
-	}
-
-	return rc;
-}
-
-BOOL WINAPI CursorUpscalingBypass_ScreenToClient(_In_ HWND hWnd, LPPOINT lpPoint)
-{
-	if (G->cursor_upscaling_bypass)
-		return trampoline_ScreenToClient(hWnd, lpPoint);
-	return ::ScreenToClient(hWnd, lpPoint);
-}
-
-static BOOL WINAPI Hooked_GetClientRect(_In_ HWND hWnd, _Out_ LPRECT lpRect)
-{
-	BOOL rc = trampoline_GetClientRect(hWnd, lpRect);
-
-	if (G->upscaling_hooks_armed && rc && G->SCREEN_UPSCALING > 0 && lpRect)
-	{
-		lpRect->right = G->GAME_INTERNAL_WIDTH;
-		lpRect->bottom = G->GAME_INTERNAL_HEIGHT;
-	}
-
-	return rc;
-}
-
-BOOL WINAPI CursorUpscalingBypass_GetClientRect(_In_ HWND hWnd, _Out_ LPRECT lpRect)
-{
-	if (G->cursor_upscaling_bypass)
-		return trampoline_GetClientRect(hWnd, lpRect);
-	return ::GetClientRect(hWnd, lpRect);
-}
-
-static BOOL WINAPI Hooked_GetCursorPos(_Out_ LPPOINT lpPoint)
-{
-	BOOL res = trampoline_GetCursorPos(lpPoint);
-	RECT client;
-
-	if (lpPoint && res && GetUpscalingClientRect(&client))
-	{
-		// Convert screen coordinates to the game's internal resolution.
-		lpPoint->x = ScaleCoordinate(lpPoint->x, G->GAME_INTERNAL_WIDTH, client.right);
-		lpPoint->y = ScaleCoordinate(lpPoint->y, G->GAME_INTERNAL_HEIGHT, client.bottom);
-	}
-
-	return res;
-}
-
-static BOOL WINAPI Hooked_SetCursorPos(_In_ int X, _In_ int Y)
-{
-	RECT client;
-
-	if (GetUpscalingClientRect(&client) && G->GAME_INTERNAL_WIDTH && G->GAME_INTERNAL_HEIGHT)
-	{
-		// Convert the game's internal coordinates to screen coordinates.
-		const int new_x = ScaleCoordinate(X, client.right, G->GAME_INTERNAL_WIDTH);
-		const int new_y = ScaleCoordinate(Y, client.bottom, G->GAME_INTERNAL_HEIGHT);
-		return trampoline_SetCursorPos(new_x, new_y);
-	}
-
-	return trampoline_SetCursorPos(X, Y);
+	return HideCursor_GetCursorInfo(pci);
 }
 
 #pragma endregion
@@ -326,10 +202,6 @@ void InstallMouseHooks(bool hide)
 	success &= QueueHook(user32, "GetCursorInfo", Hooked_GetCursorInfo, &trampoline_GetCursorInfo);
 	success &= QueueHook(user32, "DefWindowProcA", Hooked_DefWindowProcA, &trampoline_DefWindowProcA);
 	success &= QueueHook(user32, "DefWindowProcW", Hooked_DefWindowProcW, &trampoline_DefWindowProcW);
-	success &= QueueHook(user32, "SetCursorPos", Hooked_SetCursorPos, &trampoline_SetCursorPos);
-	success &= QueueHook(user32, "GetCursorPos", Hooked_GetCursorPos, &trampoline_GetCursorPos);
-	success &= QueueHook(user32, "ScreenToClient", Hooked_ScreenToClient, &trampoline_ScreenToClient);
-	success &= QueueHook(user32, "GetClientRect", Hooked_GetClientRect, &trampoline_GetClientRect);
 
 	bool applied = InstallQueuedHooks();
 	hook_installed = success && applied;

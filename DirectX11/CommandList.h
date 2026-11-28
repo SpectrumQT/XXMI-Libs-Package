@@ -2057,16 +2057,6 @@ public:
 	bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) override;
 };
 
-class UpscalingFlipBBCommand : public CommandListCommand {
-public:
-	wstring ini_section;
-
-	UpscalingFlipBBCommand(wstring section);
-	~UpscalingFlipBBCommand();
-
-	void run(CommandListState*) override;
-};
-
 class Draw3DMigotoOverlayCommand : public CommandListCommand {
 public:
 	wstring ini_section;

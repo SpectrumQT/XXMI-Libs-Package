@@ -1322,9 +1322,6 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 		return ParseFrameAnalysisDump(section, key, val, explicit_command_list, pre_command_list, post_command_list, ini_namespace);
 
 	if (!wcscmp(key, L"special")) {
-		if (!wcscmp(val->c_str(), L"upscaling_switch_bb"))
-			return AddCommandToList(new UpscalingFlipBBCommand(section), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
-
 		if (!wcscmp(val->c_str(), L"draw_3dmigoto_overlay"))
 			return AddCommandToList(new Draw3DMigotoOverlayCommand(section), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
 	}
@@ -2267,24 +2264,6 @@ void FrameAnalysisDumpCommand::run(CommandListState *state)
 bool FrameAnalysisDumpCommand::noop(bool post, bool ignore_cto_pre, bool ignore_cto_post)
 {
 	return (G->hunting == HUNTING_MODE_DISABLED || G->frame_analysis_registered == false);
-}
-
-UpscalingFlipBBCommand::UpscalingFlipBBCommand(wstring section) :
-	ini_section(section)
-{
-	G->upscaling_command_list_using_explicit_bb_flip = true;
-}
-
-UpscalingFlipBBCommand::~UpscalingFlipBBCommand()
-{
-	G->upscaling_command_list_using_explicit_bb_flip = false;
-}
-
-void UpscalingFlipBBCommand::run(CommandListState *state)
-{
-	COMMAND_LIST_LOG(state, "[%S] special = upscaling_switch_bb\n", ini_section.c_str());
-
-	G->bb_is_upscaling_bb = false;
 }
 
 void Draw3DMigotoOverlayCommand::run(CommandListState *state)
@@ -3487,7 +3466,7 @@ static void UpdateWindowInfo(CommandListState *state)
 		return;
 
 	if (G->hWnd)
-		CursorUpscalingBypass_GetClientRect(G->hWnd, &state->window_rect);
+		GetClientRect(G->hWnd, &state->window_rect);
 	else
 		LogDebug("UpdateWindowInfo: No hWnd\n");
 }
@@ -3498,11 +3477,11 @@ static void UpdateCursorInfo(CommandListState *state)
 		return;
 
 	state->cursor_info.cbSize = sizeof(CURSORINFO);
-	CursorUpscalingBypass_GetCursorInfo(&state->cursor_info);
+	GetCursorInfo(&state->cursor_info);
 	memcpy(&state->cursor_window_coords, &state->cursor_info.ptScreenPos, sizeof(POINT));
 
 	if (G->hWnd)
-		CursorUpscalingBypass_ScreenToClient(G->hWnd, &state->cursor_window_coords);
+		ScreenToClient(G->hWnd, &state->cursor_window_coords);
 	else
 		LogDebug("UpdateCursorInfo: No hWnd\n");
 }
@@ -10953,12 +10932,9 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 	case ResourceCopyTargetType::SWAP_CHAIN:
 		{
 			HackerSwapChain *mHackerSwapChain = mHackerDevice->GetHackerSwapChain();
-			if (mHackerSwapChain) {
-				if (G->bb_is_upscaling_bb)
-					mHackerSwapChain->GetBuffer(0, __uuidof(ID3D11Resource), (void**)&res);
-				else
-					mHackerSwapChain->GetOrigSwapChain1()->GetBuffer(0, __uuidof(ID3D11Resource), (void**)&res);
-			} else
+			if (mHackerSwapChain)
+				mHackerSwapChain->GetOrigSwapChain1()->GetBuffer(0, __uuidof(ID3D11Resource), (void**)&res);
+			else
 				COMMAND_LIST_LOG(state, "  Unable to get access to swap chain\n");
 		}
 		return res;

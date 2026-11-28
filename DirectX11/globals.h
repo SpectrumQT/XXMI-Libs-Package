@@ -455,19 +455,12 @@ struct Globals
 	int enable_create_device;
 	bool enable_platform_update;
 
-	int GAME_INTERNAL_WIDTH; // this variable stores the resolution width provided by the game (required for the upscaling feature)
-	int GAME_INTERNAL_HEIGHT; // this variable stores the resolution height provided by the game (required for the upscaling feature)
 	int SCREEN_WIDTH;
 	int SCREEN_HEIGHT;
 	int SCREEN_REFRESH;
 	int SCREEN_FULLSCREEN;
-	int SCREEN_UPSCALING;
-	int UPSCALE_MODE;
 	int FILTER_REFRESH[11];
 	bool SCREEN_ALLOW_COMMANDS;
-	bool upscaling_hooks_armed;
-	bool upscaling_command_list_using_explicit_bb_flip;
-	bool bb_is_upscaling_bb;
 	bool implicit_post_checktextureoverride_used;
 
 	MarkingMode marking_mode;
@@ -534,7 +527,6 @@ struct Globals
 	unsigned frame_no;
 	HWND hWnd; // To translate mouse coordinates to the window
 	bool hide_cursor;
-	bool cursor_upscaling_bypass;
 	bool check_foreground_window;
 	InputDisableScope input_disable_scope;
 	bool disable_input;
@@ -729,21 +721,15 @@ struct Globals
 		frame_no(0),
 		hWnd(NULL),
 		hide_cursor(false),
-		cursor_upscaling_bypass(true),
 		check_foreground_window(false),
 		disable_input(false),
 		input_disable_scope(InputDisableScope::INVALID),
 
-		GAME_INTERNAL_WIDTH(1), // it gonna be used by mouse pos hook in case of softwaremouse is on and it can be called before
-		GAME_INTERNAL_HEIGHT(1),//  the swap chain is created and the proper data set to avoid errors in the hooked winapi functions
 		SCREEN_WIDTH(-1),
 		SCREEN_HEIGHT(-1),
 		SCREEN_REFRESH(-1),
 		SCREEN_FULLSCREEN(0),
 		SCREEN_ALLOW_COMMANDS(false),
-		upscaling_hooks_armed(true),
-		upscaling_command_list_using_explicit_bb_flip(false),
-		bb_is_upscaling_bb(false),
 		implicit_post_checktextureoverride_used(false),
 
 		marking_mode(MarkingMode::INVALID),

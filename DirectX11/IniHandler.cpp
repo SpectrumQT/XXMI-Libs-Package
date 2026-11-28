@@ -4704,8 +4704,6 @@ void LoadConfigFile()
 	G->SCREEN_WIDTH = GetIniInt(L"Device", L"width", -1, NULL);
 	G->SCREEN_HEIGHT = GetIniInt(L"Device", L"height", -1, NULL);
 	G->SCREEN_REFRESH = GetIniInt(L"Device", L"refresh_rate", -1, NULL);
-	G->SCREEN_UPSCALING = GetIniInt(L"Device", L"upscaling", 0, NULL);
-	G->UPSCALE_MODE = GetIniInt(L"Device", L"upscale_mode", 0, NULL);
 
 	if (GetIniStringAndLog(L"Device", L"filter_refresh_rate", 0, setting, MAX_PATH))
 	{
@@ -4723,7 +4721,6 @@ void LoadConfigFile()
 	G->mResolutionInfo.from = GetIniEnumClass(L"Device", L"get_resolution_from", GetResolutionFrom::INVALID, NULL, GetResolutionFromNames);
 
 	G->hide_cursor = GetIniBool(L"Device", L"hide_cursor", false, NULL);
-	G->cursor_upscaling_bypass = GetIniBool(L"Device", L"cursor_upscaling_bypass", true, NULL);
 
 	// [Rendering]
 	LogInfo("[Rendering]\n");
@@ -4984,7 +4981,7 @@ void LoadConfigFile()
 
 	LogInfo("\n");
 
-	if (G->hide_cursor || G->SCREEN_UPSCALING)
+	if (G->hide_cursor)
 		InstallMouseHooks(G->hide_cursor);
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());

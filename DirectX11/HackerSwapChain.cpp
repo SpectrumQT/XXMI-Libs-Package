@@ -859,3 +859,171 @@ HRESULT STDMETHODCALLTYPE HackerSwapChain::GetRotation(DXGI_MODE_ROTATION* pRota
 }
 
 #pragma endregion IDXGISwapChain1
+
+#pragma region IDXGISwapChain2
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetSourceSize(UINT Width, UINT Height)
+{
+	LogInfo("HackerSwapChain2::SetSourceSize(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 2);
+	LogInfo("  Width = %d\n", Width);
+	LogInfo("  Height = %d\n", Height);
+	HRESULT hr = static_cast<IDXGISwapChain2*>(mOrigSwapChain1)->SetSourceSize(Width, Height);
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetSourceSize(UINT* pWidth, UINT* pHeight)
+{
+	LogInfo("HackerSwapChain2::GetSourceSize(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 2);
+	HRESULT hr = static_cast<IDXGISwapChain2*>(mOrigSwapChain1)->GetSourceSize(pWidth, pHeight);
+	if (pWidth) LogInfo("  returns Width = %d\n", *pWidth);
+	if (pHeight) LogInfo("  returns Height = %d\n", *pHeight);
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetMaximumFrameLatency(UINT MaxLatency)
+{
+	LogInfo("HackerSwapChain2::SetMaximumFrameLatency(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 2);
+	HRESULT hr = static_cast<IDXGISwapChain2*>(mOrigSwapChain1)->SetMaximumFrameLatency(MaxLatency);
+	LogInfo("  MaxLatency = %d\n", MaxLatency);
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetMaximumFrameLatency(UINT* pMaxLatency)
+{
+	LogInfo("HackerSwapChain2::GetMaximumFrameLatency(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 2);
+	HRESULT hr = static_cast<IDXGISwapChain2*>(mOrigSwapChain1)->GetMaximumFrameLatency(pMaxLatency);
+	if (pMaxLatency) LogInfo("  returns MaxLatency = %d\n", *pMaxLatency);
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+HANDLE  STDMETHODCALLTYPE HackerSwapChain::GetFrameLatencyWaitableObject()
+{
+	LogInfo("HackerSwapChain2::GetFrameLatencyWaitableObject(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 2);
+	HANDLE h = static_cast<IDXGISwapChain2*>(mOrigSwapChain1)->GetFrameLatencyWaitableObject();
+	if (h)
+		LogInfo("  returns HANDLE = %p\n", h);
+	else
+		LogInfo("  returns HANDLE = nullptr\n");
+	return h;
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetMatrixTransform(const DXGI_MATRIX_3X2_F* pMatrix)
+{
+	LogInfo("HackerSwapChain2::SetMatrixTransform(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 2);
+	HRESULT hr = static_cast<IDXGISwapChain2*>(mOrigSwapChain1)->SetMatrixTransform(pMatrix);
+	if (pMatrix)
+		LogInfo("  Matrix = [[%f, %f], [%f, %f], [%f, %f]]\n", pMatrix->_11, pMatrix->_12, pMatrix->_21, pMatrix->_22, pMatrix->_31, pMatrix->_32);
+	else
+		LogInfo("  Matrix = nullptr\n");
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetMatrixTransform(DXGI_MATRIX_3X2_F* pMatrix)
+{
+	LogInfo("HackerSwapChain2::GetMatrixTransform(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 2);
+	HRESULT hr = static_cast<IDXGISwapChain2*>(mOrigSwapChain1)->GetMatrixTransform(pMatrix);
+	if (hr == S_OK)
+	{
+		if (pMatrix)
+			LogInfo("  Matrix = [[%f, %f], [%f, %f], [%f, %f]]\n", pMatrix->_11, pMatrix->_12, pMatrix->_21, pMatrix->_22, pMatrix->_31, pMatrix->_32);
+		else
+			LogInfo("  Matrix = nullptr\n");
+	}
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+#pragma endregion IDXGISwapChain2
+
+#pragma region IDXGISwapChain3
+
+UINT STDMETHODCALLTYPE HackerSwapChain::GetCurrentBackBufferIndex()
+{
+	LogInfo("HackerSwapChain3::GetCurrentBackBufferIndex(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 3);
+	UINT index = static_cast<IDXGISwapChain3*>(mOrigSwapChain1)->GetCurrentBackBufferIndex();
+	LogInfo("  returns index = %u\n", index);
+	return index;
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE ColorSpace, UINT* pColorSpaceSupport)
+{
+	LogInfo("HackerSwapChain3::CheckColorSpaceSupport(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 3);
+	HRESULT hr = static_cast<IDXGISwapChain3*>(mOrigSwapChain1)->CheckColorSpaceSupport(ColorSpace, pColorSpaceSupport);
+	LogInfo("  ColorSpace = %d\n", (int)ColorSpace);
+	if (hr == S_OK)
+	{
+		if (pColorSpaceSupport) LogInfo("  Support flags = 0x%08X\n", *pColorSpaceSupport);
+	}
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace)
+{
+	LogInfo("HackerSwapChain3::SetColorSpace1(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 3);
+
+	HRESULT hr = static_cast<IDXGISwapChain3*>(mOrigSwapChain1)->SetColorSpace1(ColorSpace);
+	LogInfo("  ColorSpace = %d\n", (int)ColorSpace);
+
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::ResizeBuffers1(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags, const UINT* pCreationNodeMask, IUnknown* const* ppPresentQueue)
+{
+	LogInfo("HackerSwapChain3::ResizeBuffers1(%s@%p) called\n", type_name(this), this);
+	assert(_interface_version >= 3);
+
+	HRESULT hr = static_cast<IDXGISwapChain3*>(mOrigSwapChain1)->ResizeBuffers1(BufferCount, Width, Height, NewFormat, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
+
+	LogInfo("  BufferCount = %d\n", (int)BufferCount);
+	LogInfo("  Width = %d\n", (int)Width);
+	LogInfo("  Height = %d\n", (int)Height);
+	LogInfo("  NewFormat = %d\n", (int)NewFormat);
+	LogInfo("  SwapChainFlags = 0x%08X\n", SwapChainFlags);
+	if (pCreationNodeMask)
+		LogInfo("  CreationNodeMask = 0x%08X\n", *pCreationNodeMask);
+	else
+		LogInfo("  CreationNodeMask = nullptr\n");
+	if (ppPresentQueue && *ppPresentQueue)
+		LogInfo("  PresentQueue ptr = %p\n", *ppPresentQueue);
+	else
+		LogInfo("  PresentQueue =  nullptr\n");
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+#pragma endregion IDXGISwapChain3
+
+#pragma region IDXGISwapChain4
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void* pMetaData)
+{
+	LogInfo("HackerSwapChain4::SetHDRMetaData(%s@%p) called\n", type_name(this), this);
+	HRESULT hr = static_cast<IDXGISwapChain4*>(mOrigSwapChain1)->SetHDRMetaData(Type, Size, pMetaData);
+	LogInfo("  Type = %d\n", (int)Type);
+	LogInfo("  Size = %d\n", (int)Size);
+	if (pMetaData)
+		LogInfo("  MetaData ptr = %p\n", pMetaData);
+	else
+		LogInfo("  MetaData =  nullptr\n");
+	LogInfo("  returns result = %x\n", hr);
+	return hr;
+}
+
+#pragma endregion IDXGISwapChain4

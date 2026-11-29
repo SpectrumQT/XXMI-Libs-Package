@@ -1,6 +1,9 @@
 #pragma once
 
 #include <dxgi1_2.h>
+#include <dxgi1_3.h>
+#include <dxgi1_4.h>
+#include <dxgi1_5.h>
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
@@ -21,7 +24,7 @@ void InstallSetWindowPosHook();
 // Hierarchy:
 //	HackerSwapChain -> IDXGISwapChain1 -> IDXGISwapChain -> IDXGIDeviceSubObject -> IDXGIObject -> IUnknown
 
-class HackerSwapChain : public IDXGISwapChain1
+class HackerSwapChain : public IDXGISwapChain4
 {
 protected:
 	IDXGISwapChain1 *mOrigSwapChain1;
@@ -73,6 +76,24 @@ public:
 	HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA *pColor) override;
 	HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION Rotation) override;
 	HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION *pRotation) override;
+	#pragma endregion
+	#pragma region IDXGISwapChain2
+	HRESULT STDMETHODCALLTYPE SetSourceSize(UINT Width, UINT Height) override;
+	HRESULT STDMETHODCALLTYPE GetSourceSize(UINT *pWidth, UINT *pHeight) override;
+	HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT MaxLatency) override;
+	HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT *pMaxLatency) override;
+	HANDLE  STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override;
+	HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F *pMatrix) override;
+	HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F *pMatrix) override;
+	#pragma endregion
+	#pragma region IDXGISwapChain3
+	UINT    STDMETHODCALLTYPE GetCurrentBackBufferIndex() override;
+	HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE ColorSpace, UINT *pColorSpaceSupport) override;
+	HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE ColorSpace) override;
+	HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT Format, UINT SwapChainFlags, const UINT *pCreationNodeMask, IUnknown *const *ppPresentQueue) override;
+	#pragma endregion
+	#pragma region IDXGISwapChain4
+	HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void *pMetaData) override;
 	#pragma endregion
 };
 

@@ -300,29 +300,9 @@ void HackerSwapChain::RunFrameActions()
 	}
 }
 
+#pragma region IUnknown
 
-// -----------------------------------------------------------------------------
-/** IUnknown **/
-
-// In the game Elex, we see them call do the unusual SwapChain->QueryInterface(SwapChain).  
-// We need to return This when that happens, because otherwise they disconnect us and
-// we never get calls to Present.  Rather than do just this one-off, let's always 
-// return This for any time this might happen, as we've seen it happen in HackerContext
-// too, for Mafia 3.  So any future instances cannot leak.
-//
-// From: https://msdn.microsoft.com/en-us/library/windows/desktop/ms682521(v=vs.85).aspx
-// And: https://blogs.msdn.microsoft.com/oldnewthing/20040326-00/?p=40033
-//
-//  For any one object, a specific query for the IUnknown interface on any of the object's 
-//	interfaces must always return the same pointer value. This enables a client to determine 
-//	whether two pointers point to the same component by calling QueryInterface with 
-//	IID_IUnknown and comparing the results. 
-//	It is specifically not the case that queries for interfaces other than IUnknown (even 
-//	the same interface through the same pointer) must return the same pointer value.
-//
-STDMETHODIMP HackerSwapChain::QueryInterface(THIS_
-	/* [in] */ REFIID riid,
-	/* [iid_is][out] */ _COM_Outptr_ void __RPC_FAR *__RPC_FAR *ppvObject)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::QueryInterface(REFIID riid, void **ppvObject)
 {
 	LogInfo("HackerSwapChain::QueryInterface(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(riid).c_str());
 
@@ -386,14 +366,14 @@ STDMETHODIMP HackerSwapChain::QueryInterface(THIS_
 	return hr;
 }
 
-STDMETHODIMP_(ULONG) HackerSwapChain::AddRef(THIS)
+ULONG STDMETHODCALLTYPE HackerSwapChain::AddRef()
 {
 	ULONG ulRef = mOrigSwapChain1->AddRef();
 	LogInfo("HackerSwapChain::AddRef(%s@%p), counter=%d, this=%p\n", type_name(this), this, ulRef, this);
 	return ulRef;
 }
 
-STDMETHODIMP_(ULONG) HackerSwapChain::Release(THIS)
+ULONG STDMETHODCALLTYPE HackerSwapChain::Release()
 {
 	ULONG ulRef = mOrigSwapChain1->Release();
 	LogInfo("HackerSwapChain::Release(%s@%p), counter=%d, this=%p\n", type_name(this), this, ulRef, this);
@@ -426,15 +406,11 @@ STDMETHODIMP_(ULONG) HackerSwapChain::Release(THIS)
 	return ulRef;
 }
 
-// -----------------------------------------------------------------------------
-/** IDXGIObject **/
+#pragma endregion IUnknown
 
-STDMETHODIMP HackerSwapChain::SetPrivateData(THIS_
-	/* [annotation][in] */
-	__in  REFGUID Name,
-	/* [in] */ UINT DataSize,
-	/* [annotation][in] */
-	__in_bcount(DataSize)  const void *pData)
+#pragma region IDXGIObject
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetPrivateData(REFGUID Name, UINT DataSize, const void* pData)
 {
 	LogInfo("HackerSwapChain::SetPrivateData(%s@%p) called with GUID: %s\n", type_name(this), this, NameFromIID(Name).c_str());
 	LogInfo("  DataSize = %d\n", DataSize);
@@ -444,11 +420,7 @@ STDMETHODIMP HackerSwapChain::SetPrivateData(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::SetPrivateDataInterface(THIS_
-	/* [annotation][in] */
-	__in  REFGUID Name,
-	/* [annotation][in] */
-	__in  const IUnknown *pUnknown)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetPrivateDataInterface(REFGUID Name, const IUnknown* pUnknown)
 {
 	LogInfo("HackerSwapChain::SetPrivateDataInterface(%s@%p) called with GUID: %s\n", type_name(this), this, NameFromIID(Name).c_str());
 
@@ -457,13 +429,7 @@ STDMETHODIMP HackerSwapChain::SetPrivateDataInterface(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetPrivateData(THIS_
-	/* [annotation][in] */
-	__in  REFGUID Name,
-	/* [annotation][out][in] */
-	__inout  UINT *pDataSize,
-	/* [annotation][out] */
-	__out_bcount(*pDataSize)  void *pData)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetPrivateData(REFGUID Name, UINT* pDataSize, void* pData)
 {
 	LogInfo("HackerSwapChain::GetPrivateData(%s@%p) called with GUID: %s\n", type_name(this), this, NameFromIID(Name).c_str());
 
@@ -486,11 +452,7 @@ STDMETHODIMP HackerSwapChain::GetPrivateData(THIS_
 // We no longer return wrapped objects here, because our CreateSwapChain hooks 
 // will correctly catch creation.
 
-STDMETHODIMP HackerSwapChain::GetParent(THIS_
-	/* [annotation][in] */
-	__in  REFIID riid,
-	/* [annotation][retval][out] */
-	__out  void **ppParent)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetParent(REFIID riid, void** ppParent)
 {
 	LogInfo("HackerSwapChain::GetParent(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(riid).c_str());
 
@@ -505,14 +467,11 @@ STDMETHODIMP HackerSwapChain::GetParent(THIS_
 	return hr;
 }
 
-// -----------------------------------------------------------------------------
-/** IDXGIDeviceSubObject **/
+#pragma endregion IDXGIObject
 
-STDMETHODIMP HackerSwapChain::GetDevice(
-	/* [annotation][in] */
-	_In_  REFIID riid,
-	/* [annotation][retval][out] */
-	_Out_  void **ppDevice)
+#pragma region IDXGIDeviceSubObject
+
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetDevice(REFIID riid, void** ppDevice)
 {
 	LogDebug("HackerSwapChain::GetDevice(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(riid).c_str());
 
@@ -521,13 +480,11 @@ STDMETHODIMP HackerSwapChain::GetDevice(
 	return hr;
 }
 
+#pragma endregion IDXGIDeviceSubObject
 
-// -----------------------------------------------------------------------------
-/** IDXGISwapChain **/
+#pragma region IDXGISwapChain
 
-STDMETHODIMP HackerSwapChain::Present(THIS_
-	/* [in] */ UINT SyncInterval,
-	/* [in] */ UINT Flags)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::Present(UINT SyncInterval, UINT Flags)
 {
 	Profiling::State profiling_state = {0};
 	bool profiling = false;
@@ -595,12 +552,7 @@ STDMETHODIMP HackerSwapChain::Present(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetBuffer(THIS_
-	/* [in] */ UINT Buffer,
-	/* [annotation][in] */
-	_In_  REFIID riid,
-	/* [annotation][out][in] */
-	_Out_  void **ppSurface)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetBuffer(UINT Buffer, REFIID riid, void** ppSurface)
 {
 	LogDebug("HackerSwapChain::GetBuffer(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(riid).c_str());
 
@@ -609,10 +561,7 @@ STDMETHODIMP HackerSwapChain::GetBuffer(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::SetFullscreenState(THIS_
-	/* [in] */ BOOL Fullscreen,
-	/* [annotation][in] */
-	_In_opt_  IDXGIOutput *pTarget)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetFullscreenState(BOOL Fullscreen, IDXGIOutput* pTarget)
 {
 	LogInfo("HackerSwapChain::SetFullscreenState(%s@%p) called with\n", type_name(this), this);
 	LogInfo("  Fullscreen = %d\n", Fullscreen);
@@ -645,11 +594,7 @@ STDMETHODIMP HackerSwapChain::SetFullscreenState(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetFullscreenState(THIS_
-	/* [annotation][out] */
-	_Out_opt_  BOOL *pFullscreen,
-	/* [annotation][out] */
-	_Out_opt_  IDXGIOutput **ppTarget)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetFullscreenState(BOOL* pFullscreen, IDXGIOutput** ppTarget)
 {
 	LogDebug("HackerSwapChain::GetFullscreenState(%s@%p) called\n", type_name(this), this);
 
@@ -667,9 +612,7 @@ STDMETHODIMP HackerSwapChain::GetFullscreenState(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetDesc(THIS_
-	/* [annotation][out] */
-	_Out_  DXGI_SWAP_CHAIN_DESC *pDesc)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetDesc(DXGI_SWAP_CHAIN_DESC* pDesc)
 {
 	LogDebug("HackerSwapChain::GetDesc(%s@%p) called\n", type_name(this), this);
 
@@ -688,12 +631,7 @@ STDMETHODIMP HackerSwapChain::GetDesc(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::ResizeBuffers(THIS_
-	/* [in] */ UINT BufferCount,
-	/* [in] */ UINT Width,
-	/* [in] */ UINT Height,
-	/* [in] */ DXGI_FORMAT NewFormat,
-	/* [in] */ UINT SwapChainFlags)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags)
 {
 	LogInfo("HackerSwapChain::ResizeBuffers(%s@%p) called\n", type_name(this), this);
 
@@ -711,9 +649,7 @@ STDMETHODIMP HackerSwapChain::ResizeBuffers(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::ResizeTarget(THIS_
-	/* [annotation][in] */
-	_In_  const DXGI_MODE_DESC *pNewTargetParameters)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::ResizeTarget(const DXGI_MODE_DESC* pNewTargetParameters)
 {
 	DXGI_MODE_DESC new_desc;
 
@@ -742,9 +678,7 @@ STDMETHODIMP HackerSwapChain::ResizeTarget(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetContainingOutput(THIS_
-	/* [annotation][out] */
-	_Out_  IDXGIOutput **ppOutput)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetContainingOutput(IDXGIOutput** ppOutput)
 {
 	LogInfo("HackerSwapChain::GetContainingOutput(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->GetContainingOutput(ppOutput);
@@ -752,9 +686,7 @@ STDMETHODIMP HackerSwapChain::GetContainingOutput(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetFrameStatistics(THIS_
-	/* [annotation][out] */
-	_Out_  DXGI_FRAME_STATISTICS *pStats)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetFrameStatistics(DXGI_FRAME_STATISTICS* pStats)
 {
 	LogInfo("HackerSwapChain::GetFrameStatistics(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->GetFrameStatistics(pStats);
@@ -762,9 +694,7 @@ STDMETHODIMP HackerSwapChain::GetFrameStatistics(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetLastPresentCount(THIS_
-	/* [annotation][out] */
-	_Out_  UINT *pLastPresentCount)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetLastPresentCount(UINT* pLastPresentCount)
 {
 	LogInfo("HackerSwapChain::GetLastPresentCount(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->GetLastPresentCount(pLastPresentCount);
@@ -772,17 +702,11 @@ STDMETHODIMP HackerSwapChain::GetLastPresentCount(THIS_
 	return hr;
 }
 
+#pragma endregion IDXGISwapChain
 
-// -----------------------------------------------------------------------------
-/** IDXGISwapChain1 **/
+#pragma region IDXGISwapChain1
 
-// IDXGISwapChain1 requires platform update
-// IDXGISwapChain2 requires Win8.1
-// IDXGISwapChain3 requires Win10
-
-STDMETHODIMP HackerSwapChain::GetDesc1(THIS_
-	/* [annotation][out] */
-	_Out_  DXGI_SWAP_CHAIN_DESC1 *pDesc)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetDesc1(DXGI_SWAP_CHAIN_DESC1* pDesc)
 {
 	LogInfo("HackerSwapChain::GetDesc1(%s@%p) called\n", type_name(this), this);
 
@@ -798,9 +722,7 @@ STDMETHODIMP HackerSwapChain::GetDesc1(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetFullscreenDesc(THIS_
-	/* [annotation][out] */
-	_Out_  DXGI_SWAP_CHAIN_FULLSCREEN_DESC *pDesc)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pDesc)
 {
 	LogInfo("HackerSwapChain::GetFullscreenDesc(%s@%p) called\n", type_name(this), this);
 
@@ -816,9 +738,7 @@ STDMETHODIMP HackerSwapChain::GetFullscreenDesc(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetHwnd(THIS_
-	/* [annotation][out] */
-	_Out_  HWND *pHwnd)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetHwnd(HWND* pHwnd)
 {
 	LogInfo("HackerSwapChain::GetHwnd(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->GetHwnd(pHwnd);
@@ -826,11 +746,7 @@ STDMETHODIMP HackerSwapChain::GetHwnd(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetCoreWindow(THIS_
-	/* [annotation][in] */
-	_In_  REFIID refiid,
-	/* [annotation][out] */
-	_Out_  void **ppUnk)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetCoreWindow(REFIID refiid, void** ppUnk)
 {
 	LogInfo("HackerSwapChain::GetCoreWindow(%s@%p) called with IID: %s\n", type_name(this), this, NameFromIID(refiid).c_str());
 
@@ -847,11 +763,7 @@ STDMETHODIMP HackerSwapChain::GetCoreWindow(THIS_
 // it in action and works OK, remove the gLogDebug sets, because debug log
 // is too chatty for Present calls.
 
-STDMETHODIMP HackerSwapChain::Present1(THIS_
-	/* [in] */ UINT SyncInterval,
-	/* [in] */ UINT PresentFlags,
-	/* [annotation][in] */
-	_In_  const DXGI_PRESENT_PARAMETERS *pPresentParameters)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::Present1(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pPresentParameters)
 {
 	Profiling::State profiling_state = {0};
 	gLogDebug = true;
@@ -898,7 +810,7 @@ STDMETHODIMP HackerSwapChain::Present1(THIS_
 	return hr;
 }
 
-STDMETHODIMP_(BOOL) HackerSwapChain::IsTemporaryMonoSupported(THIS)
+BOOL STDMETHODCALLTYPE HackerSwapChain::IsTemporaryMonoSupported()
 {
 	LogInfo("HackerSwapChain::IsTemporaryMonoSupported(%s@%p) called\n", type_name(this), this);
 	BOOL ret = mOrigSwapChain1->IsTemporaryMonoSupported();
@@ -906,9 +818,7 @@ STDMETHODIMP_(BOOL) HackerSwapChain::IsTemporaryMonoSupported(THIS)
 	return ret;
 }
 
-STDMETHODIMP HackerSwapChain::GetRestrictToOutput(THIS_
-	/* [annotation][out] */
-	_Out_  IDXGIOutput **ppRestrictToOutput)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetRestrictToOutput(IDXGIOutput** ppRestrictToOutput)
 {
 	LogInfo("HackerSwapChain::GetRestrictToOutput(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->GetRestrictToOutput(ppRestrictToOutput);
@@ -916,9 +826,7 @@ STDMETHODIMP HackerSwapChain::GetRestrictToOutput(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::SetBackgroundColor(THIS_
-	/* [annotation][in] */
-	_In_  const DXGI_RGBA *pColor)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetBackgroundColor(const DXGI_RGBA* pColor)
 {
 	LogInfo("HackerSwapChain::SetBackgroundColor(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->SetBackgroundColor(pColor);
@@ -926,9 +834,7 @@ STDMETHODIMP HackerSwapChain::SetBackgroundColor(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetBackgroundColor(THIS_
-	/* [annotation][out] */
-	_Out_  DXGI_RGBA *pColor)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetBackgroundColor(DXGI_RGBA* pColor)
 {
 	LogInfo("HackerSwapChain::GetBackgroundColor(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->GetBackgroundColor(pColor);
@@ -936,9 +842,7 @@ STDMETHODIMP HackerSwapChain::GetBackgroundColor(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::SetRotation(THIS_
-	/* [annotation][in] */
-	_In_  DXGI_MODE_ROTATION Rotation)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::SetRotation(DXGI_MODE_ROTATION Rotation)
 {
 	LogInfo("HackerSwapChain::SetRotation(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->SetRotation(Rotation);
@@ -946,12 +850,12 @@ STDMETHODIMP HackerSwapChain::SetRotation(THIS_
 	return hr;
 }
 
-STDMETHODIMP HackerSwapChain::GetRotation(THIS_
-	/* [annotation][out] */
-	_Out_  DXGI_MODE_ROTATION *pRotation)
+HRESULT STDMETHODCALLTYPE HackerSwapChain::GetRotation(DXGI_MODE_ROTATION* pRotation)
 {
 	LogInfo("HackerSwapChain::GetRotation(%s@%p) called\n", type_name(this), this);
 	HRESULT hr = mOrigSwapChain1->GetRotation(pRotation);
 	LogInfo("  returns result = %x\n", hr);
 	return hr;
 }
+
+#pragma endregion IDXGISwapChain1

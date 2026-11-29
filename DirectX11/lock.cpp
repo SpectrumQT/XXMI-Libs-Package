@@ -6,6 +6,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ReShadeRuntime.hpp"
+
 // This implements a lock dependency checker to detect possible deadlock
 // scenarios even if no deadlock was actually hit. It is inspired by the
 // lockdep subsystem of the Linux Kernel, but is not derived from it.
@@ -53,10 +55,10 @@
 // with code that uses it.
 
 
-static void(__stdcall *_EnterCriticalSection)(CRITICAL_SECTION *lock) = EnterCriticalSection;
-static void(__stdcall *_LeaveCriticalSection)(CRITICAL_SECTION *lock) = LeaveCriticalSection;
-static BOOL(__stdcall *_TryEnterCriticalSection)(CRITICAL_SECTION *lock) = TryEnterCriticalSection;
-static void(__stdcall *_DeleteCriticalSection)(CRITICAL_SECTION *lock) = DeleteCriticalSection;
+static decltype(&::EnterCriticalSection) _EnterCriticalSection = ::EnterCriticalSection;
+static decltype(&::LeaveCriticalSection) _LeaveCriticalSection = ::LeaveCriticalSection;
+static decltype(&::TryEnterCriticalSection) _TryEnterCriticalSection = ::TryEnterCriticalSection;
+static decltype(&::DeleteCriticalSection) _DeleteCriticalSection = ::DeleteCriticalSection;
 
 // We store a list (set) of all locks taken *after* a given lock
 typedef std::unordered_set<CRITICAL_SECTION*> lock_graph_node;
@@ -485,7 +487,6 @@ void _InitializeCriticalSectionPretty(CRITICAL_SECTION *lock, char *lock_name)
 
 void enable_lock_dependency_checks()
 {
-	SIZE_T hook_id;
 	HMODULE mod_handle;
 	MODULEINFO mod_info;
 
@@ -510,10 +511,19 @@ void enable_lock_dependency_checks()
 	// Deviare will itself take locks while we are hooking, so protect against re-entrancy:
 	get_tls()->hooking_quirk_protection = true;
 
-	cHookMgr.Hook(&hook_id, (void**)&_LeaveCriticalSection, LeaveCriticalSection, LeaveCriticalSectionHook);
-	cHookMgr.Hook(&hook_id, (void**)&_EnterCriticalSection, EnterCriticalSection, EnterCriticalSectionHook);
-	cHookMgr.Hook(&hook_id, (void**)&_TryEnterCriticalSection, TryEnterCriticalSection, TryEnterCriticalSectionHook);
-	cHookMgr.Hook(&hook_id, (void**)&_DeleteCriticalSection, DeleteCriticalSection, DeleteCriticalSectionHook);
+	bool hooks_queued = true;
+
+	hooks_queued &= QueueHook("LeaveCriticalSection", ::LeaveCriticalSection, LeaveCriticalSectionHook, &_LeaveCriticalSection);
+	hooks_queued &= QueueHook("EnterCriticalSection", ::EnterCriticalSection, EnterCriticalSectionHook, &_EnterCriticalSection);
+	hooks_queued &= QueueHook("TryEnterCriticalSection", ::TryEnterCriticalSection, TryEnterCriticalSectionHook, &_TryEnterCriticalSection);
+	hooks_queued &= QueueHook("DeleteCriticalSection", ::DeleteCriticalSection, DeleteCriticalSectionHook, &_DeleteCriticalSection);
+
+	const bool hooks_installed = InstallQueuedHooks();
+
+	if (!hooks_queued || !hooks_installed)
+	{
+		LogInfo("Failed to install one or more critical section hooks\n");
+	}
 
 	get_tls()->hooking_quirk_protection = false;
 }

@@ -23,7 +23,7 @@
 #include "shader.h"
 #include "DecompileHLSL.h"
 #include "HackerContext.h"
-#include "HackerDXGI.h"
+#include "HackerSwapChain.h"
 
 #include "D3D11Wrapper.h"
 #include "SpriteFont.h"

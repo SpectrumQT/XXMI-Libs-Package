@@ -28,7 +28,7 @@
     <ClCompile Include="HackerDevice.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
-    <ClCompile Include="HackerDXGI.cpp">
+    <ClCompile Include="HackerSwapChain.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
     <ClCompile Include="HookedDXGI.cpp">
@@ -135,7 +135,7 @@
     <ClInclude Include="HackerDevice.h">
       <Filter>COM Wrappers</Filter>
     </ClInclude>
-    <ClInclude Include="HackerDXGI.h">
+    <ClInclude Include="HackerSwapChain.h">
       <Filter>COM Wrappers</Filter>
     </ClInclude>
     <ClInclude Include="HookedDXGI.h">

@@ -43,7 +43,7 @@
     <ClCompile Include="FrameAnalysis.cpp" />
     <ClCompile Include="HackerContext.cpp" />
     <ClCompile Include="HackerDevice.cpp" />
-    <ClCompile Include="HackerDXGI.cpp" />
+    <ClCompile Include="HackerSwapChain.cpp" />
     <ClCompile Include="HackerInputLayout.cpp" />
     <ClCompile Include="HookAddresses.c" />
     <ClCompile Include="HookedDXGI.cpp" />
@@ -82,7 +82,7 @@
     <ClInclude Include="Globals.h" />
     <ClInclude Include="HackerContext.h" />
     <ClInclude Include="HackerDevice.h" />
-    <ClInclude Include="HackerDXGI.h" />
+    <ClInclude Include="HackerSwapChain.h" />
     <ClInclude Include="HackerInputLayout.h" />
     <ClInclude Include="HookedDXGI.h" />
     <ClInclude Include="ReShadeRuntime.hpp" />

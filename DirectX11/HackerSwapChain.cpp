@@ -58,7 +58,7 @@
 // version of LockResourceCreationMode:
 #include "lock.h"
 
-#include "HackerDXGI.h"
+#include "HackerSwapChain.h"
 #include "HookedDXGI.h"
 
 #include "log.h"

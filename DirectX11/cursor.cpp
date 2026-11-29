@@ -171,13 +171,6 @@ void InstallMouseHooks(bool hide)
 	if (hook_installed)
 		return;
 
-	HMODULE user32 = GetModuleHandleW(L"user32.dll");
-	if (!user32)
-	{
-		LogInfo("Failed to get user32.dll module handle\n");
-		return;
-	}
-
 	HCURSOR invisible = InvisibleCursor();
 	if (!invisible)
 	{
@@ -197,11 +190,11 @@ void InstallMouseHooks(bool hide)
 
 	bool success = true;
 
-	success &= QueueHook(user32, "SetCursor", Hooked_SetCursor, &trampoline_SetCursor);
-	success &= QueueHook(user32, "GetCursor", Hooked_GetCursor, &trampoline_GetCursor);
-	success &= QueueHook(user32, "GetCursorInfo", Hooked_GetCursorInfo, &trampoline_GetCursorInfo);
-	success &= QueueHook(user32, "DefWindowProcA", Hooked_DefWindowProcA, &trampoline_DefWindowProcA);
-	success &= QueueHook(user32, "DefWindowProcW", Hooked_DefWindowProcW, &trampoline_DefWindowProcW);
+	success &= QueueHook("SetCursor", ::SetCursor, Hooked_SetCursor, &trampoline_SetCursor);
+	success &= QueueHook("GetCursor", ::GetCursor, Hooked_GetCursor, &trampoline_GetCursor);
+	success &= QueueHook("GetCursorInfo", ::GetCursorInfo, Hooked_GetCursorInfo, &trampoline_GetCursorInfo);
+	success &= QueueHook("DefWindowProcA", ::DefWindowProcA, Hooked_DefWindowProcA, &trampoline_DefWindowProcA);
+	success &= QueueHook("DefWindowProcW", ::DefWindowProcW, Hooked_DefWindowProcW, &trampoline_DefWindowProcW);
 
 	bool applied = InstallQueuedHooks();
 	hook_installed = success && applied;

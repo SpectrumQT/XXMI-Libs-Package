@@ -64,7 +64,14 @@ bool InitializeHooksLog()
     return initialized;
 }
 
+// Apply all queued hooks.
 bool InstallQueuedHooks()
 {
-    return reshade::hook::apply_queued_actions();
+    if (!reshade::hook::apply_queued_actions())
+    {
+        LogInfo("Failed to apply queued hooks\n");
+        return false;
+    }
+
+    return true;
 }

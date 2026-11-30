@@ -31,9 +31,6 @@
     <ClCompile Include="HackerSwapChain.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
-    <ClCompile Include="HookedDXGI.cpp">
-      <Filter>Hooking</Filter>
-    </ClCompile>
     <ClCompile Include="DHash64Gpu.cpp">
       <Filter>Shader Handling</Filter>
     </ClCompile>
@@ -58,9 +55,6 @@
     <ClCompile Include="HackerInputLayout.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
-    <ClCompile Include="HookAddresses.c">
-      <Filter>Hooking</Filter>
-    </ClCompile>
     <ClCompile Include="Overlay.cpp">
       <Filter>Overlay</Filter>
     </ClCompile>
@@ -82,17 +76,10 @@
     <ClCompile Include="IniHandler.cpp">
       <Filter>Configuration</Filter>
     </ClCompile>
-    <ClCompile Include="D3D11Wrapper.cpp">
-      <Filter>Hooking</Filter>
-    </ClCompile>
-    <ClCompile Include="DLLMainHook.cpp" />
     <ClCompile Include="ResourceHash.cpp">
       <Filter>Resource Handling</Filter>
     </ClCompile>
     <ClCompile Include="..\iid.cpp">
-      <Filter>Utilities</Filter>
-    </ClCompile>
-    <ClCompile Include="..\ini_parser_lite.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
     <ClCompile Include="profiling.cpp">
@@ -137,9 +124,6 @@
     </ClInclude>
     <ClInclude Include="HackerSwapChain.h">
       <Filter>COM Wrappers</Filter>
-    </ClInclude>
-    <ClInclude Include="HookedDXGI.h">
-      <Filter>Hooking</Filter>
     </ClInclude>
     <ClInclude Include="DHash64Gpu.h">
       <Filter>Shader Handling</Filter>
@@ -186,10 +170,6 @@
     <ClInclude Include="IniHandler.h">
       <Filter>Configuration</Filter>
     </ClInclude>
-    <ClInclude Include="D3D11Wrapper.h">
-      <Filter>Hooking</Filter>
-    </ClInclude>
-    <ClInclude Include="DLLMainHook.h" />
     <ClInclude Include="ResourceHash.h">
       <Filter>Resource Handling</Filter>
     </ClInclude>
@@ -257,8 +237,5 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <None Include="d3d11Wrapper.def">
-      <Filter>Hooking</Filter>
-    </None>
   </ItemGroup>
 </Project>

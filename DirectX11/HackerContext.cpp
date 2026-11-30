@@ -16,7 +16,6 @@
 #include "Globals.h"
 
 #include "HackerDevice.h"
-#include "D3D11Wrapper.h"
 //#include "ResourceHash.h"
 //#include "Override.h"
 #include "ShaderRegex.h"

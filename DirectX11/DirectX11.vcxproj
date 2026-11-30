@@ -34,19 +34,15 @@
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
     <ClCompile Include="..\iid.cpp" />
-    <ClCompile Include="..\ini_parser_lite.cpp" />
     <ClCompile Include="..\util.cpp" />
     <ClCompile Include="cursor.cpp" />
     <ClCompile Include="D3D11Wrapper.cpp" />
     <ClCompile Include="DHash64Gpu.cpp" />
-    <ClCompile Include="DLLMainHook.cpp" />
     <ClCompile Include="FrameAnalysis.cpp" />
     <ClCompile Include="HackerContext.cpp" />
     <ClCompile Include="HackerDevice.cpp" />
     <ClCompile Include="HackerSwapChain.cpp" />
     <ClCompile Include="HackerInputLayout.cpp" />
-    <ClCompile Include="HookAddresses.c" />
-    <ClCompile Include="HookedDXGI.cpp" />
     <ClCompile Include="ReShadeRuntime.cpp" />
     <ClCompile Include="Hunting.cpp" />
     <ClCompile Include="IniHandler.cpp" />
@@ -59,7 +55,6 @@
     <ClCompile Include="ShaderRegex.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="d3d11Wrapper.def" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\HLSLDecompiler\DecompileHLSL.h" />
@@ -75,16 +70,13 @@
     <ClInclude Include="..\version.h" />
     <ClInclude Include="ByteCodeReader.h" />
     <ClInclude Include="cursor.h" />
-    <ClInclude Include="D3D11Wrapper.h" />
     <ClInclude Include="DHash64Gpu.h" />
-    <ClInclude Include="DLLMainHook.h" />
     <ClInclude Include="FrameAnalysis.h" />
     <ClInclude Include="Globals.h" />
     <ClInclude Include="HackerContext.h" />
     <ClInclude Include="HackerDevice.h" />
     <ClInclude Include="HackerSwapChain.h" />
     <ClInclude Include="HackerInputLayout.h" />
-    <ClInclude Include="HookedDXGI.h" />
     <ClInclude Include="ReShadeRuntime.hpp" />
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="IniHandler.h" />
@@ -182,20 +174,16 @@
 		$(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
 		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
-<<<<<<< HEAD
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
-=======
         $(SolutionDir)ThirdPartyLibs\utfcpp\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\include;
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
->>>>>>> ebe596f2 (Fixup: Add utfcpp)
 		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
@@ -205,9 +193,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-        $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64_Debug.lib;
 		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\debug\lib\minhook.x64d.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\debug\lib\pcre2-8.lib;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\debug\lib\DirectXTex.lib;
@@ -246,7 +232,6 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
 		$(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
 		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
@@ -268,9 +253,7 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-        $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64.lib;
 		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
@@ -307,20 +290,16 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
 		$(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
 		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
 		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
-<<<<<<< HEAD
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
-=======
         $(SolutionDir)ThirdPartyLibs\utfcpp\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\include;
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
->>>>>>> ebe596f2 (Fixup: Add utfcpp)
 		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
@@ -334,9 +313,7 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-        $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64.lib;
 		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
 		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;

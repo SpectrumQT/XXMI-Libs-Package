@@ -9,7 +9,6 @@
 #include <unordered_set>
 #include <memory>
 
-#include "DLLMainHook.h"
 #include "DirectXMath.h"
 #include "util.h"
 #include "DecompileHLSL.h"
@@ -419,7 +418,6 @@ static EnumName_t<const wchar_t*, InputDisableScope> InputDisableScopeNames[] = 
 
 struct Globals
 {
-	bool gInitialized;
 	std::string gDefaultLocale;
 	bool bIntendedTargetExe;
 	bool gReloadConfigPending;
@@ -741,7 +739,6 @@ struct Globals
 		enable_check_interface(false),
 		enable_create_device(0),
 		enable_platform_update(false),
-		gInitialized(false),
 		bIntendedTargetExe(false),
 		gReloadConfigPending(false),
 		gConfigInitialized(false),

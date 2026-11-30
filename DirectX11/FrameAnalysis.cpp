@@ -3,7 +3,6 @@
 
 #include "lock.h"
 
-#include "D3D11Wrapper.h"
 #include "FrameAnalysis.h"
 #include "Globals.h"
 #include "input.h"

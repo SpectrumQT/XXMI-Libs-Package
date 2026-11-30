@@ -11,7 +11,6 @@
 
 #include "log.h"
 #include "version.h"
-#include "D3D11Wrapper.h"
 #include "Globals.h"
 #include "profiling.h"
 

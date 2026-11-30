@@ -1,65 +1,8 @@
-// Object			OS				DXGI version	Feature level
-// IDXGIDevice		Win7			1.0				11.0
-// IDXGIDevice1		Win7			1.0				11.0
-// IDXGIDevice2		Platform update	1.2				11.1
-// IDXGIDevice3		Win8.1			1.3
-// IDXGIDevice4						1.5
-// 
-// IDXGIAdapter		Win7			1.0				11.0
-// IDXGIAdapter1	Win7			1.0				11.0
-// IDXGIAdapter2	Platform update	1.2				11.1
-// IDXGIAdapter3					1.3
-// 
-// IDXGIFactory		Win7			1.0				11.0
-// IDXGIFactory1	Win7			1.0				11.0
-// IDXGIFactory2	Platform update	1.2				11.1
-// IDXGIFactory3	Win8.1			1.3
-// IDXGIFactory4					1.4
-// IDXGIFactory5					1.5
-// 
-// IDXGIOutput		Win7			1.0				11.0
-// IDXGIOutput1		Platform update	1.2				11.1
-// IDXGIOutput2		Win8.1			1.3
-// IDXGIOutput3		Win8.1			1.3
-// IDXGIOutput4		Win10			1.4
-// IDXGIOutput5		Win10			1.5
-// 
-// IDXGIResource	Win7			1.0				11.0
-// IDXGIResource1	Platform update	1.2				11.1
-// 
-// IDXGISwapChain	Win7			1.0				11.0
-// IDXGISwapChain1	Platform update	1.2				11.1
-// IDXGISwapChain2	Win8.1			1.3
-// IDXGISwapChain3	Win10			1.4
-// IDXGISwapChain4					1.5
-
-
-// 1-15-18: New approach is keep a strict single-layer policy when wrapping
-// objects like IDXGISwapChain1.  Only the top level object we are interested
-// in can successfully wrapped, because otherwise the vtable is altered from
-// the DX11 definition, which led to crashes.
-// 
-// Because of this, we are now creating only the HackerSwapChain and no
-// other objects.  IDXGIFactory does not need to be wrapped, because it must
-// be hooked in order to create the swap chains correctly. Device, Object,
-// Adapter, Unknown were only wrapped in order to get us to the swap chain,
-// and the new approach is to directly hook the CreateSwapChain and
-// CreateSwapChainForHwnd, which saves a lot of complexity.
-//
-// We are making an IDXGISwapChain1, as the obvious descendant of SwapChain,
-// and valid in platform_update scenarios.  It's only created by the
-// CreateSwapChainForHwnd, but all our functionality is the same regardless.
-// In the situation where the evil platform update is not installed, we will
-// only create an IDXGISwapChain, but still reference it via composition in
-// the HackerSwapChain.  The model is the same as that used in HackerDevice
-// and HackerContext.
-
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
 #include "lock.h"
 
 #include "HackerSwapChain.h"
-#include "HookedDXGI.h"
 
 #include "log.h"
 #include "util.h"

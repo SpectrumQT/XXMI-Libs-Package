@@ -25,7 +25,6 @@
 #include "HackerContext.h"
 #include "HackerSwapChain.h"
 
-#include "D3D11Wrapper.h"
 #include "SpriteFont.h"
 #include "D3D_Shaders\stdafx.h"
 #include "ResourceHash.h"

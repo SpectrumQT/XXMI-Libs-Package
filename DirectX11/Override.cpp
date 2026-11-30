@@ -1,7 +1,6 @@
 #include "Override.h"
 
 #include "Globals.h"
-#include "D3D11Wrapper.h"
 #include "IniHandler.h"
 
 #define _USE_MATH_DEFINES

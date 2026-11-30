@@ -6,7 +6,7 @@
 #include <INITGUID.h>
 
 #include "HackerContext.h"
-#include "HackerDXGI.h"
+#include "HackerSwapChain.h"
 
 // {83FFD841-A5C9-46F4-8109-BC259558FEF4}
 DEFINE_GUID(IID_HackerDevice,
@@ -42,7 +42,7 @@ class HackerSwapChain;
 // Hierarchy:
 //  HackerDevice <- ID3D11Device1 <- ID3D11Device <- IUnknown
 
-class HackerDevice : public ID3D11Device1
+class DECLSPEC_UUID("83FFD841-A5C9-46F4-8109-BC259558FEF4") HackerDevice : public ID3D11Device1
 {
 private:
 	ID3D11Device1 *mOrigDevice1;
@@ -132,10 +132,8 @@ public:
 	HackerSwapChain* GetHackerSwapChain();
 	ID3D11Device1* GetPossiblyHookedOrigDevice1();
 	ID3D11Device1* GetPassThroughOrigDevice1();
-	ID3D11DeviceContext1* GetPossiblyHookedOrigContext1();
 	ID3D11DeviceContext1* GetPassThroughOrigContext1();
 	IUnknown* GetIUnknown();
-	void HookDevice();
 
 
 	/*** IUnknown methods ***/

@@ -8,7 +8,6 @@
 #include "ScreenGrab.h"
 #include "wincodec.h"
 
-#include "D3D11Wrapper.h"
 #include "util.h"
 #include "DecompileHLSL.h"
 #include "Input.h"

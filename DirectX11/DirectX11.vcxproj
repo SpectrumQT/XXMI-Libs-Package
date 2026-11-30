@@ -37,6 +37,20 @@
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_list.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_queue.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_descriptor_heap.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device_extensions.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list_immediate.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_queue.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_swapchain.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_type_convert.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pipeline_library.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pix.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_log.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_main.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_resources.cpp" />
@@ -54,6 +68,7 @@
     <ClCompile Include="cursor.cpp" />
     <ClCompile Include="d3d11.cpp" />
     <ClCompile Include="d3d11on12.cpp" />
+    <ClCompile Include="d3d12.cpp" />
     <ClCompile Include="DHash64Gpu.cpp" />
     <ClCompile Include="DllMain.cpp" />
     <ClCompile Include="dxgi.cpp" />
@@ -75,6 +90,7 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource_call_vtable.inl" />
+    <None Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource_call_vtable.inl" />
     <None Include="exports.def" />
   </ItemGroup>
   <ItemGroup>
@@ -100,6 +116,20 @@
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device_context.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_list.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_queue.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_descriptor_heap.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device_extensions.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list_immediate.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_queue.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_swapchain.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_type_convert.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pipeline_library.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\descriptor_heap.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_log.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_main.h" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_resources.hpp" />
@@ -234,6 +264,7 @@
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
 		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d12;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
@@ -295,6 +326,7 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
 		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d12;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
@@ -358,6 +390,7 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
 		$(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d12;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>

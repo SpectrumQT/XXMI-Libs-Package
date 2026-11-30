@@ -85,6 +85,7 @@ void InstallGraphicsHooks()
     const auto get_target_path = [](bool any, const wchar_t* dll) { return any ? dll : get_system_path() / dll; };
 
     reshade::hooks::register_module(get_target_path(!export_module_path.empty() && is_dxgi, L"d3d11.dll"));
+    reshade::hooks::register_module(get_target_path(!export_module_path.empty() && is_dxgi, L"d3d12.dll"));
     reshade::hooks::register_module(get_target_path(!export_module_path.empty() && is_d3d && !is_dxgi, L"dxgi.dll"));
 
     reshade::log::message(reshade::log::level::info, "Graphics hooks installation complete");

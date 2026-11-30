@@ -14,6 +14,19 @@ std::shared_mutex g_d3d12_adapter_mutex;
 
 extern thread_local bool g_in_dxgi_runtime;
 
+// ReShade gotcha: Hook manager uses replacement-function addresses to identify and look up hooks.
+// With COMDAT folding enabled, the linker may merge distinct wrappers that compile to identical machine code,
+// causing them to share an address and potentially resulting in hook collisions or incorrect trampoline lookup.
+// The volatile tags below help keep these wrappers distinct.
+namespace
+{
+	volatile LONG g_tag_D3D12GetInterface = 0;
+	volatile LONG g_tag_D3D12SerializeVersionedRootSignature = 0;
+
+	volatile LONG g_tag_D3D12CreateRootSignatureDeserializer = 0;
+	volatile LONG g_tag_D3D12CreateVersionedRootSignatureDeserializer = 0;
+}
+
 extern "C" HRESULT WINAPI D3D12CreateDevice(IUnknown *pAdapter, D3D_FEATURE_LEVEL MinimumFeatureLevel, REFIID riid, void **ppDevice)
 {
 	const auto trampoline = reshade::hooks::call(D3D12CreateDevice);
@@ -119,11 +132,15 @@ extern "C" HRESULT WINAPI D3D12GetDebugInterface(REFIID riid, void **ppvDebug)
 
 extern "C" HRESULT WINAPI D3D12CreateRootSignatureDeserializer(LPCVOID pSrcData, SIZE_T SrcDataSizeInBytes, REFIID pRootSignatureDeserializerInterface, void **ppRootSignatureDeserializer)
 {
+	// Tag to avoid same function address as D3D12CreateVersionedRootSignatureDeserializer with COMDAT folding enabled.
+	(void)g_tag_D3D12CreateRootSignatureDeserializer;
 	return reshade::hooks::call(D3D12CreateRootSignatureDeserializer)(pSrcData, SrcDataSizeInBytes, pRootSignatureDeserializerInterface, ppRootSignatureDeserializer);
 }
 
 extern "C" HRESULT WINAPI D3D12CreateVersionedRootSignatureDeserializer(LPCVOID pSrcData, SIZE_T SrcDataSizeInBytes, REFIID pRootSignatureDeserializerInterface, void **ppRootSignatureDeserializer)
 {
+	// Tag to avoid same function address as D3D12CreateRootSignatureDeserializer with COMDAT folding enabled.
+	(void)g_tag_D3D12CreateVersionedRootSignatureDeserializer;
 	return reshade::hooks::call(D3D12CreateVersionedRootSignatureDeserializer)(pSrcData, SrcDataSizeInBytes, pRootSignatureDeserializerInterface, ppRootSignatureDeserializer);
 }
 
@@ -134,6 +151,8 @@ extern "C" HRESULT WINAPI D3D12EnableExperimentalFeatures(UINT NumFeatures, cons
 
 extern "C" HRESULT WINAPI D3D12GetInterface(REFCLSID rclsid, REFIID riid, void **ppvDebug)
 {
+	// Tag to avoid same function address as D3D12SerializeVersionedRootSignature with COMDAT folding enabled.
+	(void)g_tag_D3D12GetInterface;
 	return reshade::hooks::call(D3D12GetInterface)(rclsid, riid, ppvDebug);
 }
 
@@ -144,5 +163,7 @@ extern "C" HRESULT WINAPI D3D12SerializeRootSignature(const D3D12_ROOT_SIGNATURE
 
 extern "C" HRESULT WINAPI D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *pRootSignature, ID3DBlob **ppBlob, ID3DBlob **ppErrorBlob)
 {
+	// Tag to avoid same function address as D3D12GetInterface with COMDAT folding enabled.
+	(void)g_tag_D3D12SerializeVersionedRootSignature;
 	return reshade::hooks::call(D3D12SerializeVersionedRootSignature)(pRootSignature, ppBlob, ppErrorBlob);
 }

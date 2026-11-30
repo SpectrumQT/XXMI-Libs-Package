@@ -1,0 +1,16 @@
+LIBRARY d3d11.dll
+
+EXPORTS
+	; d3d11.dll
+	D3D11CreateDevice PRIVATE
+	D3D11CreateDeviceAndSwapChain PRIVATE
+
+	; dxgi.dll
+	CreateDXGIFactory PRIVATE
+	CreateDXGIFactory1 PRIVATE
+	CreateDXGIFactory2 PRIVATE
+
+	; 3DMigoto exports that are not found in the real d3d11.dll
+	; We are not exporting an ordinal here, since a text string is less likely to
+	; clash with any future changes to the real d3d11.dll or another wrapper.
+	CBTProc

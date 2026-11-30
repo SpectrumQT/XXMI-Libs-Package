@@ -27,17 +27,34 @@
     <ClCompile Include="..\D3D_Shaders\SignatureParser.cpp" />
     <ClCompile Include="..\HLSLDecompiler\DecompileHLSL.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_list.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_queue.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_log.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_main.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_resources.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_adapter.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_factory.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_swapchain.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook_manager.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\runtime.cpp" />
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
     <ClCompile Include="..\iid.cpp" />
     <ClCompile Include="..\util.cpp" />
     <ClCompile Include="cursor.cpp" />
-    <ClCompile Include="D3D11Wrapper.cpp" />
+    <ClCompile Include="d3d11.cpp" />
     <ClCompile Include="DHash64Gpu.cpp" />
+    <ClCompile Include="DllMain.cpp" />
+    <ClCompile Include="dxgi.cpp" />
     <ClCompile Include="FrameAnalysis.cpp" />
     <ClCompile Include="HackerContext.cpp" />
     <ClCompile Include="HackerDevice.cpp" />
@@ -55,28 +72,56 @@
     <ClCompile Include="ShaderRegex.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <None Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource_call_vtable.inl" />
+    <None Include="exports.def" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\HLSLDecompiler\DecompileHLSL.h" />
     <ClInclude Include="..\log.h" />
     <ClInclude Include="..\shader.h" />
     <ClInclude Include="..\ThirdPartyLibs\CRC32C\crc32c.h" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_format.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_pipeline.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_resource.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\res\resource.h" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\addon_manager.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\com_ptr.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\com_utils.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device_context.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_log.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_main.h" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_resources.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_adapter.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_factory.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_swapchain.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\hook.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\hook_manager.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\reshade_api_object_impl.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\runtime.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\WindowsSDK\um\d3d11TokenizedProgramFormat.hpp" />
     <ClInclude Include="..\util.h" />
     <ClInclude Include="..\version.h" />
     <ClInclude Include="ByteCodeReader.h" />
     <ClInclude Include="cursor.h" />
     <ClInclude Include="DHash64Gpu.h" />
+    <ClInclude Include="DllMain.h" />
     <ClInclude Include="FrameAnalysis.h" />
     <ClInclude Include="Globals.h" />
     <ClInclude Include="HackerContext.h" />
     <ClInclude Include="HackerDevice.h" />
     <ClInclude Include="HackerSwapChain.h" />
     <ClInclude Include="HackerInputLayout.h" />
+    <ClInclude Include="IniConfig.h" />
     <ClInclude Include="ReShadeRuntime.hpp" />
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="IniHandler.h" />
@@ -185,6 +230,8 @@
         $(SolutionDir)ThirdPartyLibs\ReShade\include;
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
 		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
       <BufferSecurityCheck>true</BufferSecurityCheck>
@@ -193,6 +240,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
+      <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
 		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\debug\lib\minhook.x64d.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\debug\lib\pcre2-8.lib;
@@ -240,7 +288,11 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
 		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
 		$(SolutionDir)ThirdPartyLibs\CRC32C;
         $(SolutionDir)ThirdPartyLibs\utfcpp\source;
-        $(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\include;
+        $(SolutionDir)ThirdPartyLibs\ReShade\res;
+		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
@@ -253,6 +305,7 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
+      <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
 		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
@@ -301,6 +354,8 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
         $(SolutionDir)ThirdPartyLibs\ReShade\include;
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
 		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
@@ -313,6 +368,7 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
+      <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
 		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;

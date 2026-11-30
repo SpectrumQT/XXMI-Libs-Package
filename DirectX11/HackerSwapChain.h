@@ -24,17 +24,21 @@ void InstallSetWindowPosHook();
 // Hierarchy:
 //	HackerSwapChain -> IDXGISwapChain1 -> IDXGISwapChain -> IDXGIDeviceSubObject -> IDXGIObject -> IUnknown
 
-class HackerSwapChain : public IDXGISwapChain4
+class DECLSPEC_UUID("08C5AD16-F33B-4391-BEDB-84241F88BB73") HackerSwapChain : public IDXGISwapChain4
 {
 protected:
-	IDXGISwapChain1 *mOrigSwapChain1;
+	IDXGISwapChain1* _orig;
+	IDXGIFactory* mFactory;
 	HackerDevice *mHackerDevice;
 	HackerContext *mHackerContext;
 
 public:
-	HackerSwapChain(IDXGISwapChain1 *pSwapChain, HackerDevice *pDevice, HackerContext *pContext);
-	
+	HackerSwapChain(IDXGIFactory *pFactory, IDXGISwapChain1 *pSwapChain, HackerDevice *pDevice, HackerContext *pContext);
+	HackerSwapChain(IDXGIFactory *pFactory, IDXGISwapChain *pSwapChain, HackerDevice *pDevice, HackerContext *pContext);
+	~HackerSwapChain();
+
 	IDXGISwapChain1* GetOrigSwapChain1();
+	void DrawOverlay();
 	void RunFrameActions();
 	Overlay *mOverlay;
 	
@@ -95,6 +99,15 @@ public:
 	#pragma region IDXGISwapChain4
 	HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE Type, UINT Size, void *pMetaData) override;
 	#pragma endregion
+
+	bool check_and_upgrade_interface(REFIID riid);
+
+	LONG _ref = 1;
+	unsigned short _interface_version = 0;
+
+private:
+	void on_present(UINT flags, [[maybe_unused]] const DXGI_PRESENT_PARAMETERS * params = nullptr);
+	void on_finish_present(HRESULT hr, UINT flags);
 };
 
-void ForceDisplayMode(DXGI_MODE_DESC *BufferDesc);
+bool ForceDisplayMode(DXGI_MODE_DESC *BufferDesc);

@@ -5,8 +5,9 @@
 
 #include "log.h"
 
-bool InitializeHooking(HMODULE module);
-bool InitializeHooksLog();
+void InitializeGraphicsHooks();
+void InstallGraphicsHooks();
+void UninstallGraphicsHooks();
 
 // Queue a function hook using raw addresses.
 //
@@ -121,3 +122,15 @@ bool QueueHook(HMODULE module, const char* name, Hook replacement, Fn* trampolin
 //
 // @return True if the queued actions were successfully applied.
 bool InstallQueuedHooks();
+
+#define COM_LOG_ERROR(...) \
+	do { if (gLogVerbosity > LogVerbosity::DISABLED) reshade::log::message(reshade::log::level::error, __VA_ARGS__); } while (0)
+
+#define COM_LOG_WARNING(...) \
+	do { if (gLogVerbosity > LogVerbosity::DISABLED) reshade::log::message(reshade::log::level::warning, __VA_ARGS__); } while (0)
+
+#define COM_LOG_INFO(...) \
+	do { if (gLogVerbosity > LogVerbosity::DISABLED) reshade::log::message(reshade::log::level::info, __VA_ARGS__); } while (0)
+
+#define COM_LOG_DEBUG(...) \
+	do { if (gLogVerbosity > LogVerbosity::DISABLED) reshade::log::message(reshade::log::level::debug, __VA_ARGS__); } while (0)

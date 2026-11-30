@@ -117,12 +117,14 @@ struct MappedResourceInfo {
 // Hierarchy:
 //  HackerContext <- ID3D11DeviceContext1 <- ID3D11DeviceContext <- ID3D11DeviceChild <- IUnknown
 
-class HackerContext : public ID3D11DeviceContext1
+class DECLSPEC_UUID("A3046B1E-336B-4D90-9FD6-234BC09B8687") HackerContext : public ID3D11DeviceContext1
 {
 private:
 	ID3D11Device1 *mOrigDevice1;
-	ID3D11DeviceContext1 *mOrigContext1;
+	ID3D11DeviceContext1 * _orig;
 	HackerDevice *mHackerDevice;
+
+	LONG _ref = 1;
 
 	// These are per-context, moved from globals.h:
 	uint32_t mCurrentVertexBuffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
@@ -241,10 +243,15 @@ protected:
 	UINT64 mCurrentComputeShader;
 
 public:
+	// Takes ownership of one reference to pContext1.
+	// The caller must not release that reference after a successful call.
+	static HackerContext* Create(ID3D11Device1* pDevice1, ID3D11DeviceContext1* pContext1, HackerDevice* pHackerDevice, bool immediate);
+
 	HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1);
-	~HackerContext();
+	virtual ~HackerContext();
 
 	void SetHackerDevice(HackerDevice *pDevice);
+	void ReleaseDeviceReference();
 	HackerDevice* GetHackerDevice();
 	void Bind3DMigotoResources();
 	void InitIniParams();
@@ -1335,4 +1342,8 @@ public:
 		/* [annotation] */
 		_In_reads_opt_(NumRects)  const D3D11_RECT *pRects,
 		UINT NumRects);
+
+	bool check_and_upgrade_interface(REFIID riid);
+
+	unsigned short _interface_version = 1;
 };

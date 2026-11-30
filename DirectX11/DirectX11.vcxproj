@@ -248,21 +248,21 @@
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <AdditionalIncludeDirectories>
-		$(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
-		$(SolutionDir)ThirdPartyLibs\d3d911on12\include;
+        $(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+        $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
-		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
-		$(SolutionDir)ThirdPartyLibs\CRC32C;
+        $(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
+        $(SolutionDir)ThirdPartyLibs\WindowsSDK;
+        $(SolutionDir)ThirdPartyLibs\CRC32C;
         $(SolutionDir)ThirdPartyLibs\utfcpp\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\include;
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d12;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
@@ -276,10 +276,10 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\debug\lib\minhook.x64d.lib;
+		    $(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\debug\lib\minhook.x64d.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\debug\lib\pcre2-8.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\debug\lib\DirectXTex.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\debug\lib\DirectXTK.lib;
+        $(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\debug\lib\DirectXTex.lib;
+        $(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\debug\lib\DirectXTK.lib;
         XINPUT9_1_0.lib;
         d3dcompiler.lib;
         DXGI.lib;
@@ -310,21 +310,21 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
-		$(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
-		$(SolutionDir)ThirdPartyLibs\d3d911on12\include;
+        $(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+        $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
-		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
-		$(SolutionDir)ThirdPartyLibs\CRC32C;
+        $(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
+        $(SolutionDir)ThirdPartyLibs\WindowsSDK;
+        $(SolutionDir)ThirdPartyLibs\CRC32C;
         $(SolutionDir)ThirdPartyLibs\utfcpp\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\include;
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+		    $(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d12;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
@@ -342,10 +342,10 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
+		    $(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
+        $(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
+        $(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
         XINPUT9_1_0.lib;
         d3dcompiler.lib;
         DXGI.lib;
@@ -374,21 +374,21 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
-		$(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
-		$(SolutionDir)ThirdPartyLibs\d3d911on12\include;
+        $(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+        $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
-		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
-		$(SolutionDir)ThirdPartyLibs\CRC32C;
+        $(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
+        $(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
+        $(SolutionDir)ThirdPartyLibs\WindowsSDK;
+        $(SolutionDir)ThirdPartyLibs\CRC32C;
         $(SolutionDir)ThirdPartyLibs\utfcpp\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\include;
         $(SolutionDir)ThirdPartyLibs\ReShade\res;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d12;
         $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
@@ -406,10 +406,10 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
+		    $(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
         $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
+        $(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
+        $(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
         XINPUT9_1_0.lib;
         d3dcompiler.lib;
         DXGI.lib;

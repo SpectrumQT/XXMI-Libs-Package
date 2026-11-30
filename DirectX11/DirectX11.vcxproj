@@ -27,6 +27,7 @@
     <ClCompile Include="..\D3D_Shaders\SignatureParser.cpp" />
     <ClCompile Include="..\HLSLDecompiler\DecompileHLSL.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.cpp" />
@@ -52,6 +53,7 @@
     <ClCompile Include="..\util.cpp" />
     <ClCompile Include="cursor.cpp" />
     <ClCompile Include="d3d11.cpp" />
+    <ClCompile Include="d3d11on12.cpp" />
     <ClCompile Include="DHash64Gpu.cpp" />
     <ClCompile Include="DllMain.cpp" />
     <ClCompile Include="dxgi.cpp" />
@@ -89,6 +91,7 @@
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\addon_manager.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\com_ptr.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\com_utils.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.hpp" />

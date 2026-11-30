@@ -4,6 +4,8 @@ EXPORTS
 	; d3d11.dll
 	D3D11CreateDevice PRIVATE
 	D3D11CreateDeviceAndSwapChain PRIVATE
+	D3D11On12CreateDevice PRIVATE
+
 
 	; dxgi.dll
 	CreateDXGIFactory PRIVATE

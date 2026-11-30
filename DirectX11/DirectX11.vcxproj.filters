@@ -131,6 +131,9 @@
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_queue.cpp">
       <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
     </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClCompile>
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.cpp">
       <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
     </ClCompile>
@@ -292,6 +295,9 @@
       <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
     </ClInclude>
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.hpp">
       <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
     </ClInclude>
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.hpp">

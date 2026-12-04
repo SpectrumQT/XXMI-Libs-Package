@@ -8,7 +8,7 @@ A **difference hash (dHash)** is a compact fingerprint of an image or texture. R
 
 The Filter system uses dHash to find texture resources that are visually similar even when their underlying bytes or resource hashes differ. It is a similarity signal, not a unique identifier: different textures can produce the same or similar dHashes.
 
-The DLL chooses the mip level used to create the fingerprint. By default. it **prefers a 256×256 mip when one is available**; otherwise, it hashes the best-quality mip available. This gives the comparison a consistent image size when the preferred mip exists, while still allowing textures without that mip to be processed.
+The DLL chooses the mip level used to create the fingerprint. By default, it **prefers a 256×256 mip when one is available**; otherwise, it hashes the best-quality mip available. This gives the comparison a consistent image size when the preferred mip exists, while still allowing textures without that mip to be processed.
 
 ### Computation and Performance
 
@@ -92,7 +92,7 @@ where:
 
 - $C$ is `match_confidence`, expressed as a value from 0 to 1;
 - `64` is the number of bits in the dHash;
-- `trunc` discards the fractional part;
+- $\lfloor\cdot\rfloor$ discards the fractional part;
 - $D_{\max}$ is the maximum number of differing bits allowed.
 
 A candidate qualifies when its Hamming distance is less than or equal to that limit:
@@ -157,6 +157,24 @@ Start with the default confidence of `0.75`. Adjust it according to the kind of 
 - **You need a predictable adjustment:** think in terms of the resulting bit budget rather than changing the decimal value by tiny increments. Each one-bit reduction raises the required bit similarity by 1.5625 percentage points.
 
 Before relaxing the threshold, check that `match_dhash` was copied from the intended texture and that it represents the mip variant the DLL will use for hashing. Add `match_format` when the format is known and should be required. Lowering confidence increases tolerance but also increases the risk of false positives; raising it reduces false positives but may reject legitimate variants.
+
+### How the Best-Match Selection Works
+
+`match_confidence` determines the maximum Hamming distance allowed for a candidate to qualify. When multiple texture slots qualify, the Filter selects only the slot or slots with the **lowest Hamming distance** across all eligible slots.
+
+All slots tied at this global best distance are considered for replacement, subject to an additional per-slot check that prevents weaker matches from overwriting better ones.
+
+The implementation tracks the best Hamming distance previously accepted for each slot during the current draw. A subsequent Filter assignment can replace that slot only when its new match has an equal or lower Hamming distance:
+
+- **Equal distance:** accepted. This allows different replacement Resources with identical similarity to be applied consecutively.
+- **Lower distance:** accepted. This represents an improvement in similarity, allowing stronger matches to win.
+- **Higher distance:** rejected. A weaker match cannot overwrite a better one.
+
+Importantly, each assignment is evaluated against the [initial texture snapshot](texture-filtering.md#capturing-the-initial-texture-snapshot), not against textures installed by previous assignments.
+
+This allows the same Filter to be reused across consecutive assignments with different replacement Resources, without requiring `RestoreInitialTextures` between them.
+
+Restoring the initial snapshot also resets per-slot best-match tracking, allowing subsequent assignments to start a new matching sequence.
 
 ### What `match_confidence` Does Not Mean
 

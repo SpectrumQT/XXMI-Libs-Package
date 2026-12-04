@@ -9637,8 +9637,8 @@ void SlotFilterOperation::ReplaceBestMatchingTextures(
 		const uint8_t distance = distances[slot];
 
 		// Replace only slots tied at this filter's global best distance.
-		// Also require the distance to improve on the best match already accepted for this slot during the current draw.
-		if (distance != best_distance || distance >= snapshot.hamming_distance[slot])
+		// Also require the distance to be the same or improve on the best match already accepted for this slot during the current draw.
+		if (distance != best_distance || distance > snapshot.hamming_distance[slot])
 			continue;
 
 		// Configure the inherited destination to target this pixel-shader slot.

@@ -1769,6 +1769,8 @@ void StoreCommand::run(CommandListState* state)
 	if (!src_resource)
 	{
 		LogInfo("StoreCommand: Failed to acquire source resource\n");
+		if (src_view)
+			src_view->Release();
 		return;
 	}
 
@@ -1823,6 +1825,8 @@ void StoreCommand::run(CommandListState* state)
 	}
 
 	src_resource->Release();
+	if (src_view)
+		src_view->Release();
 }
 
 // Calculate the source copy region needed to retrieve a value from the buffer.

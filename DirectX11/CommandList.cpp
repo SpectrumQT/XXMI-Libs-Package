@@ -9699,7 +9699,7 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 	// Resolve the replacement resource and view using the inherited source target.
 	ID3D11Resource* source_resource = src.GetResource(state, &source_view, &stride, &offset, &format, &buf_size, &dst);
 
-	if (!source_resource)
+	if (!source_resource && src.type != ResourceCopyTargetType::EMPTY)
 	{
 		if (source_view)
 			source_view->Release();
@@ -9715,7 +9715,8 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 	if (source_view)
 		source_view->Release();
 
-	source_resource->Release();
+	if (source_resource)
+		source_resource->Release();
 }
 
 void SlotFilterOperation::run(CommandListState* state)

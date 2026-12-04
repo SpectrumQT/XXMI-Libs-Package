@@ -3150,7 +3150,7 @@ bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_
 
 		if (FAILED(hr))
 		{
-			LogOverlayW(LOG_WARNING, L"DHash calculation failed. mip=%u, hr=0x%08X\n", mip_level, hr);
+			LogDebugW(L"DHash calculation failed. mip=%u, hr=0x%08X\n", mip_level, hr);
 
 			return false;
 		}

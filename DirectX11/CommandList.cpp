@@ -9413,13 +9413,14 @@ void InitialTexturesSnapshot::SnapshotInitialTextures(CommandListState* state)
 	if (!state || !state->mHackerContext || !state->mOrigContext1)
 		return;
 
+	const unsigned current_frame_number = G->frame_no;
 	const unsigned current_call_number = state->mHackerContext->GetCallNumber();
 
 	// A snapshot is taken at most once per draw.
 	if (active)
 	{
-		// In particular, don't reset distances when another snapshot operation runs in the same draw.
-		if (call_number == current_call_number)
+        // A snapshot is reusable only within the same frame AND draw.
+        if (frame_number == current_frame_number && call_number == current_call_number)
 			return;
 
 		// Clear existing snapshot.
@@ -9428,6 +9429,7 @@ void InitialTexturesSnapshot::SnapshotInitialTextures(CommandListState* state)
 
 	// Mark the snapshot as active for this draw.
 	active = true;
+	frame_number = current_frame_number;
 	call_number = current_call_number;
 
 	// Resolve the resource slots declared by the currently bound pixel shader.
@@ -9519,9 +9521,9 @@ void RestoreInitialTexturesOperation::run(CommandListState* state)
 	if (!snapshot.active)
 		return;
 
-	// The snapshot must be restored using the same draw in which it was captured.
+	// The snapshot must be restored using the same frame AND draw in which it was captured.
 	// Clear it if that invariant has been violated.
-	if (snapshot.call_number != state->mHackerContext->GetCallNumber())
+	if (snapshot.frame_number != G->frame_no || snapshot.call_number != state->mHackerContext->GetCallNumber())
 	{
 		assert(false);
 		snapshot.Clear();
@@ -9663,12 +9665,12 @@ void SlotFilterOperation::OverrideMatchingTextures(CommandListState* state)
 	unsigned current_call_number = state->mHackerContext->GetCallNumber();
 
 	// All matching operations must use the snapshot captured for the current draw.
-	if (!snapshot.active || current_call_number != snapshot.call_number)
+	if (!snapshot.active || snapshot.frame_number != G->frame_no || snapshot.call_number != current_call_number)
 	{
 		// Try to capture a snapshot automatically.
 		snapshot.SnapshotInitialTextures(state);
 
-		if (!snapshot.active || current_call_number != snapshot.call_number)
+		if (!snapshot.active || snapshot.frame_number != G->frame_no || snapshot.call_number != current_call_number)
 		{
 			assert(false);
 			return;

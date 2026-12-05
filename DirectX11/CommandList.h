@@ -1339,6 +1339,10 @@ public:
 	// resolved binding is handed back through here instead of being bound.
 	DeferredBinding *deferred = nullptr;
 
+	// Set by PoolRangeCopyOperation, whose element operation has no ini_line of its own:
+	// logs name the outer command's line instead of a per-draw copy.
+	const wstring *log_line = nullptr;
+
 	ResourceCopyOperation();
 	~ResourceCopyOperation();
 

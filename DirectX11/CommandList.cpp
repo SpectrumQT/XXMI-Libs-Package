@@ -13643,7 +13643,7 @@ void ResourceCopyOperation::CopyResourceToResource(
 	}
 
 	if (options & ResourceCopyOptions::COPY_MASK) {
-		RecreateCompatibleResource(&ini_line, &src, &dst, src_resource, pp_cached_resource, p_resource_pool, src_view, pp_cached_view,
+		RecreateCompatibleResource(log_line ? log_line : &ini_line, &src, &dst, src_resource, pp_cached_resource, p_resource_pool, src_view, pp_cached_view,
 			state, options, stride, offset, format, &buf_src_size, &buf_dst_size);
 
 		if (!*pp_cached_resource) {
@@ -15025,7 +15025,7 @@ void PoolRangeCopyOperation::run(CommandListState *state)
 	// A local operation, as the command itself is shared by every context running it:
 	ResourceCopyOperation element_op;
 	element_op.options = options;
-	element_op.ini_line = ini_line;
+	element_op.log_line = &ini_line;
 	element_op.src.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
 	element_op.dst.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
 

@@ -1,0 +1,5 @@
+{
+    "overlay-triplets": [
+        "vcpkg-overlays/triplets"
+    ]
+}

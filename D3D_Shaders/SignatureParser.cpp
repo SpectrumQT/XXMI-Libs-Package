@@ -296,7 +296,7 @@ static void* parse_signature_section(const char *section24, const char *section2
 
 	// If minimum precision formats are in use we bump the section versions:
 	if (sfi & SFI_MIN_PRECISION)
-		entry_size = max(entry_size, 32);
+		entry_size = std::max(entry_size, 32);
 
 	while (*pos != shader->npos) {
 		line = next_line(shader, pos);
@@ -351,7 +351,7 @@ static void* parse_signature_section(const char *section24, const char *section2
 				&entry.stream,
 				semantic_name2, (unsigned)ARRAYSIZE(semantic_name2));
 		if (numRead == 2) {
-			entry_size = max(entry_size, 28);
+			entry_size = std::max(entry_size, 28);
 			entry.name = semantic_name2;
 		} else {
 			entry.stream = 0;
@@ -363,7 +363,7 @@ static void* parse_signature_section(const char *section24, const char *section2
 		// redundant now that we bump the version based on SFI):
 		parse_format(format, &entry.common.format, &entry.min_precision);
 		if (entry.min_precision)
-			entry_size = max(entry_size, 32);
+			entry_size = std::max(entry_size, 32);
 
 		// Try parsing register as a decimal number. If it is not, it
 		// is a special purpose register, in which case we store -1:

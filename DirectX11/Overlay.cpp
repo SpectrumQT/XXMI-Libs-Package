@@ -11,7 +11,6 @@
 
 #include "log.h"
 #include "version.h"
-#include "D3D11Wrapper.h"
 #include "Globals.h"
 #include "profiling.h"
 
@@ -92,29 +91,6 @@ Overlay::Overlay(HackerDevice *pDevice, HackerContext *pContext, IDXGISwapChain 
 	mOrigDevice = mHackerDevice->GetPassThroughOrigDevice1();
 	mOrigContext = pContext->GetPassThroughOrigContext1();
 
-	// We are actively using the Device and Context, so we need to make
-	// sure they do not get Released without us.  This happened in FFXIV.
-	//
-	// We do not hold a reference on the swap chain, as that would prevent
-	// the swap chain from being released until the overlay is deleted, but
-	// the overlay will not be deleted until the swap chain is released,
-	// and since the overlay also holds references to the device and
-	// context this would prevent everything from being released. So long
-	// as the overlay exists we know the swap chain hasn't been released
-	// yet, so this is safe.
-	//
-	// Alternatively, we could forgo holding pointers to these at all,
-	// since we can always get access to the device and immediate context
-	// via SwapChain->GetParent(ID3D11Device) and GetImmediateContext(),
-	// but that would mean extra calls in a fast path.
-	//
-	// Note that the swap chain itself also holds references to these two
-	// now, so this is technically unecessary, but since the overlay code
-	// still accesses these it is more safer to leave this in place (more
-	// resistant to code changes in the swap chain breaking this).
-	mHackerDevice->AddRef();
-	mHackerContext->AddRef();
-
 	// The courierbold.spritefont is now included as binary resource data attached
 	// to the d3d11.dll.  We can fetch that resource and pass it to new SpriteFont
 	// to avoid having to drag around the font file. We get the module
@@ -177,6 +153,29 @@ Overlay::Overlay(HackerDevice *pDevice, HackerContext *pContext, IDXGISwapChain 
 		throw std::runtime_error("CreateInputLayout failed");
 
 	mPrimitiveBatch.reset(new DirectX::PrimitiveBatch<DirectX::VertexPositionColor>(mOrigContext));
+
+	// We are actively using the Device and Context, so we need to make
+	// sure they do not get Released without us.  This happened in FFXIV.
+	//
+	// We do not hold a reference on the swap chain, as that would prevent
+	// the swap chain from being released until the overlay is deleted, but
+	// the overlay will not be deleted until the swap chain is released,
+	// and since the overlay also holds references to the device and
+	// context this would prevent everything from being released. So long
+	// as the overlay exists we know the swap chain hasn't been released
+	// yet, so this is safe.
+	//
+	// Alternatively, we could forgo holding pointers to these at all,
+	// since we can always get access to the device and immediate context
+	// via SwapChain->GetParent(ID3D11Device) and GetImmediateContext(),
+	// but that would mean extra calls in a fast path.
+	//
+	// Note that the swap chain itself also holds references to these two
+	// now, so this is technically unecessary, but since the overlay code
+	// still accesses these it is more safer to leave this in place (more
+	// resistant to code changes in the swap chain breaking this).
+	mHackerDevice->AddRef();
+	mHackerContext->AddRef();
 }
 
 Overlay::~Overlay()
@@ -689,7 +688,7 @@ void Overlay::DrawShaderInfoLine(const char *type, UINT64 selectedShader, float 
 	strSize = mFont->MeasureString(osdString);
 
 	if (!G->verbose_overlay)
-		x = max(float(mResolution.x - strSize.x) / 2, 0);
+		x = std::max(float(mResolution.x - strSize.x) / 2.0f, 0.0f);
 
 	textPosition = Vector2(x, *y);
 	*y += strSize.y;

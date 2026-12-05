@@ -330,7 +330,7 @@ XInputButton::XInputButton(const wchar_t *keyName) :
 		threshold = _wtoi(keyName);
 	}
 
-	*trigger = min(threshold + 1, 255);
+	*trigger = std::min(threshold + 1, 255);
 }
 
 bool XInputButton::CheckState()

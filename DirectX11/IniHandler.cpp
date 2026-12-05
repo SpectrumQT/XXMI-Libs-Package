@@ -22,8 +22,6 @@
 #include <locale>
 #include <cmath>
 
-#include "ReShadeRuntime.hpp"
-
 #define INI_FILENAME L"d3dx.ini"
 
 // List all the section prefixes which may contain a command list here and
@@ -1846,11 +1844,11 @@ static void ConstructInitialDataNorm(CustomResource *custom_resource, std::istri
 		} else if (snorm) {
 			if (val < -1.0 || val > 1.0)
 				IniWarning("Value out of [-1, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), -1.0f);
+			val = std::max(std::min(val, 1.0f), -1.0f);
 		} else {
 			if (val < 0.0 || val > 1.0)
 				IniWarning("Value out of [0, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), 0.0f);
+			val = std::max(std::min(val, 1.0f), 0.0f);
 		}
 
 		if (bytes == 2) {
@@ -2238,7 +2236,7 @@ static ResourceFilter* ParseFilterSection(const wchar_t* section_name)
 		filter->is_empty = false;
 
 	filter->match_confidence = GetIniFloat(section_name, L"match_confidence", 0.75f, &found);
-	filter->match_confidence = min(max(0.0f, filter->match_confidence), 1.0f);
+	filter->match_confidence = std::min(std::max(0.0f, filter->match_confidence), 1.0f);
 	if (found)
 		filter->is_empty = false;
 
@@ -4593,9 +4591,6 @@ void LoadConfigFile()
 
 	gLogDebug = gLogVerbosity == LogVerbosity::DEBUG;
 
-	if (gLogDebug)
-		InitializeHooksLog();
-
 	ParseIniFile(iniFile);
 	InsertBuiltInIniSections();
 
@@ -4661,20 +4656,7 @@ void LoadConfigFile()
 
 	// [System]
 	LogInfo("[System]\n");
-	GetIniStringAndLog(L"System", L"proxy_d3d11", 0, G->CHAIN_DLL_PATH, MAX_PATH);	
-	G->load_library_redirect = GetIniInt(L"System", L"load_library_redirect", 2, NULL);
 
-	if (GetIniStringAndLog(L"System", L"hook", 0, setting, MAX_PATH))
-	{
-		G->enable_hooks = parse_enum_option_string<const wchar_t *, EnableHooks>
-			(EnableHooksNames, setting, NULL);
-
-		if (G->enable_hooks & EnableHooks::DEPRECATED)
-			LogOverlay(LOG_NOTICE, "Deprecated hook options: Please remove \"except\" and \"skip\" options\n");
-	}
-	G->enable_check_interface = GetIniBool(L"System", L"allow_check_interface", false, NULL);
-	G->enable_create_device = GetIniInt(L"System", L"allow_create_device", 0, NULL);
-	G->enable_platform_update = GetIniBool(L"System", L"allow_platform_update", false, NULL);
 	// TODO: Enable this by default if wider testing goes well:
 	G->check_foreground_window = GetIniBool(L"System", L"check_foreground_window", false, NULL);
 
@@ -4712,8 +4694,6 @@ void LoadConfigFile()
 	G->SCREEN_WIDTH = GetIniInt(L"Device", L"width", -1, NULL);
 	G->SCREEN_HEIGHT = GetIniInt(L"Device", L"height", -1, NULL);
 	G->SCREEN_REFRESH = GetIniInt(L"Device", L"refresh_rate", -1, NULL);
-	G->SCREEN_UPSCALING = GetIniInt(L"Device", L"upscaling", 0, NULL);
-	G->UPSCALE_MODE = GetIniInt(L"Device", L"upscale_mode", 0, NULL);
 
 	if (GetIniStringAndLog(L"Device", L"filter_refresh_rate", 0, setting, MAX_PATH))
 	{
@@ -4731,7 +4711,6 @@ void LoadConfigFile()
 	G->mResolutionInfo.from = GetIniEnumClass(L"Device", L"get_resolution_from", GetResolutionFrom::INVALID, NULL, GetResolutionFromNames);
 
 	G->hide_cursor = GetIniBool(L"Device", L"hide_cursor", false, NULL);
-	G->cursor_upscaling_bypass = GetIniBool(L"Device", L"cursor_upscaling_bypass", true, NULL);
 
 	// [Rendering]
 	LogInfo("[Rendering]\n");
@@ -4992,7 +4971,7 @@ void LoadConfigFile()
 
 	LogInfo("\n");
 
-	if (G->hide_cursor || G->SCREEN_UPSCALING)
+	if (G->hide_cursor)
 		InstallMouseHooks(G->hide_cursor);
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());

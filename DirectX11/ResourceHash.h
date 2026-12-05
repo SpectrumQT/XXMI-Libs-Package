@@ -501,17 +501,17 @@ struct CopySubresourceRegionContamination
 	void Update(bool partial, UINT DstX, UINT DstY, UINT DstZ, const D3D11_BOX *SrcBox)
 	{
 		this->partial = this->partial || partial;
-		this->DstX = max(this->DstX, DstX);
-		this->DstY = max(this->DstY, DstY);
-		this->DstZ = max(this->DstZ, DstZ);
+		this->DstX = std::max(this->DstX, DstX);
+		this->DstY = std::max(this->DstY, DstY);
+		this->DstZ = std::max(this->DstZ, DstZ);
 		if (SrcBox) {
-			this->SrcBox.left = max(this->SrcBox.left, SrcBox->left);
-			this->SrcBox.top = max(this->SrcBox.top, SrcBox->top);
-			this->SrcBox.front = max(this->SrcBox.front, SrcBox->front);
+			this->SrcBox.left = std::max(this->SrcBox.left, SrcBox->left);
+			this->SrcBox.top = std::max(this->SrcBox.top, SrcBox->top);
+			this->SrcBox.front = std::max(this->SrcBox.front, SrcBox->front);
 
-			this->SrcBox.right = min(this->SrcBox.right, SrcBox->right);
-			this->SrcBox.bottom = min(this->SrcBox.bottom, SrcBox->bottom);
-			this->SrcBox.back = min(this->SrcBox.back, SrcBox->back);
+			this->SrcBox.right = std::min(this->SrcBox.right, SrcBox->right);
+			this->SrcBox.bottom = std::min(this->SrcBox.bottom, SrcBox->bottom);
+			this->SrcBox.back = std::min(this->SrcBox.back, SrcBox->back);
 		}
 	}
 };

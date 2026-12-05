@@ -531,7 +531,7 @@ static size_t Texture1DLength(
 {
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
-	UINT mip_width = max(pDesc->Width >> level, 1);
+	UINT mip_width = std::max(pDesc->Width >> level, 1u);
 
 	// For Texture1Ds we can't use the row pitch, so we have to calculate
 	// the size ourselves based on the format size and mip-map width. This
@@ -557,8 +557,8 @@ static size_t Texture2DLength(
 
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
-	UINT mip_width = max(pDesc->Width >> level, 1);
-	UINT mip_height = max(pDesc->Height >> level, 1);
+	UINT mip_width = std::max(pDesc->Width >> level, 1u);
+	UINT mip_height = std::max(pDesc->Height >> level, 1u);
 
 	block_size = CompressedFormatBlockSize(pDesc->Format);
 
@@ -588,9 +588,9 @@ static size_t Texture3DLength(
 
 	// At the moment we are only using the first mip-map level, but this
 	// should work if we wanted to use another:
-	UINT mip_width = max(pDesc->Width >> level, 1);
-	UINT mip_height = max(pDesc->Height >> level, 1);
-	UINT mip_depth = max(pDesc->Depth >> level, 1);
+	UINT mip_width = std::max(pDesc->Width >> level, 1u);
+	UINT mip_height = std::max(pDesc->Height >> level, 1u);
+	UINT mip_depth = std::max(pDesc->Depth >> level, 1u);
 
 	block_size = CompressedFormatBlockSize(pDesc->Format);
 
@@ -660,7 +660,7 @@ static uint32_t hash_tex2d_data(uint32_t hash, const void *data, size_t length,
 		return crc32c_hw(hash, data, length);
 
 	uint8_t *sptr = (uint8_t*)data;
-	size_t msize = min(row_pitch, mapped_row_pitch);
+	size_t msize = std::min(row_pitch, (size_t)mapped_row_pitch);
 
 	signed padding = (signed)mapped_row_pitch - (signed)row_pitch;
 	uint8_t *zeroes = NULL;
@@ -671,12 +671,12 @@ static uint32_t hash_tex2d_data(uint32_t hash, const void *data, size_t length,
 
 	signed remaining = (signed)length;
 	for (size_t h = 0; h < row_count && remaining > 0; h++) {
-		hash = crc32c_hw(hash, sptr, min(msize, (unsigned)remaining));
+		hash = crc32c_hw(hash, sptr, std::min(msize, (size_t)remaining));
 		sptr += mapped_row_pitch;
 		remaining -= (signed)msize;
 
 		if (zeroes && remaining > 0) {
-			hash = crc32c_hw(hash, zeroes, min(padding, remaining));
+			hash = crc32c_hw(hash, zeroes, std::min(padding, remaining));
 			remaining -= padding;
 		}
 	}
@@ -1223,21 +1223,21 @@ static bool GetResourceInfoFields(struct ResourceHashInfo *info, UINT subresourc
 	UINT mips;
 	switch (info->type) {
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
-			mips = max(info->tex2d_desc.MipLevels, 1);
+			mips = std::max(info->tex2d_desc.MipLevels, 1u);
 			*idx = subresource / mips;
 			*mip = subresource % mips;
-			*width = max(info->tex2d_desc.Width >> *mip, 1);
-			*height = max(info->tex2d_desc.Height >> *mip, 1);
+			*width = std::max(info->tex2d_desc.Width >> *mip, 1u);
+			*height = std::max(info->tex2d_desc.Height >> *mip, 1u);
 			*depth = 1;
 			*array_size = info->tex2d_desc.ArraySize;
 			return true;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
-			mips = max(info->tex3d_desc.MipLevels, 1);
+			mips = std::max(info->tex3d_desc.MipLevels, 1u);
 			*idx = subresource / mips;
 			*mip = subresource % mips;
-			*width = max(info->tex3d_desc.Width >> *mip, 1);
-			*height = max(info->tex3d_desc.Height >> *mip, 1);
-			*depth = max(info->tex3d_desc.Depth >> *mip, 1);
+			*width = std::max(info->tex3d_desc.Width >> *mip, 1u);
+			*height = std::max(info->tex3d_desc.Height >> *mip, 1u);
+			*depth = std::max(info->tex3d_desc.Depth >> *mip, 1u);
 			*array_size = 1;
 			return true;
 	}
@@ -2318,7 +2318,7 @@ void RegionHashesCache::Invalidate(UINT start, UINT end)
 		return;
 
 	UINT end_page = (end - 1) / PAGE_SIZE;
-	end_page = min(end_page, (UINT)(page_versions.size() - 1));
+	end_page = std::min(end_page, (UINT)page_versions.size() - 1);
 
 	if (start_page > end_page)
 		return;
@@ -3039,7 +3039,7 @@ uint32_t GetSpatialHash(HackerContext* context, ID3D11Buffer* buffer, UINT offse
 	}
 
 	// Calculate the minimal buffer size required to fit requested X Y Z offsets.
-	UINT min_buffer_size = max(max(offset_x, offset_y), offset_z) * 4 + 4;
+	UINT min_buffer_size = std::max({offset_x, offset_y, offset_z}) * 4 + 4;
 
 	// Ensure upper bound does not exceed buffer size.
 	if (min_buffer_size >= handle_info->cached_data_size) {
@@ -3150,7 +3150,7 @@ bool GetDhash(HackerContext* context, ID3D11Resource* resource, UINT prefer_mip_
 
 		if (FAILED(hr))
 		{
-			LogOverlayW(LOG_WARNING, L"DHash calculation failed. mip=%u, hr=0x%08X\n", mip_level, hr);
+			LogDebugW(L"DHash calculation failed. mip=%u, hr=0x%08X\n", mip_level, hr);
 
 			return false;
 		}

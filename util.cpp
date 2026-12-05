@@ -825,3 +825,20 @@ float FPSCounter::GetFPS() const
 {
 	return m_fps;
 }
+
+bool iequals(std::string_view a, std::string_view b) noexcept
+{
+	if (a.size() != b.size())
+		return false;
+
+	for (size_t i = 0; i < a.size(); ++i) {
+		auto lower = [](char c) {
+			return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+		};
+
+		if (lower(a[i]) != lower(b[i]))
+			return false;
+	}
+
+	return true;
+}

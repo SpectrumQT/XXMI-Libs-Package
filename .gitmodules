@@ -1,0 +1,6 @@
+[submodule "d3d12"]
+	path = ThirdPartyLibs/d3d12
+	url = https://github.com/microsoft/DirectX-Headers.git
+[submodule "utfcpp"]
+	path = ThirdPartyLibs/utfcpp
+	url = https://github.com/nemtrif/utfcpp.git

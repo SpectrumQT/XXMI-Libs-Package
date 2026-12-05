@@ -8,7 +8,6 @@
 #include <sstream>
 #include <memory>
 #include <pcre2.h>
-#include <codecvt>
 
 #include "log.h"
 #include "Globals.h"
@@ -639,6 +638,29 @@ static void ParseIniExcerpt(const wchar_t *excerpt)
 	ParseIniStream(&stream, NULL);
 }
 
+static bool ReadIniFileBytes(const wchar_t *ini, string *bytes)
+{
+	// Text mode so CRLF line endings are translated as before.
+	FILE *f = _wfsopen(ini, L"rt", _SH_DENYNO);
+	if (!f)
+		return false;
+
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		bytes->append(buf, n);
+	fclose(f);
+
+	return true;
+}
+
+static size_t Utf8BomLength(const string &bytes)
+{
+	if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF)
+		return 3;
+	return 0;
+}
+
 // Parse the ini file into data structures. We used to use the
 // GetPrivateProfile family of Windows API calls to parse the ini file, but
 // they have the disadvantage that they open and parse the whole ini file every
@@ -659,13 +681,15 @@ static void ParseIniExcerpt(const wchar_t *excerpt)
 // it, make sure you delay calling it until after the log file has been opened!
 static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namespace)
 {
-	wifstream f(ini, ios::in, _SH_DENYNO);
-	if (!f) {
+	string bytes;
+	if (!ReadIniFileBytes(ini, &bytes)) {
 		LogOverlay(LOG_WARNING, "  Error opening %S\n", ini);
 		return;
 	}
-	f.imbue(std::locale(f.getloc(), new std::codecvt_utf8<wchar_t, 0x10ffff, std::consume_header>));
-	ParseIniStream(&f, ini_namespace);
+
+	const char *start = bytes.data() + Utf8BomLength(bytes);
+	std::wistringstream stream(utf8_to_wstring(start, bytes.data() + bytes.size()));
+	ParseIniStream(&stream, ini_namespace);
 }
 
 static void ParseIniFile(const wchar_t *ini)

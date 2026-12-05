@@ -53,7 +53,7 @@ if (!(Test-Path -LiteralPath (Join-Path $VcpkgRoot ".git"))) {
 
     $VcpkgParent = Split-Path -Parent $VcpkgRoot
     New-Item -ItemType Directory -Force -Path $VcpkgParent | Out-Null
-    Invoke-Checked -FilePath "git" -ArgumentList @("clone", "--filter=blob:none", "https://github.com/microsoft/vcpkg.git", $VcpkgRoot) -FailureMessage "Failed to clone vcpkg"
+    Invoke-Checked -FilePath "git" -ArgumentList @("clone", "https://github.com/microsoft/vcpkg.git", $VcpkgRoot) -FailureMessage "Failed to clone vcpkg"
 } else {
     Invoke-Checked -FilePath "git" -ArgumentList @("-C", $VcpkgRoot, "fetch", "origin", "master") -FailureMessage "Failed to update the vcpkg checkout"
 }

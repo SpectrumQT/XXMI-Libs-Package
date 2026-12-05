@@ -323,21 +323,6 @@ namespace SoundEngine {
 		}
 	}
 
-	void sound_engine_shutdown()
-	{
-		std::lock_guard<std::mutex> held(lock());
-
-		if (!engine)
-			return;
-
-		// Stops every voice before the sounds they are playing go away,
-		// and the sections own those voices:
-		engine->Suspend();
-		sections.clear();
-		sounds.clear();
-		engine.reset();
-	}
-
 	Section *Declare(const std::wstring &name, const std::wstring &path,
 			float volume, float speed, bool loop, bool overlap)
 	{

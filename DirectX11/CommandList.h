@@ -828,9 +828,9 @@ enum class ResourceCopyTargetType : uint32_t {
 	D3D_RESOURCE_MASK      = 0b00000000000000000000011111111110, // 0x000007FE
 
 	// Swap chains
-	SWAP_CHAIN             = 0b00000000000000000000100000000000, // 0x00000800 - Meaning depends on whether or not upscaling has run yet this frame
-	REAL_SWAP_CHAIN        = 0b00000000000000000001000000000000, // 0x00001000 - need this for upscaling used with "r_bb"
-	FAKE_SWAP_CHAIN        = 0b00000000000000000010000000000000, // 0x00002000 - need this for upscaling used with "f_bb"
+	SWAP_CHAIN             = 0b00000000000000000000100000000000, // 0x00000800
+	REAL_SWAP_CHAIN        = 0b00000000000000000001000000000000, // 0x00001000 - r_bb and f_bb read the same buffer as bb; kept for existing ini files
+	FAKE_SWAP_CHAIN        = 0b00000000000000000010000000000000, // 0x00002000
 	
 	SWAP_CHAIN_MASK        = 0b00000000000000000011100000000000, // 0x00003800
 

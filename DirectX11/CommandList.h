@@ -1341,7 +1341,7 @@ public:
 
 	// Set by PoolRangeCopyOperation, whose element operation has no ini_line of its own:
 	// logs name the outer command's line instead of a per-draw copy.
-	const wstring *log_line = nullptr;
+	wstring *log_line = nullptr;
 
 	ResourceCopyOperation();
 	~ResourceCopyOperation();

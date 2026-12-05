@@ -7,7 +7,6 @@
 #include "ScreenGrab.h"
 #include "wincodec.h"
 
-#include "D3D11Wrapper.h"
 #include "util.h"
 #include "DecompileHLSL.h"
 #include "Input.h"
@@ -379,7 +378,7 @@ MigotoIncludeHandler::MigotoIncludeHandler(const char *path)
 void MigotoIncludeHandler::push_dir(const char *path)
 {
 	// D3DCompile accepts both forward and backslashes as path separators:
-	const char *dir_sep = max(strrchr(path, '\\'), strrchr(path, '/'));
+	const char *dir_sep = std::max(strrchr(path, '\\'), strrchr(path, '/'));
 
 	// May not have a path separator if including from the current working
 	// directory instead of ShaderFixes:

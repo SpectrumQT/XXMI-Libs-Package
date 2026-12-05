@@ -21,12 +21,6 @@
 
 #include "D3D_Shaders\stdafx.h"
 
-#if MIGOTO_DX == 11
-#include "DirectX11\HookedDevice.h"
-#include "DirectX11\HookedContext.h"
-#endif // MIGOTO_DX
-
-
 // Sets the threshold for warning about IniParams size. The larger IniParams is
 // the more CPU -> GPU bandwidth we will require to update it, so we want to
 // discourage modders from picking arbitrarily high IniParams.
@@ -716,30 +710,21 @@ static UINT dxgi_format_size(DXGI_FORMAT format)
 	}
 }
 
-
-static const char* type_name(IUnknown *object)
+template <typename T>
+static const char* type_name(T* object)
 {
-	ID3D11Device1 *device;
-	ID3D11DeviceContext1 *context;
-
 	// Seems that not even try / catch is safe in all cases of this
 	// (grumble grumble poorly designed grumble...). The only cases where
 	// we should be called on an object without type information is while
 	// hooking the device and/or context, so check if it is one of those
 	// cases:
-
-	device = lookup_hooked_device((ID3D11Device1*)object);
-	if (device)
-		return "Hooked_ID3D11Device";
-	context = lookup_hooked_context((ID3D11DeviceContext1*)object);
-	if (context)
-		return "Hooked_ID3D11DeviceContext";
-
 	try {
 		return typeid(*object).name();
-	} catch (__non_rtti_object) {
+	}
+	catch (__non_rtti_object) {
 		return "<NO_RTTI>";
-	} catch(bad_typeid) {
+	}
+	catch (bad_typeid) {
 		return "<NULL>";
 	}
 }
@@ -1633,3 +1618,5 @@ private:
 	float m_fps = 0.0f;
 	bool m_initialized = false;
 };
+
+bool iequals(std::string_view a, std::string_view b) noexcept;

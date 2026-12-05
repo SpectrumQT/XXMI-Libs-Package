@@ -21,6 +21,7 @@
 #include "CommandList.h"
 #include "Hunting.h"
 #include "ByteCodeReader.h"
+#include "com_ptr.hpp"
 #include "com_utils.hpp"
 #include "ReShadeRuntime.hpp"
 

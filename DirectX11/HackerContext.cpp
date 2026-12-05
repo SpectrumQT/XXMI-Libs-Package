@@ -24,6 +24,7 @@
 #include "FrameAnalysis.h"
 #include "profiling.h"
 #include "ReShadeRuntime.hpp"
+#include "com_ptr.hpp"
 #include "com_utils.hpp"
 
 // -----------------------------------------------------------------------------------------------

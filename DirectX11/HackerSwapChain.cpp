@@ -14,6 +14,7 @@
 #include "profiling.h"
 #include "ReShadeRuntime.hpp"
 #include "dll_log.hpp"
+#include "com_ptr.hpp"
 #include "com_utils.hpp"
 
 

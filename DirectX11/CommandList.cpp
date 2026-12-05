@@ -10825,23 +10825,17 @@ static ID3D11Resource *share_resource(ID3D11Resource *res, ID3D11View *held_view
 	return res;
 }
 
-// The back buffer, either the one the game was given or the one really being presented.
-// They differ when upscaling is on,
-// which is what makes "bb" worth spelling out as two more targets.
-static ID3D11Resource *get_back_buffer(CommandListState *state, bool fake, const char *which)
+static ID3D11Resource *get_back_buffer(CommandListState *state)
 {
 	HackerSwapChain *mHackerSwapChain = state->mHackerDevice->GetHackerSwapChain();
 	ID3D11Resource *res = NULL;
 
 	if (!mHackerSwapChain) {
-		COMMAND_LIST_LOG(state, "  Unable to get access to %sswap chain\n", which);
+		COMMAND_LIST_LOG(state, "  Unable to get access to swap chain\n");
 		return NULL;
 	}
 
-	if (fake)
-		mHackerSwapChain->GetBuffer(0, __uuidof(ID3D11Resource), (void**)&res);
-	else
-		mHackerSwapChain->GetOrigSwapChain1()->GetBuffer(0, __uuidof(ID3D11Resource), (void**)&res);
+	mHackerSwapChain->GetOrigSwapChain1()->GetBuffer(0, __uuidof(ID3D11Resource), (void**)&res);
 
 	return res;
 }
@@ -10988,13 +10982,9 @@ ID3D11Resource *ResourceCopyTarget::GetResource(
 		return NULL;
 
 	case ResourceCopyTargetType::SWAP_CHAIN:
-		return get_back_buffer(state, false, "");
-
 	case ResourceCopyTargetType::REAL_SWAP_CHAIN:
-		return get_back_buffer(state, false, "real ");
-
 	case ResourceCopyTargetType::FAKE_SWAP_CHAIN:
-		return get_back_buffer(state, true, "fake ");
+		return get_back_buffer(state);
 	}
 
 	return NULL;

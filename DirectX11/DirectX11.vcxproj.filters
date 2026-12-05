@@ -70,6 +70,12 @@
     <ClCompile Include="Override.cpp">
       <Filter>INI Runtime</Filter>
     </ClCompile>
+    <ClCompile Include="SoundEngine.cpp">
+      <Filter>INI Runtime</Filter>
+    </ClCompile>
+    <ClCompile Include="SoundWav.cpp">
+      <Filter>INI Runtime</Filter>
+    </ClCompile>
     <ClCompile Include="FrameAnalysis.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
@@ -264,6 +270,12 @@
       <Filter>INI Runtime</Filter>
     </ClInclude>
     <ClInclude Include="Override.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
+    <ClInclude Include="SoundEngine.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
+    <ClInclude Include="SoundWav.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
     <ClInclude Include="FrameAnalysis.h">

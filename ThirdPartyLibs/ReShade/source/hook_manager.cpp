@@ -561,12 +561,37 @@ void reshade::hooks::register_module(const std::filesystem::path &target_path)
 	{
 		assert(target_path != g_reshade_dll_path && target_path.is_absolute());
 
-		if (!s_export_module_path.empty())
+		// The target and replacement have the same filename (for example, system32\d3d11.dll and the injected d3d11.dll).
+		//
+		// If the original system DLL is already loaded, the application may already have resolved its imports/GetProcAddress calls to that module. 
+		// Loading our replacement DLL afterwards does not redirect those existing function pointers to our exported wrappers.
+		//
+		// In that situation, hook the already-loaded system DLL directly instead of waiting for our replacement exports to be called.
+		HMODULE handle = nullptr;
+
+		if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, target_path.c_str(), &handle))
+		{
+			log::message(log::level::info, "> Original module already loaded. Installing function hooks directly.");
+
+			// Pinning the module ensures it cannot be unloaded while the installed function hooks still reference its code.
+			//
+			// Use function hooks here rather than export hooks: the application is already using the original system module.
+			if (!install_internal(handle, g_module_handle, hook_method::function_hook))
+				log::message(log::level::error, "Failed to install hooks for '%s' (no matching exports or installation failure)!", target_path.u8string().c_str());
+			else if (!hook::apply_queued_actions())
+				log::message(log::level::error, "Failed to apply queued hooks for '%s'!", target_path.u8string().c_str());
+		}
+		else if (!s_export_module_path.empty())
 		{
 			log::message(log::level::info, "> Skipped.");
 		}
 		else
 		{
+			// The original module is not loaded yet.
+			//
+			// Keep the existing proxy-export mechanism for this case.
+			// When the application first calls one of our exported functions,
+			// the original system DLL will be loaded and the export hooks will be installed.
 			log::message(log::level::info, "> Delayed until first call to an exported function.");
 
 			register_export_module(target_path);

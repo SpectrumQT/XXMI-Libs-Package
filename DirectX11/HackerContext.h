@@ -10,6 +10,7 @@
 #include "HackerInputLayout.h"
 #include "HackerDevice.h"
 #include "Globals.h"
+#include "DHash64Gpu.h"
 
 // {A3046B1E-336B-4D90-9FD6-234BC09B8687}
 DEFINE_GUID(IID_HackerContext,
@@ -71,16 +72,24 @@ struct DispatchContext
 // These are per-context so we shouldn't need locks
 struct MappedResourceInfo {
 	D3D11_MAPPED_SUBRESOURCE map;
+
 	bool mapped_writable;
 	void *orig_pData;
 	size_t size;
 	UINT bind_flags;
 
+	UINT subresource;
+	D3D11_MAP map_type;
+	bool tracks_texture_subresource;
+
 	MappedResourceInfo() :
 		orig_pData(NULL),
 		size(0),
 		mapped_writable(false),
-		bind_flags(0)
+		bind_flags(0),
+		subresource(0),
+		map_type(D3D11_MAP_READ),
+		tracks_texture_subresource(false)
 	{}
 };
 
@@ -108,13 +117,14 @@ struct MappedResourceInfo {
 // Hierarchy:
 //  HackerContext <- ID3D11DeviceContext1 <- ID3D11DeviceContext <- ID3D11DeviceChild <- IUnknown
 
-class HackerContext : public ID3D11DeviceContext1
+class DECLSPEC_UUID("A3046B1E-336B-4D90-9FD6-234BC09B8687") HackerContext : public ID3D11DeviceContext1
 {
 private:
 	ID3D11Device1 *mOrigDevice1;
-	ID3D11DeviceContext1 *mOrigContext1;
-	ID3D11DeviceContext1 *mRealOrigContext1;
+	ID3D11DeviceContext1 * _orig;
 	HackerDevice *mHackerDevice;
+
+	LONG _ref = 1;
 
 	// These are per-context, moved from globals.h:
 	uint32_t mCurrentVertexBuffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
@@ -139,9 +149,12 @@ private:
 	HackerInputLayout* mOriginalInputLayout;
 	HackerInputLayout* mOverrideInputLayout;
 
+	InitialTexturesSnapshot mInitialTexturesSnapshot;
+
 	// Used for deny_cpu_read, track_texture_updates and constant buffer matching
-	typedef std::unordered_map<ID3D11Resource*, MappedResourceInfo> MappedResources;
+	typedef std::unordered_map<ID3D11Resource*, std::unordered_map<UINT, MappedResourceInfo>> MappedResources;
 	MappedResources mMappedResources;
+	DHash64Gpu mDHasher;
 
 	unsigned draw_number;
 	unsigned dispatch_number;
@@ -230,16 +243,19 @@ protected:
 	UINT64 mCurrentComputeShader;
 
 public:
+	// Takes ownership of one reference to pContext1.
+	// The caller must not release that reference after a successful call.
+	static HackerContext* Create(ID3D11Device1* pDevice1, ID3D11DeviceContext1* pContext1, HackerDevice* pHackerDevice, bool immediate);
+
 	HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1);
-	~HackerContext();
+	virtual ~HackerContext();
 
 	void SetHackerDevice(HackerDevice *pDevice);
+	void ReleaseDeviceReference();
 	HackerDevice* GetHackerDevice();
 	void Bind3DMigotoResources();
 	void InitIniParams();
-	ID3D11DeviceContext1* GetPossiblyHookedOrigContext1();
 	ID3D11DeviceContext1* GetPassThroughOrigContext1();
-	void HookContext();
 
 	// public to allow CommandList access
 	virtual void FrameAnalysisLog(char *fmt, ...) {};
@@ -249,6 +265,7 @@ public:
 
 	unsigned GetDrawNumber() const { return draw_number; };
 	unsigned GetDispatchNumber() const { return dispatch_number; };
+	unsigned GetCallNumber() const { return draw_number + dispatch_number; };
 	void ResetCallCounters() { draw_number = 0; dispatch_number = 0; };
 
 	ID3D11Buffer* GetReadbackBuffer(UINT size);
@@ -256,6 +273,10 @@ public:
 	void DeferInputLayoutOverride(HackerInputLayout* pInputLayout);
 	void OverrideInputLayout();
 	void RestoreInputLayout();
+
+	InitialTexturesSnapshot& GetInitialTexturesSnapshot() { return mInitialTexturesSnapshot; }
+
+	HRESULT ComputeDHash(ID3D11Texture2D* texture, UINT mipLevel, DXGI_FORMAT srvFormat, uint64_t& outHash);
 
 	// These are the shaders the game has set, which may be different from
 	// the ones we have bound to the pipeline:
@@ -1321,4 +1342,8 @@ public:
 		/* [annotation] */
 		_In_reads_opt_(NumRects)  const D3D11_RECT *pRects,
 		UINT NumRects);
+
+	bool check_and_upgrade_interface(REFIID riid);
+
+	unsigned short _interface_version = 1;
 };

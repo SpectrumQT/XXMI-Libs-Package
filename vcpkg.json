@@ -1,0 +1,39 @@
+{
+    "name": "xxmi-libs-package",
+    "version-string": "1.0.0",
+    "builtin-baseline": "486a3d0c50d99d9a58d1bbe479a846f62d831c6f",
+    "dependencies": [
+        {
+            "name": "directxtk",
+            "features": [
+                "xaudio2-9"
+            ]
+        },
+        "directxtex",
+        "minhook",
+        {
+            "name": "pcre2",
+            "features": [
+                "jit"
+            ]
+        }
+    ],
+    "overrides": [
+        {
+            "name": "directxtk",
+            "version": "2026-05-07#1"
+        },
+        {
+            "name": "directxtex",
+            "version": "2026-05-07"
+        },
+        {
+            "name": "minhook",
+            "version": "1.3.4"
+        },
+        {
+            "name": "pcre2",
+            "version": "10.49#2"
+        }
+    ]
+}

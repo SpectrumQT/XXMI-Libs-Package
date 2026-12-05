@@ -1,0 +1,31 @@
+LIBRARY d3d11.dll
+
+EXPORTS
+	; d3d11.dll
+	D3D11CreateDevice PRIVATE
+	D3D11CreateDeviceAndSwapChain PRIVATE
+	D3D11On12CreateDevice PRIVATE
+
+	; d3d12.dll (Uses ordinals in d3d12.lib for 'D3D12CreateDevice' and 'D3D12GetDebugInterface')
+	D3D12CreateDevice @101 PRIVATE
+	D3D12GetDebugInterface @102 PRIVATE
+	D3D12CreateRootSignatureDeserializer PRIVATE
+	D3D12CreateVersionedRootSignatureDeserializer PRIVATE
+	D3D12EnableExperimentalFeatures PRIVATE
+	D3D12GetInterface PRIVATE
+	D3D12PIXEventsReplaceBlock PRIVATE
+	D3D12PIXGetThreadInfo PRIVATE
+	D3D12PIXNotifyWakeFromFenceSignal PRIVATE
+	D3D12PIXReportCounter PRIVATE
+	D3D12SerializeRootSignature PRIVATE
+	D3D12SerializeVersionedRootSignature PRIVATE
+
+	; dxgi.dll
+	CreateDXGIFactory PRIVATE
+	CreateDXGIFactory1 PRIVATE
+	CreateDXGIFactory2 PRIVATE
+
+	; 3DMigoto exports that are not found in the real d3d11.dll
+	; We are not exporting an ordinal here, since a text string is less likely to
+	; clash with any future changes to the real d3d11.dll or another wrapper.
+	CBTProc

@@ -64,6 +64,7 @@ static Section CommandListSections[] = {
 static Section RegularSections[] = {
 	{L"Pool", true},
 	{L"Resource", true},
+	{L"Filter", true},
 	{L"Key", true},
 	{L"Include", true}, // Prefix so that it may be namespaced to allow included files to include more files with relative paths
 	{L"Preset", true},
@@ -1843,11 +1844,11 @@ static void ConstructInitialDataNorm(CustomResource *custom_resource, std::istri
 		} else if (snorm) {
 			if (val < -1.0 || val > 1.0)
 				IniWarning("Value out of [-1, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), -1.0f);
+			val = std::max(std::min(val, 1.0f), -1.0f);
 		} else {
 			if (val < 0.0 || val > 1.0)
 				IniWarning("Value out of [0, +1] range: %f\n", val);
-			val = max(min(val, 1.0f), 0.0f);
+			val = std::max(std::min(val, 1.0f), 0.0f);
 		}
 
 		if (bytes == 2) {
@@ -2206,6 +2207,58 @@ static void ParseResourceSections()
 	}
 }
 
+static ResourceFilter* ParseFilterSection(const wchar_t* section_name)
+{
+	wchar_t setting[MAX_PATH];
+
+	wstring filter_id(section_name);
+
+	// Convert section name to lower case so our keys will be consistent in the unordered_map:
+	std::transform(filter_id.begin(), filter_id.end(), filter_id.begin(), ::towlower);
+
+	ResourceFilter* filter = &resourceFilters[filter_id];
+	filter->name = filter_id;
+
+	if (GetIniString(section_name, L"match_format", 0, setting, MAX_PATH)) {
+		filter->match_format = ParseFormatString(setting, true);
+		if (filter->match_format == (DXGI_FORMAT)-1) {
+			IniWarningW(L"Unknown match_format \"%ls\"\n - [%ls]\n", setting, section_name);
+		}
+		else {
+			LogInfo("  match_format=%s\n", TexFormatStr(filter->match_format));
+			filter->is_empty = false;
+		}
+	}
+
+	bool found = false;
+	filter->match_dhash = GetIniHash(section_name, L"match_dhash", 0, &found);
+	if (found)
+		filter->is_empty = false;
+
+	filter->match_confidence = GetIniFloat(section_name, L"match_confidence", 0.75f, &found);
+	filter->match_confidence = std::min(std::max(0.0f, filter->match_confidence), 1.0f);
+	if (found)
+		filter->is_empty = false;
+
+	return filter;
+}
+
+static void ParseFilterSections()
+{
+	resourceFilters.clear();
+
+	IniSections::iterator lower = ini_sections.lower_bound(wstring(L"Filter"));
+	IniSections::iterator upper = prefix_upper_bound(ini_sections, wstring(L"Filter"));
+
+	for (IniSections::iterator i = lower; i != upper; i++) {
+		wstring section_name = i->first;
+
+		LogInfoW(L"[%s]\n", section_name.c_str());
+
+		ParseFilterSection(section_name.c_str());
+	}
+}
+
 static bool ParseCommandListLine(const wchar_t *ini_section,
 		const wchar_t *lhs, wstring *rhs, wstring *raw_line,
 		CommandList *command_list,
@@ -2228,6 +2281,9 @@ static bool ParseCommandListLine(const wchar_t *ini_section,
 		return true;
 
 	if (ParseCommandListResourceCopyTargetDirective(ini_section, lhs, rhs, command_list, ini_namespace))
+		return true;
+
+	if (ParseCommandListResourceFilterTargetDirective(ini_section, lhs, rhs, command_list, ini_namespace))
 		return true;
 
 	return false;
@@ -4600,20 +4656,7 @@ void LoadConfigFile()
 
 	// [System]
 	LogInfo("[System]\n");
-	GetIniStringAndLog(L"System", L"proxy_d3d11", 0, G->CHAIN_DLL_PATH, MAX_PATH);	
-	G->load_library_redirect = GetIniInt(L"System", L"load_library_redirect", 2, NULL);
 
-	if (GetIniStringAndLog(L"System", L"hook", 0, setting, MAX_PATH))
-	{
-		G->enable_hooks = parse_enum_option_string<wchar_t *, EnableHooks>
-			(EnableHooksNames, setting, NULL);
-
-		if (G->enable_hooks & EnableHooks::DEPRECATED)
-			LogOverlay(LOG_NOTICE, "Deprecated hook options: Please remove \"except\" and \"skip\" options\n");
-	}
-	G->enable_check_interface = GetIniBool(L"System", L"allow_check_interface", false, NULL);
-	G->enable_create_device = GetIniInt(L"System", L"allow_create_device", 0, NULL);
-	G->enable_platform_update = GetIniBool(L"System", L"allow_platform_update", false, NULL);
 	// TODO: Enable this by default if wider testing goes well:
 	G->check_foreground_window = GetIniBool(L"System", L"check_foreground_window", false, NULL);
 
@@ -4651,8 +4694,6 @@ void LoadConfigFile()
 	G->SCREEN_WIDTH = GetIniInt(L"Device", L"width", -1, NULL);
 	G->SCREEN_HEIGHT = GetIniInt(L"Device", L"height", -1, NULL);
 	G->SCREEN_REFRESH = GetIniInt(L"Device", L"refresh_rate", -1, NULL);
-	G->SCREEN_UPSCALING = GetIniInt(L"Device", L"upscaling", 0, NULL);
-	G->UPSCALE_MODE = GetIniInt(L"Device", L"upscale_mode", 0, NULL);
 
 	if (GetIniStringAndLog(L"Device", L"filter_refresh_rate", 0, setting, MAX_PATH))
 	{
@@ -4670,13 +4711,15 @@ void LoadConfigFile()
 	G->mResolutionInfo.from = GetIniEnumClass(L"Device", L"get_resolution_from", GetResolutionFrom::INVALID, NULL, GetResolutionFromNames);
 
 	G->hide_cursor = GetIniBool(L"Device", L"hide_cursor", false, NULL);
-	G->cursor_upscaling_bypass = GetIniBool(L"Device", L"cursor_upscaling_bypass", true, NULL);
 
 	// [Rendering]
 	LogInfo("[Rendering]\n");
 
 	G->shader_hash_type = GetIniEnumClass(L"Rendering", L"shader_hash", ShaderHashType::FNV, NULL, ShaderHashNames);
 	G->texture_hash_version = GetIniInt(L"Rendering", L"texture_hash", 0, NULL);
+
+	G->dhash_mip_size = GetIniInt(L"Rendering", L"dhash_mip_size", 256, NULL);
+	G->dhash_allow_rehash = GetIniBool(L"Rendering", L"dhash_allow_rehash", false, NULL);
 
 	if (GetIniStringAndLog(L"Rendering", L"override_directory", 0, G->SHADER_PATH, MAX_PATH))
 	{
@@ -4872,6 +4915,7 @@ void LoadConfigFile()
 	ParseConstantsSection();
 
 	// Must be done before any command lists that may refer to them:
+	ParseFilterSections();
 	ParseResourceSections();
 
 	// Second pass for the Constants command list:
@@ -4927,7 +4971,7 @@ void LoadConfigFile()
 
 	LogInfo("\n");
 
-	if (G->hide_cursor || G->SCREEN_UPSCALING)
+	if (G->hide_cursor)
 		InstallMouseHooks(G->hide_cursor);
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());

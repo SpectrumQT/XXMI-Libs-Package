@@ -3,7 +3,6 @@
 
 #include "lock.h"
 
-#include "D3D11Wrapper.h"
 #include "FrameAnalysis.h"
 #include "Globals.h"
 #include "input.h"
@@ -21,6 +20,8 @@
 #include <shlguid.h>
 
 #include <stdexcept>
+
+#include <DirectXTex.h>
 
 // Flag introduced in Windows 10 Fall Creators Update
 // Someone was clearly on crack when they decided this flag was necessary
@@ -217,9 +218,10 @@ void FrameAnalysisContext::FrameAnalysisLogShaderHash(ID3D11Shader *shader)
 	fprintf(frame_analysis_log, "\n");
 }
 
-void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *resource)
+void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *resource, ID3D11View* view)
 {
 	uint32_t hash, orig_hash;
+	struct ResourceHandleInfo *handle;
 	struct ResourceHashInfo *info;
 
 	if (!G->analyse_frame || !frame_analysis_log || !resource)
@@ -229,8 +231,10 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *re
 	EnterCriticalSectionPretty(&G->mResourcesLock);
 
 	try {
-		hash = G->mResources.at(resource).hash;
-		orig_hash = G->mResources.at(resource).orig_hash;
+		handle = &G->mResources.at(resource);
+
+		hash = handle->hash;
+		orig_hash = handle->orig_hash;
 		if (hash)
 			fprintf(frame_analysis_log, " hash=%08x", hash);
 		if (orig_hash != hash)
@@ -248,6 +252,11 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *re
 			if (!info->region_contamination.empty())
 				fprintf(frame_analysis_log, "UpdateSubresourceRegion,");
 		}
+
+		uint64_t dhash = 0;
+		if (GetDhash(this, resource, G->dhash_mip_size, G->dhash_allow_rehash, dhash, view))
+			fprintf(frame_analysis_log, " dhash=%016llx", dhash);
+
 	} catch (std::out_of_range) {
 	}
 
@@ -255,7 +264,7 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHashInline(ID3D11Resource *re
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
-void FrameAnalysisContext::FrameAnalysisLogResourceHash(ID3D11Resource* resource)
+void FrameAnalysisContext::FrameAnalysisLogResourceHash(ID3D11Resource* resource, ID3D11View* view)
 {
 	// Always complete the line in the debug log:
 	LogDebug("\n");
@@ -263,12 +272,12 @@ void FrameAnalysisContext::FrameAnalysisLogResourceHash(ID3D11Resource* resource
 	if (!G->analyse_frame || !frame_analysis_log)
 		return;
 
-	FrameAnalysisLogResourceHashInline(resource);
+	FrameAnalysisLogResourceHashInline(resource, view);
 
 	fprintf(frame_analysis_log, "\n");
 }
 
-void FrameAnalysisContext::FrameAnalysisLogResource(int slot, char *slot_name, ID3D11Resource *resource)
+void FrameAnalysisContext::FrameAnalysisLogResource(int slot, char *slot_name, ID3D11Resource *resource, ID3D11View* view)
 {
 	if (!resource || !G->analyse_frame || !frame_analysis_log)
 		return;
@@ -276,7 +285,7 @@ void FrameAnalysisContext::FrameAnalysisLogResource(int slot, char *slot_name, I
 	FrameAnalysisLogSlot(frame_analysis_log, slot, slot_name);
 	fprintf(frame_analysis_log, " resource=0x%p", resource);
 
-	FrameAnalysisLogResourceHash(resource);
+	FrameAnalysisLogResourceHash(resource, view);
 }
 
 void FrameAnalysisContext::FrameAnalysisLogView(int slot, char *slot_name, ID3D11View *view)
@@ -293,7 +302,7 @@ void FrameAnalysisContext::FrameAnalysisLogView(int slot, char *slot_name, ID3D1
 	if (!resource)
 		return;
 
-	FrameAnalysisLogResource(-1, NULL, resource);
+	FrameAnalysisLogResource(-1, NULL, resource, view);
 
 	resource->Release();
 }
@@ -553,7 +562,22 @@ void FrameAnalysisContext::Dump2DResourceImmediateCtx(ID3D11Texture2D *staging,
 
 		hr = S_OK;
 		if (GetFileAttributes(save_filename.c_str()) == INVALID_FILE_ATTRIBUTES)
-			hr = DirectX::SaveDDSTextureToFile(GetDumpingContext(), staging, save_filename.c_str());
+		{
+			if (G->dump_mips)
+			{
+				// Capture the entire texture, including its mip chain.
+				DirectX::ScratchImage image;
+				hr = DirectX::CaptureTexture(GetHackerDevice()->GetPassThroughOrigDevice1(), GetDumpingContext(), staging, image);
+
+				// Save all images and mip levels to DDS.
+				if (SUCCEEDED(hr))
+					hr = DirectX::SaveToDDSFile(image.GetImages(), image.GetImageCount(), image.GetMetadata(), DirectX::DDS_FLAGS_NONE, save_filename.c_str());
+			}
+			else
+			{
+				hr = DirectX::SaveDDSTextureToFile(GetDumpingContext(), staging, save_filename.c_str());
+			}
+		}
 		link_deduplicated_files(filename.c_str(), save_filename.c_str());
 	}
 
@@ -680,7 +704,7 @@ HRESULT FrameAnalysisContext::ResolveMSAA(ID3D11Texture2D *src,
 
 	for (item = 0; item < srcDesc->ArraySize; item++) {
 		for (level = 0; level < srcDesc->MipLevels; level++) {
-			index = D3D11CalcSubresource(level, item, max(srcDesc->MipLevels, 1));
+			index = D3D11CalcSubresource(level, item, std::max(srcDesc->MipLevels, 1u));
 			GetDumpingContext()->ResolveSubresource(resolved, index, src, index, fmt);
 		}
 	}
@@ -936,7 +960,7 @@ static void dump_vb_unknown_layout(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 	start = offset / stride + first;
 	end = size / stride;
 	if (count)
-		end = min(end, start + count);
+		end = std::min(end, start + count);
 
 	for (vertex = start; vertex < end; vertex++) {
 		fprintf(fd, "\n");
@@ -1300,7 +1324,7 @@ static void dump_vb_known_layout(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 	start = offset / stride + first;
 	end = size / stride;
 	if (count)
-		end = min(end, start + count);
+		end = std::min(end, start + count);
 
 	for (vertex = start; vertex < end; vertex++) {
 		fprintf(fd, "\n");
@@ -1324,7 +1348,7 @@ static void dump_vb_instance_data(FILE *fd, D3D11_MAPPED_SUBRESOURCE *map,
 	start = offset / stride + first;
 	end = size / stride;
 	if (count)
-		end = min(end, start + count);
+		end = std::min(end, start + count);
 
 	for (instance = start; instance < end; instance++) {
 		fprintf(fd, "\n");
@@ -1482,7 +1506,7 @@ void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 		start = offset / 2 + first;
 		end = size / 2;
 		if (count)
-			end = min(end, start + count);
+			end = std::min(end, start + count);
 
 		for (i = start; i < end; i++) {
 			if ((i-start) % grouping == 0)
@@ -1499,7 +1523,7 @@ void FrameAnalysisContext::DumpIBTxt(wchar_t *filename, D3D11_MAPPED_SUBRESOURCE
 		start = offset / 4 + first;
 		end = size / 4;
 		if (count)
-			end = min(end, start + count);
+			end = std::min(end, start + count);
 
 		for (i = start; i < end; i++) {
 			if ((i-start) % grouping == 0)
@@ -1695,20 +1719,20 @@ void FrameAnalysisContext::determine_vb_count(UINT *count, ID3D11Buffer *staged_
 		ib_start = ib_off_for_vb / 2 + call_info->FirstIndex;
 		ib_end = ib_desc.ByteWidth / 2;
 		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
+			ib_end = std::min(ib_end, ib_start + call_info->IndexCount);
 
 		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf16[i]);
+			max_vertex = std::max(max_vertex, (UINT)buf16[i]);
 		*count = max_vertex + 1;
 		break;
 	case DXGI_FORMAT_R32_UINT:
 		ib_start = ib_off_for_vb / 4 + call_info->FirstIndex;
 		ib_end = ib_desc.ByteWidth / 4;
 		if (call_info->IndexCount)
-			ib_end = min(ib_end, ib_start + call_info->IndexCount);
+			ib_end = std::min(ib_end, ib_start + call_info->IndexCount);
 
 		for (i = ib_start; i < ib_end; i++)
-			max_vertex = max(max_vertex, buf32[i]);
+			max_vertex = std::max(max_vertex, buf32[i]);
 		*count = max_vertex + 1;
 		break;
 	}
@@ -2365,7 +2389,7 @@ void FrameAnalysisContext::_DumpCBs(char shader_type, bool compute,
 }
 
 void FrameAnalysisContext::_DumpTextures(char shader_type, bool compute,
-	ID3D11ShaderResourceView *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT])
+	ID3D11ShaderResourceView *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT], const ShaderBindings* bindings)
 {
 	ID3D11Resource *resource;
 	D3D11_SHADER_RESOURCE_VIEW_DESC view_desc;
@@ -2379,6 +2403,12 @@ void FrameAnalysisContext::_DumpTextures(char shader_type, bool compute,
 
 		if (i == G->IniParamsReg) {
 			FALogInfo(L"Skipped 3DMigoto resource in slot %Cs-t%i\n", shader_type, i);
+			continue;
+		}
+
+		if (bindings && bindings->resources[i].type == ShaderResourceType::NONE) {
+			FALogInfo(L"Skipped undeclared resource in slot %Cs-t%i\n", shader_type, i);
+			views[i]->Release();
 			continue;
 		}
 
@@ -2584,28 +2614,32 @@ void FrameAnalysisContext::DumpTextures(bool compute)
 	if (compute) {
 		if (mCurrentComputeShader) {
 			GetPassThroughOrigContext1()->CSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, views);
-			_DumpTextures('c', compute, views);
+			_DumpTextures('c', compute, views, nullptr);
 		}
 	} else {
 		if (mCurrentVertexShader) {
 			GetPassThroughOrigContext1()->VSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, views);
-			_DumpTextures('v', compute, views);
+			_DumpTextures('v', compute, views, nullptr);
 		}
 		if (mCurrentHullShader) {
 			GetPassThroughOrigContext1()->HSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, views);
-			_DumpTextures('h', compute, views);
+			_DumpTextures('h', compute, views, nullptr);
 		}
 		if (mCurrentDomainShader) {
 			GetPassThroughOrigContext1()->DSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, views);
-			_DumpTextures('d', compute, views);
+			_DumpTextures('d', compute, views, nullptr);
 		}
 		if (mCurrentGeometryShader) {
 			GetPassThroughOrigContext1()->GSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, views);
-			_DumpTextures('g', compute, views);
+			_DumpTextures('g', compute, views, nullptr);
 		}
 		if (mCurrentPixelShader) {
+			ShaderBindings* bindings = nullptr;
+			auto it = G->mShaderBindingsCache.find(mCurrentPixelShader);
+			if (it != G->mShaderBindingsCache.end())
+				bindings = &it->second;
 			GetPassThroughOrigContext1()->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, views);
-			_DumpTextures('p', compute, views);
+			_DumpTextures('p', compute, views, bindings);
 		}
 	}
 }

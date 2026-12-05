@@ -63,7 +63,6 @@ namespace Profiling {
 	void update_cto_warning(bool warn);
 	void clear();
 
-	extern Mode mode;
 	extern Overhead present_overhead;
 	extern Overhead overlay_overhead;
 	extern Overhead draw_overhead;

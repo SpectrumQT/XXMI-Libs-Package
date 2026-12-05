@@ -829,7 +829,7 @@ enum class ResourceCopyTargetType : uint32_t {
 
 	// Swap chains
 	SWAP_CHAIN             = 0b00000000000000000000100000000000, // 0x00000800
-	REAL_SWAP_CHAIN        = 0b00000000000000000001000000000000, // 0x00001000 - r_bb and f_bb are kept as aliases of bb for existing ini files
+	REAL_SWAP_CHAIN        = 0b00000000000000000001000000000000, // 0x00001000 - r_bb and f_bb read the same buffer as bb; kept for existing ini files
 	FAKE_SWAP_CHAIN        = 0b00000000000000000010000000000000, // 0x00002000
 	
 	SWAP_CHAIN_MASK        = 0b00000000000000000011100000000000, // 0x00003800

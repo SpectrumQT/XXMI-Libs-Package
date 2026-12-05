@@ -23,6 +23,7 @@
 #include "vector"
 #include <locale>
 #include <cmath>
+#include <limits>
 #include <cwctype>
 
 #define INI_FILENAME L"d3dx.ini"
@@ -1274,7 +1275,13 @@ static float FloatLiteralOutOfRangeValue(const std::string& narrow)
 
 	double wide = 0;
 	if (std::from_chars(first, last, wide).ec == std::errc{})
+	{
+		// Narrowing a double beyond float's finite range is undefined behaviour.
+		if (std::fabs(wide) > std::numeric_limits<float>::max())
+			return std::copysign(std::numeric_limits<float>::infinity(), wide);
+
 		return static_cast<float>(wide);
+	}
 
 	const bool negative = narrow[0] == '-';
 	if (DecimalLiteralUnderflows(narrow))

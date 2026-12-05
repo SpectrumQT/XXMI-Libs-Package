@@ -2150,6 +2150,32 @@ static void ParseResourceInitialData(CustomResource *custom_resource, const wcha
 	}
 }
 
+// If this section was not in the main d3dx.ini,
+// look for a file relative to the config it came from first,
+// then try relative to the 3DMigoto directory:
+static wstring resolve_section_filename(const wchar_t* section_name, const wchar_t* filename)
+{
+	wstring namespace_path;
+	get_namespaced_section_path(section_name, &namespace_path);
+	bool found = false;
+	wchar_t path[MAX_PATH];
+	if (!namespace_path.empty()) {
+		GetModuleFileName(migoto_handle, path, MAX_PATH);
+		wcsrchr(path, L'\\')[1] = 0;
+		wcscat(path, namespace_path.c_str());
+		wcscat(path, filename);
+		if (GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES)
+			found = true;
+	}
+	if (!found) {
+		GetModuleFileName(migoto_handle, path, MAX_PATH);
+		wcsrchr(path, L'\\')[1] = 0;
+		wcscat(path, filename);
+	}
+
+	return path;
+}
+
 static CustomResource* ParseResourceSection(const wchar_t* section_name, const wchar_t* resource_id_suffix)
 {
 	wchar_t setting[MAX_PATH];
@@ -2173,29 +2199,8 @@ static CustomResource* ParseResourceSection(const wchar_t* section_name, const w
 
 	custom_resource->max_copies_per_frame = GetIniInt(section_name, L"max_copies_per_frame", 0, NULL);
 
-	if (GetIniStringAndLog(section_name, L"filename", 0, setting, MAX_PATH)) {
-		// If this section was not in the main d3dx.ini, look
-		// for a file relative to the config it came from
-		// first, then try relative to the 3DMigoto directory:
-		wstring namespace_path;
-		get_namespaced_section_path(section_name, &namespace_path);
-		bool found = false;
-		wchar_t path[MAX_PATH];
-		if (!namespace_path.empty()) {
-			GetModuleFileName(migoto_handle, path, MAX_PATH);
-			wcsrchr(path, L'\\')[1] = 0;
-			wcscat(path, namespace_path.c_str());
-			wcscat(path, setting);
-			if (GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES)
-				found = true;
-		}
-		if (!found) {
-			GetModuleFileName(migoto_handle, path, MAX_PATH);
-			wcsrchr(path, L'\\')[1] = 0;
-			wcscat(path, setting);
-		}
-		custom_resource->filename = path;
-	}
+	if (GetIniStringAndLog(section_name, L"filename", 0, setting, MAX_PATH))
+		custom_resource->filename = resolve_section_filename(section_name, setting);
 
 	custom_resource->override_type = GetIniEnumClass(section_name, L"type", CustomResourceType::INVALID, NULL, CustomResourceTypeNames);
 
@@ -2313,29 +2318,13 @@ static float GetClampedIniFloat(const wchar_t *section, const wchar_t *key,
 static void ParseSoundSection(const wchar_t *section_name)
 {
 	wchar_t setting[MAX_PATH];
-	wchar_t path[MAX_PATH];
 
 	if (!GetIniStringAndLog(section_name, L"filename", 0, setting, MAX_PATH)) {
 		IniWarningW(L"[%ls] has no filename\n", section_name);
 		return;
 	}
 
-	wstring namespace_path;
-	get_namespaced_section_path(section_name, &namespace_path);
-	bool found = false;
-	if (!namespace_path.empty()) {
-		GetModuleFileName(migoto_handle, path, MAX_PATH);
-		wcsrchr(path, L'\\')[1] = 0;
-		wcscat(path, namespace_path.c_str());
-		wcscat(path, setting);
-		if (GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES)
-			found = true;
-	}
-	if (!found) {
-		GetModuleFileName(migoto_handle, path, MAX_PATH);
-		wcsrchr(path, L'\\')[1] = 0;
-		wcscat(path, setting);
-	}
+	wstring path = resolve_section_filename(section_name, setting);
 
 	// volume and speed are both multipliers, speed on the sound's own rate,
 	// so it is a pitch shift as well;

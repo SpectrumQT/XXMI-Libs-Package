@@ -2,13 +2,13 @@
 
 Filter usage allows to replace textures in pixel-shader resource slots (`ps-t`) based on visual similarity. Instead of relying on a fixed slot index or resource hash, a **Filter** identifies a texture by its dHash, a compact visual fingerprint.
 
-This is useful when the same texture appears in different `ps-t` slots, or when its CRC32 hash changes between mip levels or game resource quality tiers.
+This is useful when the same texture can appear in different `ps-t` slots, or when its CRC32 hash changes between mip levels or game resource quality tiers.
 
 For the **[Filter]** section syntax and available properties, see the [Filter overview](README.md).
 
 ## Filter-Based Texture Slot Overriding
 
-Assign a replacement Resource to a filtered pixel-shader texture slots assignment:
+Assign a replacement Resource to a filtered pixel-shader texture slots:
 
 ```ini
 [CommandListExample]
@@ -25,7 +25,7 @@ filename = Texture.dds
 
 This searches the eligible `ps-t` slots declared by the currently bound pixel shader for textures matching `FilterTexture`, then binds `ResourceTexture` to the slot or slots with the best qualifying match. If `match_format` is specified, candidates with a different format are excluded before the dHash comparison.
 
-> DHashes are included into texture names of extracted objects by **EFMI Tools** and **WWMI Tools** as `d=` and are sourced from `log.txt` of frame dumps made by **XXMI DLL v1.3.2+**.
+> DHashes are included in texture names of extracted objects by **EFMI Tools** and **WWMI Tools** as `d=` and are sourced from `log.txt` of frame dumps made with **XXMI DLL v1.3.2+**.
 
 > Filter-based slot matching currently supports pixel-shader resource slots (`ps-t`) only.
 
@@ -61,8 +61,7 @@ else
 endif
 ```
 
-* Both branches use `FilterTexture` to identify the original texture.
-* The condition determines which replacement Resource is bound.
+Both branches use `FilterTexture` to identify the target texture. The condition determines which replacement Resource is bound.
 
 ### Replacing Multiple Textures
 
@@ -90,13 +89,38 @@ match_format = BC5_UNORM
 match_dhash = 56577a2d6a2759a8
 ```
 
-Each Filter is matched against the initial texture snapshot, rather than against a texture installed by an earlier Filter-based assignment. This gives all assignments a consistent baseline.
+Each Filter is matched against the [initial texture snapshot](#capturing-the-initial-texture-snapshot), rather than against a texture installed by an earlier Filter-based assignment. This gives all assignments a consistent baseline, even when multiple Filters target the same slot.
 
-If multiple Filter assignments target the same slot, a later assignment replaces the current match only when it finds a better match. A weaker match therefore does not overwrite a stronger one.
+When multiple Filter assignments target the same slot, a later assignment can replace the current match if it finds an **equally good or better match**. This prevents a weaker match from overwriting a stronger one without unnecessarily rejecting equally similar replacements.
+
+### Reusing a Filter for Consecutive Replacements
+
+The same Filter can be reused across consecutive replacement assignments. This is useful when separate custom draw calls (for example, INI-toggleable parts) need different replacement textures while targeting the same original texture.
+
+For example:
+
+```ini
+; Draw the first 1000 indices using ResourceDiffuseA.
+ps-t[FilterDiffuse] = ref ResourceDiffuseA
+drawindexed = 1000, 0, 0
+
+; Draw the next 1000 indices using ResourceDiffuseB and the same Filter.
+ps-t[FilterDiffuse] = ref ResourceDiffuseB
+drawindexed = 1000, 1000, 0
+```
+
+Each assignment matches against the original texture stored in the [initial texture snapshot](#capturing-the-initial-texture-snapshot), rather than against a texture installed by a previous assignment.
+
+To prevent weaker matches from overriding better ones, the implementation tracks the best match accepted for each slot during the current draw. A replacement is applied only when both conditions are met:
+
+1. Its similarity ties the Filter's best match across all eligible slots for the current assignment.
+2. Its similarity is equal to or greater than the best similarity previously accepted for that slot.
+
+A subsequent assignment can therefore replace an earlier one with an equally good match, while a less similar match is still rejected.
 
 ### Capturing the Initial Texture Snapshot
 
-The **initial texture snapshot** is the set of `ps-t` bindings saved at a particular point of time. “Initial” is relative to that capture point; it does not necessarily mean the textures originally bound by the game.
+The **initial texture snapshot** is the set of `ps-t` bindings saved at a particular point in time. "Initial" is relative to that capture point; it does not necessarily mean the textures originally bound by the game.
 
 If no snapshot has been captured explicitly, the toolkit captures one automatically immediately before processing the first Filter-based assignment (`ps-t[FilterTexture] =`). Any texture changes made before that first assignment are therefore included in the automatic snapshot.
 

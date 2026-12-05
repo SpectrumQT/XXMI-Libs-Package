@@ -27,28 +27,56 @@
     <ClCompile Include="..\D3D_Shaders\SignatureParser.cpp" />
     <ClCompile Include="..\HLSLDecompiler\DecompileHLSL.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_list.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_queue.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_list.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_queue.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_descriptor_heap.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device_extensions.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list_immediate.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_queue.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_swapchain.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_type_convert.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pipeline_library.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pix.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_log.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_main.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_resources.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_adapter.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_device.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_factory.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_swapchain.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook.cpp" />
     <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook_manager.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\runtime.cpp" />
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
     <ClCompile Include="..\iid.cpp" />
-    <ClCompile Include="..\ini_parser_lite.cpp" />
     <ClCompile Include="..\util.cpp" />
     <ClCompile Include="cursor.cpp" />
-    <ClCompile Include="D3D11Wrapper.cpp" />
+    <ClCompile Include="d3d11.cpp" />
+    <ClCompile Include="d3d11on12.cpp" />
+    <ClCompile Include="d3d12.cpp" />
     <ClCompile Include="DHash64Gpu.cpp" />
-    <ClCompile Include="DLLMainHook.cpp" />
+    <ClCompile Include="DllMain.cpp" />
+    <ClCompile Include="dxgi.cpp" />
     <ClCompile Include="FrameAnalysis.cpp" />
     <ClCompile Include="HackerContext.cpp" />
     <ClCompile Include="HackerDevice.cpp" />
-    <ClCompile Include="HackerDXGI.cpp" />
+    <ClCompile Include="HackerSwapChain.cpp" />
     <ClCompile Include="HackerInputLayout.cpp" />
-    <ClCompile Include="HookAddresses.c" />
-    <ClCompile Include="HookedContext.cpp" />
-    <ClCompile Include="HookedDevice.cpp" />
-    <ClCompile Include="HookedDXGI.cpp" />
     <ClCompile Include="ReShadeRuntime.cpp" />
     <ClCompile Include="Hunting.cpp" />
     <ClCompile Include="IniHandler.cpp" />
@@ -62,34 +90,72 @@
     <ClCompile Include="SoundEngine.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <None Include="d3d11Wrapper.def" />
+    <None Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource_call_vtable.inl" />
+    <None Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource_call_vtable.inl" />
+    <None Include="exports.def" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\HLSLDecompiler\DecompileHLSL.h" />
     <ClInclude Include="..\log.h" />
     <ClInclude Include="..\shader.h" />
     <ClInclude Include="..\ThirdPartyLibs\CRC32C\crc32c.h" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_format.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_pipeline.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_resource.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\res\resource.h" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\addon_manager.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\com_ptr.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\com_utils.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device_context.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_list.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_queue.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_descriptor_heap.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device_extensions.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list_immediate.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_queue.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_swapchain.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_type_convert.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pipeline_library.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\descriptor_heap.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_log.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_main.h" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_resources.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_adapter.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_device.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_factory.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_swapchain.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\hook.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\hook_manager.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\reshade_api_object_impl.hpp" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\runtime.hpp" />
     <ClInclude Include="..\ThirdPartyLibs\WindowsSDK\um\d3d11TokenizedProgramFormat.hpp" />
     <ClInclude Include="..\util.h" />
     <ClInclude Include="..\version.h" />
     <ClInclude Include="ByteCodeReader.h" />
     <ClInclude Include="cursor.h" />
-    <ClInclude Include="D3D11Wrapper.h" />
     <ClInclude Include="DHash64Gpu.h" />
-    <ClInclude Include="DLLMainHook.h" />
+    <ClInclude Include="DllMain.h" />
     <ClInclude Include="FrameAnalysis.h" />
     <ClInclude Include="Globals.h" />
     <ClInclude Include="HackerContext.h" />
     <ClInclude Include="HackerDevice.h" />
-    <ClInclude Include="HackerDXGI.h" />
+    <ClInclude Include="HackerSwapChain.h" />
     <ClInclude Include="HackerInputLayout.h" />
-    <ClInclude Include="HookedContext.h" />
-    <ClInclude Include="HookedDevice.h" />
-    <ClInclude Include="HookedDXGI.h" />
+    <ClInclude Include="IniConfig.h" />
     <ClInclude Include="ReShadeRuntime.hpp" />
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="IniHandler.h" />
@@ -179,37 +245,44 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <WarningLevel>Level3</WarningLevel>
       <Optimization>Disabled</Optimization>
-      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;_DEBUG_LAYER=1;RESHADE_VERBOSE_LOG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;_DEBUG_LAYER=1;RESHADE_VERBOSE_LOG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <AdditionalIncludeDirectories>
+        $(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+        $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
-		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
-		$(SolutionDir)ThirdPartyLibs\CRC32C;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include\directxtk;
+        $(SolutionDir)ThirdPartyLibs\WindowsSDK;
+        $(SolutionDir)ThirdPartyLibs\CRC32C;
+        $(SolutionDir)ThirdPartyLibs\utfcpp\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\include;
+        $(SolutionDir)ThirdPartyLibs\ReShade\res;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d12;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
       <BufferSecurityCheck>true</BufferSecurityCheck>
       <LanguageStandard>stdcpp17</LanguageStandard>
     </ClCompile>
     <Link>
+      <AdditionalLibraryDirectories>$(SolutionDir)vcpkg-installed\x64-windows-static\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
+      <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-        $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64_Debug.lib;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\debug\lib\minhook.x64d.lib;
-        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\debug\lib\pcre2-8.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\debug\lib\DirectXTex.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\debug\lib\DirectXTK.lib;
+		    minhook.x64d.lib;
+        pcre2-8d.lib;
+        DirectXTex.lib;
+        DirectXTK.lib;
         XINPUT9_1_0.lib;
         d3dcompiler.lib;
         DXGI.lib;
@@ -220,9 +293,7 @@
       <ForceSymbolReferences>CreateDXGIFactory</ForceSymbolReferences>
     </Link>
     <PostBuildEvent>
-      <Command>xcopy “$(WindowsSdkDir)redist\d3d\x64\d3dcompiler_47.dll” “$(TargetDir)” /E /Y
-xcopy "$(SolutionDir)Dependencies\*.*" "$(TargetDir)"  /E /Y /s
-call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"</Command>
+      <Command>xcopy /Y /R /S "$(SolutionDir)Dependencies\*.*" "$(TargetDir)"</Command>
       <Message>Copy all Dependencies to target directory.</Message>
     </PostBuildEvent>
   </ItemDefinitionGroup>
@@ -236,21 +307,28 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;RESHADE_VERBOSE_LOG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;RESHADE_VERBOSE_LOG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
+        $(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+        $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
-		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
-		$(SolutionDir)ThirdPartyLibs\CRC32C;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include\directxtk;
+        $(SolutionDir)ThirdPartyLibs\WindowsSDK;
+        $(SolutionDir)ThirdPartyLibs\CRC32C;
+        $(SolutionDir)ThirdPartyLibs\utfcpp\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\include;
+        $(SolutionDir)ThirdPartyLibs\ReShade\res;
+		    $(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d12;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
@@ -259,17 +337,17 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <LanguageStandard>stdcpp17</LanguageStandard>
     </ClCompile>
     <Link>
+      <AdditionalLibraryDirectories>$(SolutionDir)vcpkg-installed\x64-windows-static\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
+      <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-        $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64.lib;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
-        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
+		    minhook.x64.lib;
+        pcre2-8.lib;
+        DirectXTex.lib;
+        DirectXTK.lib;
         XINPUT9_1_0.lib;
         d3dcompiler.lib;
         DXGI.lib;
@@ -294,21 +372,28 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;RESHADE_VERBOSE_LOG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>NOMINMAX;CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;RESHADE_VERBOSE_LOG=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
+        $(SolutionDir)ThirdPartyLibs\d3d12\include\directx;
+        $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
-		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\include\directxtk;
-		$(SolutionDir)ThirdPartyLibs\WindowsSDK;
-		$(SolutionDir)ThirdPartyLibs\CRC32C;
-		$(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include;
+        $(SolutionDir)vcpkg-installed\x64-windows-static\include\directxtk;
+        $(SolutionDir)ThirdPartyLibs\WindowsSDK;
+        $(SolutionDir)ThirdPartyLibs\CRC32C;
+        $(SolutionDir)ThirdPartyLibs\utfcpp\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\include;
+        $(SolutionDir)ThirdPartyLibs\ReShade\res;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d11;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\d3d12;
+        $(SolutionDir)ThirdPartyLibs\ReShade\source\dxgi;
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
@@ -317,17 +402,17 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
       <LanguageStandard>stdcpp17</LanguageStandard>
     </ClCompile>
     <Link>
+      <AdditionalLibraryDirectories>$(SolutionDir)vcpkg-installed\x64-windows-static\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>false</GenerateDebugInformation>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
-      <ModuleDefinitionFile>d3d11Wrapper.def</ModuleDefinitionFile>
+      <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
-        $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64.lib;
-		$(SolutionDir)ThirdPartyLibs\MinHook-lib\x64-windows-static\lib\minhook.x64.lib;
-        $(SolutionDir)ThirdPartyLibs\pcre2-lib\x64-windows-static\lib\pcre2-8.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTex-lib\x64-windows-static\lib\DirectXTex.lib;
-		$(SolutionDir)ThirdPartyLibs\DirectXTK-lib\x64-windows-static\lib\DirectXTK.lib;
+		    minhook.x64.lib;
+        pcre2-8.lib;
+        DirectXTex.lib;
+        DirectXTK.lib;
         XINPUT9_1_0.lib;
         d3dcompiler.lib;
         DXGI.lib;
@@ -345,6 +430,16 @@ call "$(SolutionDir)CopyToGames.bat" "$(TargetDir)" "$(TargetedSDKArchitecture)"
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
+  <!-- Restore pinned native dependencies automatically for normal Visual Studio builds.
+       Design-time builds are intentionally excluded so opening the solution stays offline/fast. -->
+  <Target Name="RestoreVcpkgDependencies"
+          BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(SkipVcpkgRestore)' != 'true'">
+    <Message Importance="High" Text="Checking pinned vcpkg dependencies..." />
+    <Exec Command="powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\restore-deps.ps1&quot;"
+          WorkingDirectory="$(SolutionDir)"
+          EchoOff="false" />
+  </Target>
   <Target Name="GenerateVersionHeader" BeforeTargets="PrepareForBuild">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\generate-version.ps1&quot; -VersionFile &quot;$(SolutionDir)version.h&quot; -OutputFile &quot;$(SolutionDir)version.generated.h&quot;" />
   </Target>

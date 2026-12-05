@@ -6,7 +6,12 @@
         "directxtk",
         "directxtex",
         "minhook",
-        "pcre2"
+        {
+            "name": "pcre2",
+            "features": [
+                "jit"
+            ]
+        }
     ],
     "overrides": [
         {

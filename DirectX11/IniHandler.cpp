@@ -1180,10 +1180,11 @@ inline bool ConvertExpressionToFloat(float expr, float& out) noexcept
 	return true;
 }
 
-// std::from_chars only accepts narrow characters. Numeric literals are pure
-// ASCII once the leading whitespace is skipped, so a value containing anything
-// else is left to the expression parser. The whitespace set is iswspace, as
-// wcstoll and wcstof used, and a single '+' is dropped since from_chars rejects it.
+// std::from_chars only accepts narrow characters.
+// Numeric literals are pure ASCII once the leading whitespace is skipped,
+// so a value containing anything else is left to the expression parser.
+// The whitespace set is iswspace, as wcstoll and wcstof used,
+// and a single '+' is dropped since from_chars rejects it.
 static bool NarrowNumericLiteral(const wstring& val, std::string& out)
 {
 	out.clear();

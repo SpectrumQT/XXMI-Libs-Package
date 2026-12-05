@@ -2304,6 +2304,11 @@ static float GetClampedIniFloat(const wchar_t *section, const wchar_t *key,
 {
 	float val = GetIniFloat(section, key, def, NULL);
 
+	if (std::isnan(val)) {
+		IniWarningW(L"  %ls is not a number, using %g\n", key, def);
+		return def;
+	}
+
 	if (val < low || val > high) {
 		IniWarningW(L"  %ls must be between %g and %g\n", key, low, high);
 		val = min(max(val, low), high);
@@ -2326,10 +2331,6 @@ static void ParseSoundSection(const wchar_t *section_name)
 
 	wstring path = resolve_section_filename(section_name, setting);
 
-	// volume and speed are both multipliers, speed on the sound's own rate,
-	// so it is a pitch shift as well;
-	// overlap decides whether a play starts a voice of its own,
-	// or restarts the one the section owns:
 	float volume = GetClampedIniFloat(section_name, L"volume", 1.0f, 0.0f, SoundEngine::max_volume);
 	float speed = GetClampedIniFloat(section_name, L"speed", 1.0f,
 			SoundEngine::min_speed, SoundEngine::max_speed);

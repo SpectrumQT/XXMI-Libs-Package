@@ -151,16 +151,12 @@ static char *readStringParameter(wchar_t *val)
 	return start;
 }
 
-// UTF-8 -> UTF-16 using the Win32 API. Replaces std::wstring_convert, which
-// is deprecated since C++17 and removed in C++26. Invalid sequences become
-// U+FFFD instead of throwing. A null `last` means the whole string.
-static std::wstring utf8_to_wstring(const char *first, const char *last = nullptr)
+// UTF-8 -> UTF-16 over [first, last) using the Win32 API.
+// Replaces std::wstring_convert (deprecated since C++17, removed in C++26).
+// Invalid sequences become U+FFFD instead of throwing.
+static std::wstring utf8_to_wstring(const char *first, const char *last)
 {
-	if (!first)
-		return std::wstring();
-	if (!last)
-		last = first + strlen(first);
-	if (last <= first)
+	if (!first || last <= first)
 		return std::wstring();
 
 	int len = MultiByteToWideChar(CP_UTF8, 0, first, (int)(last - first), NULL, 0);
@@ -174,6 +170,17 @@ static std::wstring utf8_to_wstring(const char *first, const char *last = nullpt
 static std::wstring utf8_to_wstring(const std::string &str)
 {
 	return utf8_to_wstring(str.data(), str.data() + str.size());
+}
+
+// Shader buffers are not null-terminated:
+// bound the search for the end of the first line by their size.
+static std::wstring utf8_first_line_to_wstring(const char *data, size_t size)
+{
+	if (!data || !size)
+		return std::wstring();
+
+	const char *newline = (const char *)memchr(data, '\n', size);
+	return utf8_to_wstring(data, newline ? newline : data + size);
 }
 
 static void BeepSuccess() 

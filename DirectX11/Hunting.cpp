@@ -633,7 +633,7 @@ static bool RegenerateShader(wchar_t *shaderFixPath, wchar_t *fileName, const ch
 
 	// For success, let's add the first line of text from the file to the OriginalShaderInfo,
 	// so the ShaderHacker can edit the line and reload and have it live.
-	headerLine = utf8_to_wstring(srcData.data(), strchr(srcData.data(), '\n'));
+	headerLine = utf8_first_line_to_wstring(srcData.data(), srcData.size());
 
 	// pCode on return == NULL for error cases, valid if made it this far.
 	*pCode = pByteCode;

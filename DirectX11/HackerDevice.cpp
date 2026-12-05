@@ -790,7 +790,7 @@ static bool ReplaceHLSLShader(__in UINT64 hash, const wchar_t *pShaderType,
 			// Any HLSL compiled shaders are reloading candidates, if moved to ShaderFixes
 			pShaderModel = shaderModel;
 			pTimeStamp = ftWrite;
-			pHeaderLine = utf8_to_wstring(srcData, strchr(srcData, '\n'));
+			pHeaderLine = utf8_first_line_to_wstring(srcData, srcDataSize);
 
 			// Way too many obscure interractions in this function, using another
 			// temporary variable to not modify anything already here and reduce
@@ -919,7 +919,7 @@ static bool ReplaceASMShader(__in UINT64 hash, const wchar_t *pShaderType, const
 			// Any ASM shaders are reloading candidates, if moved to ShaderFixes
 			pShaderModel = shaderModel;
 			pTimeStamp = ftWrite;
-			pHeaderLine = utf8_to_wstring(asmTextBytes.data(), strchr(asmTextBytes.data(), '\n'));
+			pHeaderLine = utf8_first_line_to_wstring(asmTextBytes.data(), asmTextBytes.size());
 
 			vector<byte_t> byteCode(pBytecodeLength);
 			memcpy(byteCode.data(), pShaderBytecode, pBytecodeLength);

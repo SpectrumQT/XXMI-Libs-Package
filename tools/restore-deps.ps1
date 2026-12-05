@@ -45,6 +45,16 @@ try {
     Pop-Location
 }
 
+# A previous run may have left a partial clone. Re-clone it so versioned port
+# tree objects are present locally and restore does not require lazy network fetches.
+if (Test-Path -LiteralPath (Join-Path $VcpkgRoot ".git")) {
+    $PromisorRemote = & git -C $VcpkgRoot config --get remote.origin.promisor 2>$null
+    if ($LASTEXITCODE -eq 0 -and $PromisorRemote -eq "true") {
+        Write-Host "Replacing partial vcpkg checkout with a complete clone."
+        Remove-Item -LiteralPath $VcpkgRoot -Recurse -Force
+    }
+}
+
 # Keep the vcpkg tool version aligned with the registry baseline in vcpkg.json.
 if (!(Test-Path -LiteralPath (Join-Path $VcpkgRoot ".git"))) {
     if (Test-Path -LiteralPath $VcpkgRoot) {

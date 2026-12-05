@@ -211,3 +211,5 @@ $RECYCLE.BIN/
 # Generated dependency and tool installations
 /vcpkg-installed/
 /.tools/
+
+/.vcpkg-binary-cache/

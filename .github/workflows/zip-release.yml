@@ -11,6 +11,9 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
+    env:
+      VCPKG_ROOT: ${{ runner.temp }}\\vcpkg
+      VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}\\vcpkg-binary-cache,readwrite
 
     steps:
       - name: Checkout code
@@ -22,7 +25,7 @@ jobs:
       - name: Cache vcpkg binary packages
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/vcpkg-binary-cache
+          path: ${{ runner.temp }}\\vcpkg-binary-cache
           key: vcpkg-win2022-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/triplets/**') }}-${{ github.sha }}
           restore-keys: |
             vcpkg-win2022-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/triplets/**') }}-
@@ -34,17 +37,15 @@ jobs:
 
       - name: Restore dependencies
         shell: pwsh
-        env:
-          VCPKG_BINARY_SOURCES: "clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite"
-        run: ./tools/restore-deps.ps1
+        run: .\\tools\\restore-deps.ps1
 
       - name: Generate version header
         shell: pwsh
-        run: ./tools/generate-version.ps1 -VersionFile ./version.h -OutputFile ./version.generated.h -Tag "${{ github.ref_name }}"
+        run: .\\tools\\generate-version.ps1 -VersionFile .\\version.h -OutputFile .\\version.generated.h -Tag "${{ github.ref_name }}"
 
       - name: Build solution
         shell: pwsh
-        run: ./tools/build.ps1 -Configuration "Zip Release" -SkipDependencyRestore -Rebuild
+        run: .\\tools\\build.ps1 -Configuration "Zip Release" -SkipDependencyRestore -Rebuild
 
       - name: Zip DLLs
         shell: pwsh

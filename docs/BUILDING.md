@@ -39,7 +39,7 @@ Or run the build script without the skip switch; it restores dependencies automa
 
 The restore script checks out the vcpkg revision specified by \`builtin-baseline\` in \`vcpkg.json\`, initializes the source submodules, and installs all vcpkg dependencies into the repository-local \`vcpkg-installed/\` directory using the custom \`x64-windows-static\` overlay triplet.
 
-DirectXTK, DirectXTex, MinHook, and PCRE2 (with JIT enabled) share that single installation tree. Their headers and libraries are consumed by \`DirectX11.vcxproj\`; no compiled vcpkg artifacts are tracked in Git.
+DirectXTK (with XAudio 2.9 enabled), DirectXTex, MinHook, and PCRE2 (with JIT enabled) share that single installation tree. Their headers and libraries are consumed by \`DirectX11.vcxproj\`; no compiled vcpkg artifacts are tracked in Git.
 
 ## Dependency updates
 

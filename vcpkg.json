@@ -3,7 +3,12 @@
     "version-string": "1.0.0",
     "builtin-baseline": "486a3d0c50d99d9a58d1bbe479a846f62d831c6f",
     "dependencies": [
-        "directxtk",
+        {
+            "name": "directxtk",
+            "features": [
+                "xaudio2-9"
+            ]
+        },
         "directxtex",
         "minhook",
         {

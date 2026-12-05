@@ -2157,16 +2157,20 @@ static wstring resolve_section_filename(const wchar_t* section_name, const wchar
 {
 	wstring namespace_path;
 	get_namespaced_section_path(section_name, &namespace_path);
+
 	bool found = false;
 	wchar_t path[MAX_PATH];
+
 	if (!namespace_path.empty()) {
 		GetModuleFileName(migoto_handle, path, MAX_PATH);
 		wcsrchr(path, L'\\')[1] = 0;
 		wcscat(path, namespace_path.c_str());
 		wcscat(path, filename);
+
 		if (GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES)
 			found = true;
 	}
+
 	if (!found) {
 		GetModuleFileName(migoto_handle, path, MAX_PATH);
 		wcsrchr(path, L'\\')[1] = 0;
@@ -2331,6 +2335,10 @@ static void ParseSoundSection(const wchar_t *section_name)
 
 	wstring path = resolve_section_filename(section_name, setting);
 
+	// volume and speed are both multipliers, speed on the sound's own rate,
+	// so it is a pitch shift as well;
+	// overlap decides whether a play starts a voice of its own,
+	// or restarts the one the section owns:
 	float volume = GetClampedIniFloat(section_name, L"volume", 1.0f, 0.0f, SoundEngine::max_volume);
 	float speed = GetClampedIniFloat(section_name, L"speed", 1.0f,
 			SoundEngine::min_speed, SoundEngine::max_speed);

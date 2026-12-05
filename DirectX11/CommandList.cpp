@@ -1318,9 +1318,7 @@ bool ParseStoreCommand(const wchar_t* section,
 // The [Sound*] an ini line named,
 // preferring one the ini that named it declared itself,
 // over one of the same name in the global namespace.
-// NULL with a warning naming the line if there is none.
-static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_namespace,
-		const wchar_t *section, const wchar_t *key)
+static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_namespace)
 {
 	wstring namespaced_section;
 
@@ -1331,7 +1329,16 @@ static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_
 			return sound;
 	}
 
-	SoundEngine::Section *sound = SoundEngine::Find(*name);
+	return SoundEngine::Find(*name);
+}
+
+// As above, but NULL with a warning naming the line if there is none.
+// The operand parser uses the lookup alone: it tries other readings of a token,
+// and reports the token itself if none of them fit.
+static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_namespace,
+		const wchar_t *section, const wchar_t *key)
+{
+	SoundEngine::Section *sound = find_sound(name, ini_namespace);
 	if (!sound)
 		LogOverlayW(LOG_WARNING, L"Unknown sound \"%ls\"\n - [%ls] %ls\n", name->c_str(), section, key);
 

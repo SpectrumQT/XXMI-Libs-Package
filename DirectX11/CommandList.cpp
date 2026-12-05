@@ -1278,7 +1278,9 @@ bool ParseStoreCommand(const wchar_t* section,
 // The [Sound*] an ini line named,
 // preferring one the ini that named it declared itself,
 // over one of the same name in the global namespace.
-static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_namespace)
+// NULL with a warning naming the line if there is none.
+static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_namespace,
+		const wchar_t *section, const wchar_t *key)
 {
 	wstring namespaced_section;
 
@@ -1289,7 +1291,11 @@ static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_
 			return sound;
 	}
 
-	return SoundEngine::Find(*name);
+	SoundEngine::Section *sound = SoundEngine::Find(*name);
+	if (!sound)
+		LogOverlayW(LOG_WARNING, L"Unknown sound \"%ls\"\n - [%ls] %ls\n", name->c_str(), section, key);
+
+	return sound;
 }
 
 void PlaySoundCommand::run(CommandListState *state)
@@ -1319,7 +1325,7 @@ static bool ParsePlaySound(const wchar_t *section, const wchar_t *key, wstring *
 	if (!args.GetToken(&name))
 		return args.Fail();
 
-	SoundEngine::Section *sound = find_sound(&name, ini_namespace);
+	SoundEngine::Section *sound = find_sound(&name, ini_namespace, section, key);
 	if (!sound)
 		return false;
 
@@ -1351,7 +1357,7 @@ static bool ParseStopSound(const wchar_t *section, const wchar_t *key, wstring *
 {
 	wstring name = *val;
 
-	SoundEngine::Section *sound = find_sound(&name, ini_namespace);
+	SoundEngine::Section *sound = find_sound(&name, ini_namespace, section, key);
 	if (!sound)
 		return false;
 

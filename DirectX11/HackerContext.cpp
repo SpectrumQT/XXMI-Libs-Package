@@ -1635,52 +1635,51 @@ void HackerContext::TrackAndDivertUnmap(ID3D11Resource *pResource, UINT Subresou
 
 	auto resource_it = mMappedResources.find(pResource);
 
-	if (resource_it == mMappedResources.end())
-		goto out_profile;
+	if (resource_it != mMappedResources.end())
+	{
+		auto subresource_it = resource_it->second.find(Subresource);
 
-	auto subresource_it = resource_it->second.find(Subresource);
+		if (subresource_it != resource_it->second.end())
+		{
+			MappedResourceInfo* map_info = &subresource_it->second;
 
-	if (subresource_it == resource_it->second.end())
-		goto out_profile;
+			bool deallocate_diverted_memory = true;
 
-	MappedResourceInfo* map_info = &subresource_it->second;
+			if ((map_info->bind_flags & (D3D11_BIND_FLAG)G->cache_resource_data) != 0)
+				UpdateResourceDataCacheFromMap(pResource, map_info->map.pData, map_info->size, &deallocate_diverted_memory);
 
-	bool deallocate_diverted_memory = true;
+			if (G->track_texture_updates == 1 && Subresource == 0 && map_info->mapped_writable)
+				UpdateResourceHashFromCPU(pResource, map_info->map.pData, map_info->map.RowPitch, map_info->map.DepthPitch);
 
-	if ((map_info->bind_flags & (D3D11_BIND_FLAG)G->cache_resource_data) != 0)
-		UpdateResourceDataCacheFromMap(pResource, map_info->map.pData, map_info->size, &deallocate_diverted_memory);
+			if (map_info->orig_pData) {
+				if (map_info->mapped_writable)
+					memcpy(map_info->orig_pData, map_info->map.pData, map_info->size);
 
-	if (G->track_texture_updates == 1 && Subresource == 0 && map_info->mapped_writable)
-		UpdateResourceHashFromCPU(pResource, map_info->map.pData, map_info->map.RowPitch, map_info->map.DepthPitch);
+				if (deallocate_diverted_memory) {
+					free(map_info->map.pData);
+				}
+			}
 
-	if (map_info->orig_pData) {
-		if (map_info->mapped_writable)
-			memcpy(map_info->orig_pData, map_info->map.pData, map_info->size);
+			// A writable mapping has now completed.
+			// Treat it as an upload to this subresource.
+			if (map_info->tracks_texture_subresource && map_info->mapped_writable)
+			{
+				const bool discard = map_info->map_type == D3D11_MAP_WRITE_DISCARD;
 
-		if (deallocate_diverted_memory) {
-			free(map_info->map.pData);
+				// Map doesn't tell us which pixels/bytes were written.
+				const bool full_subresource = true;
+
+				UpdateTextureSubresourceState(pResource, map_info->subresource, full_subresource, discard);
+			}
+
+			// Remove only this mapped subresource.
+			resource_it->second.erase(subresource_it);
+
+			if (resource_it->second.empty())
+				mMappedResources.erase(resource_it);
 		}
 	}
 
-	// A writable mapping has now completed.
-	// Treat it as an upload to this subresource.
-	if (map_info->tracks_texture_subresource && map_info->mapped_writable)
-	{
-		const bool discard = map_info->map_type == D3D11_MAP_WRITE_DISCARD;
-
-		// Map doesn't tell us which pixels/bytes were written.
-		const bool full_subresource = true;
-
-		UpdateTextureSubresourceState(pResource, map_info->subresource, full_subresource, discard);
-	}
-
-	// Remove only this mapped subresource.
-	resource_it->second.erase(subresource_it);
-
-	if (resource_it->second.empty())
-		mMappedResources.erase(resource_it);
-
-out_profile:
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::end(&profiling_state, &Profiling::map_overhead);
 }

@@ -28,17 +28,8 @@
     <ClCompile Include="HackerDevice.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
-    <ClCompile Include="HackerDXGI.cpp">
+    <ClCompile Include="HackerSwapChain.cpp">
       <Filter>COM Wrappers</Filter>
-    </ClCompile>
-    <ClCompile Include="HookedContext.cpp">
-      <Filter>Hooking</Filter>
-    </ClCompile>
-    <ClCompile Include="HookedDevice.cpp">
-      <Filter>Hooking</Filter>
-    </ClCompile>
-    <ClCompile Include="HookedDXGI.cpp">
-      <Filter>Hooking</Filter>
     </ClCompile>
     <ClCompile Include="DHash64Gpu.cpp">
       <Filter>Shader Handling</Filter>
@@ -64,9 +55,6 @@
     <ClCompile Include="HackerInputLayout.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
-    <ClCompile Include="HookAddresses.c">
-      <Filter>Hooking</Filter>
-    </ClCompile>
     <ClCompile Include="Overlay.cpp">
       <Filter>Overlay</Filter>
     </ClCompile>
@@ -88,17 +76,11 @@
     <ClCompile Include="IniHandler.cpp">
       <Filter>Configuration</Filter>
     </ClCompile>
-    <ClCompile Include="D3D11Wrapper.cpp">
-      <Filter>Hooking</Filter>
-    </ClCompile>
-    <ClCompile Include="DLLMainHook.cpp" />
+    <ClCompile Include="DllMain.cpp" />
     <ClCompile Include="ResourceHash.cpp">
       <Filter>Resource Handling</Filter>
     </ClCompile>
     <ClCompile Include="..\iid.cpp">
-      <Filter>Utilities</Filter>
-    </ClCompile>
-    <ClCompile Include="..\ini_parser_lite.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
     <ClCompile Include="profiling.cpp">
@@ -107,10 +89,111 @@
     <ClCompile Include="ReShadeRuntime.cpp">
       <Filter>Hooking</Filter>
     </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_adapter.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\dxgi</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_device.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\dxgi</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_factory.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\dxgi</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\runtime.cpp">
+      <Filter>Third-Party Dependencies\ReShade\core\runtime</Filter>
+    </ClCompile>
+    <ClCompile Include="dxgi.cpp">
+      <Filter>Hooking</Filter>
+    </ClCompile>
+    <ClCompile Include="d3d11.cpp">
+      <Filter>Hooking</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_list.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_queue.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_list.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_queue.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_descriptor_heap.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device_extensions.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pipeline_library.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pix.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list_immediate.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_queue.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_device.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_type_convert.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="d3d11on12.cpp">
+      <Filter>Hooking</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
+    </ClCompile>
+    <ClCompile Include="d3d12.cpp">
+      <Filter>Hooking</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_swapchain.cpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_swapchain.cpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\dxgi</Filter>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_resources.cpp">
+      <Filter>Third-Party Dependencies\ReShade\core</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Globals.h" />
-    <ClInclude Include="..\version.h" />
     <ClInclude Include="..\ThirdPartyLibs\ReShade\source\hook.hpp">
       <Filter>Third-Party Dependencies\ReShade\core\hook</Filter>
     </ClInclude>
@@ -141,17 +224,8 @@
     <ClInclude Include="HackerDevice.h">
       <Filter>COM Wrappers</Filter>
     </ClInclude>
-    <ClInclude Include="HackerDXGI.h">
+    <ClInclude Include="HackerSwapChain.h">
       <Filter>COM Wrappers</Filter>
-    </ClInclude>
-    <ClInclude Include="HookedContext.h">
-      <Filter>Hooking</Filter>
-    </ClInclude>
-    <ClInclude Include="HookedDevice.h">
-      <Filter>Hooking</Filter>
-    </ClInclude>
-    <ClInclude Include="HookedDXGI.h">
-      <Filter>Hooking</Filter>
     </ClInclude>
     <ClInclude Include="DHash64Gpu.h">
       <Filter>Shader Handling</Filter>
@@ -198,10 +272,7 @@
     <ClInclude Include="IniHandler.h">
       <Filter>Configuration</Filter>
     </ClInclude>
-    <ClInclude Include="D3D11Wrapper.h">
-      <Filter>Hooking</Filter>
-    </ClInclude>
-    <ClInclude Include="DLLMainHook.h" />
+    <ClInclude Include="DllMain.h" />
     <ClInclude Include="ResourceHash.h">
       <Filter>Resource Handling</Filter>
     </ClInclude>
@@ -214,9 +285,129 @@
     <ClInclude Include="..\log.h">
       <Filter>Utilities</Filter>
     </ClInclude>
-  </ItemGroup>
-  <ItemGroup>
-    <ResourceCompile Include="DirectX11.rc" />
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_device.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_format.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_pipeline.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\include\reshade_api_resource.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device_context.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\com_ptr.hpp">
+      <Filter>Third-Party Dependencies\ReShade\core\utils</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\com_utils.hpp">
+      <Filter>Third-Party Dependencies\ReShade\core\utils</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\reshade_api_object_impl.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_adapter.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\dxgi</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_device.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\dxgi</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_factory.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\dxgi</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\runtime.hpp">
+      <Filter>Third-Party Dependencies\ReShade\core\runtime</Filter>
+    </ClInclude>
+    <ClInclude Include="..\version.h">
+      <Filter>Build</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_list.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_queue.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_descriptor_heap.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device_extensions.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pipeline_library.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\descriptor_heap.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list_immediate.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_queue.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_device.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_type_convert.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d11</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_swapchain.hpp">
+      <Filter>Third-Party Dependencies\ReShade\api\d3d12</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_swapchain.hpp">
+      <Filter>Third-Party Dependencies\ReShade\hooks\dxgi</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\dll_resources.hpp">
+      <Filter>Third-Party Dependencies\ReShade\core</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\source\addon_manager.hpp">
+      <Filter>Third-Party Dependencies\ReShade\core\runtime</Filter>
+    </ClInclude>
+    <ClInclude Include="..\ThirdPartyLibs\ReShade\res\resource.h">
+      <Filter>Third-Party Dependencies\ReShade\resources</Filter>
+    </ClInclude>
+    <ClInclude Include="IniConfig.h">
+      <Filter>Configuration</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Filter Include="Third-Party Dependencies">
@@ -267,10 +458,54 @@
     <Filter Include="Resource Handling">
       <UniqueIdentifier>{d8ac61b5-71ed-4c28-9b7c-50d7d0d58d62}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\api">
+      <UniqueIdentifier>{79bc7728-3ee9-4883-b9fc-c88188c6c07e}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\api\d3d11">
+      <UniqueIdentifier>{e8b7b925-7072-4cd7-bffa-2e99ea81f0d8}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\hooks">
+      <UniqueIdentifier>{33ec9b4d-7d9d-41f5-b61a-3507e85f24ca}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\hooks\d3d11">
+      <UniqueIdentifier>{b287fbf5-5b3f-4ef8-ba54-9a17325eaf18}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\core\utils">
+      <UniqueIdentifier>{65cf3ee6-d880-4443-a2d2-3c49d9ce69a6}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\hooks\dxgi">
+      <UniqueIdentifier>{16f2b50d-cf59-4d64-b1dc-26c27ea8def4}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\core\runtime">
+      <UniqueIdentifier>{e84fffce-dc7c-4f44-9a2d-b8abb92ab668}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Build">
+      <UniqueIdentifier>{441205e1-3052-4326-aa63-cefd32f14029}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\hooks\d3d12">
+      <UniqueIdentifier>{cddf9bb3-2d78-489f-83a9-94e351180722}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\api\d3d12">
+      <UniqueIdentifier>{56cdf37b-bc65-464f-90a0-66251f798820}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Third-Party Dependencies\ReShade\resources">
+      <UniqueIdentifier>{6f65f66d-1b19-4b33-9415-62c9babb01c2}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
-    <None Include="d3d11Wrapper.def">
-      <Filter>Hooking</Filter>
+    <None Include="exports.def">
+      <Filter>Build</Filter>
     </None>
+    <None Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource_call_vtable.inl">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d11</Filter>
+    </None>
+    <None Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource_call_vtable.inl">
+      <Filter>Third-Party Dependencies\ReShade\hooks\d3d12</Filter>
+    </None>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="DirectX11.rc">
+      <Filter>Build</Filter>
+    </ResourceCompile>
   </ItemGroup>
 </Project>

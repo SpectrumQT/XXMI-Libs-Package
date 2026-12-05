@@ -1250,7 +1250,8 @@ static bool TryParseFloatWithWcstof(const wstring& val, float& out)
 	return true;
 }
 
-bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
+// Whole-string literal only: for callers that must not use the expression parser.
+bool TryParseFloatLiteral(const wstring& val, float& out)
 {
 	std::string narrow;
 	std::errc ec;
@@ -1265,7 +1266,12 @@ bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& 
 		return true;
 	}
 
-	if (TryParseFloatWithWcstof(val, out))
+	return TryParseFloatWithWcstof(val, out);
+}
+
+bool ParseFloatValue(const wchar_t* section, const wchar_t* key, const wstring& val, float& out, bool warn = true, const wstring* ini_namespace_override = nullptr)
+{
+	if (TryParseFloatLiteral(val, out))
 		return true;
 
 	return ParseIniExpression(ini_namespace_override, section, key, val, out, warn, ConvertExpressionToFloat);

@@ -15022,8 +15022,8 @@ void PoolRangeCopyOperation::run(CommandListState *state)
 	if (order == Order::SKIP)
 		return;
 
-	// A local operation, as the command itself is shared by every context running it:
-	ResourceCopyOperation element_op;
+	// The command is shared by contexts, so the op is per thread; reused to avoid a per-draw allocation:
+	static thread_local ResourceCopyOperation element_op;
 	element_op.options = options;
 	element_op.log_line = &ini_line;
 	element_op.src.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
@@ -15031,6 +15031,8 @@ void PoolRangeCopyOperation::run(CommandListState *state)
 
 	for (unsigned n = 0; n < src_count; n++)
 		CopyElement(state, element_op, src_first, dst_first, order == Order::BACKWARD ? src_count - 1 - n : n);
+
+	element_op.log_line = nullptr;
 }
 
 #pragma endregion PoolRangeCopyOperation

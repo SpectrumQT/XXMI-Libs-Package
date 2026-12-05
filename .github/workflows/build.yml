@@ -16,9 +16,6 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    env:
-      VCPKG_ROOT: ${{ runner.temp }}\\vcpkg
-      VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}\\vcpkg-binary-cache,readwrite
 
     steps:
       - name: Checkout
@@ -30,7 +27,7 @@ jobs:
       - name: Cache vcpkg binary packages
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}\\vcpkg-binary-cache
+          path: .vcpkg-binary-cache
           key: vcpkg-win2022-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/triplets/**') }}-${{ github.sha }}
           restore-keys: |
             vcpkg-win2022-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/triplets/**') }}-
@@ -38,20 +35,22 @@ jobs:
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
         with:
-          vs-version: '[17.0,18.0)'
+          vs-version: '17.0'
 
       - name: Restore dependencies
         shell: pwsh
-        run: .\\tools\\restore-deps.ps1
+        env:
+          VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.vcpkg-binary-cache,readwrite"
+        run: ./tools/restore-deps.ps1
 
       - name: Build Debug
         shell: pwsh
-        run: .\\tools\\build.ps1 -Configuration Debug -SkipDependencyRestore -Rebuild
+        run: ./tools/build.ps1 -Configuration Debug -SkipDependencyRestore -Rebuild
 
       - name: Build Release
         shell: pwsh
-        run: .\\tools\\build.ps1 -Configuration Release -SkipDependencyRestore -Rebuild
+        run: ./tools/build.ps1 -Configuration Release -SkipDependencyRestore -Rebuild
 
       - name: Build Zip Release
         shell: pwsh
-        run: .\\tools\\build.ps1 -Configuration "Zip Release" -SkipDependencyRestore -Rebuild
+        run: ./tools/build.ps1 -Configuration "Zip Release" -SkipDependencyRestore -Rebuild

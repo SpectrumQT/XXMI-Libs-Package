@@ -1,69 +1,75 @@
 name: Zip Release
 
-
 on:
   push:
     tags:
-      # Trigger on tags (i.e. v1.0.0, v2.1.0, etc)
       - 'v*'
-      
 
 permissions:
   contents: write
 
-
 jobs:
   build:
     runs-on: windows-2022
+    env:
+      VCPKG_ROOT: ${{ runner.temp }}\\vcpkg
+      VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}\\vcpkg-binary-cache,readwrite
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
 
-    - name: Generate version header
-      shell: pwsh
-      run: |
-        .\tools\generate-version.ps1 `
-          -VersionFile .\version.h `
-          -OutputFile .\version.generated.h `
-          -Tag "${{ github.ref_name }}"
+      - name: Cache vcpkg binary packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\\vcpkg-binary-cache
+          key: vcpkg-win2022-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/triplets/**') }}-${{ github.sha }}
+          restore-keys: |
+            vcpkg-win2022-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/triplets/**') }}-
 
-    - name: Add MSBuild for VS2022 to PATH
-      uses: microsoft/setup-msbuild@v2
-      with:
-        vs-version: '[17.0,18.0)'
+      - name: Add MSBuild for VS2022 to PATH
+        uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: '[17.0,18.0)'
 
-    - name: Build solution
-      run: >
-        msbuild StereoVisionHacks.sln
-        -property:Configuration="Zip Release"
-        -property:Platform=x64
-        -target:rebuild
-        -verbosity:minimal
+      - name: Restore dependencies
+        shell: pwsh
+        run: .\\tools\\restore-deps.ps1
 
-    - name: Zip DLLs
-      run: |
-        $dll_files = Get-ChildItem -Path './x64/Zip Release' -Filter '*.dll'
-        Compress-Archive -Path $dll_files.FullName -DestinationPath './LibrariesTemp.zip'
-        
-    - name: Create GitHub Release
-      id: create_release
-      uses: actions/create-release@v1
-      with:
-        tag_name: ${{ github.ref_name }}
-        release_name: ${{ github.ref_name }}
-        prerelease: true
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate version header
+        shell: pwsh
+        run: .\\tools\\generate-version.ps1 -VersionFile .\\version.h -OutputFile .\\version.generated.h -Tag "${{ github.ref_name }}"
 
-    - name: Upload Zip as Release Asset
-      uses: actions/upload-release-asset@v1
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: './LibrariesTemp.zip'
-        asset_name: XXMI-PACKAGE-${{ github.ref_name }}.zip
-        asset_content_type: application/zip
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build solution
+        shell: pwsh
+        run: .\\tools\\build.ps1 -Configuration "Zip Release" -SkipDependencyRestore -Rebuild
+
+      - name: Zip DLLs
+        shell: pwsh
+        run: |
+          $dll_files = Get-ChildItem -Path './x64/Zip Release' -Filter '*.dll'
+          if (!$dll_files) { throw "No DLLs were produced." }
+          Compress-Archive -Path $dll_files.FullName -DestinationPath './LibrariesTemp.zip'
+
+      - name: Create GitHub Release
+        id: create_release
+        uses: actions/create-release@v1
+        with:
+          tag_name: ${{ github.ref_name }}
+          release_name: ${{ github.ref_name }}
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Zip as Release Asset
+        uses: actions/upload-release-asset@v1
+        with:
+          upload_url: ${{ steps.create_release.outputs.upload_url }}
+          asset_path: './LibrariesTemp.zip'
+          asset_name: XXMI-PACKAGE-${{ github.ref_name }}.zip
+          asset_content_type: application/zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

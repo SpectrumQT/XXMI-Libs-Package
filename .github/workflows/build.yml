@@ -1,20 +1,20 @@
 name: Build
 
 on:
-  push:
-    branches:
-      - master
-      - experimental
-  pull_request:
-    branches:
-      - master
-      - experimental
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    # The default branch only registers this workflow for manual dispatch.
+    # The vcpkg project build currently lives on experimental.
+    if: github.ref == 'refs/heads/experimental'
     runs-on: windows-2022
 
     steps:

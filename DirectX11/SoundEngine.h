@@ -148,7 +148,6 @@ namespace SoundEngine {
 	void forget_sounds();
 
 	void sound_engine_update();
-	void sound_engine_shutdown();
 
 	// Whether anything has asked for sound yet, for the log and the overlay:
 	bool Started();

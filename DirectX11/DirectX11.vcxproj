@@ -428,6 +428,16 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
+  <!-- Restore pinned native dependencies automatically for normal Visual Studio builds.
+       Design-time builds are intentionally excluded so opening the solution stays offline/fast. -->
+  <Target Name="RestoreVcpkgDependencies"
+          BeforeTargets="PrepareForBuild"
+          Condition="'$(DesignTimeBuild)' != 'true' and '$(SkipVcpkgRestore)' != 'true'">
+    <Message Importance="High" Text="Checking pinned vcpkg dependencies..." />
+    <Exec Command="powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\restore-deps.ps1&quot;"
+          WorkingDirectory="$(SolutionDir)"
+          EchoOff="false" />
+  </Target>
   <Target Name="GenerateVersionHeader" BeforeTargets="PrepareForBuild">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(SolutionDir)tools\generate-version.ps1&quot; -VersionFile &quot;$(SolutionDir)version.h&quot; -OutputFile &quot;$(SolutionDir)version.generated.h&quot;" />
   </Target>

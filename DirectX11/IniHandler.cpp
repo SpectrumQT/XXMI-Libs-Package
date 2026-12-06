@@ -1208,9 +1208,10 @@ static bool NarrowNumericLiteral(const wstring& val, std::string& out)
 	return true;
 }
 
-// Returns false when the value is not a plain numeric literal.
-// On out_of_range from_chars leaves the output untouched,
-// so the caller picks the value from the text in `narrow`.
+// Returns true for a whole-string literal and sets ec from from_chars.
+// An empty value counts as zero. On result_out_of_range, out is left untouched:
+// ParseIntValue saturates it, and TryParseFloatLiteral falls back to wcstof.
+// Returns false for anything else.
 template <typename T, typename... Args>
 static bool TryParseNumericLiteral(const wstring& val, std::string& narrow, T& out, std::errc& ec, Args... args)
 {

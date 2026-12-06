@@ -14974,25 +14974,9 @@ void PoolRangeCopyOperation::CopyElement(CommandListState *state, ResourceCopyOp
 	state->extra_indent -= 2;
 }
 
-// Each range must fit its own pool, or an element would be both read and written by one copy.
-// ResolveRange() already rejects such a range, but the order below relies on it,
-// so it is checked here rather than assumed.
-bool PoolRangeCopyOperation::RangeFitsPool(const ResourceCopyTarget &target, unsigned count)
-{
-	CustomResourcePool *pool = target.custom_resource_pool->ResolvePool();
-	size_t size = pool->GetPoolSize();
-
-	if (size > 0 && count <= size)
-		return true;
-
-	LogOverlayW(LOG_WARNING, L"Pool range of %u elements does not fit `%ls` of size %zu, skipping the copy\n - [%ls]\n",
-		count, pool->name.c_str(), size, ini_line.c_str());
-	return false;
-}
-
 // Within one pool a later element may be the source of an earlier write, or the reverse,
 // and indices wrap around the ring, so the distance is taken modulo the pool size.
-// Both ranges must have passed RangeFitsPool().
+// ResolveRange() has rejected an empty pool and a range larger than its pool.
 PoolRangeCopyOperation::Order PoolRangeCopyOperation::CopyOrder(int src_first, int dst_first, unsigned count)
 {
 	CustomResourcePool *pool = dst.custom_resource_pool->ResolvePool();
@@ -15038,9 +15022,6 @@ void PoolRangeCopyOperation::run(CommandListState *state)
 		LogOverlayW(LOG_WARNING, L"Pool range sizes differ (%u vs %u)\n - [%ls]\n", dst_count, src_count, ini_line.c_str());
 		return;
 	}
-
-	if (!RangeFitsPool(src, src_count) || !RangeFitsPool(dst, dst_count))
-		return;
 
 	// Walk away from the overlap so that no element is read after it was overwritten:
 	Order order = CopyOrder(src_first, dst_first, src_count);

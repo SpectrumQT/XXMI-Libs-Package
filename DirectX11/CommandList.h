@@ -2245,8 +2245,8 @@ public:
 	void SetOutputValue(CommandListState* state, float value);
 };
 
-// play = SoundFoo, or play = SoundFoo, <expression> to begin that many
-// milliseconds in. A [Sound*] with overlap starts a voice of its own each time;
+// play = SoundFoo, or play = SoundFoo, <expression> to begin that many milliseconds in.
+// A [Sound*] with overlap starts a voice of its own each time;
 // one without restarts the single voice it owns.
 class PlaySoundCommand : public CommandListCommand {
 public:
@@ -2257,8 +2257,8 @@ public:
 	void run(CommandListState*) override;
 };
 
-// stop = SoundFoo. Nothing to stop on a section that overlaps, since each of
-// its plays belongs to the engine.
+// stop = SoundFoo.
+// Nothing to stop on a section that overlaps, since each of its plays belongs to the engine.
 class StopSoundCommand : public CommandListCommand {
 public:
 	SoundEngine::Section *sound = nullptr;

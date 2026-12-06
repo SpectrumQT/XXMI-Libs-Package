@@ -1,4 +1,5 @@
 #include "SoundEngine.h"
+#include "SoundOffset.h"
 #include "SoundWav.h"
 
 #include "globals.h"
@@ -20,12 +21,17 @@ namespace SoundEngine {
 		return mutex;
 	}
 
+	// Destroyed by the CRT on FreeLibrary, under the loader lock:
+	// an explicit shutdown from DllMain was removed in a9172f41, and no safe point is left to put it.
 	static std::unique_ptr<DirectX::AudioEngine> engine;
 	static std::unordered_map<std::wstring, std::unique_ptr<Sound>> sounds;
 	static std::unordered_map<std::wstring, std::unique_ptr<Section>> sections;
 	// Set once the engine has been asked for, whether or not it came up:
 	// a machine with no audio device must not be asked again every frame.
 	static bool attempted = false;
+	// Counts the engine resets, since a reset takes every voice down with it:
+	static uint32_t engine_generation = 0;
+	static bool reset_failure_logged = false;
 
 	// Both maps below are keyed in lower case:
 	// an ini may name a sound in whatever case it likes, as it may a resource,
@@ -124,6 +130,31 @@ namespace SoundEngine {
 		return added.first->second.get();
 	}
 
+	// Counted before the reset, which destroys the old XAudio2 and its voices:
+	// a Track that sees the new count drops its voice without touching it.
+	// The failure is logged once per outage, as the update retries every frame.
+	static void reset_engine()
+	{
+		const char *failure = "no audio device";
+		std::string what;
+
+		engine_generation++;
+
+		try {
+			if (engine->Reset()) {
+				reset_failure_logged = false;
+				return;
+			}
+		} catch (const std::exception &e) {
+			what = e.what();
+			failure = what.c_str();
+		}
+
+		if (!reset_failure_logged)
+			LogInfo("Sound: cannot reset the audio engine: %s\n", failure);
+		reset_failure_logged = true;
+	}
+
 	void sound_engine_update()
 	{
 		std::lock_guard<std::mutex> held(lock());
@@ -140,7 +171,7 @@ namespace SoundEngine {
 		// the sounds themselves stay loaded either way.
 		if (engine->IsCriticalError()) {
 			LogInfo("Sound: audio device lost, resetting\n");
-			engine->Reset();
+			reset_engine();
 		}
 	}
 
@@ -173,7 +204,9 @@ namespace SoundEngine {
 		std::lock_guard<std::mutex> held(lock());
 
 		// The sections own the voices,
-		// so they go before the sounds those voices are playing:
+		// so they go before the sounds those voices are playing.
+		// The commands holding a Section* are already gone:
+		// the ini reload clears registered_command_lists before it declares sounds, on this thread.
 		sections.clear();
 		sounds.clear();
 	}
@@ -219,7 +252,8 @@ namespace SoundEngine {
 			return;
 		}
 
-		track.Start(loaded, loop, volume, speed, start_ms);
+		if (!track.Start(loaded, loop, volume, speed, start_ms))
+			LogInfo("Sound: cannot play %S\n", name.c_str());
 	}
 
 	void Section::Stop()
@@ -303,7 +337,7 @@ namespace SoundEngine {
 	{
 		Stop();
 
-		if (voice && engine)
+		if (Live() && engine)
 			engine->DestroyVoice(voice);
 	}
 
@@ -334,6 +368,7 @@ namespace SoundEngine {
 			if (!voice)
 				return false;
 
+			generation = engine_generation;
 			rate = sound->Format()->nSamplesPerSec;
 		}
 
@@ -346,36 +381,67 @@ namespace SoundEngine {
 		buffer.LoopCount = loop ? XAUDIO2_LOOP_INFINITE : 0;
 
 		// Where in the sound to begin, in samples.
-		// Past the end would be rejected by XAudio2,
-		// so it reads as "from the start" instead:
-		if (start_ms > 0.0) {
-			UINT32 begin = (UINT32)(start_ms * rate / 1000.0);
-			if (begin < sound->Samples()) {
+		// LoopBegin stays 0, which XAudio2 allows before PlayBegin,
+		// and LoopLength 0 loops the whole sound:
+		// the first pass starts at the offset, the passes after it at the start.
+		if (start_ms != 0.0) {
+			UINT32 begin;
+
+			// Outside the sound would be rejected by XAudio2,
+			// so it reads as "from the start" instead:
+			if (offset_to_sample(start_ms, rate, sound->Samples(), &begin)) {
 				buffer.PlayBegin = begin;
 				buffer.PlayLength = 0; // To the end
 			} else {
+				LogInfo("Sound: start offset %g ms is outside the sound, playing from the start\n", start_ms);
 				start_ms = 0.0;
 			}
 		}
 		this->start_ms = start_ms;
 
-		if (FAILED(voice->SubmitSourceBuffer(&buffer, have_wma ? &wma : NULL)))
+		HRESULT hr = voice->SubmitSourceBuffer(&buffer, have_wma ? &wma : NULL);
+		if (FAILED(hr)) {
+			LogInfo("Sound: cannot queue the sound: 0x%08x\n", (unsigned)hr);
 			return false;
+		}
 
 		voice->SetVolume(volume);
 		// SamplesPlayed counts the buffer's own samples, not the mixer's,
 		// so the position stays in the sound's own time whatever the speed:
 		voice->SetFrequencyRatio(speed);
 
-		if (FAILED(voice->Start(0)))
+		hr = voice->Start(0);
+		if (FAILED(hr)) {
+			LogInfo("Sound: cannot start the voice: 0x%08x\n", (unsigned)hr);
+			// Stop() would not flush a voice that never started,
+			// and the queued buffer would play on the next Start():
+			voice->FlushSourceBuffers();
 			return false;
+		}
 
 		started = true;
 		return true;
 	}
 
+	// A voice from before an engine reset belongs to an XAudio2 that is gone:
+	// it must not be touched at all, not even to be destroyed.
+	bool Track::Live() const
+	{
+		return voice && generation == engine_generation;
+	}
+
+	void Track::DropStale()
+	{
+		if (voice && !Live()) {
+			voice = nullptr;
+			started = false;
+		}
+	}
+
 	void Track::Stop()
 	{
+		DropStale();
+
 		if (!voice || !started)
 			return;
 
@@ -388,7 +454,7 @@ namespace SoundEngine {
 	{
 		XAUDIO2_VOICE_STATE voice_state;
 
-		if (!voice || !started)
+		if (!Live() || !started)
 			return false;
 
 		voice->GetState(&voice_state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
@@ -399,7 +465,7 @@ namespace SoundEngine {
 	{
 		XAUDIO2_VOICE_STATE voice_state;
 
-		if (!voice || !started || !rate)
+		if (!Live() || !started || !rate)
 			return 0.0;
 
 		voice->GetState(&voice_state);

@@ -69,6 +69,8 @@ namespace SoundEngine {
 
 		// start_ms is where in the sound to begin,
 		// which is what `play = SoundFoo, 500` asks for.
+		// A looping track plays the first pass from there,
+		// and every pass after it from the start of the sound.
 		bool Start(Sound *sound, bool loop, float volume, float speed, double start_ms);
 		void Stop();
 		bool Playing() const;
@@ -76,17 +78,24 @@ namespace SoundEngine {
 		// Where the track is in the sound,
 		// counted from the samples XAudio2 has actually played:
 		// the clock to place notes against, not a frame counter.
-		// Includes whatever offset it was started at.
+		// Includes whatever offset it was started at,
+		// and keeps counting past the length of a looping sound.
 		double PositionMs() const;
 
 	private:
 		IXAudio2SourceVoice *voice = nullptr;
+		// The engine generation the voice was made in:
+		// it is dead once an engine reset has bumped the count past it.
+		uint32_t generation = 0;
 		uint32_t rate = 0;
 		// SamplesPlayed counts from when the voice was created, across stops,
 		// so a position is measured from where the last Start() began:
 		uint64_t samples_at_start = 0;
 		double start_ms = 0.0;
 		bool started = false;
+
+		bool Live() const;
+		void DropStale();
 	};
 
 	// A [Sound*] section: the wav it names, and how the ini wants it played.

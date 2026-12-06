@@ -239,6 +239,7 @@
     <ClInclude Include="ResourceHash.h" />
     <ClInclude Include="ShaderRegex.h" />
     <ClInclude Include="SoundEngine.h" />
+    <ClInclude Include="SoundOffset.h" />
     <ClInclude Include="SoundWav.h" />
     <ClInclude Include="..\vkeys.h" />
   </ItemGroup>

@@ -275,6 +275,9 @@
     <ClInclude Include="SoundEngine.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
+    <ClInclude Include="SoundOffset.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
     <ClInclude Include="SoundWav.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>

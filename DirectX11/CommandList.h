@@ -2325,14 +2325,24 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 		CommandList *explicit_command_list,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);
+// "$x += 1" as handed to the assignment parser of its target:
+// the target "$x", the operator "+" and the line as written.
+struct CompoundAssignment {
+	wstring target;
+	wstring op;
+	wstring line;
+};
+// INVALID lines are already reported and must not reach the plain parsers.
+enum class CompoundAssignmentResult { NOT_COMPOUND, PARSED, INVALID };
+
 bool ParseCommandListIniParamOverride(const wchar_t *section,
 		const wchar_t *key, wstring *val, CommandList *command_list,
-		const wstring *ini_namespace, const wstring *compound_op = NULL);
+		const wstring *ini_namespace, const CompoundAssignment *compound = NULL);
 bool ParseCommandListVariableAssignment(const wchar_t *section,
 		const wchar_t *key, wstring *val, const wstring *raw_line,
 		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
-		const wstring *ini_namespace, const wstring *compound_op = NULL);
-bool ParseCommandListCompoundAssignment(const wchar_t *section,
+		const wstring *ini_namespace, const CompoundAssignment *compound = NULL);
+CompoundAssignmentResult ParseCommandListCompoundAssignment(const wchar_t *section,
 		const wchar_t *key, wstring *val, const wstring *raw_line,
 		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);

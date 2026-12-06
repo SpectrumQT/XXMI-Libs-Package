@@ -6310,6 +6310,15 @@ bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstrin
 	return false;
 }
 
+// A compound line never falls through to the plain parsers,
+// which would stay silent about a target they cannot resolve:
+static bool log_compound_error(const wchar_t *reason, const wstring &line, const wchar_t *section, const wstring *ini_namespace)
+{
+	LogOverlayW(LOG_WARNING, L"%ls: \"%ls\"\n - [%ls] @ [%ls]\n",
+		reason, line.c_str(), section, ini_namespace->c_str());
+	return false;
+}
+
 // Parse IniParams overrides, in forms such as
 // x = 0.3 (set parameter to specific value, e.g. for shader partner filtering)
 // y2 = ps-t0 (use parameter for texture filtering based on texture slot of shader type)
@@ -6317,16 +6326,15 @@ bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstrin
 // w4 = res_width / res_height (set parameter to resolution width/height)
 bool ParseCommandListIniParamOverride(const wchar_t *section,
 		const wchar_t *key, wstring *val, CommandList *command_list,
-		const wstring *ini_namespace, const wstring *compound_op)
+		const wstring *ini_namespace, const CompoundAssignment *compound)
 {
 	ParamOverride *param = new ParamOverride();
 
 	if (!ParseIniParamName(key, &param->param_idx, &param->param_component))
 		goto bail;
 
-	if (compound_op) {
-		wstring target = key;
-		if (!param->expression.parse_compound(&target, compound_op, val, ini_namespace, command_list->scope))
+	if (compound) {
+		if (!param->expression.parse_compound(&compound->target, &compound->op, val, ini_namespace, command_list->scope))
 			goto bail;
 	} else if (!param->expression.parse(val, ini_namespace, command_list->scope))
 		goto bail;
@@ -6334,7 +6342,10 @@ bool ParseCommandListIniParamOverride(const wchar_t *section,
 	// Reserve space in IniParams for this variable:
 	G->iniParamsReserved = std::max(G->iniParamsReserved, param->param_idx + 1);
 
-	param->ini_line = L"[" + wstring(section) + L"] " + wstring(key) + L" = " + *val;
+	if (compound)
+		param->ini_line = L"[" + wstring(section) + L"] " + compound->line;
+	else
+		param->ini_line = L"[" + wstring(section) + L"] " + wstring(key) + L" = " + *val;
 	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(param));
 	return true;
 bail:
@@ -6345,7 +6356,7 @@ bail:
 bool ParseCommandListVariableAssignment(const wchar_t *section,
 		const wchar_t *key, wstring *val, const wstring *raw_line,
 		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
-		const wstring *ini_namespace, const wstring *compound_op)
+		const wstring *ini_namespace, const CompoundAssignment *compound)
 {
 	wstring line = key;
 
@@ -6414,6 +6425,8 @@ bool ParseCommandListVariableAssignment(const wchar_t *section,
 		// TODO: Refactor syntax parsing errors reporting.
 		if (var && var->flags & VariableFlags::LOCKED)
 			return args.Fail();
+		else if (compound)
+			return log_compound_error(L"Unknown compound assignment target", compound->line, section, ini_namespace);
 		else
 			return false;
 	}
@@ -6422,13 +6435,16 @@ bool ParseCommandListVariableAssignment(const wchar_t *section,
 
 	command->var = var;
 
-	if (compound_op) {
-		if (!command->expression.parse_compound(&name, compound_op, val, ini_namespace, command_list->scope))
+	if (compound) {
+		if (!command->expression.parse_compound(&compound->target, &compound->op, val, ini_namespace, command_list->scope))
 			goto bail;
 	} else if (!command->expression.parse(val, ini_namespace, command_list->scope))
 		goto bail;
 
-	command->ini_line = L"[" + wstring(section) + L"] " + line + L" = " + *val;
+	if (compound)
+		command->ini_line = L"[" + wstring(section) + L"] " + compound->line;
+	else
+		command->ini_line = L"[" + wstring(section) + L"] " + line + L" = " + *val;
 	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(command));
 	return true;
 
@@ -10119,7 +10135,7 @@ void LayoutElementOperation::run(CommandListState* state)
 
 CommandListCommand* parse_pool_variable_operation(
 	const wchar_t *section, ResourceCopyTarget& dst, wstring *val, CommandList *command_list, const wstring *ini_namespace, const wchar_t* key,
-	const wstring *compound_op = NULL
+	const CompoundAssignment *compound = NULL
 )
 {
 	//LogInfoW(L"parse_pool_variable_operation dst_type=%ls, dst_mode=%ls, val=%ls\n",
@@ -10141,6 +10157,8 @@ CommandListCommand* parse_pool_variable_operation(
 			if (ParseFloatToken(*val, value, len))
 				RegisterUnknownSetting(key, value);
 		}
+		if (compound)
+			log_compound_error(L"Unknown compound assignment target", compound->line, section, ini_namespace);
 		return nullptr;
 	}
 
@@ -10149,9 +10167,8 @@ CommandListCommand* parse_pool_variable_operation(
 
 	PoolVariableOperation* command = new PoolVariableOperation();
 
-	if (compound_op) {
-		wstring target = key;
-		if (!command->expression.parse_compound(&target, compound_op, val, ini_namespace, command_list->scope))
+	if (compound) {
+		if (!command->expression.parse_compound(&compound->target, &compound->op, val, ini_namespace, command_list->scope))
 			goto bail;
 	} else if (!command->expression.parse(val, ini_namespace, command_list->scope))
 		goto bail;
@@ -10439,16 +10456,22 @@ static bool split_compound_assignment(const wchar_t *key, const wstring *val,
 // $x += 1, x0 *= 2, $PoolFoo[$i] |= 4 and every other binary operator.
 // The target's own assignment parser builds the command,
 // from the expression "target op (rhs)" that parse_compound assembles.
-bool ParseCommandListCompoundAssignment(const wchar_t *section,
+CompoundAssignmentResult ParseCommandListCompoundAssignment(const wchar_t *section,
 		const wchar_t *key, wstring *val, const wstring *raw_line,
 		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace)
 {
-	wstring target, op, rhs;
+	CompoundAssignment compound;
+	wstring rhs;
 
-	if (!split_compound_assignment(key, val, &target, &op, &rhs))
-		return false;
+	if (!split_compound_assignment(key, val, &compound.target, &compound.op, &rhs))
+		return CompoundAssignmentResult::NOT_COMPOUND;
 
+	// Frame analysis log shows the line as written
+	// ("$x +" + "= 1" when there is no raw line to take it from):
+	compound.line = raw_line ? *raw_line : wstring(key) + L"= " + *val;
+
+	const wstring &target = compound.target;
 	bool parsed;
 	if (target[0] == L'$' && target.back() == L']') {
 		// Pool variable: $PoolFoo[$i].
@@ -10458,25 +10481,25 @@ bool ParseCommandListCompoundAssignment(const wchar_t *section,
 		ResourceCopyTarget dst;
 		if (!dst.ParseTarget(target.c_str(), false, ini_namespace, command_list->scope)
 			&& dst.evaluation_mode != ResourceCopyTargetEvaluationMode::VARIABLE)
-			return false;
-		CommandListCommand *operation = parse_pool_variable_operation(section, dst, &rhs, command_list, ini_namespace, target.c_str(), &op);
-		if (!operation)
-			return false;
-		command_list->commands.push_back(std::shared_ptr<CommandListCommand>(operation));
-		parsed = true;
+			return CompoundAssignmentResult::NOT_COMPOUND;
+		CommandListCommand *operation = parse_pool_variable_operation(section, dst, &rhs, command_list, ini_namespace, target.c_str(), &compound);
+		if (operation) {
+			operation->ini_line = L"[" + wstring(section) + L"] " + compound.line;
+			command_list->commands.push_back(std::shared_ptr<CommandListCommand>(operation));
+		}
+		parsed = operation != nullptr;
 	} else if (target[0] == L'$') {
-		parsed = ParseCommandListVariableAssignment(section, target.c_str(), &rhs, NULL, command_list, pre_command_list, post_command_list, ini_namespace, &op);
+		parsed = ParseCommandListVariableAssignment(section, target.c_str(), &rhs, NULL, command_list, pre_command_list, post_command_list, ini_namespace, &compound);
 	} else {
-		parsed = ParseCommandListIniParamOverride(section, target.c_str(), &rhs, command_list, ini_namespace, &op);
+		// Not an assignable target: leave the line to "Unrecognised entry".
+		int param_idx;
+		float DirectX::XMFLOAT4::*param_component;
+		if (!ParseIniParamName(target.c_str(), &param_idx, &param_component))
+			return CompoundAssignmentResult::NOT_COMPOUND;
+		parsed = ParseCommandListIniParamOverride(section, target.c_str(), &rhs, command_list, ini_namespace, &compound);
 	}
 
-	if (!parsed)
-		return false;
-
-	// Frame analysis log shows the line as written
-	// ("$x +" + "= 1" when there is no raw line to take it from):
-	command_list->commands.back()->ini_line = L"[" + wstring(section) + L"] " + (raw_line ? *raw_line : wstring(key) + L"= " + *val);
-	return true;
+	return parsed ? CompoundAssignmentResult::PARSED : CompoundAssignmentResult::INVALID;
 }
 
 #pragma endregion CompoundAssignment

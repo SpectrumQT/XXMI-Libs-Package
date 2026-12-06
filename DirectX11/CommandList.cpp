@@ -154,9 +154,6 @@ static inline void profile_command_list_cmd_end(CommandListCommand *cmd, Command
 // so after a bind a cached one would answer for the resource that was there before it.
 static void invalidate_resolved_resources(CommandListState *state)
 {
-	if (!state)
-		return;
-
 	for (unsigned i = 0; i < state->resolved_count; i++)
 		state->resolved_resources[i].Release();
 
@@ -11431,12 +11428,13 @@ static float matches_filter_index(const TextureOverrideMatches &matches)
 	if (matches.empty())
 		return 0.0f;
 
-	// If there are multiple matches, we want the filter_index with the highest priority,
-	// which will be the last in the list that has a filter index.
-	// In the future we may also want a namespaced version of this
-	// (and checktextureoverride) to limit the check to sections appearing in the same namespace or with a given prefix
-	// (but we don't want to do string processing on the namespace here:
-	// the candidates should already be narrowed down during ini parsing):
+	// If there are multiple matches, we want the filter_index with the
+	// highest priority, which will be the last in the list that has a
+	// filter index. In the future we may also want a namespaced version of
+	// this (and checktextureoverride) to limit the check to sections
+	// appearing in the same namespace or with a given prefix (but we don't
+	// want to do string processing on the namespace here - the candidates
+	// should already be narrowed down during ini parsing):
 	for (rit = matches.rbegin(); rit != matches.rend(); rit++) {
 		if ((*rit)->filter_index != FLT_MAX)
 			return (*rit)->filter_index;
@@ -11457,11 +11455,15 @@ float ResourceCopyTarget::TextureFilterIndex(CommandListState *state)
 	if (resolved->FilterIndex(&filter_index))
 		return filter_index;
 
-	// If there is no resource bound we want to return a special value that is distinct from simply not finding a texture override section.
-	// For backwards compatibility we use negative zero -0.0,
-	// because any existing fixes that test for zero/non-zero to check if a matching [TextureOverride] is present would expect an unbound texture to never have a hash and therefore be equal to 0,
-	// and -0.0 *is* equal to +0, so these will continue to work.
-	// To explicitly test for an unassigned resource, use this HLSL to reinterpret the values as integers and check the sign bit:
+	// If there is no resource bound we want to return a special value that
+	// is distinct from simply not finding a texture override section. For
+	// backwards compatibility we use negative zero -0.0, because any
+	// existing fixes that test for zero/non-zero to check if a matching
+	// [TextureOverride] is present would expect an unbound texture to
+	// never have a hash and therefore be equal to 0, and -0.0 *is* equal
+	// to +0, so these will continue to work. To explicitly test for an
+	// unassigned resource, use this HLSL to reinterpret the values as
+	// integers and check the sign bit:
 	//
 	// if (asint(IniParams[0].x) == asint(-0.0)) { ... }
 	//
@@ -11482,14 +11484,12 @@ float ResourceCopyTarget::TextureFilterIndex(CommandListState *state)
 float ResourceCopyTarget::GetResourceId(CommandListState* state)
 {
 	ResolvedResourceRead resolved(*this, state);
-	uint64_t hash = 0;
+
+	if (!resolved->info.resource)
+		return 0.0f;
 
 	// Hash 64-bit pointer to mix bits
-	if (resolved->info.resource)
-		hash = HashPointer(resolved->info.resource);
-
-	if (!hash)
-		return 0.0f;
+	uint64_t hash = HashPointer(resolved->info.resource);
 
 	// Encode 64-bit hash as float30 to preserve as much precision as possible at low cost.
 	return EncodeFloat30((uint32_t)hash);
@@ -11645,6 +11645,11 @@ ResolvedResource *ResourceCopyTarget::ResolveForProperty(CommandListState *state
 	// so that a dynamic pool index is evaluated once and its element can go in the key:
 	if (custom)
 		custom_resource = GetCustomResource(state);
+
+	// An unassigned pool element has nothing to resolve:
+	// handing it to GetResource() would evaluate its index a second time.
+	if (custom && !custom_resource)
+		return local;
 
 	// A slot given as an expression is left out:
 	// resolving it is GetResource()'s job,
@@ -13607,6 +13612,9 @@ void ResourceCopyOperation::LogBindFlags(CommandListState* state, ResourceCopyTa
 // False if there is no such resource to bind.
 bool ResourceCopyOperation::CopyToCachedResource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info)
 {
+	// A failed recreate leaves the custom resource changed with no SetResource to invalidate after it:
+	invalidate_resolved_resources(state);
+
 	RecreateCompatibleResource(log_line ? log_line : &ini_line, &src, &dst_target, src_info->resource, cache.resource, cache.pool, src_info->view, cache.view,
 		state, options, src_info->stride, src_info->offset, src_info->format, &src_info->size, &dst_info->size);
 

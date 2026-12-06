@@ -1121,7 +1121,8 @@ struct ResourceCopyInfo {
 
 // D3D11 keeps a resource's description behind a GetDesc() of its own per dimension,
 // with no field in common between the four.
-// This is whichever one applies, in the shape the <target>->Property accessors ask about.
+// This reads whichever one applies into the shape the <target>->Property accessors below ask about,
+// so that each of them is left with only the property it is for.
 struct ResourceDescInfo {
 	D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
 	UINT width = 0;       // ByteWidth for a buffer
@@ -1172,6 +1173,10 @@ struct ResolvedResourceKey {
 // and the texture filter index worked out at most once however many conditions compare it.
 // Owns the references it resolved.
 struct ResolvedResource {
+	ResolvedResource() = default;
+	ResolvedResource(const ResolvedResource &) = delete;
+	ResolvedResource &operator=(const ResolvedResource &) = delete;
+
 	ResolvedResourceKey key;
 	ResourceCopyInfo info;
 
@@ -2021,6 +2026,8 @@ class ResolvedResourceScope {
 public:
 	explicit ResolvedResourceScope(CommandListState *state);
 	~ResolvedResourceScope();
+	ResolvedResourceScope(const ResolvedResourceScope &) = delete;
+	ResolvedResourceScope &operator=(const ResolvedResourceScope &) = delete;
 
 private:
 	// A run reads a handful of distinct things: vb0, vb2, so0, a couple of slots, a custom resource or two.

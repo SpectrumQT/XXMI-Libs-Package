@@ -6402,6 +6402,10 @@ bool ParseCommandListVariableAssignment(const wchar_t *section,
 	if (name.back() == L']')
 		return false;
 
+	// The peeked token must be the whole target, or the junk after it would be dropped.
+	if (compound && name != compound->target)
+		return log_compound_error(L"Compound assignment target must be a single variable", compound->line, section, ini_namespace);
+
 	CommandListVariable* var = nullptr;
 
 	bool loading_user_config = *ini_namespace == G->user_config;
@@ -10453,6 +10457,47 @@ static bool split_compound_assignment(const wchar_t *key, const wstring *val,
 	return !target->empty();
 }
 
+// Whitespace inside brackets belongs to a pool index ($Pool[$i + 1]);
+// anywhere else it would leave junk next to the target ("$x ++= 1", "$x foo += 1").
+static bool is_single_token(const wstring &target)
+{
+	int depth = 0;
+
+	for (wchar_t c : target) {
+		if (c == L'[')
+			depth++;
+		else if (c == L']')
+			depth--;
+		else if (depth <= 0 && iswspace(c))
+			return false;
+	}
+
+	return true;
+}
+
+static bool parse_compound_pool_variable(const wchar_t *section, const CompoundAssignment &compound,
+		wstring *rhs, CommandList *command_list, const wstring *ini_namespace)
+{
+	// As in ParseCommandListResourceCopyTargetDirective,
+	// an unresolved pool variable still parses as VARIABLE,
+	// and parse_pool_variable_operation rejects or records it:
+	ResourceCopyTarget dst;
+	if (!dst.ParseTarget(compound.target.c_str(), false, ini_namespace, command_list->scope, true, true)
+		&& dst.evaluation_mode != ResourceCopyTargetEvaluationMode::VARIABLE)
+		return log_compound_error(L"Unknown compound assignment target", compound.line, section, ini_namespace);
+
+	if (dst.evaluation_mode != ResourceCopyTargetEvaluationMode::VARIABLE)
+		return log_compound_error(L"Compound assignment target must be a single pool variable, not [*] or a range", compound.line, section, ini_namespace);
+
+	CommandListCommand *operation = parse_pool_variable_operation(section, dst, rhs, command_list, ini_namespace, compound.target.c_str(), &compound);
+	if (!operation)
+		return false;
+
+	operation->ini_line = L"[" + wstring(section) + L"] " + compound.line;
+	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(operation));
+	return true;
+}
+
 // $x += 1, x0 *= 2, $PoolFoo[$i] |= 4 and every other binary operator.
 // The target's own assignment parser builds the command,
 // from the expression "target op (rhs)" that parse_compound assembles.
@@ -10473,28 +10518,22 @@ CompoundAssignmentResult ParseCommandListCompoundAssignment(const wchar_t *secti
 
 	const wstring &target = compound.target;
 	bool parsed;
-	if (target[0] == L'$' && target.back() == L']') {
-		// Pool variable: $PoolFoo[$i].
-		// As in ParseCommandListResourceCopyTargetDirective,
-		// an unresolved pool variable still parses as VARIABLE,
-		// and parse_pool_variable_operation rejects or records it:
-		ResourceCopyTarget dst;
-		if (!dst.ParseTarget(target.c_str(), false, ini_namespace, command_list->scope)
-			&& dst.evaluation_mode != ResourceCopyTargetEvaluationMode::VARIABLE)
-			return CompoundAssignmentResult::NOT_COMPOUND;
-		CommandListCommand *operation = parse_pool_variable_operation(section, dst, &rhs, command_list, ini_namespace, target.c_str(), &compound);
-		if (operation) {
-			operation->ini_line = L"[" + wstring(section) + L"] " + compound.line;
-			command_list->commands.push_back(std::shared_ptr<CommandListCommand>(operation));
-		}
-		parsed = operation != nullptr;
+	if (!target.compare(0, 5, L"local")) {
+		// Its plain parser would declare the variable and assign the right hand side alone.
+		log_compound_error(L"Compound assignment cannot declare a local variable", compound.line, section, ini_namespace);
+		parsed = false;
+	} else if (target[0] == L'$' && !is_single_token(target)) {
+		log_compound_error(L"Compound assignment target must be a single variable", compound.line, section, ini_namespace);
+		parsed = false;
+	} else if (target[0] == L'$' && target.back() == L']') {
+		parsed = parse_compound_pool_variable(section, compound, &rhs, command_list, ini_namespace);
 	} else if (target[0] == L'$') {
 		parsed = ParseCommandListVariableAssignment(section, target.c_str(), &rhs, NULL, command_list, pre_command_list, post_command_list, ini_namespace, &compound);
 	} else {
 		// Not an assignable target: leave the line to "Unrecognised entry".
 		int param_idx;
 		float DirectX::XMFLOAT4::*param_component;
-		if (!ParseIniParamName(target.c_str(), &param_idx, &param_component))
+		if (!is_single_token(target) || !ParseIniParamName(target.c_str(), &param_idx, &param_component))
 			return CompoundAssignmentResult::NOT_COMPOUND;
 		parsed = ParseCommandListIniParamOverride(section, target.c_str(), &rhs, command_list, ini_namespace, &compound);
 	}

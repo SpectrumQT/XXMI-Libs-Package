@@ -8,7 +8,12 @@ A pool itself, without an element index, can be the target of a few operations t
 | `PoolFoo = copy_desc PoolBar`| Copy the configuration of `PoolBar` into `PoolFoo`. See [Pool Descriptor Copy](#pool-descriptor-copy). |
 | `PoolFoo = null`             | Drop the proxy, or clear the pool's index state. See [Pool Reset](#pool-reset). |
 
-`copy` is not supported between pools: elements have to be copied one by one or via [ranges](resources.md/#pool-resource-ranges).
+`PoolFoo = copy PoolBar` is not supported: a whole pool has no resource of its own to copy, so the line is rejected with a warning. To copy the resources of a pool, copy its elements one by one or as a [pool range](resources.md/#pool-to-pool-ranges), which accepts `copy` as well as `ref`:
+
+```ini
+PoolFoo[0:3] = copy PoolBar[0:3]             ; Full copy of PoolBar elements 0–3
+PoolFoo[0:3] = ref PoolBar[0:3] unless_null  ; Reference copy, skipping null elements
+```
 
 ## Pool Reference
 

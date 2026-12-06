@@ -1236,59 +1236,16 @@ static bool TryParseNumericLiteral(const wstring& val, std::string& narrow, T& o
 
 // Hex floats (0x1p3) have no from_chars equivalent without stripping the prefix,
 // so anything it rejects gets the wcstof it replaced; this keeps the accepted set.
+// It also serves out_of_range literals: from_chars gives no value for them,
+// and no way to tell overflow from underflow.
+// wcstof returns ±HUGE_VALF on overflow and ±0 or a denormal on underflow,
+// so its result needs no remapping from ERANGE.
 static bool TryParseFloatWithWcstof(const wstring& val, float& out)
 {
 	wchar_t* end = nullptr;
-	float parsed = std::wcstof(val.c_str(), &end);
+	out = std::wcstof(val.c_str(), &end);
 
-	if (*end != L'\0')
-		return false;
-
-	// wcstof returns ±HUGE_VALF on overflow and ±0 or a denormal on underflow:
-	// ERANGE needs no remapping.
-	out = parsed;
-
-	return true;
-}
-
-// Without an exponent a decimal literal underflows only as a pure fraction
-// (0.000...1); with one, the exponent sign decides.
-// Mantissa digit counts that offset the exponent are not considered.
-static bool DecimalLiteralUnderflows(const std::string& narrow)
-{
-	const size_t exponent = narrow.find_first_of("eE");
-	if (exponent != std::string::npos)
-		return exponent + 1 < narrow.size() && narrow[exponent + 1] == '-';
-
-	const size_t digits = (narrow[0] == '-') ? 1 : 0;
-	return digits < narrow.size() && (narrow[digits] == '0' || narrow[digits] == '.');
-}
-
-// from_chars leaves the output untouched on out_of_range.
-// It does not say whether the literal overflowed or underflowed.
-// A double parse covers values that are out of range only for float:
-// narrowing it gives a denormal, ±0 or ±inf as wcstof would.
-// Beyond double the literal text decides, since nothing wider is available.
-static float FloatLiteralOutOfRangeValue(const std::string& narrow)
-{
-	const char* first = narrow.data();
-	const char* last = first + narrow.size();
-
-	double wide = 0;
-	if (std::from_chars(first, last, wide).ec == std::errc{})
-	{
-		// Narrowing a double beyond float's finite range is undefined behaviour.
-		if (std::fabs(wide) > std::numeric_limits<float>::max())
-			return std::copysign(std::numeric_limits<float>::infinity(), wide);
-
-		return static_cast<float>(wide);
-	}
-
-	const bool negative = narrow[0] == '-';
-	if (DecimalLiteralUnderflows(narrow))
-		return negative ? -0.0f : 0.0f;
-
-	return negative ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
+	return *end == L'\0';
 }
 
 // Whole-string literal only: for callers that must not use the expression parser.
@@ -1297,12 +1254,8 @@ bool TryParseFloatLiteral(const wstring& val, float& out)
 	std::string narrow;
 	std::errc ec;
 
-	if (TryParseNumericLiteral(val, narrow, out, ec))
-	{
-		if (ec == std::errc::result_out_of_range)
-			out = FloatLiteralOutOfRangeValue(narrow);
+	if (TryParseNumericLiteral(val, narrow, out, ec) && ec != std::errc::result_out_of_range)
 		return true;
-	}
 
 	return TryParseFloatWithWcstof(val, out);
 }

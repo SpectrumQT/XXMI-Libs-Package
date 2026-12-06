@@ -322,6 +322,7 @@
         $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
+		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
         $(SolutionDir)vcpkg-installed\x64-windows-static\include;
         $(SolutionDir)vcpkg-installed\x64-windows-static\include;
         $(SolutionDir)vcpkg-installed\x64-windows-static\include;
@@ -347,6 +348,7 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
+        $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64_Debug.lib;
 		    minhook.x64d.lib;
         pcre2-8d.lib;
         DirectXTex.lib;
@@ -383,6 +385,7 @@
         $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
+		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
         $(SolutionDir)vcpkg-installed\x64-windows-static\include;
         $(SolutionDir)vcpkg-installed\x64-windows-static\include;
         $(SolutionDir)vcpkg-installed\x64-windows-static\include;
@@ -412,6 +415,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
+        $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64.lib;
 		    minhook.x64.lib;
         pcre2-8.lib;
         DirectXTex.lib;
@@ -448,6 +452,7 @@
         $(SolutionDir)ThirdPartyLibs\d3d911on12\include;
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
+		$(SolutionDir)ThirdPartyLibs\Nektra-lib;
         $(SolutionDir)vcpkg-installed\x64-windows-static\include;
         $(SolutionDir)vcpkg-installed\x64-windows-static\include;
         $(SolutionDir)vcpkg-installed\x64-windows-static\include;
@@ -477,6 +482,7 @@
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
+        $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64.lib;
 		    minhook.x64.lib;
         pcre2-8.lib;
         DirectXTex.lib;

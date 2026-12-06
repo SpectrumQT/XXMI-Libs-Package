@@ -5829,23 +5829,28 @@ bool CommandListExpression::parse(const wstring *expression, const wstring *ini_
 bool CommandListExpression::parse_compound(const wstring *target, const wstring *op, const wstring *rhs, const wstring *ini_namespace, CommandListScope *scope)
 {
 	CommandListSyntaxTree tree(0);
+	auto rhs_tree = std::make_shared<CommandListSyntaxTree>(0);
 	uint32_t operator_mask = 0;
 
 	// "$x += 1" evaluates as "$x + (1)":
 	// the target becomes the left operand,
-	// and the right hand side is parenthesised so it is evaluated whole.
-	// The target was validated by the assignment parser,
-	// so any syntax error is in the right hand side, reported against it:
+	// and the right hand side is a tree of its own so it is evaluated whole.
 	try {
 		tokenise(target, &tree, ini_namespace, scope, &operator_mask);
+	} catch (const CommandListSyntaxError &e) {
+		log_expression_syntax_error(target, e);
+		return false;
+	}
+
+	// Grouped on its own, so a parenthesis cannot pair across the two sides
+	// ("$x -= 1) + (2" is not "$x - (1) + (2)").
+	try {
+		tokenise(rhs, rhs_tree.get(), ini_namespace, scope, &operator_mask);
+		group_parenthesis(rhs_tree.get());
 
 		operator_mask |= GetOperatorMask(op->c_str(), op->size());
 		tree.tokens.emplace_back(make_shared<CommandListOperatorToken>(0, *op));
-		tree.tokens.emplace_back(make_shared<CommandListOperatorToken>(0, L"("));
-
-		tokenise(rhs, &tree, ini_namespace, scope, &operator_mask);
-
-		tree.tokens.emplace_back(make_shared<CommandListOperatorToken>(rhs->size(), L")"));
+		tree.tokens.push_back(rhs_tree);
 
 		evaluatable = transform_expression(tree, operator_mask);
 		log_syntax_tree(evaluatable, "Final syntax tree:\n");

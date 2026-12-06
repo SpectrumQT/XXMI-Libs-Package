@@ -66,6 +66,7 @@ int GetIniInt(const wchar_t *section, const wchar_t *key, int def, bool *found, 
 bool GetIniBool(const wchar_t *section, const wchar_t *key, bool def, bool *found, bool warn=true);
 float GetIniFloat(const wchar_t *section, const wchar_t *key, float def, bool *found);
 bool TryParseFloatLiteral(const wstring &val, float &out);
+float WcstofWithInfinity(const wchar_t *str, wchar_t **end);
 int GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def,
 		 wchar_t *ret, unsigned size);
 bool GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def, std::string *ret);

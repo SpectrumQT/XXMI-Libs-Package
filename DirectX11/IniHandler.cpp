@@ -1235,16 +1235,30 @@ static bool TryParseNumericLiteral(const wstring& val, std::string& narrow, T& o
 	return result.ptr == last && ec != std::errc::invalid_argument;
 }
 
+// wcstof, with out-of-range results set here rather than left to the CRT:
+// overflow is ±infinity, and underflow keeps the ±0 or denormal wcstof gives.
+// MSVC documents HUGE_VALF as the largest representable float,
+// so ±infinity on overflow is not taken for granted.
+float WcstofWithInfinity(const wchar_t* str, wchar_t** end)
+{
+	errno = 0;
+	float out = std::wcstof(str, end);
+
+	// An underflow result is below 1 in magnitude, an overflow result is not:
+	if (errno == ERANGE && std::fabs(out) >= 1.0f)
+		out = std::copysign(std::numeric_limits<float>::infinity(), out);
+
+	return out;
+}
+
 // Hex floats (0x1p3) have no from_chars equivalent without stripping the prefix,
 // so anything it rejects gets the wcstof it replaced; this keeps the accepted set.
 // It also serves out_of_range literals: from_chars gives no value for them,
 // and no way to tell overflow from underflow.
-// wcstof returns ±HUGE_VALF on overflow and ±0 or a denormal on underflow,
-// so its result needs no remapping from ERANGE.
 static bool TryParseFloatWithWcstof(const wstring& val, float& out)
 {
 	wchar_t* end = nullptr;
-	out = std::wcstof(val.c_str(), &end);
+	out = WcstofWithInfinity(val.c_str(), &end);
 
 	return *end == L'\0';
 }

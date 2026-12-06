@@ -4348,7 +4348,7 @@ inline bool ParseFloatToken(const wstring& input, float& out, size_t& length)
 
 	wchar_t* end = nullptr;
 
-	out = std::wcstof(input.c_str(), &end);
+	out = WcstofWithInfinity(input.c_str(), &end);
 
 	if (end == input.c_str())
 		return false;

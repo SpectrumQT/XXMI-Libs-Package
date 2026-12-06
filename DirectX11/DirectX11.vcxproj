@@ -26,41 +26,111 @@
     <ClCompile Include="..\D3D_Shaders\Assembler.cpp" />
     <ClCompile Include="..\D3D_Shaders\SignatureParser.cpp" />
     <ClCompile Include="..\HLSLDecompiler\DecompileHLSL.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_list.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_queue.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_list.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_queue.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_descriptor_heap.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device_extensions.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list_immediate.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_queue.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_device.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_swapchain.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_type_convert.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pipeline_library.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pix.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_log.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_main.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_resources.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_adapter.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_device.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_factory.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_swapchain.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook_manager.cpp" />
-    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\runtime.cpp" />
+    <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11on12_device.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_command_list.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_device_context.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_extensions.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_list.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_command_queue.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_device.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_impl_type_convert.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d11\d3d11_resource.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_list.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_command_queue.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_descriptor_heap.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_device_extensions.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_list_immediate.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_command_queue.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_device.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_swapchain.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_impl_type_convert.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pipeline_library.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_pix.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\d3d12\d3d12_resource.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_log.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_main.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dll_resources.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_adapter.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_device.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_factory.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\dxgi\dxgi_swapchain.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\hook_manager.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
+    <ClCompile Include="..\ThirdPartyLibs\ReShade\source\runtime.cpp">
+      <LanguageStandard>stdcpp17</LanguageStandard>
+    </ClCompile>
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
     <ClCompile Include="..\iid.cpp" />
@@ -269,7 +339,7 @@
         $(SolutionDir)D3D_Shaders;
       </AdditionalIncludeDirectories>
       <BufferSecurityCheck>true</BufferSecurityCheck>
-      <LanguageStandard>stdcpp17</LanguageStandard>
+      <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
     <Link>
       <AdditionalLibraryDirectories>$(SolutionDir)vcpkg-installed\x64-windows-static\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
@@ -332,7 +402,7 @@
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <BufferSecurityCheck>false</BufferSecurityCheck>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <LanguageStandard>stdcpp17</LanguageStandard>
+      <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
     <Link>
       <AdditionalLibraryDirectories>$(SolutionDir)vcpkg-installed\x64-windows-static\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
@@ -397,7 +467,7 @@
       <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>
       <BufferSecurityCheck>false</BufferSecurityCheck>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <LanguageStandard>stdcpp17</LanguageStandard>
+      <LanguageStandard>stdcpp20</LanguageStandard>
     </ClCompile>
     <Link>
       <AdditionalLibraryDirectories>$(SolutionDir)vcpkg-installed\x64-windows-static\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>

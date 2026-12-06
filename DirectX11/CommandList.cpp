@@ -6,10 +6,13 @@
 
 #include <DDSTextureLoader.h>
 #include <algorithm>
+#include <cfloat>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <sstream>
 #include <string_view>
+#include <system_error>
 #include "HackerDevice.h"
 #include "HackerContext.h"
 #include "Override.h"
@@ -4326,8 +4329,73 @@ static size_t FindResourceCopyTargetTokenEnd(std::wstring_view str, size_t start
 	return end;
 }
 
+// True if a from_chars result of zero or a denormal can be trusted.
+// from_chars reports underflow differently from wcstof,
+// so only a literal whose mantissa is all zeros is accepted as zero.
+static bool FromCharsResultMatchesWcstof(float value, const char* first, const char* last)
+{
+	if (std::fabs(value) >= FLT_MIN)
+		return true;
+
+	if (value != 0.0f)
+		return false;
+
+	for (const char* p = first; p != last && *p != 'e' && *p != 'E'; ++p)
+	{
+		if (*p >= '1' && *p <= '9')
+			return false;
+	}
+
+	return true;
+}
+
+// Fast path for plain decimal literals ("1", "-.5", "1e-3") using from_chars.
+// Returns false whenever wcstof could parse the text differently (hex, inf/nan,
+// leading whitespace, rejected signs, over/underflow, denormals, "#INF" forms),
+// so the caller falls back to wcstof and the results stay identical.
+static bool TryParsePlainDecimal(std::wstring_view input, float& out, size_t& length)
+{
+	constexpr size_t max_literal_length = 64;
+	char narrow[max_literal_length];
+	size_t count = 0;
+
+	for (wchar_t c : input)
+	{
+		bool literal_char = (c >= L'0' && c <= L'9') || c == L'.' || c == L'e' || c == L'E' || c == L'+' || c == L'-';
+		if (!literal_char)
+		{
+			// "0x" starts a hex float that wcstof would read as a whole.
+			if (c == L'x' || c == L'X')
+				return false;
+			break;
+		}
+
+		if (count == max_literal_length)
+			return false;
+
+		narrow[count++] = static_cast<char>(c);
+	}
+
+	const char* first = narrow;
+	const char* last = narrow + count;
+
+	// wcstof accepts a leading '+' that from_chars rejects.
+	if (count >= 2 && narrow[0] == '+' && ((narrow[1] >= '0' && narrow[1] <= '9') || narrow[1] == '.'))
+		++first;
+
+	float value;
+	std::from_chars_result result = std::from_chars(first, last, value);
+	size_t parsed = static_cast<size_t>(result.ptr - narrow);
+	if (result.ec != std::errc() || !FromCharsResultMatchesWcstof(value, first, result.ptr) || (parsed < input.size() && input[parsed] == L'#'))
+		return false;
+
+	out = value;
+	length = parsed;
+	return true;
+}
+
 // `input` must view a null-terminated buffer (a wstring or a suffix of one):
-// wcstof reads up to the terminator, not up to input.size().
+// the wcstof fallback reads up to the terminator, not up to input.size().
 inline bool ParseFloatToken(std::wstring_view input, float& out, size_t& length)
 {
 	// Binary literal.
@@ -4341,6 +4409,9 @@ inline bool ParseFloatToken(std::wstring_view input, float& out, size_t& length)
 		length += 2; // Include the "0b" prefix.
 		return true;
 	}
+
+	if (TryParsePlainDecimal(input, out, length))
+		return true;
 
 	wchar_t* end = nullptr;
 

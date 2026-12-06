@@ -1483,8 +1483,11 @@ public:
 	void run(CommandListState*) override;
 
 private:
-	enum class Order { FORWARD, BACKWARD, SKIP };
+	// FORWARD and BACKWARD run the copy, NONE has nothing to copy,
+	// INVALID is an error that was already logged:
+	enum class Order { FORWARD, BACKWARD, NONE, INVALID };
 
+	bool RangeFitsPool(const ResourceCopyTarget &target, unsigned count);
 	Order CopyOrder(int src_first, int dst_first, unsigned count);
 	void CopyElement(CommandListState *state, ResourceCopyOperation &element_op, int src_first, int dst_first, unsigned index);
 };

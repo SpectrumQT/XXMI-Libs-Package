@@ -10628,8 +10628,10 @@ bool ResourceCopyTarget::ResolveRange(CommandListState *state, int *first, unsig
 	bool valid;
 
 	if (type == ResourceCopyTargetType::POOL) {
-		// Pool indices wrap like PoolFoo[-1], so only the size is bounded:
-		valid = end >= start && end - start < (float)limit;
+		// Pool indices wrap like PoolFoo[-1], so only the size is bounded.
+		// The size is checked on the truncated indices that count is taken from:
+		// [0.9:4.5] spans less than 4 as floats, yet 5 elements as indices.
+		valid = end >= start && (float)((int)end - (int)start) < (float)limit;
 	} else {
 		valid = start >= 0 && end >= start && end < (float)limit;
 	}
@@ -14972,33 +14974,53 @@ void PoolRangeCopyOperation::CopyElement(CommandListState *state, ResourceCopyOp
 	state->extra_indent -= 2;
 }
 
+// Each range must fit its own pool, or an element would be both read and written by one copy.
+// ResolveRange() already rejects such a range, but the order below relies on it,
+// so it is checked here rather than assumed.
+bool PoolRangeCopyOperation::RangeFitsPool(const ResourceCopyTarget &target, unsigned count)
+{
+	CustomResourcePool *pool = target.custom_resource_pool->ResolvePool();
+	size_t size = pool->GetPoolSize();
+
+	if (size > 0 && count <= size)
+		return true;
+
+	LogOverlayW(LOG_WARNING, L"Pool range of %u elements does not fit `%ls` of size %zu, skipping the copy\n - [%ls]\n",
+		count, pool->name.c_str(), size, ini_line.c_str());
+	return false;
+}
+
 // Within one pool a later element may be the source of an earlier write, or the reverse,
 // and indices wrap around the ring, so the distance is taken modulo the pool size.
+// Both ranges must have passed RangeFitsPool().
 PoolRangeCopyOperation::Order PoolRangeCopyOperation::CopyOrder(int src_first, int dst_first, unsigned count)
 {
 	CustomResourcePool *pool = dst.custom_resource_pool->ResolvePool();
+
+	// Different root pools have no element in common, so no order can read an overwritten element:
 	if (pool != src.custom_resource_pool->ResolvePool())
 		return Order::FORWARD;
 
-	long long size = (long long)pool->GetPoolSize();
-	if (size <= 0)
-		return Order::FORWARD;
+	// Ring indices are below size, so the sum cannot wrap the unsigned type:
+	size_t size = pool->GetPoolSize();
+	size_t distance = (pool->RingIndex((float)dst_first) + size - pool->RingIndex((float)src_first)) % size;
 
-	long long src_index = (long long)pool->RingIndex((float)src_first);
-	long long dst_index = (long long)pool->RingIndex((float)dst_first);
-
-	long long distance = (dst_index - src_index + size) % size;
+	// The range is copied onto itself:
 	if (distance == 0)
-		return Order::SKIP;
+		return Order::NONE;
+
+	// The destination starts after the end of the source:
 	if (distance >= count)
 		return Order::FORWARD;
 
-	// The destination also overlaps the source from the other side of the ring:
+	// The destination also overlaps the source from the other side of the ring,
+	// so any order reads an element after it was overwritten:
 	if (size - distance < count) {
 		LogOverlayW(LOG_WARNING, L"Pool range wraps onto itself, skipping the copy\n - [%ls]\n", ini_line.c_str());
-		return Order::SKIP;
+		return Order::INVALID;
 	}
 
+	// The destination starts inside the source:
 	return Order::BACKWARD;
 }
 
@@ -15017,10 +15039,22 @@ void PoolRangeCopyOperation::run(CommandListState *state)
 		return;
 	}
 
+	if (!RangeFitsPool(src, src_count) || !RangeFitsPool(dst, dst_count))
+		return;
+
 	// Walk away from the overlap so that no element is read after it was overwritten:
 	Order order = CopyOrder(src_first, dst_first, src_count);
-	if (order == Order::SKIP)
+	switch (order) {
+	case Order::FORWARD:
+	case Order::BACKWARD:
+		break;
+	case Order::NONE:
+		COMMAND_LIST_LOG(state, "  range copied onto itself, nothing to do\n");
 		return;
+	case Order::INVALID:
+	default:
+		return;
+	}
 
 	// The command is shared by contexts, so the op is per thread; reused to avoid a per-draw allocation:
 	static thread_local ResourceCopyOperation element_op;

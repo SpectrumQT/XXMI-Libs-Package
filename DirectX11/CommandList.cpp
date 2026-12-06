@@ -4360,20 +4360,12 @@ inline bool ParseFloatToken(const wstring& input, float& out, size_t& length)
 
 	wchar_t* end = nullptr;
 
-	errno = 0;
-	out = std::wcstof(input.c_str(), &end);
+	out = WcstofWithInfinity(input.c_str(), &end);
 
 	if (end == input.c_str())
 		return false;
 
 	length = static_cast<std::size_t>(end - input.c_str());
-
-	if (errno == ERANGE)
-	{
-		out = std::signbit(out)
-			? -std::numeric_limits<float>::infinity()
-			: std::numeric_limits<float>::infinity();
-	}
 
 	return true;
 }
@@ -8883,9 +8875,8 @@ IniParserResult ResourceCopyTarget::ParseTargetPool(const wchar_t*& target, size
 	if (custom_resource_pool->index_type == PoolIndexType::STATIC)
 	{
 		// Parse value for STATIC index type.
-		wchar_t* end;
-		float static_pool_index = wcstof(pool_index_text.c_str(), &end);
-		if (*end != L'\0')
+		float static_pool_index;
+		if (!TryParseFloatLiteral(pool_index_text, static_pool_index))
 			return IniParserResult::SYNTAX_ERROR;
 
 		// Statically resolve custom resource or variable from pool.
@@ -9951,11 +9942,11 @@ static CommandListCommand* parse_layout_operation(
 	{
 		//LogInfo("Parsed LAYOUT_ELEMENT_OFFSET: ");
 
-		wchar_t* end = nullptr;
-		operation->override.replace.aligned_byte_offset = (UINT)wcstof(val->c_str(), &end);
-
-		if (*end != L'\0')
+		float aligned_byte_offset;
+		if (!TryParseFloatLiteral(*val, aligned_byte_offset))
 			goto bail;
+
+		operation->override.replace.aligned_byte_offset = (UINT)aligned_byte_offset;
 
 		break;
 	}

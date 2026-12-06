@@ -58,7 +58,9 @@ play = SoundMap, 500          ; Half a second in
 play = SoundMap, $resume_at
 ```
 
-An offset is only meaningful for a sound that owns its voice; giving one to an overlapping sound is a warning and is ignored.
+An offset is only meaningful for a sound that owns its voice; giving one to an overlapping sound is a warning and is ignored. One that is negative or past the end of the sound is logged and plays from the start.
+
+With `loop`, an offset only applies to the first pass: the passes after it repeat the whole sound from its start.
 
 `stop` stops a sound that owns its voice, and does nothing to one that overlaps:
 
@@ -89,5 +91,7 @@ endif
 ```
 
 `Position` only answers for a sound that owns its voice, since an overlapping one may have several plays sounding at different points; it reports `0`. `Playing` answers for both, but for an overlapping sound it counts every play of that **file**, so two sections naming one `.wav` answer for each other.
+
+A looping sound's `Position` is not wrapped by its length: it keeps counting up through each pass, so it can exceed `Length`. Use a modulo to find the place within the current pass.
 
 The position is in the sound's own time, so `speed` does not change what `Position` and `Length` mean.

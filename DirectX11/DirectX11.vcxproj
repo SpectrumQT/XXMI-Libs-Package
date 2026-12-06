@@ -349,7 +349,6 @@
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
         $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64_Debug.lib;
-		    minhook.x64d.lib;
         pcre2-8d.lib;
         DirectXTex.lib;
         DirectXTK.lib;
@@ -416,7 +415,6 @@
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
         $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64.lib;
-		    minhook.x64.lib;
         pcre2-8.lib;
         DirectXTex.lib;
         DirectXTK.lib;
@@ -483,7 +481,6 @@
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
         $(SolutionDir)ThirdPartyLibs\Nektra-lib\NktHookLib64.lib;
-		    minhook.x64.lib;
         pcre2-8.lib;
         DirectXTex.lib;
         DirectXTK.lib;

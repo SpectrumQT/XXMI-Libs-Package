@@ -30,11 +30,9 @@ $RestoreStatePath = Join-Path $InstallRoot ".restore-state.json"
 $RequiredLibraries = @(
     "x64-windows-static\lib\DirectXTK.lib",
     "x64-windows-static\lib\DirectXTex.lib",
-    "x64-windows-static\lib\minhook.x64.lib",
     "x64-windows-static\lib\pcre2-8.lib",
     "x64-windows-static\debug\lib\DirectXTK.lib",
     "x64-windows-static\debug\lib\DirectXTex.lib",
-    "x64-windows-static\debug\lib\minhook.x64d.lib",
     "x64-windows-static\debug\lib\pcre2-8d.lib"
 )
 

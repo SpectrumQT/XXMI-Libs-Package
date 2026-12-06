@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 namespace reshade
 {
 	struct hook
@@ -15,8 +17,7 @@ namespace reshade
 		using address = void *;
 
 		/// <summary>
-		/// Enumeration of status codes returned by the hook installation functions.
-		/// These match the values of the <see cref="MH_STATUS"/> enumeration.
+		/// Backend-independent status codes returned by hook installation functions.
 		/// </summary>
 		enum class status
 		{
@@ -73,5 +74,6 @@ namespace reshade
 		address target = nullptr;
 		address trampoline = nullptr;
 		address replacement = nullptr;
+		std::size_t hook_id = 0;
 	};
 }

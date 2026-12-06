@@ -4348,20 +4348,12 @@ inline bool ParseFloatToken(const wstring& input, float& out, size_t& length)
 
 	wchar_t* end = nullptr;
 
-	errno = 0;
 	out = std::wcstof(input.c_str(), &end);
 
 	if (end == input.c_str())
 		return false;
 
 	length = static_cast<std::size_t>(end - input.c_str());
-
-	if (errno == ERANGE)
-	{
-		out = std::signbit(out)
-			? -std::numeric_limits<float>::infinity()
-			: std::numeric_limits<float>::infinity();
-	}
 
 	return true;
 }

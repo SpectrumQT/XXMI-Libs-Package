@@ -21,16 +21,19 @@ namespace SoundEngine {
 		return mutex;
 	}
 
-	// Destroyed by the CRT on FreeLibrary, under the loader lock:
-	// an explicit shutdown from DllMain was removed in a9172f41, and no safe point is left to put it.
+	// Destroyed by the CRT on FreeLibrary, under the loader lock.
+	// An explicit shutdown from DllMain was deliberately removed upstream,
+	// and no safe point is left to put it back.
 	static std::unique_ptr<DirectX::AudioEngine> engine;
 	static std::unordered_map<std::wstring, std::unique_ptr<Sound>> sounds;
 	static std::unordered_map<std::wstring, std::unique_ptr<Section>> sections;
 	// Set once the engine has been asked for, whether or not it came up:
 	// a machine with no audio device must not be asked again every frame.
 	static bool attempted = false;
-	// Counts the engine resets, since a reset takes every voice down with it:
+	// Counts the engine resets, since a reset takes every voice down with it.
 	static uint32_t engine_generation = 0;
+	// True from a logged reset failure until the next successful reset,
+	// so the per-frame retry does not log the same outage again.
 	static bool reset_failure_logged = false;
 
 	// Both maps below are keyed in lower case:

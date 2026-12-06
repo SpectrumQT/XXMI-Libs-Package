@@ -10893,7 +10893,6 @@ ID3D11Resource *ResourceCopyTarget::GetResource(CommandListState *state, Resourc
 
 		// Derive data offset in bytes from FirstConstant, where each constant is 16 bytes long (4 * 32-bit components).
 		// FirstConstant specifies index of the first constant of CB region that is currently visible to shaders (bound via VSSetConstantBuffers1).
-		// A buffer bound without a region reads back as 0 for both, which is the whole buffer.
 		info->offset *= 16;
 		// Derive data size in bytes from NumConstants, where each constant is 16 bytes long (4 * 32-bit components).
 		// NumConstants define length of CB region in constants that is currently visible to shaders (bound via VSSetConstantBuffers1).
@@ -11700,7 +11699,7 @@ float ResourceCopyTarget::GetResourceArray(CommandListState* state)
 		// A 3D texture has depth where the others have an array,
 		// and reads as NOT_A_TEXTURE here rather than reporting one:
 		ResourceDescInfo desc = describe_resource(info.resource);
-		return desc.has_array() && desc.array_size
+		return desc.has_array()
 			? (float)desc.array_size : ResourcePropertyResult::NOT_A_TEXTURE;
 	});
 }
@@ -11716,7 +11715,7 @@ float ResourceCopyTarget::GetResourceMips(CommandListState* state)
 
 	return ResourceProperty(state, [](const ResourceCopyInfo &info) {
 		ResourceDescInfo desc = describe_resource(info.resource);
-		return desc.is_texture() && desc.mip_levels
+		return desc.is_texture()
 			? (float)desc.mip_levels : ResourcePropertyResult::NOT_A_TEXTURE;
 	});
 }
@@ -11845,7 +11844,7 @@ float ResourceCopyTarget::GetResourceRegionHash(CommandListState* state)
 		uint32_t region_hash = GetRegionHash(state->mHackerContext, static_cast<ID3D11Buffer*>(info.resource),
 				region_offset, region_size, GetCustomResource(state));
 
-		//LogOverlay(LOG_INFO, "^- hash=%08lx offset=%d size=%d\n", region_hash, region_offset, region_size);
+		//LogOverlay(LOG_INFO, "^- hash=%08lx offset=%d (arg0=%d) size=%d (arg1=%d)\n", region_hash, region_offset, (UINT)member_args[0].GetValue(), region_size, (UINT)member_args[1].GetValue());
 
 		return region_hash ? EncodeFloat30(HashUnsigned32(region_hash)) : ResourcePropertyResult::UNKNOWN;
 	});
@@ -11871,7 +11870,7 @@ float ResourceCopyTarget::GetResourceSpatialHash(CommandListState* state)
 		uint32_t spatial_hash = GetSpatialHash(state->mHackerContext, static_cast<ID3D11Buffer*>(info.resource),
 				offset_x, offset_y, offset_z, cell_size, GetCustomResource(state));
 
-		//LogOverlay(LOG_INFO, "GetResourceSpatialHash hash=%08lx x=%d y=%d z=%d\n", spatial_hash, offset_x, offset_y, offset_z);
+		//LogOverlay(LOG_INFO, "GetResourceSpatialHash hash=%08lx x=%.3f y=%.3f z=%.3f\n", spatial_hash, member_args[0].GetValue(), member_args[1].GetValue(), member_args[2].GetValue());
 
 		return spatial_hash ? BitCastToFloat(spatial_hash) : ResourcePropertyResult::UNKNOWN;
 	});
@@ -13647,7 +13646,7 @@ void ResourceCopyOperation::run(CommandListState *state)
 	CopyResolvedSource(state, src_info);
 }
 
-void ResourceCopyOperation::CopyResolvedSource(CommandListState *state, ResourceCopyInfo &src_info)
+void ResourceCopyOperation::CopyResolvedSource(CommandListState *state, const ResourceCopyInfo &src_info)
 {
 	switch (dst.type)
 	{

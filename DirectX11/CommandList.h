@@ -1168,7 +1168,6 @@ public:
 	// dst is only used to substantiate a custom resource with the bind flags its destination needs.
 	ID3D11Resource *GetResource(CommandListState *state, ResourceCopyInfo *info, ResourceCopyTarget *dst=NULL);
 	void SetResource(CommandListState *state, const ResourceCopyInfo &binding);
-	void StoreInCustomResource(CommandListState *state, const ResourceCopyInfo &binding);
 
 	void FindTextureOverrides(
 			CommandListState *state,
@@ -1202,6 +1201,8 @@ private:
 	float ResourceProperty(CommandListState *state, ReadProperty read);
 	bool PropertyCustomResource(CommandListState *state, CustomResource **custom_resource);
 	UINT BufferRegionOffset(CommandListState *state, const ResourceCopyInfo &info);
+
+	void StoreInCustomResource(CommandListState *state, const ResourceCopyInfo &binding);
 
 	bool AcceptParsedTarget(IniParserResult ret, bool allow_range) const;
 	bool ParseRangeBounds(const wstring& text, size_t colon, const wstring* ini_namespace, CommandListScope* scope);
@@ -1394,7 +1395,7 @@ public:
 	void CopyResourceToPool(CommandListState* state, const ResourceCopyInfo& src_info);
 	// Copies a resolved source to the destination,
 	// then releases what the caller got from GetResource():
-	void CopyResolvedSource(CommandListState* state, ResourceCopyInfo& src_info);
+	void CopyResolvedSource(CommandListState* state, const ResourceCopyInfo& src_info);
 
 	void run(CommandListState*) override;
 	// Used by ShaderResourceFetchBatch, which fetched the source itself:

@@ -151,6 +151,38 @@ static char *readStringParameter(wchar_t *val)
 	return start;
 }
 
+// UTF-8 -> UTF-16 over [first, last) using the Win32 API.
+// Replaces std::wstring_convert (deprecated since C++17, removed in C++26).
+// Invalid sequences become U+FFFD instead of throwing.
+static std::wstring utf8_to_wstring(const char *first, const char *last)
+{
+	if (!first || last <= first)
+		return std::wstring();
+
+	int len = MultiByteToWideChar(CP_UTF8, 0, first, (int)(last - first), NULL, 0);
+	if (len <= 0)
+		return std::wstring();
+
+	std::wstring ret(len, L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, first, (int)(last - first), &ret[0], len);
+	return ret;
+}
+static std::wstring utf8_to_wstring(const std::string &str)
+{
+	return utf8_to_wstring(str.data(), str.data() + str.size());
+}
+
+// Shader buffers are not null-terminated:
+// bound the search for the end of the first line by their size.
+static std::wstring utf8_first_line_to_wstring(const char *data, size_t size)
+{
+	if (!data || !size)
+		return std::wstring();
+
+	const char *newline = (const char *)memchr(data, '\n', size);
+	return utf8_to_wstring(data, newline ? newline : data + size);
+}
+
 static void BeepSuccess() 
 {
 	// High beep for success

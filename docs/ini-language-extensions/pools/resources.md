@@ -68,6 +68,19 @@ Pool range bounds are always element indices that wrap like [Ring](indexing.md/#
 
 See [Slot Indexing → Slot Ranges](../resources/slot-indexing.md/#slot-ranges) for details.
 
+### Pool to Pool Ranges
+
+A range of pool elements can also be copied to a range of elements of the same or another pool. Both copy types are supported, and `copy` is the default:
+
+```ini
+PoolFoo[0:3] = copy PoolBar[0:3]             ; Full copy (expensive)
+PoolFoo[0:3] = PoolBar[0:3]                  ; Same as above
+PoolFoo[0:3] = ref PoolBar[0:3]              ; Reference copy (cheap)
+PoolFoo[0:3] = ref PoolBar[4:7] unless_null  ; Skip elements whose source is null
+```
+
+See [Slot Indexing → Pool Ranges](../resources/slot-indexing.md/#pool-ranges) for details.
+
 ### Full Range Reset
 
 `PoolFoo[*]` addresses the resources of **all** pool elements at once. It is only valid as the target of a `null` assignment:

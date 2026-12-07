@@ -1311,12 +1311,12 @@ private:
 
 	// What every <target>->Property accessor shares.
 	// ResourceProperty() resolves the target, hands read() the resource, and releases what it resolved;
-	// PropertyCustomResource() is the metadata a custom resource answers from first;
+	// TryResolvePropertyMetadata() checks whether the property lookup can proceed;
 	// BufferRegionOffset() is where in a buffer slot the contents start.
 	template <typename ReadProperty>
 	float ResourceProperty(CommandListState *state, ReadProperty read);
 	ResolvedResource *ResolveForProperty(CommandListState *state, ResolvedResource *local);
-	bool PropertyCustomResource(CommandListState *state, CustomResource **custom_resource);
+	bool TryResolvePropertyMetadata(CommandListState *state, CustomResource **custom_resource);
 	UINT BufferRegionOffset(CommandListState *state, const ResourceCopyInfo &info);
 
 	void StoreInCustomResource(CommandListState *state, const ResourceCopyInfo &binding);

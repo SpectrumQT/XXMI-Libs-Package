@@ -1,66 +1,115 @@
-# Building XXMI-Libs-Package
+# Building XXMI DLL
 
-## Prerequisites
+## Requirements
 
-- Windows 10/11
-- Visual Studio 2022 (or VS 2022 Build Tools) with the C++ desktop workload and MSVC v143
-- Git for Windows
-- Internet access on the first build (for vcpkg and package downloads)
+- Windows 10 or Windows 11 (x64)
+- Visual Studio 2022 or Visual Studio 2022 Build Tools with the following components:
+  - ***Desktop development with C++** workload
+  - **MSVC v143** C++ build tools
+  - **Windows 10 SDK** or **Windows 11 SDK**
+- [Git for Windows](https://git-scm.com/download/win)
+- Internet access for the initial dependency download
 
-## Fresh checkout
+## Clone the Repository
 
-Clone the repository with its pinned source dependencies:
+Clone the repository using Git, including its submodules:
 
 ```powershell
-git clone --branch experimental --recurse-submodules https://github.com/SpectrumQT/XXMI-Libs-Package.git
+git clone --branch master --recurse-submodules https://github.com/SpectrumQT/XXMI-Libs-Package.git
 cd XXMI-Libs-Package
 ```
 
-The project also initializes/updates its pinned submodules as part of dependency restoration, so a normal clone works too.
+**Important:** Use a normal, full Git clone. Do not use GitHub's **Download ZIP** option or a shallow clone (`--depth 1`). Submodules restoration and version generation requires valid Git metadata.
 
-## Build directly in Visual Studio
+The `master` branch is the recommended starting point for a standard build. Use another branch only when you specifically intend to build that branch's development state.
 
-Open `StereovisionHacks.sln` in Visual Studio 2022, select `x64` and `Debug` (or `Release` / `Zip Release`), then select **Build > Build Solution**.
+## Build in Visual Studio
 
-On the first build, the `DirectX11` project automatically:
-1. Initializes the source submodules at the exact commits recorded by the repository.
-2. Downloads the vcpkg source checkout pinned by `builtin-baseline` in `vcpkg.json`.
-3. Bootstraps vcpkg and builds DirectXTK, DirectXTex, MinHook, and PCRE2.
-4. Installs the dependencies into the repository-local `vcpkg-installed/` directory.
-5. Continues with the normal C++ compile and link.
+1. Open `StereovisionHacks.sln` in Visual Studio 2022.
+2. Select the `x64` platform.
+3. Select one of the following configurations:
+   - `Release` — optimized release build.
+   - `Zip Release` — optimized release configuration for packaging.
+   - `Debug` — debug build with additional diagnostics.
+4. Select **Build → Build Solution**.
 
-The initial build requires network access and can take a while because vcpkg builds the native libraries. Later builds perform a quick dependency fingerprint/library check and skip restoration unless the manifest, vcpkg configuration, overlay triplet, or submodule pins change.
+### Automatic Dependency Restoration
 
-No manual environment setup, global `VCPKG_ROOT`, Developer PowerShell, or separate restore command is required when building from the IDE. Visual Studio's own MSVC/Windows SDK installation is still required.
+The project automatically checks and restores its dependencies before compiling.
 
-## Command-line build
+On the first build, this process:
 
-Run from a Visual Studio Developer PowerShell:
+1. Initializes and updates the Git submodules at their pinned commits.
+2. Clones the vcpkg repository and checks out the revision pinned in `vcpkg.json`.
+3. Bootstraps vcpkg.
+4. Builds and installs the required native dependencies.
+5. Generates the version header from the repository's Git metadata.
+6. Continues with the normal compilation and linking process.
+
+The first build requires internet access and takes longer while vcpkg downloads and builds the dependencies.
+
+Dependencies are installed locally in `vcpkg-installed/`, while the vcpkg checkout is stored in `.tools/vcpkg/`.
+
+Subsequent builds check the dependency state and skip restoration when the pinned inputs and installed libraries are already up to date.
+
+## Command-Line Build
+
+Open **Developer PowerShell for Visual Studio 2022**, navigate to the repository root, and run the desired build command.
+
+Release:
 
 ```powershell
-# Automatically checks/restores dependencies before building:
-.\tools\build.ps1 -Configuration Debug -Rebuild
+.\tools\build.ps1 -Configuration Release -Rebuild
+```
 
-# Or build the release package:
+Zip Release:
+
+```powershell
 .\tools\build.ps1 -Configuration "Zip Release" -Rebuild
 ```
 
-To restore dependencies explicitly without compiling:
+Debug:
+
+```powershell
+.\tools\build.ps1 -Configuration Debug -Rebuild
+```
+
+The build script invokes MSBuild and performs dependency restoration automatically.
+
+To restore dependencies without compiling:
 
 ```powershell
 .\tools\restore-deps.ps1
 ```
 
-## Dependency layout
+This step is optional when building through Visual Studio or `tools/build.ps1`, because dependency restoration is already integrated into the normal build process.
 
-The restore script checks out the vcpkg revision specified by `builtin-baseline` in `vcpkg.json`, initializes the source submodules, and installs all vcpkg dependencies into the repository-local `vcpkg-installed/` directory using the custom `x64-windows-static` overlay triplet.
+## Dependencies
 
-DirectXTK (with XAudio 2.9 enabled), DirectXTex, MinHook, and PCRE2 (with JIT enabled) share that single installation tree. Their headers and libraries are consumed by `DirectX11.vcxproj`; no compiled vcpkg artifacts are tracked in Git.
+The project uses two Git submodules:
 
-## Dependency updates
+- **DirectX-Headers** — Microsoft DirectX headers.
+- **utfcpp** — UTF-8 conversion and string handling.
 
-- Update the vcpkg registry baseline and package overrides in `vcpkg.json` together.
-- Update submodule commits explicitly, review the source changes, and commit the changed gitlinks.
-- Keep `vcpkg-overlays/triplets/x64-windows-static.cmake` as the authority for static CRT/static library linkage and DirectXTK/PCRE2 build options.
+Native package dependencies are managed through the pinned vcpkg manifest:
 
-The generated `vcpkg-installed/` and local `.tools/` directories are ignored by Git.
+- DirectXTK, with XAudio 2.9 support
+- DirectXTex
+- MinHook
+- PCRE2, with JIT enabled
+
+Dependency versions, the vcpkg baseline, and build options are maintained in `vcpkg.json`, `vcpkg-configuration.json`, and `vcpkg-overlays/`.
+
+Do not manually replace these dependencies with arbitrary versions. Update the pinned configuration when intentionally changing dependency versions.
+
+## Build Output
+
+The compiled DLL and supporting files are placed in the corresponding configuration directory:
+
+| Configuration | Output directory |
+|---|---|
+| Debug | `x64/Debug/` |
+| Release | `x64/Release/` |
+| Zip Release | `x64/Zip Release/` |
+
+The main Direct3D 11 library is named `d3d11.dll`.

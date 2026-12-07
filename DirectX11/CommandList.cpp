@@ -13520,12 +13520,12 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 // False means the copy must not go ahead at all.
 bool ResourceCopyOperation::PrepareDestination(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, ResourceCopyCache* cache)
 {
-	cache->resource = &cached_resource;
-	cache->pool = &resource_pool;
-	cache->view = &cached_view;
-
-	if (dst_target.type != ResourceCopyTargetType::CUSTOM_RESOURCE)
+	if (dst_target.type != ResourceCopyTargetType::CUSTOM_RESOURCE) {
+		cache->resource = &cached_resource;
+		cache->pool = &resource_pool;
+		cache->view = &cached_view;
 		return true;
+	}
 
 	// If we're copying to a custom resource,
 	// use the resource & view in the CustomResource directly as the cache,

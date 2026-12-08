@@ -11625,15 +11625,14 @@ ResolvedResourceScope::~ResolvedResourceScope()
 // A resolve of the same resource made earlier in this run is handed back instead,
 // and a new one is kept for the rest of the run.
 // `local` is where a resolve goes when there is no cache to keep it in, and is the caller's to release.
-ResolvedResource *ResourceCopyTarget::ResolveForProperty(CommandListState *state, ResolvedResource *local)
+ResolvedResource *ResourceCopyTarget::ResolveForProperty(CommandListState *state, ResolvedResource *local, CustomResource *custom_resource)
 {
 	ResolvedResource *entry = local;
-	CustomResource *custom_resource = NULL;
 	bool custom = type == ResourceCopyTargetType::CUSTOM_RESOURCE;
 
 	// Resolved here rather than inside GetResource(),
 	// so that a dynamic pool index is evaluated once and its element can go in the key:
-	if (custom)
+	if (custom && !custom_resource)
 		custom_resource = GetCustomResource(state);
 
 	// An unassigned pool element has nothing to resolve:
@@ -11669,8 +11668,8 @@ ResolvedResource *ResourceCopyTarget::ResolveForProperty(CommandListState *state
 	return entry;
 }
 
-ResolvedResourceRead::ResolvedResourceRead(ResourceCopyTarget &target, CommandListState *state) :
-	resolved(target.ResolveForProperty(state, &local))
+ResolvedResourceRead::ResolvedResourceRead(ResourceCopyTarget &target, CommandListState *state, CustomResource *custom_resource) :
+	resolved(target.ResolveForProperty(state, &local, custom_resource))
 {
 }
 
@@ -11703,9 +11702,9 @@ bool ResourceCopyTarget::TryResolvePropertyMetadata(CommandListState *state, Cus
 // A target with nothing bound reads as RESOURCE_NOT_FOUND,
 // and read() returns UNKNOWN for a resource that cannot answer for the property.
 template <typename ReadProperty>
-float ResourceCopyTarget::ResourceProperty(CommandListState *state, ReadProperty read)
+float ResourceCopyTarget::ResourceProperty(CommandListState *state, ReadProperty read, CustomResource *custom_resource)
 {
-	ResolvedResourceRead resolved(*this, state);
+	ResolvedResourceRead resolved(*this, state, custom_resource);
 
 	float ret = ResourcePropertyResult::RESOURCE_NOT_FOUND;
 	if (resolved->info.resource)
@@ -11765,7 +11764,7 @@ float ResourceCopyTarget::GetResourceStride(CommandListState* state)
 
 		// A buffer that is not structured has no stride of its own to report:
 		return desc.stride ? (float)desc.stride : ResourcePropertyResult::UNKNOWN;
-	});
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceFormat(CommandListState* state)
@@ -11794,7 +11793,7 @@ float ResourceCopyTarget::GetResourceFormat(CommandListState* state)
 			format = resolved.Description().format;
 
 		return format == DXGI_FORMAT_UNKNOWN ? ResourcePropertyResult::UNKNOWN : (float)format;
-	});
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceWidth(CommandListState* state)
@@ -11809,7 +11808,7 @@ float ResourceCopyTarget::GetResourceWidth(CommandListState* state)
 	return ResourceProperty(state, [](ResolvedResource &resolved) {
 		const ResourceDescInfo &desc = resolved.Description();
 		return desc.is_texture() ? (float)desc.width : ResourcePropertyResult::NOT_A_TEXTURE;
-	});
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceHeight(CommandListState* state)
@@ -11824,7 +11823,7 @@ float ResourceCopyTarget::GetResourceHeight(CommandListState* state)
 	return ResourceProperty(state, [](ResolvedResource &resolved) {
 		const ResourceDescInfo &desc = resolved.Description();
 		return desc.is_texture() ? (float)desc.height : ResourcePropertyResult::NOT_A_TEXTURE;
-	});
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceArray(CommandListState* state)
@@ -11842,7 +11841,7 @@ float ResourceCopyTarget::GetResourceArray(CommandListState* state)
 		const ResourceDescInfo &desc = resolved.Description();
 		return desc.has_array()
 			? (float)desc.array_size : ResourcePropertyResult::NOT_A_TEXTURE;
-	});
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceMips(CommandListState* state)
@@ -11858,7 +11857,7 @@ float ResourceCopyTarget::GetResourceMips(CommandListState* state)
 		const ResourceDescInfo &desc = resolved.Description();
 		return desc.is_texture()
 			? (float)desc.mip_levels : ResourcePropertyResult::NOT_A_TEXTURE;
-	});
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceHammingDistance(CommandListState* state)
@@ -11919,7 +11918,7 @@ D3D11_BIND_FLAG ResourceCopyTarget::GetResourceBindFlags(CommandListState *state
 
 	// Not through ResourceProperty(): bind flags are not a float,
 	// and a target with nothing bound simply has none, which 0 already says.
-	ResolvedResourceRead resolved(*this, state);
+	ResolvedResourceRead resolved(*this, state, custom_resource);
 
 	D3D11_BIND_FLAG ret = (D3D11_BIND_FLAG)0;
 	if (resolved->info.resource)
@@ -11946,7 +11945,7 @@ float ResourceCopyTarget::GetResourceSize(CommandListState* state)
 			return ResourcePropertyResult::NOT_A_BUFFER;
 
 		return desc.width ? (float)desc.width : ResourcePropertyResult::UNKNOWN;
-	});
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceOffset(CommandListState* state)
@@ -11969,6 +11968,10 @@ float ResourceCopyTarget::GetResourceOffset(CommandListState* state)
 
 float ResourceCopyTarget::GetResourceRegionHash(CommandListState* state)
 {
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+
 	return ResourceProperty(state, [&](ResolvedResource &resolved) {
 		if (!resolved.Description().is_buffer())
 			return ResourcePropertyResult::NOT_A_BUFFER;
@@ -11977,16 +11980,20 @@ float ResourceCopyTarget::GetResourceRegionHash(CommandListState* state)
 		UINT region_size = (UINT)member_args[1].GetValue(state);
 
 		uint32_t region_hash = GetRegionHash(state->mHackerContext, static_cast<ID3D11Buffer*>(resolved.info.resource),
-				region_offset, region_size, GetCustomResource(state));
+				region_offset, region_size, custom_resource);
 
 		//LogOverlay(LOG_INFO, "^- hash=%08lx offset=%d (arg0=%d) size=%d (arg1=%d)\n", region_hash, region_offset, (UINT)member_args[0].GetValue(), region_size, (UINT)member_args[1].GetValue());
 
 		return region_hash ? EncodeFloat30(HashUnsigned32(region_hash)) : ResourcePropertyResult::UNKNOWN;
-	});
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetResourceSpatialHash(CommandListState* state)
 {
+	CustomResource *custom_resource;
+	if (!TryResolvePropertyMetadata(state, &custom_resource))
+		return ResourcePropertyResult::RESOURCE_NOT_FOUND;
+
 	return ResourceProperty(state, [&](ResolvedResource &resolved) {
 		if (!resolved.Description().is_buffer())
 			return ResourcePropertyResult::NOT_A_BUFFER;
@@ -12003,12 +12010,12 @@ float ResourceCopyTarget::GetResourceSpatialHash(CommandListState* state)
 		float cell_size = member_args[3].GetValue(state);
 
 		uint32_t spatial_hash = GetSpatialHash(state->mHackerContext, static_cast<ID3D11Buffer*>(resolved.info.resource),
-				offset_x, offset_y, offset_z, cell_size, GetCustomResource(state));
+				offset_x, offset_y, offset_z, cell_size, custom_resource);
 
 		//LogOverlay(LOG_INFO, "GetResourceSpatialHash hash=%08lx x=%.3f y=%.3f z=%.3f\n", spatial_hash, member_args[0].GetValue(), member_args[1].GetValue(), member_args[2].GetValue());
 
 		return spatial_hash ? BitCastToFloat(spatial_hash) : ResourcePropertyResult::UNKNOWN;
-	});
+	}, custom_resource);
 }
 
 float ResourceCopyTarget::GetPoolElementLastFrame(CommandListState* state)

@@ -1204,7 +1204,7 @@ private:
 // released here unless it is one the run keeps.
 class ResolvedResourceRead {
 public:
-	ResolvedResourceRead(ResourceCopyTarget &target, CommandListState *state);
+	ResolvedResourceRead(ResourceCopyTarget &target, CommandListState *state, CustomResource *custom_resource = nullptr);
 	~ResolvedResourceRead();
 	ResolvedResourceRead(const ResolvedResourceRead &) = delete;
 	ResolvedResourceRead &operator=(const ResolvedResourceRead &) = delete;
@@ -1314,8 +1314,8 @@ private:
 	// TryResolvePropertyMetadata() checks whether the property lookup can proceed;
 	// BufferRegionOffset() is where in a buffer slot the contents start.
 	template <typename ReadProperty>
-	float ResourceProperty(CommandListState *state, ReadProperty read);
-	ResolvedResource *ResolveForProperty(CommandListState *state, ResolvedResource *local);
+	float ResourceProperty(CommandListState *state, ReadProperty read, CustomResource *custom_resource = nullptr);
+	ResolvedResource *ResolveForProperty(CommandListState *state, ResolvedResource *local, CustomResource *custom_resource = nullptr);
 	bool TryResolvePropertyMetadata(CommandListState *state, CustomResource **custom_resource);
 	UINT BufferRegionOffset(CommandListState *state, const ResourceCopyInfo &info);
 

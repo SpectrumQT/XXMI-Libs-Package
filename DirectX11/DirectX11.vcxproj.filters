@@ -67,6 +67,9 @@
     <ClCompile Include="CommandList.cpp">
       <Filter>INI Runtime</Filter>
     </ClCompile>
+    <ClCompile Include="SlotCache.cpp">
+      <Filter>INI Runtime</Filter>
+    </ClCompile>
     <ClCompile Include="Override.cpp">
       <Filter>INI Runtime</Filter>
     </ClCompile>
@@ -261,6 +264,9 @@
       <Filter>Input</Filter>
     </ClInclude>
     <ClInclude Include="CommandList.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
+    <ClInclude Include="SlotCache.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
     <ClInclude Include="Override.h">

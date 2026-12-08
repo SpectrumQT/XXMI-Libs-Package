@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <sstream>
+#include <string_view>
 #include "HackerDevice.h"
 #include "HackerContext.h"
 #include "Override.h"
@@ -4117,7 +4118,7 @@ static inline bool is_operator_char(wchar_t c)
 	}
 }
 
-static size_t FindIdentifierTokenEnd(const std::wstring& str, const size_t start = 0, OptionalChars identifier_flags = OptionalChars::NONE)
+static size_t FindIdentifierTokenEnd(std::wstring_view str, const size_t start = 0, OptionalChars identifier_flags = OptionalChars::NONE)
 {
 	for (size_t i = start; i < str.size(); ++i)
 	{
@@ -4142,7 +4143,7 @@ enum class NamespaceState : uint8_t
 class NamespaceScanner
 {
 public:
-	bool Consume(wchar_t c, const std::wstring& str, size_t pos)
+	bool Consume(wchar_t c, std::wstring_view str, size_t pos)
     {
 		switch (state_)
 		{
@@ -4193,7 +4194,7 @@ public:
 	}
 
 private:
-	static bool IsFinalSegmentCandidate(const std::wstring& str, size_t start)
+	static bool IsFinalSegmentCandidate(std::wstring_view str, size_t start)
 	{
 		if (start >= str.size())
 			return false;
@@ -4217,7 +4218,7 @@ private:
 	NamespaceState state_ = NamespaceState::Waiting;
 };
 
-static size_t FindVariableTokenEnd(const std::wstring& str, size_t start = 0)
+static size_t FindVariableTokenEnd(std::wstring_view str, size_t start = 0)
 {
 	// Scans a variable token and returns the end position after performing minimal syntax validation:
 	// 1. Ensures identifier characters match `[a-z_0-9]+`.
@@ -4240,7 +4241,7 @@ static size_t FindVariableTokenEnd(const std::wstring& str, size_t start = 0)
 	return str.size();
 }
 
-static size_t FindResourceCopyTargetTokenEnd(const std::wstring& str, size_t start = 0)
+static size_t FindResourceCopyTargetTokenEnd(std::wstring_view str, size_t start = 0)
 {
 	// Scans a resource copy target token and returns the end position after performing minimal syntax validation:
 	// 1. Ensures identifier characters match `[a-z_-.0-9]+`.
@@ -4325,7 +4326,9 @@ static size_t FindResourceCopyTargetTokenEnd(const std::wstring& str, size_t sta
 	return end;
 }
 
-inline bool ParseFloatToken(const wstring& input, float& out, size_t& length)
+// `input` must view a null-terminated buffer (a wstring or a suffix of one):
+// wcstof reads up to the terminator, not up to input.size().
+inline bool ParseFloatToken(std::wstring_view input, float& out, size_t& length)
 {
 	// Binary literal.
 	if (input.size() >= 3 && input[0] == L'0' && input[1] == L'b')
@@ -4341,12 +4344,12 @@ inline bool ParseFloatToken(const wstring& input, float& out, size_t& length)
 
 	wchar_t* end = nullptr;
 
-	out = WcstofWithInfinity(input.c_str(), &end);
+	out = WcstofWithInfinity(input.data(), &end);
 
-	if (end == input.c_str())
+	if (end == input.data())
 		return false;
 
-	length = static_cast<std::size_t>(end - input.c_str());
+	length = static_cast<std::size_t>(end - input.data());
 
 	return true;
 }
@@ -4867,7 +4870,7 @@ end:
 #pragma endregion CommandArgumentReader
 
 
-static const wchar_t *function_tokens[] = {
+static constexpr std::wstring_view function_tokens[] = {
 	L"countbits",
 
 	L"sin",
@@ -4898,7 +4901,7 @@ static const wchar_t *function_tokens[] = {
 	L"random"
 };
 
-static const wchar_t *operator_tokens[] = {
+static constexpr std::wstring_view operator_tokens[] = {
 	// Three character tokens first:
 	L"===", L"!==",
 	// Two character tokens next:
@@ -4991,17 +4994,17 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 	ResourceCopyTarget texture_filter_target;
 	shared_ptr<CommandListOperand> operand;
 	wstring token;
-	wstring remain;
+	std::wstring_view remain;
 	size_t pos = 0;
 	size_t friendly_pos = 0;
-	int i;
 	bool last_was_operand = false;
 
 	LogDebug("    Tokenising \"%S\"\n", expr.c_str());
 
-	// TODO: C++20 refactor.
-	// This rewrite stays close to the old (mostly missing) architecture to simplify transition.
-	// Proper refactor should implement Lexer and CommandParser classes and use `std::wstring_view` once it's available.
+	// TODO: Split into Lexer and CommandParser classes.
+	// Lexing (token boundaries) and operand construction
+	// (the parse_* priority chain) are interleaved here,
+	// which is what forces the goto structure.
 	while (true)
 	{
 		// Skip whitespace:
@@ -5011,7 +5014,9 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 
 		friendly_pos = pos;
 
-		remain = expr.substr(pos);
+		// A suffix view of `expr` is still null-terminated,
+		// which the wcstof-based float parsing below relies on.
+		remain = std::wstring_view(expr).substr(pos);
 
 		bool matched = false;
 		bool has_variable_prefix;
@@ -5020,19 +5025,17 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 		size_t len_target;
 
 		// Operators:
-		for (i = 0; i < ARRAYSIZE(operator_tokens); i++)
+		for (std::wstring_view op : operator_tokens)
 		{
-			size_t len = wcslen(operator_tokens[i]);
-
-			if (remain.compare(0, len, operator_tokens[i]) == 0)
+			if (remain.starts_with(op))
 			{
-				*operator_mask |= GetOperatorMask(operator_tokens[i], len);
+				*operator_mask |= GetOperatorMask(op.data(), op.size());
 
-				LogDebug("      Operator: \"%S\"\n", remain.substr(0, len).c_str());
+				LogDebug("      Operator: \"%S\"\n", op.data());
 
-				tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, remain.substr(0, len)));
+				tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, wstring(op)));
 
-				pos += len;
+				pos += op.size();
 				last_was_operand = false;
 				matched = true;
 				break;
@@ -5043,19 +5046,17 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 			continue;
 
 		// Functions:
-		for (i = 0; i < ARRAYSIZE(function_tokens); i++)
+		for (std::wstring_view fn : function_tokens)
 		{
-			size_t len = wcslen(function_tokens[i]);
-
-			if (remain.size() > len && remain.compare(0, len, function_tokens[i]) == 0 && remain[len] == L'(')
+			if (remain.size() > fn.size() && remain.starts_with(fn) && remain[fn.size()] == L'(')
 			{
 				*operator_mask |= OP_UNARY;
 
-				LogDebug("      Function: \"%S\"\n", function_tokens[i]);
-				
-				tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, remain.substr(0, len)));
+				LogDebug("      Function: \"%S\"\n", fn.data());
 
-				pos += len;
+				tree->tokens.emplace_back(make_shared<CommandListOperatorToken>(friendly_pos, wstring(fn)));
+
+				pos += fn.size();
 				last_was_operand = false;
 				matched = true;
 				break;
@@ -5076,15 +5077,15 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 			// - Special literals (inf, nan, etc) are being parsed last.
 			size_t float_len = remain.size();
 
-			if (operand->parse_float(&remain, ini_namespace, scope, float_len))
+			if (operand->parse_float(remain, ini_namespace, scope, float_len))
 			{
-				token = remain.substr(0, float_len);
+				token.assign(remain.substr(0, float_len));
 				LogDebug("      Float: \"%S\"\n", token.c_str());
 				pos += float_len;
 				goto import_operand;
 			}
 
-			throw CommandListSyntaxError(L"Float not recognized: " + remain, friendly_pos);
+			throw CommandListSyntaxError(L"Float not recognized: " + wstring(remain), friendly_pos);
 		}
 
 		has_variable_prefix = remain[0] == L'$';
@@ -5092,7 +5093,7 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 		// Variable
 		if (has_variable_prefix)
 		{
-			bool is_pool_variable_candidate = remain.size() >= 6 && wcsncmp(remain.c_str(), L"$pool", 5) == 0;
+			bool is_pool_variable_candidate = remain.size() >= 6 && remain.starts_with(L"$pool");
 
 			if (is_pool_variable_candidate)
 			{
@@ -5102,7 +5103,7 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 
 				if (pool_len)
 				{
-					token = remain.substr(0, pool_len);
+					token.assign(remain.substr(0, pool_len));
 
 					// Parse pool variable.
 					if (operand->parse_target(&token, ini_namespace, scope))
@@ -5118,7 +5119,7 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 
 			if (var_len)
 			{
-				token = remain.substr(0, var_len);
+				token.assign(remain.substr(0, var_len));
 
 				if (operand->parse_variable( &token, ini_namespace, scope))
 				{
@@ -5128,7 +5129,7 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 				}
 			}
 
-			throw CommandListSyntaxError(L"Variable not recognized: " + remain, friendly_pos);
+			throw CommandListSyntaxError(L"Variable not recognized: " + wstring(remain), friendly_pos);
 		}
 
 		has_prefix = has_variable_prefix || remain[0] == L'@' || remain[0] == L'#';
@@ -5146,7 +5147,7 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 
 			if (len)
 			{
-				token = remain.substr(0, len);
+				token.assign(remain.substr(0, len));
 
 				// Parse target without hyphen (e.g. `ib`, `vb0`).
 				if (operand->parse_slot(&token, ini_namespace, scope))
@@ -5173,9 +5174,9 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 				}
 
 				// Parse special float (e.g. `inf`, `NaN`). Hyphen before `inf` is handled by operator.
-				if (operand->parse_float(&remain, ini_namespace, scope, len))
+				if (operand->parse_float(remain, ini_namespace, scope, len))
 				{
-					token = remain.substr(0, len);
+					token.assign(remain.substr(0, len));
 					LogDebug("      Float: \"%S\"\n", token.c_str());
 					pos += len;
 					goto import_operand;
@@ -5196,7 +5197,7 @@ static void tokenise(const wstring* expression, CommandListSyntaxTree* tree, con
 		len_target = FindResourceCopyTargetTokenEnd(remain, has_prefix ? 1 : 0);
 		if (len_target)
 		{
-			token = remain.substr(0, len_target);
+			token.assign(remain.substr(0, len_target));
 
 			// Parse custom resource, pool or other target (e.g. `ResourceFoo`, `PoolFoo`, `cs-cb0`, `ib`).
 			if (operand->parse_target(&token, ini_namespace, scope))
@@ -6063,9 +6064,9 @@ bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespa
 	return true;
 }
 
-bool CommandListOperand::parse_float(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length)
+bool CommandListOperand::parse_float(std::wstring_view operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length)
 {
-	if (ParseFloatToken(*operand, val, out_length))
+	if (ParseFloatToken(operand, val, out_length))
 	{
 		type = ParamOverrideType::VALUE;
 		return operand_allowed_in_context(type, scope);

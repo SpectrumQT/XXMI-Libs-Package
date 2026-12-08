@@ -31,6 +31,7 @@ enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
 class ResourceFilterTarget;
 struct ResolvedResource;
+class SlotCache;
 
 struct InputLayoutElementOverride {
 	struct Match {
@@ -55,6 +56,8 @@ public:
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
+	// The context's t and cb slots, as the run sees them:
+	SlotCache *slot_cache;
 
 	// Used to avoid querying the render target dimensions twice in the
 	// common case we are going to store both width & height in separate

@@ -30,8 +30,8 @@ public:
 	void GetConstantBuffers(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
 			ID3D11Buffer **buffers, UINT *cb_first, UINT *cb_counts);
 
-	// A view of a resource that is currently bound as an output is written to the context at once,
-	// and its slot is read again when next asked for, so that the context's own answer is what is seen.
+	// A slot last confirmed before the outputs last changed is written to the context at once,
+	// since the context may have unbound its view when it became an output.
 	void SetShaderResources(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
 			ID3D11ShaderResourceView *const *views);
 
@@ -45,13 +45,11 @@ public:
 	// Windows are given as in SetConstantBuffers.
 	static bool CanBindConstantBuffers(UINT count, ID3D11Buffer *const *buffers, const UINT *cb_first, const UINT *cb_counts);
 
-	enum class SlotKind { SHADER_RESOURCE, CONSTANT_BUFFER };
-
 	// Told of each slot dropped from the cache behind the caller's back,
 	// so that it can drop what it derived from the old value.
 	class DropListener {
 	public:
-		virtual void OnSlotDropped(SlotKind kind, wchar_t shader_type, unsigned slot) = 0;
+		virtual void OnSlotDropped(wchar_t shader_type, unsigned slot) = 0;
 	};
 
 	// Sends every dirty slot to the context, one call per contiguous run of them.
@@ -60,11 +58,10 @@ public:
 
 	// For after the outputs of the context changed, which Flush must have preceded:
 	// binding a render target, depth target, UAV or stream output unbinds whatever view of the same resource is bound.
-	// A slot holding a view of a resource that is now an output is dropped and reported,
-	// and the rest keep what they have.
-	void OnOutputsChanged(ID3D11DeviceContext1 *context, DropListener &listener);
+	// Which slots that hit is not asked: every shader resource slot confirmed before this is distrusted.
+	void OnOutputsChanged();
 
-	// Drops everything, pending writes and the known outputs included, so Flush first.
+	// Drops everything, pending writes included, so Flush first.
 	void Reset();
 
 private:
@@ -92,12 +89,10 @@ private:
 		std::bitset<N> dirty;
 	};
 
-	// The most resources the outputs of a context can hold: render targets, depth target, UAVs of the output merger and compute shader, stream output targets.
-	static const unsigned OUTPUT_CAPACITY = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT + 1
-		+ 2 * D3D11_1_UAV_SLOT_COUNT + D3D11_SO_BUFFER_SLOT_COUNT;
-
 	struct Stage {
 		Table<ID3D11ShaderResourceView*, SRV_SLOT_COUNT> srv;
+		// The output generation at which each slot's context value was last confirmed.
+		uint32_t srv_generation[SRV_SLOT_COUNT];
 		Table<ConstantBuffer, CB_SLOT_COUNT> cb;
 	};
 
@@ -106,14 +101,7 @@ private:
 
 	Stage stages[STAGE_COUNT];
 
-	// The resources bound as outputs, for comparing only: the references the queries returned are released at once.
-	// That is safe as long as the set is requeried whenever an output changes.
-	ID3D11Resource *outputs[OUTPUT_CAPACITY];
-	unsigned output_count;
-	bool outputs_known;
-
-	void QueryOutputs(ID3D11DeviceContext1 *context);
-	bool IsOutput(ID3D11DeviceContext1 *context, ID3D11View *view);
+	uint32_t output_generation;
 
 	// The index of the stage in stages, or -1 when the stage or the range does not exist.
 	static int FindStage(wchar_t shader_type, UINT first, UINT count, unsigned slot_count);

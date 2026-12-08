@@ -100,16 +100,6 @@ static void context_set_constant_buffer_regions(ID3D11DeviceContext1 *context, i
 	Profiling::constant_buffer_slots_bound += count;
 }
 
-// The outputs are what a draw writes to, and what a view in a t slot must not alias.
-static void context_get_outputs(ID3D11DeviceContext1 *context, ID3D11RenderTargetView **rtvs, ID3D11DepthStencilView **dsv,
-		ID3D11UnorderedAccessView **om_uavs, ID3D11UnorderedAccessView **cs_uavs, ID3D11Buffer **so_targets)
-{
-	context->OMGetRenderTargetsAndUnorderedAccessViews(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv,
-			0, D3D11_PS_CS_UAV_REGISTER_COUNT, om_uavs);
-	context->CSGetUnorderedAccessViews(0, D3D11_1_UAV_SLOT_COUNT, cs_uavs);
-	context->SOGetTargets(D3D11_SO_BUFFER_SLOT_COUNT, so_targets);
-}
-
 #pragma endregion ContextCalls
 
 struct SlotCache::Helpers {
@@ -312,64 +302,11 @@ struct SlotCache::Helpers {
 	}
 
 #pragma endregion Tables
-
-#pragma region Outputs
-
-	// The resource is only compared, never used, so the reference is not kept.
-	static ID3D11Resource *identity(ID3D11View *view)
-	{
-		ID3D11Resource *resource = nullptr;
-
-		view->GetResource(&resource);
-		release(resource);
-
-		return resource;
-	}
-
-	static void release(ID3D11Resource *resource) { if (resource) resource->Release(); }
-
-	template <typename View>
-	static void add_output(SlotCache &cache, View *view)
-	{
-		if (!view)
-			return;
-
-		cache.outputs[cache.output_count++] = identity(view);
-		view->Release();
-	}
-
-	template <typename View, unsigned N>
-	static void add_outputs(SlotCache &cache, View *const (&views)[N])
-	{
-		for (View *view : views)
-			add_output(cache, view);
-	}
-
-	static bool is_output(const SlotCache &cache, ID3D11View *view)
-	{
-		if (!view)
-			return false;
-
-		ID3D11Resource *resource = identity(view);
-
-		return std::find(cache.outputs, cache.outputs + cache.output_count, resource) != cache.outputs + cache.output_count;
-	}
-
-	// Both values are checked: the current one may not have reached the context yet, and the context's may be replaced.
-	static bool conflicts(const SlotCache &cache, const SlotCache::Table<ID3D11ShaderResourceView*, SlotCache::SRV_SLOT_COUNT> &table, unsigned i)
-	{
-		return (table.has[i] && is_output(cache, table.current[i]))
-			|| (table.known[i] && is_output(cache, table.context[i]));
-	}
-
-#pragma endregion Outputs
 };
 
 SlotCache::SlotCache() :
 	stages(),
-	outputs(),
-	output_count(0),
-	outputs_known(false)
+	output_generation(0)
 {
 }
 
@@ -444,16 +381,21 @@ void SlotCache::SetShaderResources(ID3D11DeviceContext1 *context, wchar_t shader
 	if (index < 0)
 		return;
 
+	Stage &stage = stages[index];
+
 	for (UINT i = 0; i < count; i++) {
-		if (IsOutput(context, views[i])) {
-			// D3D resolves output/SRV hazards (overlapping subresources, read-only depth) by its own rules,
-			// which are not emulated here: it is asked, and its answer is read back when needed.
-			context_set_shader_resources(context, index, first + i, 1, &views[i]);
-			Helpers::drop(stages[index].srv, first + i);
+		UINT slot = first + i;
+
+		if (stage.srv.known[slot] && stage.srv_generation[slot] != output_generation) {
+			// The context may have unbound the slot's view when it became an output,
+			// so a match with what was known says nothing about what it holds now.
+			context_set_shader_resources(context, index, slot, 1, &views[i]);
+			Helpers::set_both(stage.srv, slot, views[i]);
+			stage.srv_generation[slot] = output_generation;
 			continue;
 		}
 
-		Helpers::set_current(stages[index].srv, first + i, views[i]);
+		Helpers::set_current(stage.srv, slot, views[i]);
 	}
 }
 
@@ -481,6 +423,14 @@ bool SlotCache::CanBindConstantBuffers(UINT count, ID3D11Buffer *const *buffers,
 void SlotCache::FillShaderResources(ID3D11DeviceContext1 *context, int index, UINT first, UINT count)
 {
 	Table<ID3D11ShaderResourceView*, SRV_SLOT_COUNT> &table = stages[index].srv;
+	uint32_t *generation = stages[index].srv_generation;
+
+	// A slot confirmed before the outputs changed may hold something else now, so it is read again.
+	// It is clean: Flush precedes every output change.
+	for (UINT i = first; i < first + count; i++) {
+		if (table.known[i] && generation[i] != output_generation)
+			Helpers::drop(table, i);
+	}
 
 	Helpers::fill_missing(table, first, count, [&](unsigned run_first, unsigned run_count) {
 		ID3D11ShaderResourceView *views[SRV_SLOT_COUNT] = {};
@@ -489,6 +439,7 @@ void SlotCache::FillShaderResources(ID3D11DeviceContext1 *context, int index, UI
 
 		for (unsigned i = 0; i < run_count; i++) {
 			Helpers::set_both(table, run_first + i, views[i]);
+			generation[run_first + i] = output_generation;
 			Helpers::release(views[i]);
 		}
 	});
@@ -527,6 +478,7 @@ void SlotCache::Flush(ID3D11DeviceContext1 *context, DropListener &listener)
 void SlotCache::FlushShaderResources(ID3D11DeviceContext1 *context, int index)
 {
 	Table<ID3D11ShaderResourceView*, SRV_SLOT_COUNT> &table = stages[index].srv;
+	uint32_t *generation = stages[index].srv_generation;
 
 	for (unsigned first = 0; first < SRV_SLOT_COUNT; first++) {
 		if (!table.dirty[first])
@@ -536,8 +488,10 @@ void SlotCache::FlushShaderResources(ID3D11DeviceContext1 *context, int index)
 
 		context_set_shader_resources(context, index, first, end - first, &table.current[first]);
 
-		for (unsigned i = first; i < end; i++)
+		for (unsigned i = first; i < end; i++) {
 			Helpers::mark_flushed(table, i);
+			generation[i] = output_generation;
+		}
 
 		first = end - 1;
 	}
@@ -573,75 +527,20 @@ void SlotCache::FlushConstantBuffers(ID3D11DeviceContext1 *context, int index, D
 			}
 
 			Helpers::drop(table, i);
-			listener.OnSlotDropped(SlotKind::CONSTANT_BUFFER, STAGE_LETTERS[index], i);
+			listener.OnSlotDropped(STAGE_LETTERS[index], i);
 		}
 
 		first = end - 1;
 	}
 }
 
-void SlotCache::QueryOutputs(ID3D11DeviceContext1 *context)
+void SlotCache::OnOutputsChanged()
 {
-	ID3D11RenderTargetView *rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-	ID3D11DepthStencilView *dsv = nullptr;
-	ID3D11UnorderedAccessView *om_uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
-	ID3D11UnorderedAccessView *cs_uavs[D3D11_1_UAV_SLOT_COUNT] = {};
-	ID3D11Buffer *so_targets[D3D11_SO_BUFFER_SLOT_COUNT] = {};
-
-	context_get_outputs(context, rtvs, &dsv, om_uavs, cs_uavs, so_targets);
-
-	output_count = 0;
-	Helpers::add_outputs(*this, rtvs);
-	Helpers::add_output(*this, dsv);
-	Helpers::add_outputs(*this, om_uavs);
-	Helpers::add_outputs(*this, cs_uavs);
-	for (ID3D11Buffer *target : so_targets) {
-		if (!target)
-			continue;
-
-		outputs[output_count++] = target;
-		target->Release();
-	}
-
-	outputs_known = true;
-}
-
-bool SlotCache::IsOutput(ID3D11DeviceContext1 *context, ID3D11View *view)
-{
-	if (!view)
-		return false;
-
-	if (!outputs_known)
-		QueryOutputs(context);
-
-	return Helpers::is_output(*this, view);
-}
-
-void SlotCache::OnOutputsChanged(ID3D11DeviceContext1 *context, DropListener &listener)
-{
-	QueryOutputs(context);
-
-	if (!output_count)
-		return;
-
-	for (int index = 0; index < static_cast<int>(STAGE_COUNT); index++) {
-		Table<ID3D11ShaderResourceView*, SRV_SLOT_COUNT> &table = stages[index].srv;
-
-		for (unsigned i = 0; i < SRV_SLOT_COUNT; i++) {
-			if (!Helpers::conflicts(*this, table, i))
-				continue;
-
-			Helpers::drop(table, i);
-			listener.OnSlotDropped(SlotKind::SHADER_RESOURCE, STAGE_LETTERS[index], i);
-		}
-	}
+	output_generation++;
 }
 
 void SlotCache::Reset()
 {
-	output_count = 0;
-	outputs_known = false;
-
 	for (Stage &stage : stages) {
 		Helpers::drop_all(stage.srv);
 		Helpers::drop_all(stage.cb);

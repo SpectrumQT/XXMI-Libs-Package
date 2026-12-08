@@ -209,11 +209,9 @@ struct ResolvedSlotInvalidator : SlotCache::DropListener {
 
 	ResolvedSlotInvalidator(CommandListState *state) : state(state) {}
 
-	void OnSlotDropped(SlotCache::SlotKind kind, wchar_t shader_type, unsigned slot) override
+	void OnSlotDropped(wchar_t shader_type, unsigned slot) override
 	{
-		invalidate_resolved_slot(state, kind == SlotCache::SlotKind::CONSTANT_BUFFER
-				? ResourceCopyTargetType::CONSTANT_BUFFER : ResourceCopyTargetType::SHADER_RESOURCE,
-				shader_type, slot);
+		invalidate_resolved_slot(state, ResourceCopyTargetType::CONSTANT_BUFFER, shader_type, slot);
 	}
 };
 
@@ -222,15 +220,6 @@ static void flush_slot_cache(CommandListState *state)
 	ResolvedSlotInvalidator invalidator(state);
 
 	state->slot_cache->Flush(state->mOrigContext1, invalidator);
-}
-
-// A t slot whose view the outputs unbound is as stale as after a write.
-// The flush before the output bind leaves no pending write on those slots.
-static void on_outputs_changed(CommandListState *state)
-{
-	ResolvedSlotInvalidator invalidator(state);
-
-	state->slot_cache->OnOutputsChanged(state->mOrigContext1, invalidator);
 }
 
 static void _RunCommandList(CommandList *command_list, CommandListState *state, bool recursive=true)
@@ -3049,7 +3038,7 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	// Rebinding the outputs unbinds any t slot that views them, so a pending write has to land first:
 	flush_slot_cache(state);
 	restore_om_state(mOrigContext1, &om_state);
-	on_outputs_changed(state);
+	state->slot_cache->OnOutputsChanged();
 
 	// restore_om_state() rebinds the render targets, the depth target and the UAVs with one OMSetRenderTargetsAndUnorderedAccessViews() of its own,
 	// so it is the one bind in a command list run that does not pass through SetResource().
@@ -11331,7 +11320,7 @@ void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopy
 	}
 
 	if (output_bind)
-		on_outputs_changed(state);
+		state->slot_cache->OnOutputsChanged();
 }
 
 D3D11_BIND_FLAG ResourceCopyTarget::BindFlags(CommandListState *state, D3D11_RESOURCE_MISC_FLAG *misc_flags)
@@ -14503,7 +14492,7 @@ static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 		flush_slot_cache(state);
 		SetUnorderedAccessViewsBatch(context, target.shader_type, first, count,
 				(ID3D11UnorderedAccessView *const *)bindings.views, uav_counters);
-		on_outputs_changed(state);
+		state->slot_cache->OnOutputsChanged();
 		break;
 	case ResourceCopyTargetType::CONSTANT_BUFFER:
 		state->slot_cache->SetConstantBuffers(target.shader_type, first, count, bindings.buffers, cb_first, cb_counts);

@@ -40,6 +40,12 @@ static std::optional<SlotDescription> describe_slot(const ResourceCopyTarget &ta
 	return std::nullopt;
 }
 
+// The element is only known at run time, so the pool template would stand in for every element.
+static bool has_dynamic_pool_index(const ResourceCopyTarget &target)
+{
+	return target.pool_dynamic_index_expression != nullptr;
+}
+
 static CustomResource* static_custom_resource_of(ResourceCopyTarget &target)
 {
 	if (target.type != ResourceCopyTargetType::CUSTOM_RESOURCE
@@ -51,8 +57,11 @@ static CustomResource* static_custom_resource_of(ResourceCopyTarget &target)
 
 std::optional<BindConflict> BindHazardTracker::OnCommand(CommandListCommand &command)
 {
-	// Slot ranges, slot filters and restores bind slots the tracker cannot name.
+	// Slot ranges, slot filters and restores bind slots the tracker cannot name;
+	// pool copies replace element resources or proxies behind their names.
 	if (dynamic_cast<SlotRangeCopyOperation*>(&command)
+			|| dynamic_cast<PoolRangeCopyOperation*>(&command)
+			|| dynamic_cast<PoolCopyOperation*>(&command)
 			|| (dynamic_cast<ResourceCopyOperation*>(&command) && typeid(command) != typeid(ResourceCopyOperation))) {
 		Reset();
 		return std::nullopt;
@@ -67,6 +76,11 @@ std::optional<BindConflict> BindHazardTracker::OnCommand(CommandListCommand &com
 
 std::optional<BindConflict> BindHazardTracker::OnCopy(ResourceCopyOperation &copy)
 {
+	if (has_dynamic_pool_index(copy.dst) || has_dynamic_pool_index(copy.src)) {
+		Reset();
+		return std::nullopt;
+	}
+
 	if (CustomResource *assigned = static_custom_resource_of(copy.dst)) {
 		OnResourceAssigned(assigned->name);
 		return std::nullopt;

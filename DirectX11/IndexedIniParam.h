@@ -48,4 +48,5 @@ size_t FindIndexedIniParamAssignmentDelimiter(std::wstring_view line, size_t del
 bool EvaluateIniParamAssignment(CommandListExpression& expression, CommandListState* state, float* value);
 
 bool ParseIndexedIniParamAssignment(const wchar_t* section, std::wstring_view key, size_t open,
-		wstring* value, CommandList* command_list, const wstring* ini_namespace);
+		wstring* value, CommandList* command_list, const wstring* ini_namespace,
+		const CompoundAssignment* compound = nullptr);

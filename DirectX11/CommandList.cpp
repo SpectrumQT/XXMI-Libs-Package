@@ -6360,7 +6360,7 @@ bool ParseCommandListIniParamOverride(const wchar_t *section,
 		const wstring *ini_namespace, const CompoundAssignment *compound)
 {
 	if (size_t open = IndexedIniParamPrefixLength(key))
-		return ParseIndexedIniParamAssignment(section, key, open, val, command_list, ini_namespace);
+		return ParseIndexedIniParamAssignment(section, key, open, val, command_list, ini_namespace, compound);
 
 	ParamOverride *param = new ParamOverride();
 
@@ -10550,6 +10550,8 @@ static CompoundAssignmentResult parse_compound_target(const wchar_t *section,
 		parsed = parse_compound_pool_variable(section, compound, rhs, command_list, ini_namespace);
 	} else if (target[0] == L'$') {
 		parsed = ParseCommandListVariableAssignment(section, target.c_str(), rhs, nullptr, command_list, pre_command_list, post_command_list, ini_namespace, &compound);
+	} else if (IndexedIniParamPrefixLength(target)) {
+		parsed = ParseCommandListIniParamOverride(section, target.c_str(), rhs, command_list, ini_namespace, &compound);
 	} else {
 		// Not an assignable target: leave the line to "Unrecognised entry".
 		int param_idx;

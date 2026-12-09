@@ -271,9 +271,32 @@ float IndexedIniParam::Read(CommandListState* state, HackerDevice* device)
 	return 0;
 }
 
+// Stands in for the target when the operator of a compound assignment is parsed on its own.
+static const wstring COMPOUND_PLACEHOLDER_TARGET = L"0";
+
 class IndexedIniParamAssignment : public AssignmentCommand {
 public:
 	IndexedIniParam target;
+	// Set for a compound assignment, where expression is only the right hand side.
+	std::shared_ptr<CommandListOperator> compound_operator;
+
+	// A range needs the right hand side evaluated once and the operator applied to each element,
+	// so parse "0 op (rhs)" and keep the operator apart from the right hand side.
+	bool ParseCompound(const CompoundAssignment& compound, wstring* value,
+			const wstring* ini_namespace, CommandListScope* scope)
+	{
+		if (!expression.parse_compound(&COMPOUND_PLACEHOLDER_TARGET, &compound.op, value, ini_namespace, scope))
+			return false;
+
+		compound_operator = std::dynamic_pointer_cast<CommandListOperator>(expression.evaluatable);
+		if (!compound_operator) {
+			LogOverlayW(LOG_DIRE, L"BUG: Compound assignment %ls did not parse to an operator\n", compound.line.c_str());
+			return false;
+		}
+
+		expression.evaluatable = compound_operator->rhs;
+		return true;
+	}
 
 	void run(CommandListState* state) override
 	{
@@ -288,14 +311,16 @@ public:
 		if (!EvaluateIniParamAssignment(expression, state, &value))
 			return;
 
+		float result = value;
 		for (int i = first; i <= last; ++i) {
 			float& dest = target.At(i);
-			state->update_params |= (dest != value);
-			dest = value;
+			result = compound_operator ? compound_operator->evaluate(dest, value) : value;
+			state->update_params |= (dest != result);
+			dest = result;
 		}
 
 		if (G->analyse_frame)
-			COMMAND_LIST_LOG(state, "  ini param override = %s\n", log_float(value).c_str());
+			COMMAND_LIST_LOG(state, "  ini param override = %s\n", log_float(result).c_str());
 	}
 };
 
@@ -312,7 +337,8 @@ static bool CheckIndexedIniParamKey(std::wstring_view key, size_t open, size_t* 
 }
 
 bool ParseIndexedIniParamAssignment(const wchar_t* section, std::wstring_view key, size_t open,
-		wstring* value, CommandList* command_list, const wstring* ini_namespace)
+		wstring* value, CommandList* command_list, const wstring* ini_namespace,
+		const CompoundAssignment* compound)
 {
 	size_t separator;
 	wstring error;
@@ -325,11 +351,15 @@ bool ParseIndexedIniParamAssignment(const wchar_t* section, std::wstring_view ke
 		return false;
 	}
 
-	if (!param->expression.parse(value, ini_namespace, command_list->scope))
+	bool parsed = compound ?
+		param->ParseCompound(*compound, value, ini_namespace, command_list->scope) :
+		param->expression.parse(value, ini_namespace, command_list->scope);
+	if (!parsed)
 		return false;
 
 	param->target.Reserve();
-	param->ini_line = L"[" + wstring(section) + L"] " + wstring(key) + L" = " + *value;
+	param->ini_line = L"[" + wstring(section) + L"] " +
+		(compound ? compound->line : wstring(key) + L" = " + *value);
 	command_list->commands.push_back(std::move(param));
 	return true;
 }

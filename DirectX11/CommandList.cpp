@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <mutex>
 #include <sstream>
 #include <string_view>
 #include <system_error>
@@ -22,6 +23,7 @@
 #include "cursor.h"
 
 #include <D3DCompiler.h>
+#include <wrl/client.h>
 
 CustomResources customResources;
 CustomResourcePools customResourcePools;
@@ -8133,6 +8135,26 @@ unsigned CustomResourcePool::GetLastUpdateFrame(float id, bool use_ring_index)
 	return slot.last_update_frame;
 }
 
+bool CustomResourcePool::SnapshotVariableValues(std::vector<float>& values)
+{
+	// Pool lookups can expire elements, so they share the mutation lock with this snapshot.
+	CriticalSectionGuard(&G->mCriticalSection);
+
+	CustomResourcePool* pool = ResolvePool();
+	if (!pool->pool_size || pool->pool_size > UINT_MAX / sizeof(float))
+		return false;
+
+	pool->ExpireElements();
+	values.resize(pool->pool_size);
+
+	for (size_t i = 0; i < values.size(); ++i) {
+		const CommandListVariable* variable = pool->elements[i].variable;
+		values[i] = variable ? variable->fval : pool->variable_template->fval;
+	}
+
+	return true;
+}
+
 size_t CustomResourcePool::GetPoolSize()
 {
 	return ResolvePool()->pool_size;
@@ -8832,6 +8854,19 @@ bool ResourceCopyTarget::ParseRangeBounds(const wstring& text, size_t colon, con
 	return false;
 }
 
+static CustomResourcePool* FindCustomResourcePool(const wstring& name, const wstring* ini_namespace)
+{
+	wstring namespaced_section;
+	if (get_namespaced_section_name_lower(&name, ini_namespace, &namespaced_section)) {
+		auto pool = customResourcePools.find(namespaced_section);
+		if (pool != customResourcePools.end())
+			return &pool->second;
+	}
+
+	auto pool = customResourcePools.find(name);
+	return pool != customResourcePools.end() ? &pool->second : nullptr;
+}
+
 IniParserResult ResourceCopyTarget::ParseTargetPool(const wchar_t*& target, size_t length, const wstring* ini_namespace, CommandListScope* scope, bool is_source)
 {
 	if (length < 5 || wcsncmp(target, L"pool", 4))
@@ -8876,16 +8911,7 @@ IniParserResult ResourceCopyTarget::ParseTargetPool(const wchar_t*& target, size
 	}
 
 	if (!pool_id.empty())
-	{
-		wstring namespaced_section;
-		CustomResourcePools::iterator con = customResourcePools.end();
-		if (get_namespaced_section_name_lower(&pool_id, ini_namespace, &namespaced_section))
-			con = customResourcePools.find(namespaced_section);
-		if (con == customResourcePools.end())
-			con = customResourcePools.find(pool_id);
-		if (con != customResourcePools.end())
-			custom_resource_pool = &con->second;
-	}
+		custom_resource_pool = FindCustomResourcePool(pool_id, ini_namespace);
 
 	if (custom_resource_pool == nullptr)
 		return IniParserResult::SYNTAX_ERROR;
@@ -10221,6 +10247,121 @@ static CommandListCommand* parse_pool_range_operation(
 	const wchar_t* section, ResourceCopyTarget& dst, ResourceCopyTarget& src, ResourceCopyOptions options, CommandList* command_list, const wstring* ini_namespace
 );
 
+// The ini parser has already lowercased the value, so this matches `$PoolFoo` too.
+static constexpr std::wstring_view POOL_BINDING_PREFIX = L"$pool";
+
+class BindPoolVariablesCommand : public CommandListCommand {
+public:
+	BindPoolVariablesCommand(ResourceCopyTarget&& dst, CustomResourcePool* pool) :
+		dst(std::move(dst)), pool(pool)
+	{}
+
+	void run(CommandListState* state) override;
+
+private:
+	HRESULT EnsureBuffer(ID3D11Device1* device, UINT count);
+
+	ResourceCopyTarget dst;
+	CustomResourcePool* pool;
+	std::mutex buffer_mutex;
+	Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> view;
+	UINT buffer_count = 0;
+};
+
+static bool IsOwnedByDevice(ID3D11Buffer* buffer, ID3D11Device1* device)
+{
+	Microsoft::WRL::ComPtr<ID3D11Device> owner;
+	buffer->GetDevice(owner.GetAddressOf());
+
+	// Only IUnknown pointers are comparable for COM identity.
+	Microsoft::WRL::ComPtr<IUnknown> owner_identity;
+	Microsoft::WRL::ComPtr<IUnknown> device_identity;
+	if (FAILED(owner.As(&owner_identity)) || FAILED(device->QueryInterface(IID_PPV_ARGS(device_identity.GetAddressOf()))))
+		return false;
+
+	return owner_identity.Get() == device_identity.Get();
+}
+
+HRESULT BindPoolVariablesCommand::EnsureBuffer(ID3D11Device1* device, UINT count)
+{
+	if (buffer && buffer_count == count && IsOwnedByDevice(buffer.Get(), device))
+		return S_OK;
+
+	D3D11_BUFFER_DESC desc = {};
+	desc.ByteWidth = count * static_cast<UINT>(sizeof(float));
+	desc.Usage = D3D11_USAGE_DYNAMIC;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+	Microsoft::WRL::ComPtr<ID3D11Buffer> new_buffer;
+	LockResourceCreationMode();
+	HRESULT hr = device->CreateBuffer(&desc, nullptr, new_buffer.GetAddressOf());
+	UnlockResourceCreationMode();
+	if (FAILED(hr))
+		return hr;
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+	view_desc.Format = DXGI_FORMAT_R32_FLOAT;
+	view_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	view_desc.Buffer.NumElements = count;
+
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> new_view;
+	hr = device->CreateShaderResourceView(new_buffer.Get(), &view_desc, new_view.GetAddressOf());
+	if (FAILED(hr))
+		return hr;
+
+	buffer_count = count;
+	buffer = std::move(new_buffer);
+	view = std::move(new_view);
+	return S_OK;
+}
+
+void BindPoolVariablesCommand::run(CommandListState* state)
+{
+	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
+
+	std::vector<float> values;
+	if (!pool->SnapshotVariableValues(values)) {
+		LogOverlayW(LOG_WARNING, L"Invalid variable pool buffer size\n - [%ls]\n", ini_line.c_str());
+		return;
+	}
+
+	std::lock_guard<std::mutex> lock(buffer_mutex);
+
+	HRESULT hr = EnsureBuffer(state->mOrigDevice1, static_cast<UINT>(values.size()));
+	if (FAILED(hr)) {
+		LogOverlayW(LOG_WARNING, L"Failed to create variable pool buffer (hr=0x%08X)\n - [%ls]\n", hr, ini_line.c_str());
+		return;
+	}
+
+	D3D11_MAPPED_SUBRESOURCE mapped = {};
+	hr = state->mOrigContext1->Map(buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+	if (FAILED(hr)) {
+		LogOverlayW(LOG_WARNING, L"Failed to map variable pool buffer (hr=0x%08X)\n - [%ls]\n", hr, ini_line.c_str());
+		return;
+	}
+
+	memcpy(mapped.pData, values.data(), values.size() * sizeof(float));
+	state->mOrigContext1->Unmap(buffer.Get(), 0);
+
+	dst.SetResource(state, ResourceCopyInfo(buffer.Get(), view.Get()));
+}
+
+static CommandListCommand* ParsePoolVariableBinding(ResourceCopyTarget& dst, const wstring& value, const wstring* ini_namespace)
+{
+	if (dst.type != ResourceCopyTargetType::SHADER_RESOURCE
+		|| dst.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE
+		|| dst.slot_expression || !value.starts_with(POOL_BINDING_PREFIX) || value.find(L'[') != wstring::npos)
+		return nullptr;
+
+	CustomResourcePool* pool = FindCustomResourcePool(value.substr(1), ini_namespace);
+	if (!pool)
+		return nullptr;
+
+	return new BindPoolVariablesCommand(std::move(dst), pool);
+}
+
 bool ParseCommandListResourceCopyTargetDirective(
 	const wchar_t *section, const wchar_t *key, wstring *val, CommandList *command_list, const wstring *ini_namespace
 )
@@ -10264,6 +10405,10 @@ bool ParseCommandListResourceCopyTargetDirective(
 		[[fallthrough]];
 
 	default:
+		operation = ParsePoolVariableBinding(dst, *val, ini_namespace);
+		if (operation)
+			break;
+
 		ResourceCopyOptions options = ResourceCopyOptions::INVALID;
 		ResourceCopyTarget src = ResourceCopyTarget();
 

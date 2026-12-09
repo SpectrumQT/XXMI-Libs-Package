@@ -31,6 +31,7 @@ enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
 class ResourceFilterTarget;
 struct ResolvedResource;
+class SlotCache;
 
 struct InputLayoutElementOverride {
 	struct Match {
@@ -55,6 +56,8 @@ public:
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
+	// The context's t and cb slots, as the run sees them:
+	SlotCache *slot_cache;
 
 	// Used to avoid querying the render target dimensions twice in the
 	// common case we are going to store both width & height in separate
@@ -2297,6 +2300,14 @@ private:
 	CommandList* failed_root = nullptr;
 };
 
+// Sends the slot cache's pending binds, and empties it once the scope is over.
+void FlushSlotCache(HackerContext *mHackerContext);
+void EndSlotCacheScope(HackerContext *mHackerContext);
+// Leaves the cache to the caller, which owns the scope: the draw and dispatch paths.
+void RunCommandListInScope(HackerDevice *mHackerDevice,
+		HackerContext *mHackerContext,
+		CommandList *command_list, DrawCallInfo *call_info,
+		bool post);
 void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, DrawCallInfo *call_info,

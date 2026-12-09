@@ -545,15 +545,15 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	CommandListFlushState(&state);
 }
 
-// The cache belongs to whoever started the runs:
-// the owner of the scope sends it and ends it, since nothing outside a scope sees it.
+// No run is live at a scope boundary, so there are no resolves to invalidate.
+struct NoopDropListener : SlotCache::DropListener {
+	void OnSlotDropped(wchar_t shader_type, unsigned slot) override {}
+};
+static NoopDropListener scope_drop_listener;
+
 void FlushSlotCache(HackerContext *mHackerContext)
 {
-	CommandListState state;
-	state.mOrigContext1 = mHackerContext->GetPassThroughOrigContext1();
-	state.slot_cache = &mHackerContext->mSlotCache;
-
-	flush_slot_cache(&state);
+	mHackerContext->mSlotCache.Flush(mHackerContext->GetPassThroughOrigContext1(), scope_drop_listener);
 }
 
 void EndSlotCacheScope(HackerContext *mHackerContext)

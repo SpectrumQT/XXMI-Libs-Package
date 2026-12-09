@@ -12,8 +12,7 @@
 // A slot is dirty while the two differ, or while the current one was set without the context's being known.
 //
 // The runtime flushes it before anything that reads what is bound,
-// and empties it at the end of every top level run, so nothing outside a run sees it.
-// While held (see SlotCacheHold) that happens when the hold ends instead.
+// and whoever started the runs empties it when its scope ends, so nothing outside a scope sees it.
 class SlotCache {
 public:
 	SlotCache();
@@ -65,8 +64,6 @@ public:
 	// Drops everything, pending writes included, so Flush first.
 	void Reset();
 
-	bool IsHeld() const { return hold_depth > 0; }
-
 private:
 	static const unsigned STAGE_COUNT = 6;
 	static const unsigned SRV_SLOT_COUNT = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
@@ -106,28 +103,10 @@ private:
 
 	uint32_t output_generation;
 
-	unsigned hold_depth;
-
-	friend class SlotCacheHold;
-
 	// The index of the stage in stages, or -1 when the stage or the range does not exist.
 	static int FindStage(wchar_t shader_type, UINT first, UINT count, unsigned slot_count);
 	void FillShaderResources(ID3D11DeviceContext1 *context, int index, UINT first, UINT count);
 	void FillConstantBuffers(ID3D11DeviceContext1 *context, int index, UINT first, UINT count);
 	void FlushShaderResources(ID3D11DeviceContext1 *context, int index);
 	void FlushConstantBuffers(ID3D11DeviceContext1 *context, int index, DropListener &listener);
-};
-
-// Keeps the binds of the top level runs made while it lives in the cache,
-// and flushes and empties it when the outermost hold ends.
-class SlotCacheHold {
-public:
-	SlotCacheHold(SlotCache &cache, ID3D11DeviceContext1 *context);
-	~SlotCacheHold();
-	SlotCacheHold(const SlotCacheHold&) = delete;
-	SlotCacheHold& operator=(const SlotCacheHold&) = delete;
-
-private:
-	SlotCache &cache;
-	ID3D11DeviceContext1 *context;
 };

@@ -543,17 +543,26 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 
 	_RunCommandList(command_list, &state);
 	CommandListFlushState(&state);
-
-	// The hold flushes before the draw:
-	if (state.slot_cache->IsHeld())
-		return;
-
-	// Nothing outside a run sees the cache:
-	flush_slot_cache(&state);
-	state.slot_cache->Reset();
 }
 
-void RunCommandList(HackerDevice *mHackerDevice,
+// The cache belongs to whoever started the runs:
+// the owner of the scope sends it and ends it, since nothing outside a scope sees it.
+void FlushSlotCache(HackerContext *mHackerContext)
+{
+	CommandListState state;
+	state.mOrigContext1 = mHackerContext->GetPassThroughOrigContext1();
+	state.slot_cache = &mHackerContext->mSlotCache;
+
+	flush_slot_cache(&state);
+}
+
+void EndSlotCacheScope(HackerContext *mHackerContext)
+{
+	FlushSlotCache(mHackerContext);
+	mHackerContext->mSlotCache.Reset();
+}
+
+void RunCommandListInScope(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
 		DrawCallInfo *call_info,
@@ -567,6 +576,16 @@ void RunCommandList(HackerDevice *mHackerDevice,
 		call_info, resource, NULL, post);
 }
 
+void RunCommandList(HackerDevice *mHackerDevice,
+		HackerContext *mHackerContext,
+		CommandList *command_list,
+		DrawCallInfo *call_info,
+		bool post)
+{
+	RunCommandListInScope(mHackerDevice, mHackerContext, command_list, call_info, post);
+	EndSlotCacheScope(mHackerContext);
+}
+
 void RunResourceCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
@@ -575,6 +594,7 @@ void RunResourceCommandList(HackerDevice *mHackerDevice,
 {
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
 			NULL, resource, NULL, post);
+	EndSlotCacheScope(mHackerContext);
 }
 
 void RunViewCommandList(HackerDevice *mHackerDevice,
@@ -590,6 +610,7 @@ void RunViewCommandList(HackerDevice *mHackerDevice,
 
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
 			NULL, &res, view, post);
+	EndSlotCacheScope(mHackerContext);
 
 	if (res)
 		res->Release();

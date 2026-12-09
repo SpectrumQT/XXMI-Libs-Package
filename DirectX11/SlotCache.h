@@ -12,7 +12,7 @@
 // A slot is dirty while the two differ, or while the current one was set without the context's being known.
 //
 // The runtime flushes it before anything that reads what is bound,
-// and empties it at the end of every top level run, so nothing outside a run sees it.
+// and whoever started the runs empties it when its scope ends, so nothing outside a scope sees it.
 class SlotCache {
 public:
 	SlotCache();

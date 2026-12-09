@@ -2300,6 +2300,14 @@ private:
 	CommandList* failed_root = nullptr;
 };
 
+// Sends the slot cache's pending binds, and empties it once the scope is over.
+void FlushSlotCache(HackerContext *mHackerContext);
+void EndSlotCacheScope(HackerContext *mHackerContext);
+// Leaves the cache to the caller, which owns the scope: the draw and dispatch paths.
+void RunCommandListInScope(HackerDevice *mHackerDevice,
+		HackerContext *mHackerContext,
+		CommandList *command_list, DrawCallInfo *call_info,
+		bool post);
 void RunCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, DrawCallInfo *call_info,

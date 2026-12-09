@@ -543,13 +543,26 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 
 	_RunCommandList(command_list, &state);
 	CommandListFlushState(&state);
-
-	// Nothing outside a run sees the cache:
-	flush_slot_cache(&state);
-	state.slot_cache->Reset();
 }
 
-void RunCommandList(HackerDevice *mHackerDevice,
+// No run is live at a scope boundary, so there are no resolves to invalidate.
+struct NoopDropListener : SlotCache::DropListener {
+	void OnSlotDropped(wchar_t shader_type, unsigned slot) override {}
+};
+static NoopDropListener scope_drop_listener;
+
+void FlushSlotCache(HackerContext *mHackerContext)
+{
+	mHackerContext->mSlotCache.Flush(mHackerContext->GetPassThroughOrigContext1(), scope_drop_listener);
+}
+
+void EndSlotCacheScope(HackerContext *mHackerContext)
+{
+	FlushSlotCache(mHackerContext);
+	mHackerContext->mSlotCache.Reset();
+}
+
+void RunCommandListInScope(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
 		DrawCallInfo *call_info,
@@ -563,6 +576,16 @@ void RunCommandList(HackerDevice *mHackerDevice,
 		call_info, resource, NULL, post);
 }
 
+void RunCommandList(HackerDevice *mHackerDevice,
+		HackerContext *mHackerContext,
+		CommandList *command_list,
+		DrawCallInfo *call_info,
+		bool post)
+{
+	RunCommandListInScope(mHackerDevice, mHackerContext, command_list, call_info, post);
+	EndSlotCacheScope(mHackerContext);
+}
+
 void RunResourceCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
@@ -571,6 +594,7 @@ void RunResourceCommandList(HackerDevice *mHackerDevice,
 {
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
 			NULL, resource, NULL, post);
+	EndSlotCacheScope(mHackerContext);
 }
 
 void RunViewCommandList(HackerDevice *mHackerDevice,
@@ -586,6 +610,7 @@ void RunViewCommandList(HackerDevice *mHackerDevice,
 
 	RunCommandListComplete(mHackerDevice, mHackerContext, command_list,
 			NULL, &res, view, post);
+	EndSlotCacheScope(mHackerContext);
 
 	if (res)
 		res->Release();

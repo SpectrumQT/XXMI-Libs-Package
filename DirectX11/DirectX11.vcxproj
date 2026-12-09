@@ -133,6 +133,7 @@
     </ClCompile>
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
+    <ClCompile Include="IndexedIniParam.cpp" />
     <ClCompile Include="..\iid.cpp" />
     <ClCompile Include="..\util.cpp" />
     <ClCompile Include="cursor.cpp" />
@@ -232,6 +233,7 @@
     <ClInclude Include="lock.h" />
     <ClInclude Include="Overlay.h" />
     <ClInclude Include="CommandList.h" />
+    <ClInclude Include="IndexedIniParam.h" />
     <ClInclude Include="Override.h" />
     <ClInclude Include="profiling.h" />
     <ClInclude Include="ResourceHash.h" />

@@ -544,6 +544,10 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	_RunCommandList(command_list, &state);
 	CommandListFlushState(&state);
 
+	// The hold flushes before the draw:
+	if (state.slot_cache->IsHeld())
+		return;
+
 	// Nothing outside a run sees the cache:
 	flush_slot_cache(&state);
 	state.slot_cache->Reset();

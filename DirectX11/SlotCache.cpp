@@ -306,7 +306,8 @@ struct SlotCache::Helpers {
 
 SlotCache::SlotCache() :
 	stages(),
-	output_generation(0)
+	output_generation(0),
+	hold_depth(0)
 {
 }
 
@@ -545,4 +546,27 @@ void SlotCache::Reset()
 		Helpers::drop_all(stage.srv);
 		Helpers::drop_all(stage.cb);
 	}
+}
+
+// No run is live when a hold ends, so there are no resolves to drop with a slot.
+struct IgnoreDroppedSlots : SlotCache::DropListener {
+	void OnSlotDropped(wchar_t shader_type, unsigned slot) override {}
+};
+
+SlotCacheHold::SlotCacheHold(SlotCache &cache, ID3D11DeviceContext1 *context) :
+	cache(cache),
+	context(context)
+{
+	cache.hold_depth++;
+}
+
+SlotCacheHold::~SlotCacheHold()
+{
+	if (--cache.hold_depth)
+		return;
+
+	IgnoreDroppedSlots listener;
+
+	cache.Flush(context, listener);
+	cache.Reset();
 }

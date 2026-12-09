@@ -203,6 +203,13 @@ struct SlotCache::Helpers {
 		table.dirty.reset(i);
 	}
 
+	// Makes the next set_current mark the slot dirty whatever the context was last known to hold.
+	template <typename Slot, unsigned N>
+	static void forget_context(SlotCache::Table<Slot, N> &table, unsigned i)
+	{
+		table.known.reset(i);
+	}
+
 	template <typename Slot, unsigned N>
 	static void mark_flushed(SlotCache::Table<Slot, N> &table, unsigned i)
 	{
@@ -389,10 +396,8 @@ void SlotCache::SetShaderResources(ID3D11DeviceContext1 *context, wchar_t shader
 		if (stage.srv.known[slot] && stage.srv_generation[slot] != output_generation) {
 			// The context may have unbound the slot's view when it became an output,
 			// so a match with what was known says nothing about what it holds now.
-			context_set_shader_resources(context, index, slot, 1, &views[i]);
-			Helpers::set_both(stage.srv, slot, views[i]);
-			stage.srv_generation[slot] = output_generation;
-			continue;
+			// It is bound by the next flush, together with the slots around it.
+			Helpers::forget_context(stage.srv, slot);
 		}
 
 		Helpers::set_current(stage.srv, slot, views[i]);

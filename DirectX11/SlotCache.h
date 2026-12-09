@@ -30,7 +30,7 @@ public:
 	void GetConstantBuffers(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
 			ID3D11Buffer **buffers, UINT *cb_first, UINT *cb_counts);
 
-	// A slot last confirmed before the outputs last changed is written to the context at once,
+	// A slot last confirmed before the outputs last changed is always rebound at the next flush,
 	// since the context may have unbound its view when it became an output.
 	void SetShaderResources(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
 			ID3D11ShaderResourceView *const *views);

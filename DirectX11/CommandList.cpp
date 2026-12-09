@@ -17,6 +17,7 @@
 #include "HackerContext.h"
 #include "Override.h"
 #include "IniHandler.h"
+#include "IndexedIniParam.h"
 #include "profiling.h"
 #include "Hunting.h"
 #include "cursor.h"
@@ -37,17 +38,9 @@ std::unordered_set<CommandListCommand*> command_lists_cmd_profiling;
 std::vector<std::shared_ptr<CommandList>> dynamically_allocated_command_lists;
 
 
-// Adds consistent "3DMigoto" prefix to frame analysis log with appropriate
-// level of indentation for the current recursion level. Using a
-// macro instead of a function for this to concatenate static strings:
-#define COMMAND_LIST_LOG(state, fmt, ...) \
-	do { \
-		(state)->mHackerContext->FrameAnalysisLog("3DMigoto%*s " fmt, state->recursion + state->extra_indent, "", __VA_ARGS__); \
-	} while (0)
-
 // %f prints the tiny floats an @ identity encodes to as 0.000000,
 // so values below 0.001 get nine significant digits instead.
-static std::string log_float(float value)
+std::string log_float(float value)
 {
 	char buf[64];
 
@@ -3432,6 +3425,7 @@ CommandListState::CommandListState() :
 	recursion(0),
 	extra_indent(0),
 	aborted(false),
+	invalid_ini_param_reads(0),
 	scissor_valid(false)
 {
 	memset(&cursor_info, 0, sizeof(CURSORINFO));
@@ -3813,6 +3807,8 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 		case ParamOverrideType::VALUE:
 			return val;
 		case ParamOverrideType::INI_PARAM:
+			if (indexed_ini_param)
+				return indexed_ini_param->Read(state, device);
 			return G->iniParams[param_idx].*param_component;
 		case ParamOverrideType::VARIABLE:
 			return *var_ftarget;
@@ -4093,7 +4089,7 @@ static inline bool is_identifier_char(wchar_t c, OptionalChars identifier_flags)
 	return false;
 }
 
-static inline bool is_operator_char(wchar_t c)
+bool is_operator_char(wchar_t c)
 {
 	switch (c)
 	{
@@ -5162,6 +5158,12 @@ static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand,
 	// Other Tokens
 	if (!has_prefix)
 	{
+		if (size_t indexed_len = operand->parse_indexed_ini_param(remain, ini_namespace, scope)) {
+			token.assign(remain.substr(0, indexed_len));
+			LogDebug("      IniParam: \"%S\"\n", token.c_str());
+			return indexed_len;
+		}
+
 		size_t len = FindIdentifierTokenEnd(remain, 0, OptionalChars::NONE);
 
 		// Do not match identifiers followed by `->` (e.g. `vb0->stride`).
@@ -6080,7 +6082,11 @@ void ParamOverride::run(CommandListState *state)
 
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
-	*dest = expression.evaluate(state);
+	float value;
+	if (!EvaluateIniParamAssignment(expression, state, &value))
+		return;
+
+	*dest = value;
 
 	if (G->analyse_frame)
 		COMMAND_LIST_LOG(state, "  ini param override = %s\n", log_float(*dest).c_str());
@@ -6187,6 +6193,31 @@ bool CommandListOperand::parse_float(std::wstring_view operand, const wstring* i
 		return operand_allowed_in_context(type, scope);
 	}
 	return false;
+}
+
+size_t CommandListOperand::parse_indexed_ini_param(std::wstring_view operand,
+		const wstring* ini_namespace, CommandListScope* scope)
+{
+	size_t open = IndexedIniParamPrefixLength(operand);
+	if (!open)
+		return 0;
+
+	size_t separator;
+	size_t end = ScanIndexedIniParam(operand, open, &separator);
+	if (!end)
+		throw CommandListSyntaxError(L"Unterminated IniParam index", token_pos);
+	if (separator != std::wstring_view::npos)
+		throw CommandListSyntaxError(L"IniParam ranges require an assignment target", token_pos);
+
+	wstring error;
+	auto param = std::make_shared<IndexedIniParam>();
+	if (!param->Parse(operand.substr(0, end), separator, ini_namespace, scope, &error))
+		throw CommandListSyntaxError(error, token_pos);
+
+	param->Reserve();
+	indexed_ini_param = std::move(param);
+	type = ParamOverrideType::INI_PARAM;
+	return end;
 }
 
 bool CommandListOperand::parse_ini_param(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)
@@ -6328,6 +6359,9 @@ bool ParseCommandListIniParamOverride(const wchar_t *section,
 		const wchar_t *key, wstring *val, CommandList *command_list,
 		const wstring *ini_namespace, const CompoundAssignment *compound)
 {
+	if (size_t open = IndexedIniParamPrefixLength(key))
+		return ParseIndexedIniParamAssignment(section, key, open, val, command_list, ini_namespace);
+
 	ParamOverride *param = new ParamOverride();
 
 	if (!ParseIniParamName(key, &param->param_idx, &param->param_component))

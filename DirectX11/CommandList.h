@@ -27,10 +27,22 @@
 // include Hacker*.h, which includes Globals.h, which includes us):
 class HackerDevice;
 class HackerContext;
+class IndexedIniParam;
 enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
 class ResourceFilterTarget;
 struct ResolvedResource;
+
+// Adds consistent "3DMigoto" prefix to frame analysis log with appropriate
+// level of indentation for the current recursion level. Using a
+// macro instead of a function for this to concatenate static strings:
+#define COMMAND_LIST_LOG(state, fmt, ...) \
+	do { \
+		(state)->mHackerContext->FrameAnalysisLog("3DMigoto%*s " fmt, state->recursion + state->extra_indent, "", __VA_ARGS__); \
+	} while (0)
+
+std::string log_float(float value);
+bool is_operator_char(wchar_t c);
 
 struct InputLayoutElementOverride {
 	struct Match {
@@ -63,6 +75,9 @@ public:
 	DrawCallInfo *call_info;
 	bool post;
 	bool aborted;
+
+	// IniParam assignments use this to detect failed reads in nested expressions.
+	unsigned invalid_ini_param_reads;
 
 	bool scissor_valid;
 	D3D11_RECT scissor_rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
@@ -1983,6 +1998,7 @@ public:
 	// For INI_PARAM type:
 	float DirectX::XMFLOAT4::*param_component;
 	int param_idx;
+	std::shared_ptr<IndexedIniParam> indexed_ini_param;
 
 	// For VARIABLE type:
 	float *var_ftarget;
@@ -2007,6 +2023,7 @@ public:
 
 	bool parse_float(std::wstring_view operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length);
 	bool parse_ini_param(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	size_t parse_indexed_ini_param(std::wstring_view operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_variable(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_slot(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_target(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);

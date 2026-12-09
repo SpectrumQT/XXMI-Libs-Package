@@ -14,6 +14,7 @@
 #include "log.h"
 #include "Globals.h"
 #include "Override.h"
+#include "IndexedIniParam.h"
 #include "Hunting.h"
 #include "ShaderRegex.h"
 #include "cursor.h"
@@ -527,6 +528,9 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 
 	// Key / Val pair
 	delim = wline->find(L"=");
+	if (wline->find(L'[') < delim && IsCommandListSection(section->c_str()))
+		delim = FindIndexedIniParamAssignmentDelimiter(*wline, delim);
+
 	if (delim != wline->npos) {
 		// Strip whitespace around delimiter:
 		last = wline->find_last_not_of(L" \t", delim - 1);
@@ -2396,6 +2400,10 @@ static bool ParseCommandListLine(const wchar_t *ini_section,
 		return true;
 
 	if (ParseCommandListIniParamOverride(ini_section, lhs, rhs, command_list, ini_namespace))
+		return true;
+
+	// An invalid indexed key is already reported by its own parser.
+	if (IndexedIniParamPrefixLength(lhs))
 		return true;
 
 	if (ParseCommandListResourceCopyTargetDirective(ini_section, lhs, rhs, command_list, ini_namespace))

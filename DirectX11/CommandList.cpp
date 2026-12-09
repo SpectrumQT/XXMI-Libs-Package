@@ -10425,10 +10425,8 @@ bool ParseCommandListResourceCopyTargetDirective(
 
 #pragma region CompoundAssignment
 
-// Takes "$x +" / "1" (from "$x += 1") apart:
-// target, binary operator and right hand side.
-static bool split_compound_assignment(const wchar_t *key, const wstring *val,
-		wstring *target, wstring *op, wstring *rhs)
+// Takes "$x +" (from "$x += 1") apart into target and binary operator.
+static bool SplitCompoundAssignment(const wchar_t *key, wstring *target, wstring *op)
 {
 	// Longest first so "<<" is not taken as "<":
 	static const wchar_t *compound_operators[] = {
@@ -10444,12 +10442,11 @@ static bool split_compound_assignment(const wchar_t *key, const wstring *val,
 		if (key_len > len && !wcscmp(key + key_len - len, candidate)) {
 			target->assign(key, key_len - len);
 			*op = candidate;
-			*rhs = *val;
 			break;
 		}
 	}
 
-	if (op->empty() || rhs->empty())
+	if (op->empty())
 		return false;
 
 	// "$x +" keeps the space before the operator:
@@ -10498,24 +10495,14 @@ static bool parse_compound_pool_variable(const wchar_t *section, const CompoundA
 	return true;
 }
 
-// $x += 1, x0 *= 2, $PoolFoo[$i] |= 4 and every other binary operator.
-// The target's own assignment parser builds the command,
+// Maps the target text to the assignment parser that builds the command,
 // from the expression "target op (rhs)" that parse_compound assembles.
-CompoundAssignmentResult ParseCommandListCompoundAssignment(const wchar_t *section,
-		const wchar_t *key, wstring *val, const wstring *raw_line,
+// A new kind of target is one more case here.
+static CompoundAssignmentResult parse_compound_target(const wchar_t *section,
+		const CompoundAssignment &compound, wstring *rhs,
 		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace)
 {
-	CompoundAssignment compound;
-	wstring rhs;
-
-	if (!split_compound_assignment(key, val, &compound.target, &compound.op, &rhs))
-		return CompoundAssignmentResult::NOT_COMPOUND;
-
-	// Frame analysis log shows the line as written
-	// ("$x +" + "= 1" when there is no raw line to take it from):
-	compound.line = raw_line ? *raw_line : wstring(key) + L"= " + *val;
-
 	const wstring &target = compound.target;
 	bool parsed;
 	if (!target.compare(0, 5, L"local")) {
@@ -10526,19 +10513,38 @@ CompoundAssignmentResult ParseCommandListCompoundAssignment(const wchar_t *secti
 		log_compound_error(L"Compound assignment target must be a single variable", compound.line, section, ini_namespace);
 		parsed = false;
 	} else if (target[0] == L'$' && target.back() == L']') {
-		parsed = parse_compound_pool_variable(section, compound, &rhs, command_list, ini_namespace);
+		parsed = parse_compound_pool_variable(section, compound, rhs, command_list, ini_namespace);
 	} else if (target[0] == L'$') {
-		parsed = ParseCommandListVariableAssignment(section, target.c_str(), &rhs, NULL, command_list, pre_command_list, post_command_list, ini_namespace, &compound);
+		parsed = ParseCommandListVariableAssignment(section, target.c_str(), rhs, nullptr, command_list, pre_command_list, post_command_list, ini_namespace, &compound);
 	} else {
 		// Not an assignable target: leave the line to "Unrecognised entry".
 		int param_idx;
 		float DirectX::XMFLOAT4::*param_component;
 		if (!is_single_token(target) || !ParseIniParamName(target.c_str(), &param_idx, &param_component))
 			return CompoundAssignmentResult::NOT_COMPOUND;
-		parsed = ParseCommandListIniParamOverride(section, target.c_str(), &rhs, command_list, ini_namespace, &compound);
+		parsed = ParseCommandListIniParamOverride(section, target.c_str(), rhs, command_list, ini_namespace, &compound);
 	}
 
 	return parsed ? CompoundAssignmentResult::PARSED : CompoundAssignmentResult::INVALID;
+}
+
+// $x += 1, x0 *= 2, $PoolFoo[$i] |= 4 and every other binary operator.
+CompoundAssignmentResult ParseCommandListCompoundAssignment(const wchar_t *section,
+		const wchar_t *key, wstring *val, const wstring *raw_line,
+		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
+		const wstring *ini_namespace)
+{
+	CompoundAssignment compound;
+	wstring rhs = *val;
+
+	if (!SplitCompoundAssignment(key, &compound.target, &compound.op) || rhs.empty())
+		return CompoundAssignmentResult::NOT_COMPOUND;
+
+	// Frame analysis log shows the line as written
+	// ("$x +" + "= 1" when there is no raw line to take it from):
+	compound.line = raw_line ? *raw_line : wstring(key) + L"= " + *val;
+
+	return parse_compound_target(section, compound, &rhs, command_list, pre_command_list, post_command_list, ini_namespace);
 }
 
 #pragma endregion CompoundAssignment

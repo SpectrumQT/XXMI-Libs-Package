@@ -2417,6 +2417,32 @@ static bool ParseCommandListLine(const wchar_t *ini_section,
 	return ParseCommandListLine(ini_section, lhs, &srhs, raw_line, command_list, command_list, NULL, NULL, ini_namespace);
 }
 
+static constexpr std::wstring_view POST_PREFIX = L"post ";
+static constexpr std::wstring_view PRE_PREFIX = L"pre ";
+
+// Runs before the key is lowercased when called from ParseIniKeyValLine.
+static bool StartsWithNoCase(std::wstring_view key, std::wstring_view prefix)
+{
+	return key.size() >= prefix.size() && !_wcsnicmp(key.data(), prefix.data(), prefix.size());
+}
+
+size_t TimingPrefixLength(std::wstring_view key, bool *post)
+{
+	if (StartsWithNoCase(key, POST_PREFIX)) {
+		if (post)
+			*post = true;
+		return POST_PREFIX.size();
+	}
+
+	if (StartsWithNoCase(key, PRE_PREFIX)) {
+		if (post)
+			*post = false;
+		return PRE_PREFIX.size();
+	}
+
+	return 0;
+}
+
 // This tries to parse each line in a section in order as part of a command
 // list. A list of keys that may be parsed elsewhere can be passed in so that
 // it can warn about unrecognised keys and detect duplicate keys that aren't
@@ -2494,13 +2520,12 @@ static void ParseCommandList(const wchar_t *id,
 		explicit_command_list = NULL;
 		key_ptr = key->c_str();
 		if (post_command_list) {
-			if (!key->compare(0, 5, L"post ")) {
-				key_ptr += 5;
-				command_list = post_command_list;
-				explicit_command_list = post_command_list;
-			} else if (!key->compare(0, 4, L"pre ")) {
-				key_ptr += 4;
-				explicit_command_list = pre_command_list;
+			bool post;
+			if (size_t prefix = TimingPrefixLength(*key, &post)) {
+				key_ptr += prefix;
+				explicit_command_list = post ? post_command_list : pre_command_list;
+				if (post)
+					command_list = post_command_list;
 			}
 		}
 

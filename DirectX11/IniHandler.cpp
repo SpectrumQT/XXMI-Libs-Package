@@ -2381,6 +2381,11 @@ static bool ParseCommandListLine(const wchar_t *ini_section,
 		CommandList *post_command_list,
 		const wstring *ini_namespace)
 {
+	// An invalid compound line is already reported:
+	// the plain parsers would take its key "$x +" for "$x".
+	if (ParseCommandListCompoundAssignment(ini_section, lhs, rhs, raw_line, command_list, pre_command_list, post_command_list, ini_namespace) != CompoundAssignmentResult::NOT_COMPOUND)
+		return true;
+
 	if (ParseCommandListVariableAssignment(ini_section, lhs, rhs, raw_line, command_list, pre_command_list, post_command_list, ini_namespace))
 		return true;
 

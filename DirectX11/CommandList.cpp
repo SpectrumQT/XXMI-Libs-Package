@@ -5842,61 +5842,107 @@ static void log_syntax_tree(T token, const char *msg)
 
 #pragma region CommandListExpressions
 
+// Runs the precedence passes over a tokenised expression and finalises it.
+// Syntax errors propagate as CommandListSyntaxError, like from tokenise():
+// the caller catches both and reports them against the text they came from.
+static std::shared_ptr<CommandListEvaluatable> transform_expression(CommandListSyntaxTree &tree, uint32_t operator_mask)
+{
+	group_parenthesis(&tree);
+
+	if (operator_mask & OP_UNARY)
+		transform_operators_recursive(&tree, unary_operators, ARRAYSIZE(unary_operators), true, true);
+
+	if (operator_mask & OP_EXPONENT)
+		transform_operators_recursive(&tree, exponent_operators, ARRAYSIZE(exponent_operators), true, false);
+
+	if (operator_mask & OP_MULTIPLICATION)
+		transform_operators_recursive(&tree, multi_division_operators, ARRAYSIZE(multi_division_operators), false, false);
+
+	if (operator_mask & OP_ADD_SUBTRACT)
+		transform_operators_recursive(&tree, add_subtract_operators, ARRAYSIZE(add_subtract_operators), false, false);
+
+	if (operator_mask & OP_SHIFT)
+		transform_operators_recursive(&tree, shift_operators, ARRAYSIZE(shift_operators), false, false);
+
+	if (operator_mask & OP_RELATIONAL)
+		transform_operators_recursive(&tree, relational_operators, ARRAYSIZE(relational_operators), false, false);
+
+	if (operator_mask & OP_EQUALITY)
+		transform_operators_recursive(&tree, equality_operators, ARRAYSIZE(equality_operators), false, false);
+
+	if (operator_mask & OP_BITWISE_AND)
+		transform_operators_recursive(&tree, bitwise_and_operators, ARRAYSIZE(bitwise_and_operators), false, false);
+
+	if (operator_mask & OP_BITWISE_XOR)
+		transform_operators_recursive(&tree, bitwise_xor_operators, ARRAYSIZE(bitwise_xor_operators), false, false);
+
+	if (operator_mask & OP_BITWISE_OR)
+		transform_operators_recursive(&tree, bitwise_or_operators, ARRAYSIZE(bitwise_or_operators), false, false);
+
+	if (operator_mask & OP_AND)
+		transform_operators_recursive(&tree, and_operators, ARRAYSIZE(and_operators), false, false);
+
+	if (operator_mask & OP_OR)
+		transform_operators_recursive(&tree, or_operators, ARRAYSIZE(or_operators), false, false);
+
+	return tree.finalise();
+}
+
+static void log_expression_syntax_error(const wstring *expression, const CommandListSyntaxError &e)
+{
+	LogOverlay(LOG_WARNING_MONOSPACE,
+			"Syntax Error: %S\n"
+			"              %*s: %S\n",
+			expression->c_str(), (int)e.pos+1, "^", e.msg.c_str());
+}
+
 bool CommandListExpression::parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope)
 {
 	CommandListSyntaxTree tree(0);
-
 	uint32_t operator_mask = 0;
 
 	try {
 		tokenise(expression, &tree, ini_namespace, scope, &operator_mask);
-
-		group_parenthesis(&tree);
-
-		if (operator_mask & OP_UNARY)
-			transform_operators_recursive(&tree, unary_operators, ARRAYSIZE(unary_operators), true, true);
-
-		if (operator_mask & OP_EXPONENT)
-			transform_operators_recursive(&tree, exponent_operators, ARRAYSIZE(exponent_operators), true, false);
-
-		if (operator_mask & OP_MULTIPLICATION)
-			transform_operators_recursive(&tree, multi_division_operators, ARRAYSIZE(multi_division_operators), false, false);
-
-		if (operator_mask & OP_ADD_SUBTRACT)
-			transform_operators_recursive(&tree, add_subtract_operators, ARRAYSIZE(add_subtract_operators), false, false);
-
-		if (operator_mask & OP_SHIFT)
-			transform_operators_recursive(&tree, shift_operators, ARRAYSIZE(shift_operators), false, false);
-
-		if (operator_mask & OP_RELATIONAL)
-			transform_operators_recursive(&tree, relational_operators, ARRAYSIZE(relational_operators), false, false);
-
-		if (operator_mask & OP_EQUALITY)
-			transform_operators_recursive(&tree, equality_operators, ARRAYSIZE(equality_operators), false, false);
-
-		if (operator_mask & OP_BITWISE_AND)
-			transform_operators_recursive(&tree, bitwise_and_operators, ARRAYSIZE(bitwise_and_operators), false, false);
-
-		if (operator_mask & OP_BITWISE_XOR)
-			transform_operators_recursive(&tree, bitwise_xor_operators, ARRAYSIZE(bitwise_xor_operators), false, false);
-
-		if (operator_mask & OP_BITWISE_OR)
-			transform_operators_recursive(&tree, bitwise_or_operators, ARRAYSIZE(bitwise_or_operators), false, false);
-
-		if (operator_mask & OP_AND)
-			transform_operators_recursive(&tree, and_operators, ARRAYSIZE(and_operators), false, false);
-
-		if (operator_mask & OP_OR)
-			transform_operators_recursive(&tree, or_operators, ARRAYSIZE(or_operators), false, false);
-
-		evaluatable = tree.finalise();
+		evaluatable = transform_expression(tree, operator_mask);
 		log_syntax_tree(evaluatable, "Final syntax tree:\n");
 		return true;
 	} catch (const CommandListSyntaxError &e) {
-		LogOverlay(LOG_WARNING_MONOSPACE,
-				"Syntax Error: %S\n"
-				"              %*s: %S\n",
-				expression->c_str(), (int)e.pos+1, "^", e.msg.c_str());
+		log_expression_syntax_error(expression, e);
+		return false;
+	}
+}
+
+bool CommandListExpression::parse_compound(const wstring *target, const wstring *op, const wstring *rhs, const wstring *ini_namespace, CommandListScope *scope)
+{
+	CommandListSyntaxTree tree(0);
+	auto rhs_tree = std::make_shared<CommandListSyntaxTree>(0);
+	uint32_t operator_mask = 0;
+
+	// "$x += 1" evaluates as "$x + (1)":
+	// the target becomes the left operand,
+	// and the right hand side is a tree of its own so it is evaluated whole.
+	try {
+		tokenise(target, &tree, ini_namespace, scope, &operator_mask);
+	} catch (const CommandListSyntaxError &e) {
+		log_expression_syntax_error(target, e);
+		return false;
+	}
+
+	// Grouped on its own, so a parenthesis cannot pair across the two sides
+	// ("$x -= 1) + (2" is not "$x - (1) + (2)").
+	try {
+		tokenise(rhs, rhs_tree.get(), ini_namespace, scope, &operator_mask);
+		group_parenthesis(rhs_tree.get());
+
+		operator_mask |= GetOperatorMask(op->c_str(), op->size());
+		tree.tokens.emplace_back(make_shared<CommandListOperatorToken>(0, *op));
+		tree.tokens.push_back(rhs_tree);
+
+		evaluatable = transform_expression(tree, operator_mask);
+		log_syntax_tree(evaluatable, "Final syntax tree:\n");
+		return true;
+	} catch (const CommandListSyntaxError &e) {
+		log_expression_syntax_error(rhs, e);
 		return false;
 	}
 }
@@ -6350,6 +6396,15 @@ bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstrin
 	return false;
 }
 
+// A compound line never falls through to the plain parsers,
+// which would stay silent about a target they cannot resolve:
+static bool log_compound_error(const wchar_t *reason, const wstring &line, const wchar_t *section, const wstring *ini_namespace)
+{
+	LogOverlayW(LOG_WARNING, L"%ls: \"%ls\"\n - [%ls] @ [%ls]\n",
+		reason, line.c_str(), section, ini_namespace->c_str());
+	return false;
+}
+
 // Parse IniParams overrides, in forms such as
 // x = 0.3 (set parameter to specific value, e.g. for shader partner filtering)
 // y2 = ps-t0 (use parameter for texture filtering based on texture slot of shader type)
@@ -6357,20 +6412,26 @@ bool CommandListOperand::parse_ini_keywords(const wstring* operand, const wstrin
 // w4 = res_width / res_height (set parameter to resolution width/height)
 bool ParseCommandListIniParamOverride(const wchar_t *section,
 		const wchar_t *key, wstring *val, CommandList *command_list,
-		const wstring *ini_namespace)
+		const wstring *ini_namespace, const CompoundAssignment *compound)
 {
 	ParamOverride *param = new ParamOverride();
 
 	if (!ParseIniParamName(key, &param->param_idx, &param->param_component))
 		goto bail;
 
-	if (!param->expression.parse(val, ini_namespace, command_list->scope))
+	if (compound) {
+		if (!param->expression.parse_compound(&compound->target, &compound->op, val, ini_namespace, command_list->scope))
+			goto bail;
+	} else if (!param->expression.parse(val, ini_namespace, command_list->scope))
 		goto bail;
 
 	// Reserve space in IniParams for this variable:
 	G->iniParamsReserved = std::max(G->iniParamsReserved, param->param_idx + 1);
 
-	param->ini_line = L"[" + wstring(section) + L"] " + wstring(key) + L" = " + *val;
+	if (compound)
+		param->ini_line = L"[" + wstring(section) + L"] " + compound->line;
+	else
+		param->ini_line = L"[" + wstring(section) + L"] " + wstring(key) + L" = " + *val;
 	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(param));
 	return true;
 bail:
@@ -6381,7 +6442,7 @@ bail:
 bool ParseCommandListVariableAssignment(const wchar_t *section,
 		const wchar_t *key, wstring *val, const wstring *raw_line,
 		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
-		const wstring *ini_namespace)
+		const wstring *ini_namespace, const CompoundAssignment *compound)
 {
 	wstring line = key;
 
@@ -6427,6 +6488,10 @@ bool ParseCommandListVariableAssignment(const wchar_t *section,
 	if (name.back() == L']')
 		return false;
 
+	// The peeked token must be the whole target, or the junk after it would be dropped.
+	if (compound && name != compound->target)
+		return log_compound_error(L"Compound assignment target must be a single variable", compound->line, section, ini_namespace);
+
 	CommandListVariable* var = nullptr;
 
 	bool loading_user_config = *ini_namespace == G->user_config;
@@ -6450,6 +6515,8 @@ bool ParseCommandListVariableAssignment(const wchar_t *section,
 		// TODO: Refactor syntax parsing errors reporting.
 		if (var && var->flags & VariableFlags::LOCKED)
 			return args.Fail();
+		else if (compound)
+			return log_compound_error(L"Unknown compound assignment target", compound->line, section, ini_namespace);
 		else
 			return false;
 	}
@@ -6458,10 +6525,16 @@ bool ParseCommandListVariableAssignment(const wchar_t *section,
 
 	command->var = var;
 
-	if (!command->expression.parse(val, ini_namespace, command_list->scope))
+	if (compound) {
+		if (!command->expression.parse_compound(&compound->target, &compound->op, val, ini_namespace, command_list->scope))
+			goto bail;
+	} else if (!command->expression.parse(val, ini_namespace, command_list->scope))
 		goto bail;
 
-	command->ini_line = L"[" + wstring(section) + L"] " + line + L" = " + *val;
+	if (compound)
+		command->ini_line = L"[" + wstring(section) + L"] " + compound->line;
+	else
+		command->ini_line = L"[" + wstring(section) + L"] " + line + L" = " + *val;
 	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(command));
 	return true;
 
@@ -10151,7 +10224,8 @@ void LayoutElementOperation::run(CommandListState* state)
 #pragma region PoolVariableOperation
 
 CommandListCommand* parse_pool_variable_operation(
-	const wchar_t *section, ResourceCopyTarget& dst, wstring *val, CommandList *command_list, const wstring *ini_namespace, const wchar_t* key
+	const wchar_t *section, ResourceCopyTarget& dst, wstring *val, CommandList *command_list, const wstring *ini_namespace, const wchar_t* key,
+	const CompoundAssignment *compound = NULL
 )
 {
 	//LogInfoW(L"parse_pool_variable_operation dst_type=%ls, dst_mode=%ls, val=%ls\n",
@@ -10173,6 +10247,8 @@ CommandListCommand* parse_pool_variable_operation(
 			if (ParseFloatToken(*val, value, len))
 				RegisterUnknownSetting(key, value);
 		}
+		if (compound)
+			log_compound_error(L"Unknown compound assignment target", compound->line, section, ini_namespace);
 		return nullptr;
 	}
 
@@ -10181,7 +10257,10 @@ CommandListCommand* parse_pool_variable_operation(
 
 	PoolVariableOperation* command = new PoolVariableOperation();
 
-	if (!command->expression.parse(val, ini_namespace, command_list->scope))
+	if (compound) {
+		if (!command->expression.parse_compound(&compound->target, &compound->op, val, ini_namespace, command_list->scope))
+			goto bail;
+	} else if (!command->expression.parse(val, ini_namespace, command_list->scope))
 		goto bail;
 
 	command->dst = std::move(dst);
@@ -10430,6 +10509,125 @@ bool ParseCommandListResourceCopyTargetDirective(
 	return true;
 }
 
+#pragma region CompoundAssignment
+
+// Takes "$x +" / "1" (from "$x += 1") apart:
+// target, binary operator and right hand side.
+static bool split_compound_assignment(const wchar_t *key, const wstring *val,
+		wstring *target, wstring *op, wstring *rhs)
+{
+	// Longest first so "<<" is not taken as "<":
+	static const wchar_t *compound_operators[] = {
+		L"**", L"//", L"<<", L">>", L"&&", L"||",
+		L"+", L"-", L"*", L"/", L"%", L"&", L"|", L"^",
+	};
+
+	// The ini reader split "$x += 1" at the "=",
+	// which leaves the operator at the end of the key:
+	size_t key_len = wcslen(key);
+	for (const wchar_t *candidate : compound_operators) {
+		size_t len = wcslen(candidate);
+		if (key_len > len && !wcscmp(key + key_len - len, candidate)) {
+			target->assign(key, key_len - len);
+			*op = candidate;
+			*rhs = *val;
+			break;
+		}
+	}
+
+	if (op->empty() || rhs->empty())
+		return false;
+
+	// "$x +" keeps the space before the operator:
+	target->erase(target->find_last_not_of(L" \t") + 1);
+	return !target->empty();
+}
+
+// Whitespace inside brackets belongs to a pool index ($Pool[$i + 1]);
+// anywhere else it would leave junk next to the target ("$x ++= 1", "$x foo += 1").
+static bool is_single_token(const wstring &target)
+{
+	int depth = 0;
+
+	for (wchar_t c : target) {
+		if (c == L'[')
+			depth++;
+		else if (c == L']')
+			depth--;
+		else if (depth <= 0 && iswspace(c))
+			return false;
+	}
+
+	return true;
+}
+
+static bool parse_compound_pool_variable(const wchar_t *section, const CompoundAssignment &compound,
+		wstring *rhs, CommandList *command_list, const wstring *ini_namespace)
+{
+	// As in ParseCommandListResourceCopyTargetDirective,
+	// an unresolved pool variable still parses as VARIABLE,
+	// and parse_pool_variable_operation rejects or records it:
+	ResourceCopyTarget dst;
+	if (!dst.ParseTarget(compound.target.c_str(), false, ini_namespace, command_list->scope, true, true)
+		&& dst.evaluation_mode != ResourceCopyTargetEvaluationMode::VARIABLE)
+		return log_compound_error(L"Unknown compound assignment target", compound.line, section, ini_namespace);
+
+	if (dst.evaluation_mode != ResourceCopyTargetEvaluationMode::VARIABLE)
+		return log_compound_error(L"Compound assignment target must be a single pool variable, not [*] or a range", compound.line, section, ini_namespace);
+
+	CommandListCommand *operation = parse_pool_variable_operation(section, dst, rhs, command_list, ini_namespace, compound.target.c_str(), &compound);
+	if (!operation)
+		return false;
+
+	operation->ini_line = L"[" + wstring(section) + L"] " + compound.line;
+	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(operation));
+	return true;
+}
+
+// $x += 1, x0 *= 2, $PoolFoo[$i] |= 4 and every other binary operator.
+// The target's own assignment parser builds the command,
+// from the expression "target op (rhs)" that parse_compound assembles.
+CompoundAssignmentResult ParseCommandListCompoundAssignment(const wchar_t *section,
+		const wchar_t *key, wstring *val, const wstring *raw_line,
+		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
+		const wstring *ini_namespace)
+{
+	CompoundAssignment compound;
+	wstring rhs;
+
+	if (!split_compound_assignment(key, val, &compound.target, &compound.op, &rhs))
+		return CompoundAssignmentResult::NOT_COMPOUND;
+
+	// Frame analysis log shows the line as written
+	// ("$x +" + "= 1" when there is no raw line to take it from):
+	compound.line = raw_line ? *raw_line : wstring(key) + L"= " + *val;
+
+	const wstring &target = compound.target;
+	bool parsed;
+	if (!target.compare(0, 5, L"local")) {
+		// Its plain parser would declare the variable and assign the right hand side alone.
+		log_compound_error(L"Compound assignment cannot declare a local variable", compound.line, section, ini_namespace);
+		parsed = false;
+	} else if (target[0] == L'$' && !is_single_token(target)) {
+		log_compound_error(L"Compound assignment target must be a single variable", compound.line, section, ini_namespace);
+		parsed = false;
+	} else if (target[0] == L'$' && target.back() == L']') {
+		parsed = parse_compound_pool_variable(section, compound, &rhs, command_list, ini_namespace);
+	} else if (target[0] == L'$') {
+		parsed = ParseCommandListVariableAssignment(section, target.c_str(), &rhs, NULL, command_list, pre_command_list, post_command_list, ini_namespace, &compound);
+	} else {
+		// Not an assignable target: leave the line to "Unrecognised entry".
+		int param_idx;
+		float DirectX::XMFLOAT4::*param_component;
+		if (!is_single_token(target) || !ParseIniParamName(target.c_str(), &param_idx, &param_component))
+			return CompoundAssignmentResult::NOT_COMPOUND;
+		parsed = ParseCommandListIniParamOverride(section, target.c_str(), &rhs, command_list, ini_namespace, &compound);
+	}
+
+	return parsed ? CompoundAssignmentResult::PARSED : CompoundAssignmentResult::INVALID;
+}
+
+#pragma endregion CompoundAssignment
 
 #pragma region ParseFlowControl
 

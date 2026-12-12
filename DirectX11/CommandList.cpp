@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <optional>
+#include <ranges>
 #include <sstream>
 #include <tuple>
 #include <utility>
@@ -974,10 +975,9 @@ void optimise_command_lists(HackerDevice *device)
 			ignore_cto_post = ignore_cto_post && tof->texture_override->post_command_list.noop();
 		}
 
-		// Go through each registered command list and remove any
-		// commands that are noops to eliminate the runtime overhead of
-		// processing these
-		for (CommandList *command_list : registered_command_lists) {
+		// Nested branches are registered after their parents. Visit them
+		// first so an empty else-if chain collapses in a single pass.
+		for (CommandList *command_list : std::views::reverse(registered_command_lists)) {
 			for (i = 0; i < command_list->commands.size(); ) {
 				if (command_list->commands[i]->noop(command_list->post, ignore_cto_pre, ignore_cto_post)) {
 					LogInfo("Optimised out %s %S\n",

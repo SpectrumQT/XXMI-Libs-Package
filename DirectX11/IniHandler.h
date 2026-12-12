@@ -1,6 +1,7 @@
 #include "HackerDevice.h"
 
 #include <string_view>
+#include <unordered_set>
 
 void FlagConfigReload(HackerDevice *device, void *private_data);
 void ToggleInput(HackerDevice *device, void *private_data);
@@ -104,7 +105,8 @@ bool get_section_namespace(const wchar_t *section, wstring *ret);
 // it when it exists there, else relative to the 3DMigoto directory. A path of
 // MAX_PATH or more is given in the \\?\ form. False when the 3DMigoto
 // directory is unknown.
-bool ResolveConfigFilePath(const wstring &namespace_path, const wchar_t *filename, wstring *path);
+bool ResolveConfigFilePath(const wstring &namespace_path, const wchar_t *filename, wstring *path,
+		const std::unordered_set<wstring> *included_files = nullptr);
 wstring get_namespaced_var_name_lower(const wstring& low_name, const wstring* ini_namespace);
 
 // A [ShaderRegex...] group of the loaded config as it is written, for

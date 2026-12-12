@@ -403,7 +403,8 @@ static const wstring &migoto_directory()
 	return dir;
 }
 
-bool ResolveConfigFilePath(const wstring &namespace_path, const wchar_t *filename, wstring *path)
+bool ResolveConfigFilePath(const wstring &namespace_path, const wchar_t *filename, wstring *path,
+		const std::unordered_set<wstring> *included_files)
 {
 	const wstring &dir = migoto_directory();
 
@@ -413,7 +414,7 @@ bool ResolveConfigFilePath(const wstring &namespace_path, const wchar_t *filenam
 
 	if (!namespace_path.empty()) {
 		*path = long_path_for_open(dir + namespace_path + filename);
-		if (GetFileAttributes(path->c_str()) != INVALID_FILE_ATTRIBUTES)
+		if ((included_files && included_files->contains(*path)) || GetFileAttributes(path->c_str()) != INVALID_FILE_ATTRIBUTES)
 			return true;
 	}
 
@@ -897,14 +898,16 @@ static bool matches_globbing_vector(wchar_t *filename, vector<pcre2_code*> &patt
 	return false;
 }
 
-static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path, vector<pcre2_code*> &exclude)
+static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path, vector<pcre2_code*> &exclude,
+		std::unordered_set<wstring> &included_files)
 {
 	std::set<wstring, WStringInsensitiveLess> ini_files, directories;
 	WIN32_FIND_DATA find_data;
 	HANDLE hFind;
 	wstring search_path, ini_path, ini_namespace;
 
-	search_path = wstring(migoto_path) + rel_path + L"\\*";
+	const wstring directory = wstring(migoto_path) + rel_path + L"\\";
+	search_path = directory + L"*";
 	LogInfo("    Searching \"%S\"\n", search_path.c_str());
 
 	// We want to make sure the order will be consistent in case of any
@@ -927,34 +930,27 @@ static void ParseIniFilesRecursive(wchar_t *migoto_path, const wstring &rel_path
 		if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
 			if (wcscmp(find_data.cFileName, L".") && wcscmp(find_data.cFileName, L".."))
 				directories.insert(wstring(find_data.cFileName));
-		} else if (!wcscmp(find_data.cFileName + wcslen(find_data.cFileName) - 4, L".ini")) {
+		} else if (std::wstring_view(find_data.cFileName).ends_with(L".ini")) {
 			ini_files.insert(wstring(find_data.cFileName));
 		} else {
+			if (!(find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+				included_files.insert(long_path_for_open(directory + find_data.cFileName));
 			LogDebug("    Not a directory or ini file: \"%S\"\n", find_data.cFileName);
 		}
 	} while (FindNextFile(hFind, &find_data));
 
 	FindClose(hFind);
 
-	for (wstring i: ini_files) {
+	for (const wstring &i: ini_files) {
 		ini_namespace = rel_path + wstring(L"\\") + i;
-		ini_path = wstring(migoto_path) + ini_namespace;
+		ini_path = directory + i;
 		LogInfo("    Processing \"%S\"\n", ini_path.c_str());
 		ParseNamespacedIniFile(ini_path.c_str(), &ini_namespace);
 	}
 
-	for (wstring i: directories) {
+	for (const wstring &i: directories) {
 		ini_namespace = rel_path + wstring(L"\\") + i;
-		ParseIniFilesRecursive(migoto_path, ini_namespace, exclude);
-	}
-}
-
-static bool IniHasKey(const wchar_t *section, const wchar_t *key)
-{
-	try {
-		return !!ini_sections.at(section).kv_map.count(key);
-	} catch (std::out_of_range) {
-		return false;
+		ParseIniFilesRecursive(migoto_path, ini_namespace, exclude, included_files);
 	}
 }
 
@@ -990,100 +986,61 @@ const std::wstring& GetIniNamespace(const wchar_t* section, const wstring* overr
 	return override ? *override : GetIniSectionNamespace(section);
 }
 
-// This emulates the behaviour of the old GetPrivateProfileString API to
-// facilitate switching to our own ini parser. Later we might consider changing
-// the return values (e.g. return found/not found instead of string length),
-// but we need to check that we don't depend on the existing behaviour first.
-// Note that it is the only GetIni...() function that does not perform any
-// automatic logging of present values
+// The name passed by a section parser points into the map node it is
+// iterating. Only that exact pointer can bypass the case-insensitive lookup.
+struct IniSectionScope {
+	static inline thread_local const IniSections::value_type *current = nullptr;
+	const IniSections::value_type *previous = current;
+
+	explicit IniSectionScope(const IniSections::value_type &section) { current = &section; }
+	~IniSectionScope() { current = previous; }
+};
+
+static const wstring *GetIniWstring(const wchar_t *section, const wchar_t *key)
+{
+	auto *entry = IniSectionScope::current;
+	if (!entry || entry->first.c_str() != section) {
+		auto it = ini_sections.find(section);
+		if (it == ini_sections.end())
+			return nullptr;
+		entry = &*it;
+	}
+
+	const auto &values = entry->second.kv_map;
+	auto it = values.find(key);
+	return it == values.end() ? nullptr : &it->second;
+}
+
 int GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def,
 	wchar_t *ret, unsigned size)
 {
-	int rc;
-	bool found = false;
-
-	auto ini_section = ini_sections.find(section);
-
-	// Switch from try-catch to more explicit and efficient checks
-	if (ini_section != ini_sections.end()) {
-		auto& kv_map = ini_section->second.kv_map;
-		auto kv_pair = kv_map.find(key);
-		if (kv_pair != kv_map.end()) {
-			const std::wstring& val = kv_pair->second;
-			// Note that we now use wcsncpy_s here with _TRUNCATE rather
-			// than wcscpy_s, because it turns out the later may just kill
-			// us immediately on overflow depending on the invalid
-			// parameter handler (refer to issue #84), and this way we more
-			// closely match the behaviour of GetPrivateProfileString.
-			if (wcsncpy_s(ret, size, val.c_str(), _TRUNCATE)) {
-				// Funky return code of GetPrivateProfileString Not
-				// sure if we depend on this - if we don't I'd like a
-				// nicer return code or to raise an exception.
-				IniWarningW(L"\"%ls=%ls\" too long\n - [%ls]\n", key, val.c_str(), section);
-				rc = size - 1;
-			} else {
-				// I'd also rather not have to calculate the string
-				// length if we don't use it
-				rc = (int)wcslen(ret);
-			}
-			found = true;
+	const auto *value = GetIniWstring(section, key);
+	if (value) {
+		if (wcsncpy_s(ret, size, value->c_str(), _TRUNCATE)) {
+			IniWarningW(L"\"%ls=%ls\" too long\n - [%ls]\n", key, value->c_str(), section);
+			return size - 1;
 		}
+	} else if (def) {
+		if (wcscpy_s(ret, size, def))
+			DoubleBeepExit();
+	} else {
+		ret[0] = L'\0';
+		return 0;
 	}
-	if (!found) {
-		if (def) {
-			if (wcscpy_s(ret, size, def)) {
-				// If someone passed in a default value that is
-				// too long, treat it as a programming error
-				// and terminate:
-				DoubleBeepExit();
-			} else
-				rc = (int)wcslen(ret);
-		} else {
-			// Return an empty string
-			ret[0] = L'\0';
-			rc = 0;
-		}
-	}
-
-	return rc;
+	return (int)wcslen(ret);
 }
 
-// Variant of the above that fills out a std::string, and doesn't bother about
-// all that size nonsense. There is no std::wstring variant of this because I
-// want to refactor out all our uses of wide characters that came from the ini
-// file courtesy of the old ini parsing API, and adding a new function that
-// returns wide characters would be counter-productive to that goal.
 bool GetIniString(const wchar_t *section, const wchar_t *key, const wchar_t *def, std::string *ret)
 {
-	std::wstring wret;
-	bool found = false;
-
 	if (!ret) {
 		LogInfo("BUG: Misuse of GetIniString()\n");
 		DoubleBeepExit();
 	}
 
-	// Switch from try-catch to more explicit and efficient checks
-	auto ini_section = ini_sections.find(section);
-	if (ini_section != ini_sections.end()) {
-		auto& kv_map = ini_section->second.kv_map;
-		auto kv_pair = kv_map.find(key);
-		if (kv_pair != kv_map.end()) {
-			wret = kv_pair->second;
-			found = true;
-		}
-	}
-	if (!found) {
-		if (def)
-			wret = def;
-		else
-			wret = L"";
-	}
-
-	// TODO: Get rid of all the wide character strings that the old ini
-	// parsing API forced on us so we don't need this re-conversion:
-	*ret = std::string(wret.begin(), wret.end());
-	return found;
+	const auto *value = GetIniWstring(section, key);
+	const std::wstring_view text = value ? std::wstring_view(*value) : std::wstring_view(def ? def : L"");
+	ret->assign(text.begin(), text.end());
+	return value != nullptr;
 }
 
 // For sections that allow the same key to be used multiple times with
@@ -1125,19 +1082,6 @@ static bool GetIniStringAndLog(const wchar_t *section, const wchar_t *key,
 		LogInfo("  %S=%s\n", key, ret->c_str());
 
 	return rc;
-}
-
-const wstring* GetIniWstring(const wchar_t* section, const wchar_t* key)
-{
-	auto section_it = ini_sections.find(section);
-	if (section_it == ini_sections.end())
-		return nullptr;
-
-	auto value_it = section_it->second.kv_map.find(key);
-	if (value_it == section_it->second.kv_map.end())
-		return nullptr;
-
-	return &value_it->second;
 }
 
 inline std::wstring NormalizeString(const std::wstring& value)
@@ -1707,7 +1651,7 @@ static void GetUserConfigPath(const wchar_t *migoto_path)
 		G->user_config = rel_path;
 }
 
-static void ParseIncludedIniFiles()
+static void ParseIncludedIniFiles(std::unordered_set<wstring> &included_files)
 {
 	IniSections include_sections;
 	IniSections::iterator lower, upper, i;
@@ -1792,7 +1736,7 @@ static void ParseIncludedIniFiles()
 				case 17: // include_recursive / exclude_recursive
 					if (key->c_str()[0] == L'i') {
 						if (!wcscmp(key->c_str(), L"include_recursive")) {
-							ParseIniFilesRecursive(migoto_path, rel_path, exclude);
+							ParseIniFilesRecursive(migoto_path, rel_path, exclude, included_files);
 							continue;
 						}
 					}
@@ -2266,7 +2210,8 @@ static void ParseResourceInitialData(CustomResource *custom_resource, const wcha
 static void ParseResourceSamplerState(CustomResource *custom_resource, const wchar_t *section);
 static void ParseResourceVideo(CustomResource *custom_resource, const wchar_t *section);
 
-static CustomResource* ParseResourceSection(const wchar_t* section_name, const wchar_t* resource_id_suffix)
+static CustomResource* ParseResourceSection(const wchar_t* section_name, const wchar_t* resource_id_suffix,
+		const std::unordered_set<wstring> &included_files)
 {
 	wchar_t setting[MAX_PATH];
 
@@ -2295,7 +2240,7 @@ static CustomResource* ParseResourceSection(const wchar_t* section_name, const w
 		// first, then try relative to the 3DMigoto directory:
 		wstring namespace_path, path;
 		get_namespaced_section_path(section_name, &namespace_path);
-		if (ResolveConfigFilePath(namespace_path, setting, &path))
+		if (ResolveConfigFilePath(namespace_path, setting, &path, &included_files))
 			custom_resource->filename = path;
 		else
 			LogOverlay(LOG_DIRE, "ParseResourceSection: cannot find the 3DMigoto directory\n");
@@ -2365,7 +2310,7 @@ static CustomResource* ParseResourceSection(const wchar_t* section_name, const w
 	return custom_resource;
 }
 
-static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name)
+static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name, const std::unordered_set<wstring> &included_files)
 {
 	int pool_size = GetIniInt(section_name, L"pool_size", 1, NULL);
 
@@ -2397,7 +2342,7 @@ static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name)
 	}
 	pool->spatial_radius = spatial_radius;
 
-	pool->resource_template = ParseResourceSection(section_name, L"template");
+	pool->resource_template = ParseResourceSection(section_name, L"template", included_files);
 
 	pool->resource_template->pool = pool;
 	pool->resource_template->pool_index = -1;
@@ -2426,7 +2371,7 @@ static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name)
 	return pool;
 }
 
-static void ParseResourceSections()
+static void ParseResourceSections(const std::unordered_set<wstring> &included_files)
 {
 	// Edges point at entries of the maps cleared below:
 	ClearDeferredBindFlags();
@@ -2439,22 +2384,24 @@ static void ParseResourceSections()
 	IniSections::iterator upper = prefix_upper_bound(ini_sections, wstring(L"Pool"));
 
 	for (IniSections::iterator i = lower; i != upper; i++) {
-		wstring section_name = i->first;
+		IniSectionScope scope(*i);
+		const wstring &section_name = i->first;
 
 		LogInfoW(L"[%s]\n", section_name.c_str());
 
-		ParseResourcePoolSection(section_name.c_str());
+		ParseResourcePoolSection(section_name.c_str(), included_files);
 	}
 
 	lower = ini_sections.lower_bound(wstring(L"Resource"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"Resource"));
 
 	for (IniSections::iterator i = lower; i != upper; i++) {
-		wstring section_name = i->first;
+		IniSectionScope scope(*i);
+		const wstring &section_name = i->first;
 
 		LogInfoW(L"[%s]\n", section_name.c_str());
 
-		ParseResourceSection(section_name.c_str(), nullptr);
+		ParseResourceSection(section_name.c_str(), nullptr, included_files);
 	}
 }
 
@@ -3859,12 +3806,10 @@ static void parse_texture_override_common(const wchar_t *id, TextureOverride *ov
 	ParseCommandList(id, &override->command_list, &override->post_command_list, TextureOverrideIniKeys, register_command_lists);
 }
 
-static bool texture_override_section_has_fuzzy_match_keys(const wchar_t *section)
+static bool texture_override_section_has_fuzzy_match_keys(const IniSection &section)
 {
-	int i;
-
-	for (i = 0; TextureOverrideFuzzyMatchesIniKeys[i]; i++) {
-		if (IniHasKey(section, TextureOverrideFuzzyMatchesIniKeys[i]))
+	for (int i = 0; TextureOverrideFuzzyMatchesIniKeys[i]; i++) {
+		if (section.kv_map.contains(TextureOverrideFuzzyMatchesIniKeys[i]))
 			return true;
 	}
 
@@ -4133,7 +4078,12 @@ struct SkinInputState {
 };
 
 using SkinInputs = std::set<SkinInputState>;
-using SkinCommandStack = std::array<const CommandList *, MAX_COMMAND_LIST_RECURSION + 1>;
+
+struct SkinCommandScan {
+	std::array<const CommandList *, MAX_COMMAND_LIST_RECURSION + 1> stack;
+	std::unordered_map<const CommandList *, unsigned> unchanged_depth;
+	size_t effects = 0;
+};
 
 static bool static_draw_count(DrawCommand *draw, int *count, unsigned start_arg = 1)
 {
@@ -4205,10 +4155,13 @@ static SkinInputs merge_skin_branches(SkinInputs yes, SkinInputs no)
 }
 
 static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
-		SkinOverrideCommands *found, SkinCommandStack &stack, unsigned depth = 0)
+		SkinOverrideCommands *found, SkinCommandScan &scan, unsigned depth = 0)
 {
-	if (depth > MAX_COMMAND_LIST_RECURSION || std::find(stack.begin(), stack.begin() + depth, &list) != stack.begin() + depth)
+	auto &stack = scan.stack;
+	if (depth > MAX_COMMAND_LIST_RECURSION || std::find(stack.begin(), stack.begin() + depth, &list) != stack.begin() + depth) {
+		++scan.effects;
 		return {};
+	}
 	stack[depth] = &list;
 	bool unconditional = depth == 0 && !list.post;
 	for (size_t i = 0; i < list.commands.size() && !inputs.empty(); ++i) {
@@ -4221,6 +4174,8 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 			const bool dynamic_slot = this_slot || (vertex && (dst.slot_expression || dst.IsRange()));
 			const bool uv = dynamic_slot || (vertex && dst.slot == 1);
 			const bool skin_input = dynamic_slot || (vertex && (dst.slot == 0 || dst.slot == 2));
+			if (index || uv || skin_input)
+				++scan.effects;
 			found->ib_writes += index;
 			found->uv_writes += uv;
 			found->vb0_written |= dynamic_slot || (vertex && dst.slot == 0);
@@ -4279,32 +4234,52 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 			const auto &no_list = list.post ? branch->false_commands_post : branch->false_commands_pre;
 			float condition;
 			if (branch->expression.static_evaluate(&condition)) {
-				inputs = scan_skin_commands(condition ? *yes_list : *no_list, std::move(inputs), found, stack, depth + 1);
+				inputs = scan_skin_commands(condition ? *yes_list : *no_list, std::move(inputs), found, scan, depth + 1);
 			} else {
-				auto yes = scan_skin_commands(*yes_list, inputs, found, stack, depth + 1);
-				auto no = scan_skin_commands(*no_list, std::move(inputs), found, stack, depth + 1);
+				auto yes = scan_skin_commands(*yes_list, inputs, found, scan, depth + 1);
+				auto no = scan_skin_commands(*no_list, std::move(inputs), found, scan, depth + 1);
 				inputs = merge_skin_branches(std::move(yes), std::move(no));
 			}
 			unconditional = false;
 		} else if (auto *draw = dynamic_cast<DrawCommand *>(command)) {
 			int count;
-			if (static_skin_draw_count(draw, &count))
+			if (static_skin_draw_count(draw, &count)) {
+				++scan.effects;
 				for (const auto &input : inputs)
 					if (input.vertices && input.weights != SkinWeights::UNKNOWN)
 						found->positions.push_back({ input.vertices, { count, input.weights == SkinWeights::NATIVE } });
+			}
 		} else if (const auto *run = dynamic_cast<const RunExplicitCommandList *>(command)) {
+			// A shared list may be called by hundreds of branches. With no
+			// incoming references, its reference assignments are independent
+			// of the bound vertices and weights. Reuse only complete scans
+			// that left both the inputs and the collected evidence untouched.
+			auto visit = [&](const CommandList &target) {
+				const bool independent = inputs.size() == 1 && inputs.begin()->references.empty();
+				if (independent) {
+					auto it = scan.unchanged_depth.find(&target);
+					if (it != scan.unchanged_depth.end() && depth + 1 <= it->second)
+						return;
+				}
+				const auto before = scan.effects;
+				inputs = scan_skin_commands(target, std::move(inputs), found, scan, depth + 1);
+				if (independent && before == scan.effects && inputs.size() == 1 && inputs.begin()->references.empty())
+					scan.unchanged_depth[&target] = depth + 1;
+			};
 			const auto &section = *run->command_list_section;
 			if (!list.post || run->run_pre_and_post_together)
-				inputs = scan_skin_commands(section.command_list, std::move(inputs), found, stack, depth + 1);
+				visit(section.command_list);
 			if (list.post || run->run_pre_and_post_together)
-				inputs = scan_skin_commands(section.post_command_list, std::move(inputs), found, stack, depth + 1);
+				visit(section.post_command_list);
 			unconditional = false;
 		} else if (dynamic_cast<const AbortCommand *>(command)) {
+			++scan.effects;
 			return {};
 		} else if (!dynamic_cast<const SkipCommand *>(command)) {
 			unconditional = false;
 			if (dynamic_cast<const RunCustomShaderCommand *>(command)
 			    || dynamic_cast<const CheckTextureOverrideCommand *>(command)) {
+				++scan.effects;
 				++found->ib_writes;
 				++found->uv_writes;
 				found->vb0_written = true;
@@ -4410,7 +4385,7 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 	if (!G->extended_rendering)
 		return;
 
-	SkinCommandStack stack;
+	SkinCommandScan scan;
 	for (const auto &[hash, overrides] : texture_overrides) {
 		for (const auto &override : overrides) {
 			const auto role = override.dx12_skin_role;
@@ -4420,10 +4395,10 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 			const bool without_commands = override.command_list.commands.empty() && override.post_command_list.commands.empty();
 			SkinOverrideCommands commands;
 			if (!without_commands) {
-				auto inputs = scan_skin_commands(override.command_list, SkinInputs{ {} }, &commands, stack);
+				auto inputs = scan_skin_commands(override.command_list, SkinInputs{ {} }, &commands, scan);
 				if (inputs.empty())
 					inputs.insert(SkinInputState{ nullptr, SkinWeights::UNKNOWN });
-				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, stack);
+				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, scan);
 			}
 			if (!commands.positions.empty()) {
 				auto &resources = candidates.position_resources[hash];
@@ -4531,13 +4506,14 @@ static void ParseTextureOverrideSections()
 	upper = prefix_upper_bound(ini_sections, wstring(L"TextureOverride"));
 
 	for (i = lower; i != upper; i++) {
+		IniSectionScope scope(*i);
 		id = i->first.c_str();
 
 		LogInfo("[%S]\n", id);
 
 		hash = (uint32_t)GetIniHash(id, L"Hash", 0, &found);
 		if (!found) {
-			if (texture_override_section_has_fuzzy_match_keys(id)) {
+			if (texture_override_section_has_fuzzy_match_keys(i->second)) {
 				parse_texture_override_fuzzy_match(id, fuzzy_overrides);
 				continue;
 			}
@@ -4546,7 +4522,7 @@ static void ParseTextureOverrideSections()
 			continue;
 		}
 
-		if (texture_override_section_has_fuzzy_match_keys(id))
+		if (texture_override_section_has_fuzzy_match_keys(i->second))
 			IniWarningW(L"Cannot use hash= and match options together!\n - [%ls]\n", id);
 
 		auto &overrides = texture_overrides[hash];
@@ -5783,8 +5759,10 @@ void LoadConfigFile()
 		G->gConfigInitialized = true;
 	}
 
+	// Reuse exact file names from this load's directory enumeration only.
+	std::unordered_set<wstring> included_files;
 	if (G->gConfigInitialized || !G->gSkipEarlyIncludesLoad) {
-		ParseIncludedIniFiles();
+		ParseIncludedIniFiles(included_files);
 		// User config is loaded very last to allow it to override all other ini files.
 		ParsePersistentSettings();
 	}
@@ -6092,7 +6070,7 @@ void LoadConfigFile()
 	ParseFilterSections();
 	if (G->hunting != HUNTING_MODE_DISABLED)
 		G->track_texture_subresources = true;
-	ParseResourceSections();
+	ParseResourceSections(included_files);
 
 	// Second pass for the Constants command list:
 	G->constants_command_list.clear();

@@ -233,6 +233,43 @@ def check_disk_cache_preprocessor_warning(directory):
         "F10 recompiled a shader whose preprocessing warned while cache_shaders was enabled"
 
 
+def check_command_list_redirect(directory):
+    ini = directory / "d3dx.ini"
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+
+    def configure_redirect(digit):
+        ini.write_text(f"""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+[CommandListDefault]
+$result = $result * 10 + 1
+post $result = $result * 10 + 2
+[CommandListOther]
+$result = $result * 10 + {digit}
+post $result = $result * 10 + 4
+[Present]
+$result = 0
+pre CommandListDefault = ref CommandListOther
+pre run = CommandListDefault
+pre CommandListDefault = null
+pre run = CommandListDefault
+""")
+
+    configure_redirect(3)
+    with harness(directory) as reload:
+        configure_redirect(5)
+        reload()
+        assert "$result = 3412" in settings.read_text().splitlines(), "run lost the redirected or restored pre/post commands"
+        reload()
+        assert "$result = 5412" in settings.read_text().splitlines(), "F10 kept the previous command list"
+
+
 def check_locked_user_config(directory):
     ini = directory / "d3dx.ini"
     settings = directory / "d3dx_user.ini"
@@ -288,5 +325,6 @@ if __name__ == "__main__":
         check_volume_guid_include(directory)
         check_disk_cache(directory)
         check_disk_cache_preprocessor_warning(directory)
+        check_command_list_redirect(directory)
         check_locked_user_config(directory)
     print("F10 cursor, window position, custom shader and persistent settings checks passed")

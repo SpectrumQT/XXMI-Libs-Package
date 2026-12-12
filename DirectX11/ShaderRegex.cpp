@@ -688,7 +688,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 		next++;
 		link = dynamic_cast<RunLinkedCommandList*>(i->get());
 		if (link) {
-			shader_override->command_list.vk_program.reset();
+			shader_override->command_list.program.reset();
 			next = shader_override->command_list.commands.erase(i);
 			ret = true;
 		}
@@ -699,7 +699,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 		next++;
 		link = dynamic_cast<RunLinkedCommandList*>(i->get());
 		if (link) {
-			shader_override->post_command_list.vk_program.reset();
+			shader_override->post_command_list.program.reset();
 			next = shader_override->post_command_list.commands.erase(i);
 			ret = true;
 		}

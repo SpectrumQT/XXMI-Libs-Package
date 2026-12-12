@@ -278,7 +278,7 @@ public:
 	// destruction of each object:
 	typedef std::vector<std::shared_ptr<CommandListCommand>> Commands;
 	Commands commands;
-	std::shared_ptr<const struct VkIniProgram> vk_program;
+	std::shared_ptr<const struct CommandProgram> program;
 
 	// For local/static variables. These are only used in the main pre
 	// command list as the post command list and any sub command lists (if
@@ -298,10 +298,11 @@ public:
 	unsigned executions;
 	unsigned profiling_generation = 0;
 
+	bool branch_body = false;
 	bool runtime_populated = false;
 
 	void clear();
-	void CompileVulkan();
+	void Compile();
 	void AppendLink(const std::shared_ptr<class RunLinkedCommandList> &entry);
 
 	bool SetSourceCommandList(CommandList* source);

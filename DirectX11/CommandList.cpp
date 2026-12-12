@@ -410,10 +410,10 @@ static void run_with_binding_changes(CommandListCommand *command, CommandListSta
 	forget_command_bindings(state);
 }
 
-struct VkIniProgram {
+struct CommandProgram {
 	enum class Op : uint8_t {
-		BranchFalse, Jump, Call, Link, Compute, Assign, Parameter, Draw, Binding,
-		Bind, Execute, ExecuteWithChanges
+		BranchFalse, Jump, Call, Link, Assign, Parameter, Bind, Execute, ExecuteWithChanges,
+		VulkanCompute, VulkanDraw, VulkanBinding
 	};
 	struct Instruction {
 		CommandListCommand *command;
@@ -430,6 +430,20 @@ struct VkIniProgram {
 		explicit Value(CommandListExpression &expression);
 		float evaluate(CommandListState *state) const;
 	};
+	std::vector<Instruction> code;
+	std::vector<Value> values;
+	std::vector<CommandList*> calls;
+	struct VulkanCommands;
+	std::unique_ptr<VulkanCommands> vulkan;
+
+	void compile(CommandList &list, unsigned depth = 0);
+	void compile_call(CommandList &target, bool post);
+	bool can_run(const CommandList &list, const CommandListState &state) const;
+	void execute(CommandListState *state, ShimShader *compute = nullptr) const;
+	static void call(CommandList &list, CommandListState *state, bool recursive);
+};
+
+struct CommandProgram::VulkanCommands {
 	struct Binding {
 		enum Kind : uint8_t { Srv, ComputeUav, Constant, Region, Snapshot };
 		const CustomResource *source;
@@ -453,23 +467,25 @@ struct VkIniProgram {
 
 		bool track(CommandListEvaluatable *node);
 	};
-	std::vector<Instruction> code;
 	mutable std::vector<DrawBatch> batches;
 	std::vector<Binding> bindings;
-	std::vector<Value> values;
-	std::vector<CommandList*> calls;
-
 	bool dispatch_only = false;
 
-	void compile(CommandList &list, unsigned depth = 0);
+	void specialize(CommandProgram &program);
 	bool compile_binding(ResourceCopyOperation &copy);
-	void execute(CommandListState *state, ShimShader *compute = nullptr) const;
-	static void call(CommandList &list, CommandListState *state, bool recursive = true);
-	void plan_draws();
-	VkModDraw arguments(const Instruction &instruction, CommandListState *state) const;
-	void draw(const Instruction &instruction, CommandListState *state, ShimShader *compute) const;
-	uint32_t draw_batch(DrawBatch &batch, uint32_t start, CommandListState *state) const;
+	void plan_draws(CommandProgram &program);
+	VkModDraw arguments(const CommandProgram &program, const Instruction &instruction, CommandListState *state) const;
+	void draw(const CommandProgram &program, const Instruction &instruction, CommandListState *state, ShimShader *compute) const;
+	bool try_draw_batch(const CommandProgram &program, const Instruction &instruction, size_t &pc, CommandListState *state) const;
+	static void run_compute(RunCustomShaderCommand &cmd, CommandListState *state);
+	void bind(const Instruction &instruction, CommandListState *state) const;
 };
+
+bool CommandProgram::can_run(const CommandList &list, const CommandListState &state) const
+{
+	return state.post == list.post && state.recursion < MAX_COMMAND_LIST_RECURSION &&
+		(!vulkan || (state.shim && ShimNative()));
+}
 
 static void _RunCommandList(CommandList *command_list, CommandListState *state, bool recursive=true)
 {
@@ -485,12 +501,12 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 
 	if (command_list->commands.empty())
 		return;
-	if (state->shim && command_list->vk_program && ShimNative() && state->pass == CommandListPass::NORMAL &&
-			state->post == command_list->post && state->recursion < MAX_COMMAND_LIST_RECURSION &&
+	if (command_list->program && command_list->program->can_run(*command_list, *state) &&
+			state->pass == CommandListPass::NORMAL && !G->analyse_frame &&
 			Profiling::mode == Profiling::Mode::NONE && !Profiling::Spike::threshold && !GpuWatch::enabled &&
 			gLogVerbosity < LogVerbosity::DEBUG) {
 		state->recursion += recursive;
-		command_list->vk_program->execute(state);
+		command_list->program->execute(state);
 		state->recursion -= recursive;
 		return;
 	}
@@ -1009,18 +1025,11 @@ void optimise_command_lists(HackerDevice *device)
 	if (shim)
 		analyse_shim_custom_shaders();
 
-	if (shim && ShimNative()) {
-		// Branch bodies belong to the parent program. Compiling each nested
-		// else-if as an entry point as well would make long chains quadratic.
-		std::unordered_set<CommandList*> branches;
-		for (const auto &branch : dynamically_allocated_command_lists)
-			branches.insert(branch.get());
-		for (auto *list : registered_command_lists) {
-			if (list->commands.empty() || list->runtime_populated || branches.count(list))
-				continue;
-			list->CompileVulkan();
-		}
-	}
+	// Branch bodies belong to their parent. Compiling every nested else-if
+	// as an entry point as well would make long chains quadratic.
+	for (auto *list : registered_command_lists)
+		if (!list->branch_body && !list->commands.empty() && !list->runtime_populated)
+			list->Compile();
 
 	Profiling::update_cto_warning(!ignore_cto_post);
 
@@ -4338,7 +4347,7 @@ static bool save_shader_outputs(const CustomShader &shader, ShimContext *shim)
 	return (bound.om_uav_mask >> D3D11_PS_CS_UAV_REGISTER_COUNT) != 0;
 }
 
-static void run_compute_shader(CustomShader &shader, CommandListState *state, const VkIniProgram *direct = nullptr)
+static void run_compute_shader(CustomShader &shader, CommandListState *state, const CommandProgram *direct = nullptr)
 {
 	auto &slots = state->mHackerContext->mCustomShaderSrvSlots[5];
 	const auto *saved_slots = std::exchange(slots, shader.buffer_srv_slots[5]);
@@ -4608,12 +4617,11 @@ bool RunExplicitCommandList::noop(bool post, bool ignore_cto_pre, bool ignore_ct
 void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 {
 	// ShaderRegex also links new pipelines after the INI optimiser has run.
-	const bool compiled = vk_program || (commands.empty() && entry->link->vk_program);
 	commands.push_back(entry);
-	if (compiled && !runtime_populated)
-		CompileVulkan();
-	else
-		vk_program.reset();
+	if (commands.size() == 1 && !entry->link->runtime_populated && entry->link->post == post)
+		program = entry->link->program;
+	else if (program || entry->link->program)
+		Compile();
 }
 
 void RunLinkedCommandList::run(CommandListState *state)
@@ -5030,7 +5038,7 @@ float CommandListOperand::process_resource_filter(CommandListState* state)
 
 void CommandList::clear()
 {
-	vk_program.reset();
+	program.reset();
 	commands.clear();
 	static_vars.clear();
 }
@@ -13053,34 +13061,20 @@ IfCommand::IfCommand(const wchar_t *section) :
 	// Evaluating the condition only reads state:
 	leaves_bindings_alone = true;
 
-	true_commands_pre = std::make_shared<CommandList>();
-	true_commands_post = std::make_shared<CommandList>();
-	false_commands_pre = std::make_shared<CommandList>();
-	false_commands_post = std::make_shared<CommandList>();
-	true_commands_post->post = true;
-	false_commands_post->post = true;
-
-	// Placeholder names to be replaced by endif processing - we should
-	// never see these, but in case they do show up somewhere these will
-	// provide a clue as to what they are:
-	true_commands_pre->ini_section = L"if placeholder";
-	true_commands_post->ini_section = L"if placeholder";
-	false_commands_pre->ini_section = L"else placeholder";
-	false_commands_post->ini_section = L"else placeholder";
-
-	// Place the dynamically allocated command lists in this data structure
-	// to ensure they stay alive until after the optimisation stage, even
-	// if the IfCommand is freed, e.g. by being optimised out:
-	dynamically_allocated_command_lists.push_back(true_commands_pre);
-	dynamically_allocated_command_lists.push_back(true_commands_post);
-	dynamically_allocated_command_lists.push_back(false_commands_pre);
-	dynamically_allocated_command_lists.push_back(false_commands_post);
-
-	// And register these command lists for later optimisation:
-	registered_command_lists.push_back(true_commands_pre.get());
-	registered_command_lists.push_back(true_commands_post.get());
-	registered_command_lists.push_back(false_commands_pre.get());
-	registered_command_lists.push_back(false_commands_post.get());
+	auto make_branch = [](bool post, const wchar_t *placeholder) {
+		auto branch = std::make_shared<CommandList>();
+		branch->branch_body = true;
+		branch->post = post;
+		branch->ini_section = placeholder;
+		// Keep the branch alive until optimisation finishes even if its parent is removed.
+		dynamically_allocated_command_lists.push_back(branch);
+		registered_command_lists.push_back(branch.get());
+		return branch;
+	};
+	true_commands_pre = make_branch(false, L"if placeholder");
+	true_commands_post = make_branch(true, L"if placeholder");
+	false_commands_pre = make_branch(false, L"else placeholder");
+	false_commands_post = make_branch(true, L"else placeholder");
 }
 
 static float evaluate_condition(CommandListExpression *expression, CommandListState *state)
@@ -16763,7 +16757,7 @@ static ID3D11View *borrow_shim_view(const ResourceCopyOperation &op, const Custo
 	return op.cached_view && ViewMatchesResource(op.cached_view, source.resource) ? op.cached_view : nullptr;
 }
 
-VkIniProgram::Value::Value(CommandListExpression &source) : expression(&source)
+CommandProgram::Value::Value(CommandListExpression &source) : expression(&source)
 {
 	const auto &steps = source.steps;
 	if (steps.empty()) {
@@ -16784,7 +16778,7 @@ VkIniProgram::Value::Value(CommandListExpression &source) : expression(&source)
 	}
 }
 
-inline float VkIniProgram::Value::evaluate(CommandListState *state) const
+inline float CommandProgram::Value::evaluate(CommandListState *state) const
 {
 	if (!right)
 		return expression->evaluate(state);
@@ -16793,33 +16787,67 @@ inline float VkIniProgram::Value::evaluate(CommandListState *state) const
 	return apply_operator(*operation, left ? *left : std::numeric_limits<float>::quiet_NaN(), *right);
 }
 
-void CommandList::CompileVulkan()
+void CommandList::Compile()
 {
-	auto program = std::make_shared<VkIniProgram>();
-	program->compile(*this);
-	program->plan_draws();
+	auto compiled = std::make_shared<CommandProgram>();
+	compiled->code.reserve(commands.size());
+	compiled->compile(*this);
+	if (ShimNative()) {
+		compiled->vulkan = std::make_unique<CommandProgram::VulkanCommands>();
+		compiled->vulkan->specialize(*compiled);
+	}
+	program = std::move(compiled);
+}
+
+void CommandProgram::VulkanCommands::specialize(CommandProgram &program)
+{
+	for (auto &inst : program.code) {
+		if (inst.op != Op::ExecuteWithChanges && inst.op != Op::Bind && inst.op != Op::Execute)
+			continue;
+		auto *cmd = inst.command;
+		if (auto *run = dynamic_cast<RunCustomShaderCommand*>(cmd); run && run->custom_shader->cs_override
+				&& !run->custom_shader->max_executions_per_frame) {
+			inst.op = Op::VulkanCompute;
+		} else if (auto *draw = dynamic_cast<DrawCommand*>(cmd)) {
+			unsigned count = 0;
+			switch (draw->type) {
+			case DrawCommandType::DRAW: count = 2; break;
+			case DrawCommandType::DRAW_INDEXED:
+			case DrawCommandType::DISPATCH: count = 3; break;
+			case DrawCommandType::DRAW_INSTANCED: count = 4; break;
+			case DrawCommandType::DRAW_INDEXED_INSTANCED: count = 5; break;
+			default: continue;
+			}
+			inst.op = Op::VulkanDraw;
+			inst.operand = (uint32_t)program.values.size();
+			for (unsigned i = 0; i < count; ++i)
+				program.values.emplace_back(draw->args[i]);
+		} else if (typeid(*cmd) == typeid(ResourceCopyOperation) && compile_binding(*static_cast<ResourceCopyOperation*>(cmd))) {
+			inst.op = Op::VulkanBinding;
+			inst.operand = (uint32_t)bindings.size() - 1;
+		}
+	}
+	plan_draws(program);
 	// Only leaf programs can take a pipeline directly. A nested command may
 	// query the current shader or dispatch through the compatibility context.
-	program->dispatch_only = std::ranges::all_of(program->code, [](const VkIniProgram::Instruction &inst) {
-		using Op = VkIniProgram::Op;
+	dispatch_only = std::ranges::all_of(program.code, [](const Instruction &inst) {
 		switch (inst.op) {
 		case Op::BranchFalse:
 		case Op::Jump:
 		case Op::Assign:
 		case Op::Parameter:
-		case Op::Binding:
+		case Op::VulkanBinding:
 			return true;
-		case Op::Draw:
+		case Op::VulkanDraw:
 			return static_cast<DrawCommand*>(inst.command)->type == DrawCommandType::DISPATCH;
 		default:
 			return dynamic_cast<ConstantAssignmentBatch*>(inst.command)
 				|| dynamic_cast<ShaderResourceBindBatch*>(inst.command);
 		}
 	});
-	vk_program = std::move(program);
 }
 
-bool VkIniProgram::compile_binding(ResourceCopyOperation &copy)
+bool CommandProgram::VulkanCommands::compile_binding(ResourceCopyOperation &copy)
 {
 	using Type = ResourceCopyTargetType;
 	using Mode = ResourceCopyTargetEvaluationMode;
@@ -16853,12 +16881,11 @@ bool VkIniProgram::compile_binding(ResourceCopyOperation &copy)
 		else
 			return false;
 	}
-	code.push_back({&copy, Op::Binding, (uint32_t)bindings.size()});
 	bindings.push_back({source, stage, kind, dst.slot});
 	return true;
 }
 
-bool VkIniProgram::Binding::apply(ResourceCopyOperation &copy, CommandListState *state) const
+bool CommandProgram::VulkanCommands::Binding::apply(ResourceCopyOperation &copy, CommandListState *state) const
 {
 	auto *context = state->shim;
 	if (kind == Srv || kind == ComputeUav) {
@@ -16921,7 +16948,7 @@ bool VkIniProgram::Binding::apply(ResourceCopyOperation &copy, CommandListState 
 	return true;
 }
 
-void VkIniProgram::compile(CommandList &list, unsigned depth)
+void CommandProgram::compile(CommandList &list, unsigned depth)
 {
 	for (const auto &entry : list.commands) {
 		auto *cmd = entry.get();
@@ -16944,24 +16971,15 @@ void VkIniProgram::compile(CommandList &list, unsigned depth)
 		}
 		if (auto *run = dynamic_cast<RunExplicitCommandList*>(cmd)) {
 			auto &section = *run->command_list_section;
-			if (!list.post || run->run_pre_and_post_together) {
-				code.push_back({cmd, Op::Call, (uint32_t)calls.size()});
-				calls.push_back(&section.command_list);
-			}
-			if (list.post || run->run_pre_and_post_together) {
-				code.push_back({cmd, Op::Call, (uint32_t)calls.size()});
-				calls.push_back(&section.post_command_list);
-			}
+			if (!list.post || run->run_pre_and_post_together)
+				compile_call(section.command_list, list.post);
+			if (list.post || run->run_pre_and_post_together)
+				compile_call(section.post_command_list, list.post);
 			continue;
 		}
 		if (auto *link = dynamic_cast<RunLinkedCommandList*>(cmd)) {
 			code.push_back({cmd, Op::Link, (uint32_t)calls.size()});
 			calls.push_back(link->link);
-			continue;
-		}
-		if (auto *run = dynamic_cast<RunCustomShaderCommand*>(cmd); run && run->custom_shader->cs_override
-				&& !run->custom_shader->max_executions_per_frame) {
-			code.push_back({cmd, Op::Compute});
 			continue;
 		}
 		if (auto *variable = dynamic_cast<VariableAssignment*>(cmd)) {
@@ -16974,32 +16992,30 @@ void VkIniProgram::compile(CommandList &list, unsigned depth)
 			values.emplace_back(param->expression);
 			continue;
 		}
-		if (auto *draw = dynamic_cast<DrawCommand*>(cmd)) {
-			unsigned count = 0;
-			switch (draw->type) {
-			case DrawCommandType::DRAW: count = 2; break;
-			case DrawCommandType::DRAW_INDEXED:
-			case DrawCommandType::DISPATCH: count = 3; break;
-			case DrawCommandType::DRAW_INSTANCED: count = 4; break;
-			case DrawCommandType::DRAW_INDEXED_INSTANCED: count = 5; break;
-			default: break;
-			}
-			if (count) {
-				code.push_back({cmd, Op::Draw, (uint32_t)values.size()});
-				for (unsigned i = 0; i < count; ++i)
-					values.emplace_back(draw->args[i]);
-				continue;
-			}
-		}
-		if (typeid(*cmd) == typeid(ResourceCopyOperation) && compile_binding(*static_cast<ResourceCopyOperation*>(cmd)))
-			continue;
 		code.push_back({cmd, cmd->leaves_bindings_alone ? Op::Execute :
 				cmd->binds_known_slots ? Op::Bind : Op::ExecuteWithChanges});
 	}
 }
 
+void CommandProgram::compile_call(CommandList &target, bool post)
+{
+	// An inlined leaf must not enter another list or query the current shader
+	// when the Vulkan backend dispatches directly without binding it.
+	if (!target.runtime_populated && target.post == post && target.commands.size() <= 4 &&
+			std::ranges::all_of(target.commands, [](const auto &entry) {
+				if (auto *assignment = dynamic_cast<AssignmentCommand*>(entry.get()))
+					return expression_is_stateless(assignment->expression.evaluatable.get(), true);
+				return dynamic_cast<ConstantAssignmentBatch*>(entry.get()) != nullptr;
+			})) {
+		compile(target);
+		return;
+	}
+	code.push_back({nullptr, Op::Call, (uint32_t)calls.size()});
+	calls.push_back(&target);
+}
+
 // A runtime redirect or ShaderRegex relink can change the destination program.
-void VkIniProgram::call(CommandList &list, CommandListState *state, bool recursive)
+void CommandProgram::call(CommandList &list, CommandListState *state, bool recursive)
 {
 	auto *target = list.ResolveCommandList();
 	if (target->commands.empty())
@@ -17007,9 +17023,9 @@ void VkIniProgram::call(CommandList &list, CommandListState *state, bool recursi
 	const bool saved_post = state->post;
 	if (recursive)
 		state->post = list.post;
-	if (target->vk_program && state->post == target->post && state->recursion < MAX_COMMAND_LIST_RECURSION) {
+	if (target->program && target->program->can_run(*target, *state)) {
 		state->recursion += recursive;
-		target->vk_program->execute(state);
+		target->program->execute(state);
 		state->recursion -= recursive;
 	} else {
 		_RunCommandList(target, state, recursive);
@@ -17022,7 +17038,7 @@ static bool indexed_draw(DrawCommandType type)
 	return type == DrawCommandType::DRAW_INDEXED || type == DrawCommandType::DRAW_INDEXED_INSTANCED;
 }
 
-bool VkIniProgram::DrawBatch::track(CommandListEvaluatable *node)
+bool CommandProgram::VulkanCommands::DrawBatch::track(CommandListEvaluatable *node)
 {
 	if (auto *op = dynamic_cast<CommandListOperator*>(node))
 		return is_deterministic_operator(op) && (!op->lhs || track(op->lhs.get())) && track(op->rhs.get());
@@ -17041,12 +17057,14 @@ bool VkIniProgram::DrawBatch::track(CommandListEvaluatable *node)
 	return true;
 }
 
-void VkIniProgram::plan_draws()
+void CommandProgram::VulkanCommands::plan_draws(CommandProgram &program)
 {
-	if (std::ranges::count(code, Op::Draw, &Instruction::op) < 2)
+	auto &code = program.code;
+	const auto &values = program.values;
+	if (std::ranges::count(code, Op::VulkanDraw, &Instruction::op) < 2)
 		return;
 	for (uint32_t pc = 0; pc < code.size();) {
-		if (code[pc].op != Op::Draw && code[pc].op != Op::BranchFalse) {
+		if (code[pc].op != Op::VulkanDraw && code[pc].op != Op::BranchFalse) {
 			++pc;
 			continue;
 		}
@@ -17057,7 +17075,7 @@ void VkIniProgram::plan_draws()
 			const auto &inst = code[pc];
 			if (inst.op == Op::Jump)
 				continue;
-			if (inst.op != Op::Draw && inst.op != Op::BranchFalse)
+			if (inst.op != Op::VulkanDraw && inst.op != Op::BranchFalse)
 				break;
 			const auto before = batch.inputs.size();
 			if (inst.op == Op::BranchFalse) {
@@ -17089,31 +17107,31 @@ void VkIniProgram::plan_draws()
 	}
 }
 
-VkModDraw VkIniProgram::arguments(const Instruction &instruction, CommandListState *state) const
+VkModDraw CommandProgram::VulkanCommands::arguments(const CommandProgram &program, const Instruction &instruction, CommandListState *state) const
 {
 	const auto type = static_cast<DrawCommand*>(instruction.command)->type;
 	const bool instanced = type == DrawCommandType::DRAW_INSTANCED || type == DrawCommandType::DRAW_INDEXED_INSTANCED;
-	const Value *arg = values.data() + instruction.operand;
+	const Value *arg = program.values.data() + instruction.operand;
 	auto next = [&] { return (INT)(arg++)->evaluate(state); };
 	return {(UINT)next(), instanced ? (UINT)next() : 1u, (UINT)next(),
 		indexed_draw(type) ? next() : 0, instanced ? (UINT)next() : 0u};
 }
 
-void VkIniProgram::draw(const Instruction &instruction, CommandListState *state, ShimShader *compute) const
+void CommandProgram::VulkanCommands::draw(const CommandProgram &program, const Instruction &instruction, CommandListState *state, ShimShader *compute) const
 {
 	auto &draw = *static_cast<DrawCommand*>(instruction.command);
 	if (!prepare_draw(draw, state))
 		return;
 	const auto &bindings = *state->shim->mState;
 	if (draw.type == DrawCommandType::DISPATCH) {
-		const Value *arg = values.data() + instruction.operand;
+		const Value *arg = program.values.data() + instruction.operand;
 		const UINT x = (INT)arg[0].evaluate(state);
 		const UINT y = (INT)arg[1].evaluate(state);
 		const UINT z = (INT)arg[2].evaluate(state);
 		VkShimDispatch(bindings, compute ? compute : ShimShaderOf(bindings.stages[DX12_STAGE_CS].shader), x, y, z);
 		return;
 	}
-	const auto args = arguments(instruction, state);
+	const auto args = arguments(program, instruction, state);
 	if (VkInDrawScope())
 		VkScopeDraw(indexed_draw(draw.type), {&args, 1});
 	else
@@ -17122,8 +17140,13 @@ void VkIniProgram::draw(const Instruction &instruction, CommandListState *state,
 
 // Only the draw scope under the shim lock uses this cache. The bindings are
 // resolved for each invocation, even when the control flow and arguments match.
-uint32_t VkIniProgram::draw_batch(DrawBatch &batch, uint32_t start, CommandListState *state) const
+bool CommandProgram::VulkanCommands::try_draw_batch(const CommandProgram &program, const Instruction &instruction,
+		size_t &next, CommandListState *state) const
 {
+	if (!VkInDrawScope() || state->shim->mState->stages[DX12_STAGE_VS].shader ||
+			state->shim->mState->stages[DX12_STAGE_PS].shader)
+		return false;
+	auto &batch = batches[instruction.batch - 1];
 	bool changed = !batch.next;
 	for (auto &input : batch.inputs) {
 		const UINT bits = std::bit_cast<UINT>(input.operand->evaluate(state));
@@ -17132,14 +17155,14 @@ uint32_t VkIniProgram::draw_batch(DrawBatch &batch, uint32_t start, CommandListS
 	}
 	if (changed) {
 		batch.draws.clear();
-		uint32_t pc = start;
+		uint32_t pc = (uint32_t)next - 1;
 		while (pc < batch.end) {
-			const auto &inst = code[pc++];
-			if (inst.op == Op::Draw) {
+			const auto &inst = program.code[pc++];
+			if (inst.op == Op::VulkanDraw) {
 				if (batch.draws.empty())
 					batch.first = static_cast<DrawCommand*>(inst.command);
-				batch.draws.push_back(arguments(inst, state));
-			} else if (inst.op == Op::Jump || !values[inst.operand].evaluate(state)) {
+				batch.draws.push_back(arguments(program, inst, state));
+			} else if (inst.op == Op::Jump || !program.values[inst.operand].evaluate(state)) {
 				pc = inst.target;
 			}
 		}
@@ -17160,18 +17183,48 @@ uint32_t VkIniProgram::draw_batch(DrawBatch &batch, uint32_t start, CommandListS
 		}
 		forget_command_bindings(state);
 	}
-	return batch.next;
+	next = batch.next;
+	return true;
 }
 
-void VkIniProgram::execute(CommandListState *state, ShimShader *compute) const
+void CommandProgram::VulkanCommands::run_compute(RunCustomShaderCommand &cmd, CommandListState *state)
+{
+	auto *shader = cmd.custom_shader;
+	if (!shader->compute_only || !shader->dxc_added || save_shader_outputs(*shader, state->shim)) {
+		run_with_binding_changes(&cmd, state);
+		return;
+	}
+	begin_binding_changes(state);
+	auto *body = shader->command_list.ResolveCommandList();
+	const bool direct = body->program && body->program->vulkan && body->program->vulkan->dispatch_only && !body->post &&
+		shader->post_command_list.ResolveCommandList()->commands.empty() &&
+		state->recursion < MAX_COMMAND_LIST_RECURSION;
+	run_compute_shader(*shader, state, direct ? body->program.get() : nullptr);
+	forget_command_bindings(state);
+}
+
+void CommandProgram::VulkanCommands::bind(const Instruction &instruction, CommandListState *state) const
+{
+	auto *cmd = instruction.command;
+	auto &copy = *static_cast<ResourceCopyOperation*>(cmd);
+	if (!copy.binds_known_slots)
+		begin_binding_changes(state);
+	else if (state->active_check_texture_bindings)
+		forget_active_check_texture_bindings(state, cmd);
+	if (!bindings[instruction.operand].apply(copy, state))
+		copy.RunWithBinding(state, nullptr);
+	if (copy.binds_known_slots)
+		forget_written_slots(cmd, state);
+	else
+		forget_command_bindings(state);
+}
+
+void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 {
 	for (size_t pc = 0; pc < code.size() && !state->aborted;) {
 		const auto &instruction = code[pc++];
-		if (instruction.batch && VkInDrawScope() && !state->shim->mState->stages[DX12_STAGE_VS].shader
-				&& !state->shim->mState->stages[DX12_STAGE_PS].shader) {
-			pc = draw_batch(batches[instruction.batch - 1], (uint32_t)pc - 1, state);
+		if (instruction.batch && vulkan->try_draw_batch(*this, instruction, pc, state))
 			continue;
-		}
 		auto *cmd = instruction.command;
 		switch (instruction.op) {
 		case Op::BranchFalse:
@@ -17185,21 +17238,9 @@ void VkIniProgram::execute(CommandListState *state, ShimShader *compute) const
 		case Op::Link:
 			call(*calls[instruction.operand], state, instruction.op == Op::Call);
 			break;
-		case Op::Compute: {
-			auto *shader = static_cast<RunCustomShaderCommand*>(cmd)->custom_shader;
-			if (!shader->compute_only || !shader->dxc_added || save_shader_outputs(*shader, state->shim)) {
-				run_with_binding_changes(cmd, state);
-				break;
-			}
-			begin_binding_changes(state);
-			auto *body = shader->command_list.ResolveCommandList();
-			const bool direct = body->vk_program && body->vk_program->dispatch_only && !body->post &&
-				shader->post_command_list.ResolveCommandList()->commands.empty() &&
-				state->recursion < MAX_COMMAND_LIST_RECURSION;
-			run_compute_shader(*shader, state, direct ? body->vk_program.get() : nullptr);
-			forget_command_bindings(state);
+		case Op::VulkanCompute:
+			VulkanCommands::run_compute(*static_cast<RunCustomShaderCommand*>(cmd), state);
 			break;
-		}
 		case Op::Assign: {
 			auto &var = *static_cast<VariableAssignment*>(cmd)->var;
 			const float old = var.fval;
@@ -17217,25 +17258,14 @@ void VkIniProgram::execute(CommandListState *state, ShimShader *compute) const
 			state->update_params |= dest != old;
 			break;
 		}
-		case Op::Draw:
+		case Op::VulkanDraw:
 			begin_binding_changes(state);
-			draw(instruction, state, compute);
+			vulkan->draw(*this, instruction, state, compute);
 			forget_command_bindings(state);
 			break;
-		case Op::Binding: {
-			auto &copy = *static_cast<ResourceCopyOperation*>(cmd);
-			if (!copy.binds_known_slots)
-				begin_binding_changes(state);
-			else if (state->active_check_texture_bindings)
-				forget_active_check_texture_bindings(state, cmd);
-			if (!bindings[instruction.operand].apply(copy, state))
-				copy.RunWithBinding(state, nullptr);
-			if (copy.binds_known_slots)
-				forget_written_slots(cmd, state);
-			else
-				forget_command_bindings(state);
+		case Op::VulkanBinding:
+			vulkan->bind(instruction, state);
 			break;
-		}
 		case Op::Bind:
 			run_binding(cmd, state);
 			break;

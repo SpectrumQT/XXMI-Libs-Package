@@ -229,6 +229,7 @@
     <ClInclude Include="lock.h" />
     <ClInclude Include="Overlay.h" />
     <ClInclude Include="CommandList.h" />
+    <ClInclude Include="CommandSimd.h" />
     <ClInclude Include="Override.h" />
     <ClInclude Include="GpuWatch.h" />
     <ClInclude Include="profiling.h" />

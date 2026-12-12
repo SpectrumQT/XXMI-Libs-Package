@@ -316,6 +316,47 @@ run = CommandListAppend
         assert "$result = 22345" in settings.read_text().splitlines(), "a repeated run lost a write or used stale inputs"
 
 
+def check_command_paths(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+    tests = "".join(f"if x{i} == 1\n    $sum = $sum + {i + 1}\nendif\n" for i in range(19))
+    (directory / "d3dx.ini").write_text(f"""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+global $sum = 0
+[CommandListPick]
+$sum = 0
+if (y0 + 1) * 2 == 4
+    $sum = time
+endif
+{tests}if $sum == 35
+    $sum = 8
+endif
+$result = $result * 100 + $sum
+[Present]
+$result = 0
+y0 = 0
+x0 = 0
+x18 = 0
+x15 = 1
+run = CommandListPick
+x18 = 1
+run = CommandListPick
+x18 = 0
+run = CommandListPick
+x0 = 1
+run = CommandListPick
+""")
+    with harness(directory) as reload:
+        reload()
+        assert "$result = 16081617" in settings.read_text().splitlines(), "a cached path missed a changed input or a dependent write"
+
+
 def check_reference_bindings(directory):
     settings = directory / "d3dx_user.ini"
     settings.write_text("[Constants]\n$result = 0\n")
@@ -423,6 +464,7 @@ if __name__ == "__main__":
         check_disk_cache_preprocessor_warning(directory)
         check_command_list_redirect(directory)
         check_command_dependencies(directory)
+        check_command_paths(directory)
         check_reference_bindings(directory)
         check_locked_user_config(directory)
     print("F10 cursor, window position, custom shader and persistent settings checks passed")

@@ -3,6 +3,7 @@
 #include "lock.h"
 
 #include "CommandList.h"
+#include "CommandSimd.h"
 #include "desktop/Channel.h"
 
 #include <DDSTextureLoader.h>
@@ -414,7 +415,7 @@ static void run_with_binding_changes(CommandListCommand *command, CommandListSta
 
 struct CommandProgram {
 	enum class Op : uint8_t {
-		BranchFalse, CachedBranch, Jump, Call, Link, Assign, Parameter, Bind, Execute, ExecuteWithChanges,
+		BranchFalse, CachedBranch, Select, Path, Jump, Call, Link, Assign, Parameter, Bind, Execute, ExecuteWithChanges,
 		VulkanCompute, VulkanDraw, VulkanBinding
 	};
 	struct Instruction {
@@ -453,6 +454,33 @@ struct CommandProgram {
 		bool track(CommandListEvaluatable *node);
 		Slot &lookup(bool &hit) const;
 	};
+	struct Path {
+		struct Input {
+			const float *variable;
+			int param;
+			float DirectX::XMFLOAT4::*component;
+
+			bool operator==(const Input &) const = default;
+			UINT bits() const {
+				return std::bit_cast<UINT>(variable ? *variable : G->iniParams[param].*component);
+			}
+		};
+		static constexpr unsigned max_inputs = 32;
+		uint64_t id{};
+		std::vector<Input> inputs;
+		std::vector<uint32_t> dependencies;
+
+		bool track(CommandListEvaluatable *node, uint32_t &mask, const std::vector<Input> &writes);
+		uint32_t run(const CommandProgram &program, uint32_t start, CommandListState *state) const;
+	};
+	struct Selection {
+		const float *variable;
+		unsigned first;
+		uint32_t fallback;
+		std::vector<uint32_t> targets;
+	};
+	std::vector<Selection> selections;
+	std::vector<Path> paths;
 	std::vector<Instruction> code;
 	std::vector<Value> values;
 	std::vector<CommandList*> calls;
@@ -460,9 +488,13 @@ struct CommandProgram {
 	struct VulkanCommands;
 	std::unique_ptr<VulkanCommands> vulkan;
 
-	void compile(CommandList &list, unsigned depth = 0);
-	void compile_call(CommandList &target, bool post);
+	unsigned inline_depth{};
+	void compile(CommandList &list, unsigned depth = 0, unsigned nested = 0);
+	void compile_call(CommandList &target, bool post, unsigned depth, unsigned nested);
 	void plan_caches();
+	void plan_selections();
+	size_t plan_path(uint32_t start);
+	void assign(const Instruction &instruction, CommandListState *state) const;
 	float assignment_value(const Instruction &inst, CommandListState *state) const;
 	uint32_t branch(uint32_t pc, CommandListState *state) const;
 	bool can_run(const CommandList &list, const CommandListState &state) const;
@@ -510,7 +542,7 @@ struct CommandProgram::VulkanCommands {
 
 bool CommandProgram::can_run(const CommandList &list, const CommandListState &state) const
 {
-	return state.post == list.post && state.recursion < MAX_COMMAND_LIST_RECURSION &&
+	return state.post == list.post && state.recursion + int(inline_depth) < MAX_COMMAND_LIST_RECURSION &&
 		(!vulkan || (state.shim && ShimNative()));
 }
 
@@ -16998,7 +17030,7 @@ bool CommandProgram::VulkanCommands::Binding::apply(ResourceCopyOperation &copy,
 	return true;
 }
 
-void CommandProgram::compile(CommandList &list, unsigned depth)
+void CommandProgram::compile(CommandList &list, unsigned depth, unsigned nested)
 {
 	for (const auto &entry : list.commands) {
 		auto *cmd = entry.get();
@@ -17006,7 +17038,7 @@ void CommandProgram::compile(CommandList &list, unsigned depth)
 			const auto test = code.size();
 			code.push_back({cmd, Op::BranchFalse, (uint32_t)values.size()});
 			values.emplace_back(branch->expression);
-			compile(*(list.post ? branch->true_commands_post : branch->true_commands_pre), depth + 1);
+			compile(*(list.post ? branch->true_commands_post : branch->true_commands_pre), depth + 1, nested);
 			auto &alternate = *(list.post ? branch->false_commands_post : branch->false_commands_pre);
 			if (alternate.commands.empty()) {
 				code[test].target = (uint32_t)code.size();
@@ -17014,7 +17046,7 @@ void CommandProgram::compile(CommandList &list, unsigned depth)
 				const auto jump = code.size();
 				code.push_back({nullptr, Op::Jump});
 				code[test].target = (uint32_t)code.size();
-				compile(alternate, depth + 1);
+				compile(alternate, depth + 1, nested);
 				code[jump].target = (uint32_t)code.size();
 			}
 			continue;
@@ -17022,9 +17054,9 @@ void CommandProgram::compile(CommandList &list, unsigned depth)
 		if (auto *run = dynamic_cast<RunExplicitCommandList*>(cmd)) {
 			auto &section = *run->command_list_section;
 			if (!list.post || run->run_pre_and_post_together)
-				compile_call(section.command_list, list.post);
+				compile_call(section.command_list, list.post, depth, nested);
 			if (list.post || run->run_pre_and_post_together)
-				compile_call(section.post_command_list, list.post);
+				compile_call(section.post_command_list, list.post, depth, nested);
 			continue;
 		}
 		if (auto *link = dynamic_cast<RunLinkedCommandList*>(cmd)) {
@@ -17047,17 +17079,43 @@ void CommandProgram::compile(CommandList &list, unsigned depth)
 	}
 }
 
-void CommandProgram::compile_call(CommandList &target, bool post)
+// Count both arms and all nested calls. A cycle exhausts the budget.
+// Inlined commands cannot re-enter the interpreter or query a bound shader.
+static bool inline_commands(CommandList &list, bool post, unsigned &remaining)
 {
-	// An inlined leaf must not enter another list or query the current shader
-	// when the Vulkan backend dispatches directly without binding it.
-	if (!target.runtime_populated && target.post == post && target.commands.size() <= 4 &&
-			std::ranges::all_of(target.commands, [](const auto &entry) {
-				if (auto *assignment = dynamic_cast<AssignmentCommand*>(entry.get()))
-					return expression_is_stateless(assignment->expression.evaluatable.get(), true);
-				return dynamic_cast<ConstantAssignmentBatch*>(entry.get()) != nullptr;
-			})) {
-		compile(target);
+	if (list.runtime_populated || list.post != post || list.commands.size() > remaining)
+		return false;
+	remaining -= (unsigned)list.commands.size();
+	for (auto &entry : list.commands) {
+		auto *command = entry.get();
+		if (auto *branch = dynamic_cast<IfCommand*>(command)) {
+			if (!expression_is_stateless(branch->expression.evaluatable.get(), true) ||
+					!inline_commands(*(post ? branch->true_commands_post : branch->true_commands_pre), post, remaining) ||
+					!inline_commands(*(post ? branch->false_commands_post : branch->false_commands_pre), post, remaining))
+				return false;
+		} else if (auto *run = dynamic_cast<RunExplicitCommandList*>(command)) {
+			auto &section = *run->command_list_section;
+			if (run->run_pre_and_post_together ||
+					!inline_commands(post ? section.post_command_list : section.command_list, post, remaining))
+				return false;
+		} else if (auto *assignment = dynamic_cast<AssignmentCommand*>(command)) {
+			if ((!dynamic_cast<VariableAssignment*>(assignment) && !dynamic_cast<ParamOverride*>(assignment)) ||
+					!expression_is_stateless(assignment->expression.evaluatable.get(), true))
+				return false;
+		} else if (!dynamic_cast<ConstantAssignmentBatch*>(command)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void CommandProgram::compile_call(CommandList &target, bool post, unsigned depth, unsigned nested)
+{
+	constexpr unsigned inline_budget = 24;
+	unsigned remaining = inline_budget;
+	if (nested || (depth + inline_budget < MAX_COMMAND_LIST_RECURSION && inline_commands(target, post, remaining))) {
+		inline_depth = max(inline_depth, nested + 1);
+		compile(target, depth, nested + 1);
 		return;
 	}
 	code.push_back({nullptr, Op::Call, (uint32_t)calls.size()});
@@ -17110,8 +17168,209 @@ bool CommandProgram::CachePlan::track(CommandListEvaluatable *node)
 	return false;
 }
 
+bool CommandProgram::Path::track(CommandListEvaluatable *node, uint32_t &mask, const std::vector<Input> &writes)
+{
+	auto *operand = node->as_operand;
+	if (!operand) {
+		auto *op = dynamic_cast<CommandListOperator*>(node);
+		return op && is_deterministic_operator(op) && (!op->lhs || track(op->lhs.get(), mask, writes))
+			&& track(op->rhs.get(), mask, writes);
+	}
+	if (operand->type == ParamOverrideType::VALUE)
+		return true;
+	Input input{};
+	if (operand->type == ParamOverrideType::VARIABLE)
+		input.variable = operand->var_ftarget;
+	else if (operand->type == ParamOverrideType::INI_PARAM)
+		input = { nullptr, operand->param_idx, operand->param_component };
+	else
+		return false;
+	if (std::ranges::find(writes, input) != writes.end())
+		return false;
+
+	const size_t index = std::ranges::find(inputs, input) - inputs.begin();
+	if (index == max_inputs)
+		return false;
+	if (index == inputs.size())
+		inputs.push_back(input);
+	mask |= 1u << index;
+	return true;
+}
+
+// Decisions can be made before the writes only until a condition reads a
+// destination written earlier in the region. Each bit names a local PC.
+size_t CommandProgram::plan_path(uint32_t start)
+{
+	Path path;
+	std::vector<Path::Input> writes;
+	unsigned tests = 0;
+	for (size_t pc = start; pc < code.size() && pc - start < 64; ++pc) {
+		const auto &inst = code[pc];
+		if (inst.batch)
+			break;
+		uint32_t mask = 0;
+		if (inst.op == Op::BranchFalse) {
+			const size_t previous = path.inputs.size();
+			if (!path.track(values[inst.operand].expression->evaluatable.get(), mask, writes)) {
+				path.inputs.resize(previous);
+				break;
+			}
+			++tests;
+		} else if (inst.op == Op::Assign || inst.op == Op::Parameter) {
+			if (!expression_is_stateless(values[inst.operand].expression->evaluatable.get(), true))
+				break;
+			if (inst.op == Op::Assign)
+				writes.push_back({ &static_cast<VariableAssignment*>(inst.command)->var->fval });
+			else {
+				auto &param = *static_cast<ParamOverride*>(inst.command);
+				writes.push_back({ nullptr, param.param_idx, param.param_component });
+			}
+		} else if (inst.op == Op::Execute) {
+			auto *batch = dynamic_cast<ConstantAssignmentBatch*>(inst.command);
+			if (!batch)
+				break;
+			for (auto &item : batch->assignments)
+				writes.push_back(item.var ? Path::Input{ &item.var->fval } :
+					Path::Input{ nullptr, item.param_idx, item.param_component });
+		} else if (inst.op != Op::Jump) {
+			break;
+		}
+		path.dependencies.push_back(mask);
+	}
+	if (tests < 3 || path.inputs.empty())
+		return 1;
+	static std::atomic<uint64_t> next_id{1};
+	path.id = next_id.fetch_add(1, std::memory_order_relaxed);
+	code[start].op = Op::Path;
+	code[start].cache = (uint16_t)(paths.size() + 1);
+	paths.push_back(std::move(path));
+	return paths.back().dependencies.size();
+}
+
+uint32_t CommandProgram::Path::run(const CommandProgram &program, uint32_t start, CommandListState *state) const
+{
+	struct Route {
+		uint64_t id, tests, taken, writes;
+		unsigned control, used, next;
+		UINT snapshot[max_inputs];
+	};
+	struct Pair {
+		Route routes[2];
+		unsigned last;
+	};
+	static thread_local Pair slots[64]{};
+	auto &slot = slots[id % std::size(slots)];
+	const unsigned control = _mm_getcsr() & ~_MM_EXCEPT_MASK;
+	UINT current[max_inputs];
+	for (size_t i = 0; i < inputs.size(); ++i)
+		current[i] = inputs[i].bits();
+
+	auto changes = [&](const Route &route) {
+		if (route.id != id || route.control != control)
+			return ~0u;
+		return CommandSimd::differences(current, route.snapshot, (unsigned)inputs.size()) & route.used;
+	};
+	auto &last = slot.routes[slot.last];
+	const unsigned changed = changes(last);
+	if (changed) {
+		slot.last ^= 1;
+		auto &route = slot.routes[slot.last];
+		if (changes(route)) {
+			route.id = id;
+			route.control = control;
+			route.tests = route.taken = route.writes = route.used = 0;
+			std::copy_n(current, inputs.size(), route.snapshot);
+			uint32_t pc = start;
+			while (pc - start < dependencies.size()) {
+				const unsigned index = pc - start;
+				const auto &inst = program.code[pc++];
+				const uint64_t bit = 1ull << index;
+				if (inst.op == Op::Jump) {
+					pc = inst.target;
+				} else if (inst.op == Op::BranchFalse || inst.op == Op::CachedBranch || inst.op == Op::Path) {
+					const auto mask = dependencies[index];
+					route.used |= mask;
+					route.tests |= bit;
+					const bool taken = (last.tests & bit) && !(mask & changed) && last.id == id && last.control == control
+						? (last.taken & bit) != 0 : program.values[inst.operand].evaluate(state) != 0;
+					if (taken)
+						route.taken |= bit;
+					else
+						pc = inst.target;
+				} else {
+					route.writes |= bit;
+				}
+			}
+			route.next = pc;
+		}
+	}
+	const auto &route = slot.routes[slot.last];
+	for (auto writes = route.writes; writes; writes &= writes - 1) {
+		auto &inst = program.code[start + std::countr_zero(writes)];
+		if (inst.op == Op::Execute)
+			inst.command->run(state);
+		else
+			program.assign(inst, state);
+	}
+	return route.next;
+}
+
+// Follow only false edges: on a match the complete original body still runs,
+// including a fall-through into another independent if.
+void CommandProgram::plan_selections()
+{
+	for (uint32_t start = 0; start < code.size() && selections.size() < UINT16_MAX; ++start) {
+		if (code[start].op != Op::BranchFalse || code[start].batch)
+			continue;
+		Selection selection{};
+		uint32_t pc = start;
+		unsigned low = UINT_MAX, high = 0, count = 0;
+		while (pc < code.size() && count < 256) {
+			const auto &inst = code[pc];
+			if (inst.op != Op::BranchFalse || inst.batch)
+				break;
+			const auto &value = values[inst.operand];
+			if (!value.operation || value.operation->fast_op != FAST_OP_EQUAL || !value.right)
+				break;
+			const auto &steps = value.expression->steps;
+			if (steps[1].kind != ExpressionStep::Kind::VARIABLE || steps[0].kind != ExpressionStep::Kind::VALUE ||
+					(count && value.left != selection.variable))
+				break;
+			const float key = *value.right;
+			if (!(key >= 0 && key <= 65535) || std::bit_cast<UINT>(float((unsigned)key)) != std::bit_cast<UINT>(key))
+				break;
+			selection.variable = value.left;
+			low = min(low, (unsigned)key);
+			high = max(high, (unsigned)key);
+			pc = inst.target;
+			++count;
+		}
+		if (count < 4 || high - low >= count * 2)
+			continue;
+		selection.first = low;
+		selection.fallback = pc;
+		selection.targets.resize(high - low + 1, pc);
+		for (uint32_t test = start; test != pc; test = code[test].target) {
+			auto &target = selection.targets[(unsigned)*values[code[test].operand].right - low];
+			if (target == pc)
+				target = test + 1;
+		}
+		code[start].op = Op::Select;
+		code[start].cache = (uint16_t)(selections.size() + 1);
+		selections.push_back(std::move(selection));
+		start = pc - 1;
+	}
+}
+
 void CommandProgram::plan_caches()
 {
+	plan_selections();
+	for (uint32_t pc = 0; pc < code.size() && paths.size() < UINT16_MAX;) {
+		if (code[pc].op == Op::BranchFalse && !code[pc].batch)
+			pc += (uint32_t)plan_path(pc);
+		else
+			++pc;
+	}
 	// A new program can reuse the previous program's address after F10 or a ShaderRegex relink.
 	static std::atomic<uint64_t> next_id{1};
 	for (uint32_t start = 0; start < code.size() && caches.size() < UINT16_MAX; ++start) {
@@ -17198,7 +17457,7 @@ uint32_t CommandProgram::branch(uint32_t pc, CommandListState *state) const
 		do {
 			const auto &test = code[pc];
 			pc = values[test.operand].evaluate(state) ? pc + 1 : test.target;
-		} while (pc < code.size() && code[pc].cache == index);
+		} while (pc < code.size() && code[pc].op == Op::BranchFalse && code[pc].cache == index);
 		slot.next = pc;
 	}
 	return slot.next;
@@ -17369,7 +17628,7 @@ void CommandProgram::VulkanCommands::run_compute(RunCustomShaderCommand &cmd, Co
 	auto *body = shader->command_list.ResolveCommandList();
 	const bool direct = body->program && body->program->vulkan && body->program->vulkan->dispatch_only && !body->post &&
 		shader->post_command_list.ResolveCommandList()->commands.empty() &&
-		state->recursion < MAX_COMMAND_LIST_RECURSION;
+		state->recursion + int(body->program->inline_depth) < MAX_COMMAND_LIST_RECURSION;
 	run_compute_shader(*shader, state, direct ? body->program.get() : nullptr);
 	forget_command_bindings(state);
 }
@@ -17390,6 +17649,25 @@ void CommandProgram::VulkanCommands::bind(const Instruction &instruction, Comman
 		forget_command_bindings(state);
 }
 
+inline void CommandProgram::assign(const Instruction &instruction, CommandListState *state) const
+{
+	auto *cmd = instruction.command;
+	if (instruction.op == Op::Assign) {
+		auto &var = *static_cast<VariableAssignment*>(cmd)->var;
+		const float old = var.fval;
+		LogVariableWrite(&var.fval);
+		var.fval = assignment_value(instruction, state);
+		if ((var.flags & VariableFlags::PERSIST) && var.fval != old)
+			G->user_config_dirty = true;
+	} else {
+		auto &param = *static_cast<ParamOverride*>(cmd);
+		auto &dest = G->iniParams[param.param_idx].*param.param_component;
+		const float old = dest;
+		dest = assignment_value(instruction, state);
+		state->update_params |= dest != old;
+	}
+}
+
 void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 {
 	for (size_t pc = 0; pc < code.size() && !state->aborted;) {
@@ -17398,6 +17676,17 @@ void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 			continue;
 		auto *cmd = instruction.command;
 		switch (instruction.op) {
+		case Op::Select: {
+			const auto &selection = selections[instruction.cache - 1];
+			const float key = *selection.variable;
+			pc = selection.fallback;
+			if (key >= 0 && key <= 65535) {
+				const unsigned index = (unsigned)key - selection.first;
+				if (index < selection.targets.size() && float((unsigned)key) == key)
+					pc = selection.targets[index];
+			}
+			break;
+		}
 		case Op::CachedBranch:
 			pc = branch(static_cast<uint32_t>(pc - 1), state);
 			break;
@@ -17415,23 +17704,13 @@ void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 		case Op::VulkanCompute:
 			VulkanCommands::run_compute(*static_cast<RunCustomShaderCommand*>(cmd), state);
 			break;
-		case Op::Assign: {
-			auto &var = *static_cast<VariableAssignment*>(cmd)->var;
-			const float old = var.fval;
-			LogVariableWrite(&var.fval);
-			var.fval = assignment_value(instruction, state);
-			if ((var.flags & VariableFlags::PERSIST) && var.fval != old)
-				G->user_config_dirty = true;
+		case Op::Assign:
+		case Op::Parameter:
+			assign(instruction, state);
 			break;
-		}
-		case Op::Parameter: {
-			auto &param = *static_cast<ParamOverride*>(cmd);
-			auto &dest = G->iniParams[param.param_idx].*param.param_component;
-			const float old = dest;
-			dest = assignment_value(instruction, state);
-			state->update_params |= dest != old;
+		case Op::Path:
+			pc = paths[instruction.cache - 1].run(*this, (uint32_t)pc - 1, state);
 			break;
-		}
 		case Op::VulkanDraw:
 			begin_binding_changes(state);
 			vulkan->draw(*this, instruction, state, compute);

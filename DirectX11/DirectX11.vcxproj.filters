@@ -228,6 +228,9 @@
     <ClInclude Include="CommandList.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>
+    <ClInclude Include="CommandSimd.h">
+      <Filter>INI Runtime</Filter>
+    </ClInclude>
     <ClInclude Include="SlotCache.h">
       <Filter>INI Runtime</Filter>
     </ClInclude>

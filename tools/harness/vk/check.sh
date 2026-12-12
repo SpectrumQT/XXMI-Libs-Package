@@ -106,6 +106,9 @@ run_tests() {
 		elif [[ "$name" = test_texwrite ]]; then
 			# The compute shader must keep writing the texture as its descriptor heap recycles.
 			args+=(--draws 64)
+		elif [[ "$name" = test_cb_copy ]]; then
+			# Switch UAVs across recording batches while earlier draws retain their copied constants.
+			args+=(--draws 64)
 		fi
 		cp "$ini" Mods/test.ini
 		cp ../ref/d3d11.dll d3d11.dll || { echo "tests: FAILED, cannot put the DLL of ref in place"; ok=0; break; }
@@ -115,6 +118,14 @@ run_tests() {
 			ok=0
 		fi
 		cp d3d11.dll.new d3d11.dll || { echo "tests: FAILED, cannot put the DLL of run back"; ok=0; break; }
+		if [[ "$name" = test_cb_copy ]]; then
+			# Keep both writes in one batch without later draws covering a stale read.
+			got=$(picture --pool --draws 1)
+			if [ "$got" != "$want" ]; then
+				echo "DIFF  $name single draw: ref [$want] new [$got]"
+				ok=0
+			fi
+		fi
 		got=$(picture "${args[@]}")
 		if [ "$want" = "$got" ] && echo "$got" | grep -q "^middle.*checksum.*exit 0$" &&! echo "$got" | grep -q FAILED; then
 			echo "same  $name: $got"
@@ -411,7 +422,8 @@ import struct
 import sys
 
 mods = Path(sys.argv[1])
-rgba = (mods / "tex_rgba.dds").read_bytes()
+texture = mods / "tex_rgba.dds"
+rgba = texture.read_bytes()
 header = list(struct.unpack_from("<31I", rgba, 4))
 height, pitch = header[2], header[4]
 header[1] = (header[1] & ~0x20000) | 0x800000  # DDSD_DEPTH, one mip
@@ -419,6 +431,8 @@ header[5], header[6] = 4, 1
 header[26], header[27] = 0x1008, 0x200000  # DDSCAPS_COMPLEX | TEXTURE, DDSCAPS2_VOLUME
 pixels = rgba[128:128 + height * pitch]
 (mods / "native_volume.dds").write_bytes(b"DDS " + struct.pack("<31I", *header) + pixels * header[5])
+# The fixture has identical colours at every level. Distinguish mip 0 from the sampled mip 1.
+texture.write_bytes(rgba[:128] + bytes(len(pixels)) + rgba[128 + len(pixels):])
 PY
 		fi
 		: > "$dir/d3d11_log.txt" || return 1

@@ -932,8 +932,6 @@ static Dx12GraphicsCommandList* post_skin_dispatch_list(const ShimState *state, 
 
 static bool dispatch_mod(const ShimState *state, Dx12GraphicsCommandList *game_list, UINT x, UINT y, UINT z)
 {
-	if (ShimNative())
-		return VkShimDispatch(*state, x, y, z);
 	if (!game_list) {
 		if (!Dx12ShimPrepareDispatch(state))
 			return false;
@@ -963,6 +961,10 @@ void STDMETHODCALLTYPE ShimContext::Dispatch(UINT ThreadGroupCountX, UINT Thread
 
 void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 {
+	if (ShimNative()) {
+		VkShimDispatch(*mState, ShimShaderOf(mState->stages[DX12_STAGE_CS].shader), x, y, z);
+		return;
+	}
 	bool prepared;
 	if (Dx12InDrawScope()) {
 		if (!mState->stages[DX12_STAGE_CS].shader) {
@@ -990,7 +992,7 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 				uavs |= 1ull << slot;
 			}
 		}
-		auto *game_list = ShimNative() ? nullptr : post_skin_dispatch_list(mState, shader);
+		auto *game_list = post_skin_dispatch_list(mState, shader);
 		prepared = dispatch_mod(mState, game_list, x, y, z);
 		for (UINT mask = cbs; mask; mask &= mask - 1)
 			stage->cbs[std::countr_zero(mask)] = NULL;
@@ -1581,12 +1583,8 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		return;
 	}
 
-	if (ShimNative()) {
-		if (dst != src && dst->dimension == src->dimension && subresource_count(src) == subresource_count(dst))
-			for (UINT i = 0; i < subresource_count(src); ++i)
-				VkShimCopyImage(dst, i, 0, 0, 0, src, i, nullptr);
-		return;
-	}
+	if (ShimNative())
+		return VkShimCopyTexture(dst, src);
 	if (dst == src || !Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)
 	    || !Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, true))
 		return;

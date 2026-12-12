@@ -23,10 +23,7 @@ bool VkShimWriteBuffer(ShimResource *r, UINT64 offset, const void *data, UINT64 
 	if (!dst || !VkShimAccessible(r, true, !offset && bytes >= r->byte_width))
 		return false;
 	memcpy(dst, data, (size_t)bytes);
-	return VkShimRecord([s = r->vk, upload, copy](VkCommandBuffer cmd) {
-		VkShimAccess(cmd, s, true);
-		vkshim->api.CmdCopyBuffer(cmd, upload, s->buffer, 1, &copy);
-	});
+	return VkShimEnqueue({{r->vk, true}}, VkShimBufferCopy{upload, r->vk->buffer, copy});
 }
 
 static VkImageSubresourceLayers layers(const ShimResource *r, UINT index)
@@ -93,10 +90,7 @@ bool VkShimWriteImage(ShimResource *r, UINT index, const void *data, UINT pitch,
 				dst += width * stride;
 			}
 		}
-		if (!VkShimRecord([s, upload, copy](VkCommandBuffer cmd) {
-			VkShimAccess(cmd, s, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-			vkshim->api.CmdCopyBufferToImage(cmd, upload, s->image, s->layout, 1, &copy);
-		}))
+		if (!VkShimEnqueue({{s, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}}, VkShimImageUpload{upload, s->image, copy}))
 			return false;
 	}
 	return true;
@@ -108,26 +102,12 @@ bool VkShimRetainBuffer(ShimResource *dst, VkBuffer src, VkDeviceSize offset)
 	if (!to->mapped || !VkShimAccessible(dst, true, true))
 		return false;
 	VkBufferCopy copy = {offset, 0, dst->byte_width};
-	if (!VkShimRecord([src, to, copy](VkCommandBuffer cmd) {
-		VkShimCopyAccess(cmd, nullptr, to);
-		vkshim->api.CmdCopyBuffer(cmd, src, to->buffer, 1, &copy);
-	}))
+	if (!VkShimEnqueue({{nullptr, false}, {to, true}}, VkShimBufferCopy{src, to->buffer, copy}))
 		return false;
 	dst->readback_fence = VkShimPendingValue();
 	dst->readback_pending = true;
 	return true;
 }
-
-struct BufferCopy {
-	VkShimResourceState *from, *to;
-	VkBufferCopy region;
-
-	void operator()(VkCommandBuffer cmd) const
-	{
-		VkShimCopyAccess(cmd, from, to);
-		vkshim->api.CmdCopyBuffer(cmd, from->buffer, to->buffer, 1, &region);
-	}
-};
 
 bool VkShimCopyBuffer(ShimResource *dst, UINT64 offset, ShimResource *src, UINT64 first, UINT64 bytes)
 {
@@ -138,7 +118,8 @@ bool VkShimCopyBuffer(ShimResource *dst, UINT64 offset, ShimResource *src, UINT6
 	if (!VkShimAccessible(dst, true, !offset && bytes == dst->byte_width))
 		return false;
 	VkBufferCopy copy = {first, offset, bytes};
-	bool recorded = VkShimRecord(BufferCopy{src->vk, dst->vk, copy});
+	bool recorded = VkShimEnqueue({{src->vk, false}, {dst->vk, true}},
+			VkShimBufferCopy{src->vk->buffer, dst->vk->buffer, copy});
 	if (recorded && dst->cpu_only) {
 		auto &regions = dst->vk->readback_regions;
 		if (!dst->readback_pending || bytes == dst->byte_width)
@@ -194,6 +175,47 @@ HRESULT VkShimFetchReadback(ShimResource *r, UINT bytes, bool wait)
 	return S_OK;
 }
 
+static std::vector<VkImageCopy> color_image_regions(const ShimResource *src)
+{
+	std::vector<VkImageCopy> copies(src->desc.MipLevels);
+	for (UINT mip = 0; mip < copies.size(); ++mip) {
+		auto &copy = copies[mip];
+		copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, ShimTextureArraySize(src->desc)};
+		copy.dstSubresource = copy.srcSubresource;
+		copy.extent = mip_extent(src, mip);
+	}
+	return copies;
+}
+
+void VkShimCopyTexture(ShimResource *dst, ShimResource *src)
+{
+	const auto &a = src->desc;
+	const auto &b = dst->desc;
+	const UINT count = a.MipLevels * ShimTextureArraySize(a);
+	if (dst == src || dst->dimension != src->dimension || !src->vk || !dst->vk
+	    || count != b.MipLevels * ShimTextureArraySize(b))
+		return;
+
+	if (count == 1 || src->vk->present_only || dst->vk->present_only
+	    || src->vk->aspects != VK_IMAGE_ASPECT_COLOR_BIT || src->vk->format != dst->vk->format
+	    || a.Width != b.Width || a.Height != b.Height || a.DepthOrArraySize != b.DepthOrArraySize
+	    || a.SampleDesc.Count != b.SampleDesc.Count) {
+		for (UINT i = 0; i < count; ++i)
+			VkShimCopyImage(dst, i, 0, 0, 0, src, i, nullptr);
+		return;
+	}
+
+	// All levels and layers are disjoint writes in one CopyResource.
+	if (!VkShimAccessible(src, false) || !VkShimAccessible(dst, true))
+		return;
+	VkShimEnqueue({{src->vk, false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}, {dst->vk, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}},
+			[from = src->vk->image, to = dst->vk->image, copies = color_image_regions(src)]
+			(const VkShimApi &api, VkCommandBuffer cmd) {
+		api.CmdCopyImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				(uint32_t)copies.size(), copies.data());
+	});
+}
+
 void VkShimCopyImage(ShimResource *dst, UINT index, UINT x, UINT y, UINT z, ShimResource *src, UINT first, const D3D11_BOX *box)
 {
 	if (!dst->vk || !src->vk || dst->vk->aspects != src->vk->aspects)
@@ -213,13 +235,17 @@ void VkShimCopyImage(ShimResource *dst, UINT index, UINT x, UINT y, UINT z, Shim
 		return;
 	if (!VkShimAccessible(src, false) || !VkShimAccessible(dst, true))
 		return;
-	VkShimRecord([from = src->vk, to = dst->vk, copy](VkCommandBuffer cmd) mutable {
-		VkShimCopyAccess(cmd, from, to);
+	const bool same = src->vk == dst->vk;
+	const auto src_layout = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	const auto dst_layout = same ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	VkShimEnqueue({{src->vk, false, src_layout}, {dst->vk, true, dst_layout}},
+			[from = src->vk->image, to = dst->vk->image, aspects = src->vk->aspects,
+			src_layout, dst_layout, copy](const VkShimApi &api, VkCommandBuffer cmd) mutable {
 		for (UINT bit = 1; bit <= VK_IMAGE_ASPECT_STENCIL_BIT; bit <<= 1) {
-			if (!(from->aspects & bit))
+			if (!(aspects & bit))
 				continue;
 			copy.srcSubresource.aspectMask = copy.dstSubresource.aspectMask = bit;
-			vkshim->api.CmdCopyImage(cmd, from->image, from->layout, to->image, to->layout, 1, &copy);
+			api.CmdCopyImage(cmd, from, src_layout, to, dst_layout, 1, &copy);
 		}
 	});
 }
@@ -230,21 +256,7 @@ bool VkShimCopyOut(ShimResource *src, UINT64 offset, UINT64 bytes, VkBuffer dst,
 			|| !VkShimAccessible(src, false))
 		return false;
 	VkBufferCopy copy = {offset, at, bytes};
-	auto *from = src->vk;
-	// Adjacent copies can read the same source without a transfer-write to
-	// transfer-read barrier. Keep the first copy for later uses of its target.
-	if (!vkshim->pending.empty()) {
-		auto *previous = vkshim->pending.back().target<BufferCopy>();
-		if (previous && previous->to == from && offset >= previous->region.dstOffset &&
-				offset + bytes <= previous->region.dstOffset + previous->region.size) {
-			from = previous->from;
-			copy.srcOffset = previous->region.srcOffset + (offset - previous->region.dstOffset);
-		}
-	}
-	return VkShimRecord([from, dst, copy](VkCommandBuffer cmd) {
-		VkShimAccess(cmd, from, false);
-		vkshim->api.CmdCopyBuffer(cmd, from->buffer, dst, 1, &copy);
-	});
+	return VkShimEnqueue({{src->vk, false}}, VkShimBufferCopy{src->vk->buffer, dst, copy});
 }
 
 bool VkShimCopyImageOut(ShimResource *src, VkImage dst, bool filled)
@@ -252,17 +264,10 @@ bool VkShimCopyImageOut(ShimResource *src, VkImage dst, bool filled)
 	if (!src->vk || !src->vk->image || src->vk->present_only || src->vk->aspects != VK_IMAGE_ASPECT_COLOR_BIT
 			|| src->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D || !VkShimAccessible(src, false))
 		return false;
-	std::vector<VkImageCopy> copies(src->desc.MipLevels);
-	for (UINT mip = 0; mip < src->desc.MipLevels; ++mip) {
-		auto &copy = copies[mip];
-		copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 0, src->desc.DepthOrArraySize};
-		copy.dstSubresource = copy.srcSubresource;
-		copy.extent = mip_extent(src, mip);
-	}
 	VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, src->desc.MipLevels, 0, src->desc.DepthOrArraySize};
-	return VkShimRecord([from = src->vk, dst, filled, range, copies = std::move(copies)](VkCommandBuffer cmd) {
-		auto &api = vkshim->api;
-		VkShimAccess(cmd, from, false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+	return VkShimEnqueue({{src->vk, false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}},
+			[from = src->vk->image, dst, filled, range, copies = color_image_regions(src)]
+			(const VkShimApi &api, VkCommandBuffer cmd) {
 		VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
 		b.srcAccessMask = filled ? VK_ACCESS_SHADER_READ_BIT : 0;
 		b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -272,7 +277,7 @@ bool VkShimCopyImageOut(ShimResource *src, VkImage dst, bool filled)
 		b.image = dst;
 		b.subresourceRange = range;
 		api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-		api.CmdCopyImage(cmd, from->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		api.CmdCopyImage(cmd, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 			(uint32_t)copies.size(), copies.data());
 		b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -301,9 +306,9 @@ static bool clear_image(ShimResource *resource, VkImageSubresourceRange range, V
 {
 	if (!VkShimAccessible(resource, true) || (resource->vk->present_only && !(resource->vk->swapchain_usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)))
 		return false;
-	return VkShimRecord([s = resource->vk, range, color](VkCommandBuffer cmd) {
-		VkShimAccess(cmd, s, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-		vkshim->api.CmdClearColorImage(cmd, s->image, s->layout, &color, 1, &range);
+	return VkShimEnqueue({{resource->vk, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}},
+			[image = resource->vk->image, range, color](const VkShimApi &api, VkCommandBuffer cmd) {
+		api.CmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
 	});
 }
 
@@ -324,9 +329,9 @@ void VkShimClearColor(ShimView *v, const void *values, bool integer)
 		}
 		if ((v->vk->offset | v->vk->bytes) & 3 || !VkShimAccessible(v->resource, true))
 			return;
-		VkShimRecord([s, offset = v->vk->offset, bytes = v->vk->bytes, word = color.uint32[0]](VkCommandBuffer cmd) {
-			VkShimAccess(cmd, s, true);
-			vkshim->api.CmdFillBuffer(cmd, s->buffer, offset, bytes, word);
+		VkShimEnqueue({{s, true}}, [buffer = s->buffer, offset = v->vk->offset, bytes = v->vk->bytes, word = color.uint32[0]]
+				(const VkShimApi &api, VkCommandBuffer cmd) {
+			api.CmdFillBuffer(cmd, buffer, offset, bytes, word);
 		});
 		return;
 	}
@@ -392,8 +397,8 @@ void VkShimClearDepth(ShimView *v, UINT flags, float depth, UINT8 stencil)
 	if (!range.aspectMask)
 		return;
 	VkClearDepthStencilValue value = {depth, stencil};
-	VkShimRecord([s = v->resource->vk, value, range](VkCommandBuffer cmd) {
-		VkShimAccess(cmd, s, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-		vkshim->api.CmdClearDepthStencilImage(cmd, s->image, s->layout, &value, 1, &range);
+	VkShimEnqueue({{v->resource->vk, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}},
+			[image = v->resource->vk->image, value, range](const VkShimApi &api, VkCommandBuffer cmd) {
+		api.CmdClearDepthStencilImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
 	});
 }

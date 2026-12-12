@@ -101,7 +101,7 @@ void VkShimRetire(VkShimObject *object)
 		delete object;
 		return;
 	}
-	UINT64 value = r->submitted + (r->cmd || (!object->present_only && !r->pending.empty()));
+	UINT64 value = r->submitted + (r->cmd || (!object->present_only && !r->pending.passes.empty()));
 	if (value <= r->completed)
 		dispose(object);
 	else if (r->retired.empty() || r->retired.back().first <= value)
@@ -192,23 +192,18 @@ HRESULT VkShimDeviceStatus()
 	return !vkshim || vkshim->lost ? DXGI_ERROR_DEVICE_REMOVED : S_OK;
 }
 
-static void barrier(VkCommandBuffer cmd, VkPipelineStageFlags dst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-		const VkImageMemoryBarrier *image = nullptr);
-
-VkCommandBuffer VkShimCmd()
+static bool begin_recording(uint32_t index)
 {
-	if (!vkshim || !current_queue || vkshim->failure != VK_SUCCESS)
-		return VK_NULL_HANDLE;
 	auto &r = *vkshim;
 	if (r.cmd)
-		return r.cmd;
-	auto &family = r.pools[current_family];
+		return true;
+	auto &family = r.pools[index];
 	if (!family.pool) {
 		VkCommandPoolCreateInfo ci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
 		ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-		ci.queueFamilyIndex = current_family;
+		ci.queueFamilyIndex = index;
 		if (!success(r.api.CreateCommandPool(r.device, &ci, nullptr, &family.pool), "CreateCommandPool"))
-			return VK_NULL_HANDLE;
+			return false;
 	}
 	VkCommandBuffer cmd{};
 	if (family.free.empty()) {
@@ -217,7 +212,7 @@ VkCommandBuffer VkShimCmd()
 		ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 		ai.commandBufferCount = 1;
 		if (!success(r.api.AllocateCommandBuffers(r.device, &ai, &cmd), "AllocateCommandBuffers"))
-			return VK_NULL_HANDLE;
+			return false;
 	} else {
 		cmd = family.free.back();
 		family.free.pop_back();
@@ -225,124 +220,61 @@ VkCommandBuffer VkShimCmd()
 	VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	if (!success(r.api.BeginCommandBuffer(cmd, &bi), "BeginCommandBuffer"))
-		return VK_NULL_HANDLE;
+		return false;
 	r.cmd = cmd;
-	r.compute_pipeline = VK_NULL_HANDLE;
-	r.ordered = VK_NULL_HANDLE;
-	if (vkshim_present_phase && vkshim_present_phase->submitted)
-		barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-	for (auto &record : r.pending)
-		record(cmd);
-	r.pending.clear();
-	return cmd;
-}
-
-bool VkShimRecord(std::function<void(VkCommandBuffer)> command)
-{
-	if (!vkshim || vkshim->failure != VK_SUCCESS)
-		return false;
-	// The next eligible queue may belong to another family. Choose its pool
-	// only when the game has entered a hook on that queue.
-	if (!current_queue) {
-		vkshim->pending.push_back(std::move(command));
-		return true;
+	if (vkshim_present_phase && vkshim_present_phase->submitted) {
+		VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		r.api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+				0, 1, &b, 0, nullptr, 0, nullptr);
+		r.recorder.ordered = true;
 	}
-	VkCommandBuffer cmd = VkShimCmd();
-	if (!cmd)
-		return false;
-	command(cmd);
 	return true;
 }
 
-static void barrier(VkCommandBuffer cmd, VkPipelineStageFlags dst, const VkImageMemoryBarrier *image)
+static void CALLBACK record_batch(PTP_CALLBACK_INSTANCE, void *context, PTP_WORK)
 {
-	VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-	b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-	b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-	vkshim->api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-		dst, 0, 1, &b, 0, nullptr, image ? 1 : 0, image);
-	++vkshim->access_epoch;
-	vkshim->ordered = cmd;
+	auto &r = *static_cast<VkShimRuntime*>(context);
+	do {
+		r.recorder.record(r.api, r.cmd, r.recording[r.consumer]);
+		r.consumer = (r.consumer + 1) % _countof(r.recording);
+	} while (r.queued.fetch_sub(1, std::memory_order_acq_rel) > 1);
 }
 
-static void transition(VkCommandBuffer cmd, VkShimResourceState *s, VkImageLayout layout, bool order = false)
+bool VkShimEnqueue(std::span<const VkShimUse> uses, VkShimCommand command)
 {
-	if (!s->image || s->layout == layout) {
-		if (order)
-			barrier(cmd);
-		return;
-	}
-	VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-	b.srcAccessMask = s->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-	b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-	b.oldLayout = s->layout;
-	b.newLayout = layout;
-	b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	b.image = s->image;
-	b.subresourceRange = s->range;
-	if (order)
-		barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, &b);
-	else
-		vkshim->api.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-			0, 0, nullptr, 0, nullptr, 1, &b);
-	s->layout = layout;
-}
-
-static void mark_access(VkCommandBuffer cmd, VkShimResourceState *s, bool write, VkImageLayout layout)
-{
+	if (!vkshim || vkshim->failure != VK_SUCCESS)
+		return false;
 	auto &r = *vkshim;
-	if (s->image) {
-		transition(cmd, s, layout);
-		r.touched.insert(s);
-		if (s == r.present_image)
-			r.present_image_used = true;
-	}
-	s->access_epoch = r.access_epoch;
-	if (write)
-		s->write_epoch = r.access_epoch;
-}
-
-static bool needs_barrier(const VkShimResourceState *s, bool write)
-{
-	return (write ? s->access_epoch : s->write_epoch) == vkshim->access_epoch;
-}
-
-void VkShimAccess(VkCommandBuffer cmd, VkShimResourceState *s, bool write, VkImageLayout layout)
-{
-	if (needs_barrier(s, write))
-		transition(cmd, s, layout, true);
-	mark_access(cmd, s, write, layout);
-}
-
-void VkShimAccess(VkCommandBuffer cmd, const std::vector<VkShimDispatchAccess> &resources)
-{
-	for (const auto &a : resources) {
-		if (a.resource && needs_barrier(a.resource, a.write)) {
-			transition(cmd, a.resource, a.layout, true);
-			break;
-		}
-		if (!a.resource && vkshim->ordered != cmd) {
-			barrier(cmd);
-			break;
+	if (current_queue) {
+		if (!begin_recording(current_family))
+			return false;
+	} else if (r.pending.passes.size() >= (r.cmd ? r.batch_size : VkShimBatch::min_passes) &&
+			r.families.size() == 1 && r.queued.load(std::memory_order_acquire) < _countof(r.recording)) {
+		// With several possible queue families the pool cannot be chosen
+		// until the game submits. Short streams stay on the submitting thread.
+		if (!r.worker)
+			r.worker = CreateThreadpoolWork(record_batch, &r, nullptr);
+		if (r.worker) {
+			if (!begin_recording(r.families.front()))
+				return false;
+			// Only the empty-to-nonempty transition starts a writer. An active
+			// writer takes the next batch without another thread-pool wakeup.
+			std::swap(r.recording[r.producer], r.pending);
+			r.producer = (r.producer + 1) % _countof(r.recording);
+			if (!r.queued.fetch_add(1, std::memory_order_acq_rel))
+				SubmitThreadpoolWork(r.worker);
 		}
 	}
-	for (const auto &a : resources) {
-		if (a.resource)
-			mark_access(cmd, a.resource, a.write, a.layout);
-	}
-}
-
-void VkShimCopyAccess(VkCommandBuffer cmd, VkShimResourceState *from, VkShimResourceState *to)
-{
-	if ((from ? needs_barrier(from, false) : vkshim->ordered != cmd) || needs_barrier(to, true))
-		barrier(cmd);
-	if (from == to) {
-		mark_access(cmd, to, true, VK_IMAGE_LAYOUT_GENERAL);
-	} else {
-		if (from)
-			mark_access(cmd, from, false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-		mark_access(cmd, to, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-	}
+	if (r.present_image && !r.present_image_used)
+		for (const auto &use : uses)
+			if (use.resource == r.present_image)
+				r.present_image_used = true;
+	r.pending.uses.insert(r.pending.uses.end(), uses.begin(), uses.end());
+	r.pending.passes.push_back({std::move(command), r.pending.uses.size()});
+	++r.pass_count;
+	return true;
 }
 
 static void submit_batch(VkSemaphore signal)
@@ -350,15 +282,19 @@ static void submit_batch(VkSemaphore signal)
 	if (!current_queue || !vkshim || vkshim->failure != VK_SUCCESS)
 		return;
 	auto &r = *vkshim;
-	if (!r.pending.empty() && !VkShimCmd())
+	if (!r.pending.passes.empty() && !begin_recording(current_family))
 		return;
 	if (!r.cmd && !signal)
 		return;
 	if (r.cmd) {
-		for (auto *s : r.touched)
-			transition(r.cmd, s, s->rest);
-		r.touched.clear();
-		barrier(r.cmd);
+		if (r.queued.load(std::memory_order_acquire)) {
+			// Take over work that has not started when the game submits.
+			WaitForThreadpoolWorkCallbacks(r.worker, TRUE);
+			if (r.queued.load(std::memory_order_acquire))
+				record_batch(nullptr, &r, nullptr);
+		}
+		r.recorder.record(r.api, r.cmd, r.pending);
+		r.recorder.finish(r.api, r.cmd);
 		if (!success(r.api.EndCommandBuffer(r.cmd), "EndCommandBuffer"))
 			return;
 	}
@@ -392,6 +328,11 @@ static void submit_batch(VkSemaphore signal)
 		phase->submitted = true;
 	r.submissions.push_back({++r.submitted, fence, r.cmd, current_family, current_queue});
 	r.cmd = VK_NULL_HANDLE;
+	// Start the first batch early. Target eight batches for a steady workload
+	// without letting small present-only submissions reset the estimate.
+	if (r.pass_count >= VkShimBatch::min_passes)
+		r.batch_size = (std::max)(VkShimBatch::min_passes, r.pass_count / 8);
+	r.pass_count = 0;
 	++dx12_shim_epoch;
 }
 
@@ -405,7 +346,7 @@ VkResult VkShimFinishPresent(VkSemaphore *signal)
 	auto &r = *vkshim;
 	if (r.failure != VK_SUCCESS)
 		return r.failure;
-	if (!r.cmd && r.pending.empty() && !vkshim_present_phase->submitted)
+	if (!r.cmd && r.pending.passes.empty() && !vkshim_present_phase->submitted)
 		return VK_NOT_READY;
 	if (!*signal) {
 		VkSemaphoreCreateInfo ci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
@@ -436,7 +377,7 @@ HRESULT VkShimSubmitAndWait(bool wait_indefinitely)
 static bool queue_ready(VkQueue queue)
 {
 	auto &r = *vkshim;
-	if (r.pending.empty() || r.submissions.empty() || r.submissions.back().queue == queue)
+	if ((!r.cmd && r.pending.passes.empty()) || r.submissions.empty() || r.submissions.back().queue == queue)
 		return true;
 	// The pending commands may consume writes from the previous queue.
 	// Its fence can be behind a signal the game is about to submit here.
@@ -499,8 +440,12 @@ void VkShimForgetDevice(VkDevice device)
 				++it;
 		}
 		if (vkshim == &r) {
+			if (r.worker) {
+				WaitForThreadpoolWorkCallbacks(r.worker, FALSE);
+				CloseThreadpoolWork(r.worker);
+			}
 			r.api.DeviceWaitIdle(device);
-			r.pending.clear();
+			r.pending = {};
 			VkShimForgetGraphics(r);
 			for (auto &pool : r.descriptor_pools)
 				r.api.DestroyDescriptorPool(device, pool.pool, nullptr);

@@ -340,7 +340,7 @@ HRESULT VkShimCreateResource(ShimResource *r, const D3D12_RESOURCE_DESC &desc, U
 	}
 	if (!s->mapped && !bind_memory(s))
 		return E_OUTOFMEMORY;
-	if (s->image && !VkShimRecord([s](VkCommandBuffer cmd) { VkShimAccess(cmd, s, true, s->rest); }))
+	if (s->image && !VkShimEnqueue({{s, true, s->rest}}, std::monostate{}))
 		return E_FAIL;
 	r->vk = state.release();
 	r->desc = resolved;

@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <span>
 #include <vector>
 
 #include <d3d11.h>
@@ -48,9 +49,13 @@ ID3D11InputLayout* VkScopeGameLayout();
 // a mod to find the layout they make
 UINT64 VkScopeLayoutHash();
 void VkScopeSetLayoutHash(UINT64 hash);
-// A draw of a mod in place of or besides the game's, with what the mod has
-// bound on the shim context
-void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance);
+struct VkModDraw {
+	UINT count, instances, start;
+	INT base_vertex;
+	UINT start_instance;
+};
+
+void VkScopeDraw(bool indexed, std::span<const VkModDraw> draws);
 
 // A resource of the shim that is marked as mirrored is going
 struct ShimResource;

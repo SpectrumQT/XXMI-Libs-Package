@@ -6197,7 +6197,8 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 	ID3D12GraphicsCommandList *list;
 
 	if (!scope) {
-		VkScopeDraw(indexed, count, instances, start, base_vertex, start_instance);
+		const VkModDraw draw{count, instances, start, base_vertex, start_instance};
+		VkScopeDraw(indexed, {&draw, 1});
 		return;
 	}
 	list = scope->list->mOrig;

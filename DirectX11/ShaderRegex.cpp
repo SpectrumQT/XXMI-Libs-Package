@@ -537,9 +537,10 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 			if (*i == link)
 				return;
 		}
-		shader_override->command_list.commands.push_back(link);
-		if (post_link)
-			shader_override->post_command_list.commands.push_back(post_link);
+		shader_override->command_list.AppendLink(link);
+		if (post_link) {
+			shader_override->post_command_list.AppendLink(post_link);
+		}
 		return;
 	} else if (post_link) {
 		for (i = shader_override->post_command_list.commands.rbegin();
@@ -547,7 +548,7 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 			if (*i == post_link)
 				return;
 		}
-		shader_override->post_command_list.commands.push_back(post_link);
+		shader_override->post_command_list.AppendLink(post_link);
 		return;
 	}
 
@@ -555,11 +556,17 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 	// RunLinkedCommandList command and link it up:
 	ini_line = L"[" + command_list.ini_section + L".Match] run = linked command list";
 
-	if (!command_list.noop())
-		link = LinkCommandLists(&shader_override->command_list, &command_list, &ini_line);
+	if (!command_list.noop()) {
+		link = std::make_shared<RunLinkedCommandList>(&command_list);
+		link->ini_line = ini_line;
+		shader_override->command_list.AppendLink(link);
+	}
 
-	if (!post_command_list.noop())
-		post_link = LinkCommandLists(&shader_override->post_command_list, &post_command_list, &ini_line);
+	if (!post_command_list.noop()) {
+		post_link = std::make_shared<RunLinkedCommandList>(&post_command_list);
+		post_link->ini_line = ini_line;
+		shader_override->post_command_list.AppendLink(post_link);
+	}
 }
 
 bool ShaderRegexGroup::dx12_matches(const Dx12ShaderInfo *shader) const
@@ -681,6 +688,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 		next++;
 		link = dynamic_cast<RunLinkedCommandList*>(i->get());
 		if (link) {
+			shader_override->command_list.vk_program.reset();
 			next = shader_override->command_list.commands.erase(i);
 			ret = true;
 		}
@@ -691,6 +699,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 		next++;
 		link = dynamic_cast<RunLinkedCommandList*>(i->get());
 		if (link) {
+			shader_override->post_command_list.vk_program.reset();
 			next = shader_override->post_command_list.commands.erase(i);
 			ret = true;
 		}

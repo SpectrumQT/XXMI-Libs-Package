@@ -107,6 +107,7 @@
     <ClCompile Include="vk\SpirvTools.cpp" />
     <ClCompile Include="vk\shim\VkShimShader.cpp" />
     <ClCompile Include="vk\shim\VkShimBridge.cpp" />
+    <ClCompile Include="vk\shim\VkShimRecorder.cpp" />
     <ClCompile Include="vk\shim\VkShimResources.cpp" />
     <ClCompile Include="vk\shim\VkShimCommands.cpp" />
     <ClCompile Include="vk\shim\VkShimCompute.cpp" />

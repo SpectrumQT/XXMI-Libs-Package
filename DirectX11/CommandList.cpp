@@ -40,6 +40,7 @@
 #include "dx12/ShimDevice.h"
 #include "vk/VkScope.h"
 #include "vk/shim/VkShimShader.h"
+#include "vk/shim/VkShimBridge.h"
 
 #include <D3DCompiler.h>
 
@@ -371,6 +372,104 @@ static void flush_slot_cache(CommandListState *state)
 	state->slot_cache->Flush(state->mOrigContext1, invalidator);
 }
 
+static void forget_command_bindings(CommandListState *state)
+{
+	state->mHackerContext->ForgetCheckTextureOverrideResults();
+	state->mHackerContext->ForgetGameBindings();
+}
+
+static void forget_written_slots(CommandListCommand *command, CommandListState *state)
+{
+	state->mHackerContext->ForgetCheckTextureOverrideResults(command->bound_type,
+			command->bound_shader_type, command->bound_first_slot, command->bound_slot_count);
+	state->mHackerContext->ForgetGameBindings(command->bound_type,
+			command->bound_shader_type, command->bound_first_slot, command->bound_slot_count);
+}
+
+static void run_binding(CommandListCommand *command, CommandListState *state)
+{
+	if (state->active_check_texture_bindings)
+		forget_active_check_texture_bindings(state, command);
+	command->run(state);
+	forget_written_slots(command, state);
+}
+
+static void begin_binding_changes(CommandListState *state)
+{
+	// A command may read temporary bindings and restore them before returning.
+	if (state->active_check_texture_bindings)
+		forget_active_check_texture_bindings(state);
+	forget_command_bindings(state);
+}
+
+static void run_with_binding_changes(CommandListCommand *command, CommandListState *state)
+{
+	begin_binding_changes(state);
+	command->run(state);
+	forget_command_bindings(state);
+}
+
+struct VkIniProgram {
+	enum class Op : uint8_t {
+		BranchFalse, Jump, Call, Link, Compute, Assign, Parameter, Draw, Binding,
+		Bind, Execute, ExecuteWithChanges
+	};
+	struct Instruction {
+		CommandListCommand *command;
+		Op op;
+		uint32_t operand{};
+		uint32_t target{};
+		uint32_t batch{};
+	};
+	struct Value {
+		CommandListExpression *expression;
+		const float *right{}, *left{};
+		const ExpressionStep *operation{};
+
+		explicit Value(CommandListExpression &expression);
+		float evaluate(CommandListState *state) const;
+	};
+	struct Binding {
+		enum Kind : uint8_t { Srv, ComputeUav, Constant, Region, Snapshot };
+		const CustomResource *source;
+		Dx12ShaderStage stage;
+		Kind kind;
+		UINT slot;
+		mutable UINT64 source_id{}, destination_id{};
+
+		bool apply(ResourceCopyOperation &copy, CommandListState *state) const;
+	};
+	struct DrawBatch {
+		struct Input {
+			CommandListOperand *operand;
+			UINT bits{};
+		};
+		std::vector<Input> inputs;
+		std::vector<VkModDraw> draws;
+		DrawCommand *first{};
+		uint32_t end{}, next{};
+		bool indexed{};
+
+		bool track(CommandListEvaluatable *node);
+	};
+	std::vector<Instruction> code;
+	mutable std::vector<DrawBatch> batches;
+	std::vector<Binding> bindings;
+	std::vector<Value> values;
+	std::vector<CommandList*> calls;
+
+	bool dispatch_only = false;
+
+	void compile(CommandList &list, unsigned depth = 0);
+	bool compile_binding(ResourceCopyOperation &copy);
+	void execute(CommandListState *state, ShimShader *compute = nullptr) const;
+	static void call(CommandList &list, CommandListState *state, bool recursive = true);
+	void plan_draws();
+	VkModDraw arguments(const Instruction &instruction, CommandListState *state) const;
+	void draw(const Instruction &instruction, CommandListState *state, ShimShader *compute) const;
+	uint32_t draw_batch(DrawBatch &batch, uint32_t start, CommandListState *state) const;
+};
+
 static void _RunCommandList(CommandList *command_list, CommandListState *state, bool recursive=true)
 {
 	CommandList::Commands::iterator i;
@@ -385,6 +484,15 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 
 	if (command_list->commands.empty())
 		return;
+	if (state->shim && command_list->vk_program && ShimNative() && state->pass == CommandListPass::NORMAL &&
+			state->post == command_list->post && state->recursion < MAX_COMMAND_LIST_RECURSION &&
+			Profiling::mode == Profiling::Mode::NONE && !Profiling::Spike::threshold && !GpuWatch::enabled &&
+			gLogVerbosity < LogVerbosity::DEBUG) {
+		state->recursion += recursive;
+		command_list->vk_program->execute(state);
+		state->recursion -= recursive;
+		return;
+	}
 	// The branches of an if and linked lists are part of the section
 	// that runs them
 	Profiling::Spike::SectionTime section_time(recursive ? command_list->ini_section.c_str() : nullptr, command_list->post);
@@ -414,32 +522,12 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 			profile_command_list_cmd_start(i->get(), &profiling_state);
 		Profiling::Spike::CommandScope spike_command(
 			spike_commands, spike_commands ? (*i)->ini_line.c_str() : nullptr);
-		if ((*i)->leaves_bindings_alone) {
+		if ((*i)->leaves_bindings_alone)
 			(*i)->run(state);
-		} else if ((*i)->binds_known_slots) {
-			// Looks nothing up itself, so there is nothing to
-			// forget up front:
-			if (state->active_check_texture_bindings)
-				forget_active_check_texture_bindings(state, i->get());
-			(*i)->run(state);
-			state->mHackerContext->ForgetCheckTextureOverrideResults((*i)->bound_type,
-					(*i)->bound_shader_type, (*i)->bound_first_slot, (*i)->bound_slot_count);
-			state->mHackerContext->ForgetGameBindings((*i)->bound_type,
-					(*i)->bound_shader_type, (*i)->bound_first_slot, (*i)->bound_slot_count);
-		} else {
-			// Forget on both sides of the command: before, since it
-			// may look up bindings it is about to change itself, and
-			// after, since it may have noted results for bindings
-			// that it only had in place while it ran (as running a
-			// custom shader does):
-			if (state->active_check_texture_bindings)
-				forget_active_check_texture_bindings(state);
-			state->mHackerContext->ForgetCheckTextureOverrideResults();
-			state->mHackerContext->ForgetGameBindings();
-			(*i)->run(state);
-			state->mHackerContext->ForgetCheckTextureOverrideResults();
-			state->mHackerContext->ForgetGameBindings();
-		}
+		else if ((*i)->binds_known_slots)
+			run_binding(i->get(), state);
+		else
+			run_with_binding_changes(i->get(), state);
 		if (profile_commands)
 			profile_command_list_cmd_end(i->get(), state, &profiling_state);
 		if (presentation_owned)
@@ -714,6 +802,12 @@ static void CommandListFlushState(CommandListState* state)
 	}
 }
 
+static bool direct_shim_commands()
+{
+	// The Vulkan fallback still transfers resources between two devices.
+	return ShimNative() || !VkModsHaveDevice();
+}
+
 static void RunCommandListComplete(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list,
@@ -740,8 +834,8 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	// Shim bindings already track inherited game views and buffer windows.
 	if (!mHackerContext->IsDx12ShimContext())
 		state.slot_cache = &mHackerContext->mSlotCache;
-	else if (state.mOrigContext1 == dx12_shim->shim_context && !VkModsHaveDevice() && !G->analyse_frame)
-		state.dx12 = dx12_shim->shim_context;
+	else if (state.mOrigContext1 == dx12_shim->shim_context && !G->analyse_frame && direct_shim_commands())
+		state.shim = dx12_shim->shim_context;
 
 	state.call_info = call_info;
 	state.resource = resource;
@@ -834,7 +928,7 @@ void RunViewCommandList(HackerDevice *mHackerDevice,
 }
 
 static void note_frame_state_commands(CommandList *list);
-static void analyse_dx12_custom_shaders();
+static void analyse_shim_custom_shaders();
 
 void optimise_command_lists(HackerDevice *device)
 {
@@ -911,8 +1005,22 @@ void optimise_command_lists(HackerDevice *device)
 		note_bound_slots(command_list);
 		note_frame_state_commands(command_list);
 	}
-	if (dx12_shim && device == dx12_shim->hacker_device && !VkModsHaveDevice())
-		analyse_dx12_custom_shaders();
+	const bool shim = dx12_shim && device == dx12_shim->hacker_device && direct_shim_commands();
+	if (shim)
+		analyse_shim_custom_shaders();
+
+	if (shim && ShimNative()) {
+		// Branch bodies belong to the parent program. Compiling each nested
+		// else-if as an entry point as well would make long chains quadratic.
+		std::unordered_set<CommandList*> branches;
+		for (const auto &branch : dynamically_allocated_command_lists)
+			branches.insert(branch.get());
+		for (auto *list : registered_command_lists) {
+			if (list->commands.empty() || list->runtime_populated || branches.count(list))
+				continue;
+			list->CompileVulkan();
+		}
+	}
 
 	Profiling::update_cto_warning(!ignore_cto_post);
 
@@ -2234,12 +2342,12 @@ void PresetCommand::run(CommandListState *state)
 }
 
 // Non-indexed auto draws assume vb0 holds one element per vertex.
-static UINT auto_draw_count(ID3D11DeviceContext *context, ShimContext *dx12, bool indexed)
+static UINT auto_draw_count(ID3D11DeviceContext *context, ShimContext *shim, bool indexed)
 {
 	UINT stride, offset, bytes;
 	DXGI_FORMAT format;
-	if (dx12) {
-		auto *buffer = indexed ? dx12->BorrowIndexBuffer(&format, &offset) : dx12->BorrowVertexBuffer(0, &stride, &offset);
+	if (shim) {
+		auto *buffer = indexed ? shim->BorrowIndexBuffer(&format, &offset) : shim->BorrowVertexBuffer(0, &stride, &offset);
 		if (!buffer)
 			return 0;
 		bytes = static_cast<ShimBuffer*>(buffer)->mDesc.ByteWidth;
@@ -2291,6 +2399,38 @@ void DrawCommand::eval_args(int nargs, INT result[5], CommandListState *state)
 		result[i] = (INT)args[i].evaluate(state);
 }
 
+static bool prepare_draw(const DrawCommand &draw, CommandListState *state)
+{
+	auto *mHackerContext = state->mHackerContext;
+	auto *info = state->call_info;
+	// If this command list was triggered from something currently skipped
+	// due to hunting, we also skip any custom draw calls, so that if we
+	// are replacing the original draw call we will still be able to see
+	// the object being hunted.
+	if (info && info->hunting_skip) {
+		COMMAND_LIST_LOG(state, "[%S] Draw -> SKIPPED DUE TO HUNTING\n", draw.ini_section.c_str());
+		return false;
+	}
+
+	// Plug input layout override right before a custom draw call.
+	if (!state->input_layout_overrides.empty()) {
+		UpdateInputLayout(draw.ini_section.c_str(), state);
+		state->mHackerContext->OverrideInputLayout();
+	}
+
+	// Ensure IniParams are visible:
+	CommandListFlushState(state);
+
+	flush_slot_cache(state);
+	if (mHackerContext->GuardShaderResources(draw.type == DrawCommandType::DISPATCH || draw.type == DrawCommandType::DISPATCH_INDIRECT
+		|| (draw.type == DrawCommandType::FROM_CALLER && info && (info->type == DrawCall::Dispatch || info->type == DrawCall::DispatchIndirect))))
+		invalidate_resolved_resources(state);
+
+	Profiling::injected_draw_calls++;
+
+	return true;
+}
+
 void DrawCommand::run(CommandListState *state)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_DRAW);
@@ -2299,36 +2439,14 @@ void DrawCommand::run(CommandListState *state)
 	DrawCallInfo *info = state->call_info;
 	INT eargs[5];
 
-	// If this command list was triggered from something currently skipped
-	// due to hunting, we also skip any custom draw calls, so that if we
-	// are replacing the original draw call we will still be able to see
-	// the object being hunted.
-	if (info && info->hunting_skip) {
-		COMMAND_LIST_LOG(state, "[%S] Draw -> SKIPPED DUE TO HUNTING\n", ini_section.c_str());
+	if (!prepare_draw(*this, state))
 		return;
-	}
-
-	// Plug input layout override right before a custom draw call.
-	if (!state->input_layout_overrides.empty()) {
-		UpdateInputLayout(ini_section.c_str(), state);
-		state->mHackerContext->OverrideInputLayout();
-	}
-
-	// Ensure IniParams are visible:
-	CommandListFlushState(state);
-
-	flush_slot_cache(state);
-	if (mHackerContext->GuardShaderResources(type == DrawCommandType::DISPATCH || type == DrawCommandType::DISPATCH_INDIRECT
-		|| (type == DrawCommandType::FROM_CALLER && info && (info->type == DrawCall::Dispatch || info->type == DrawCall::DispatchIndirect))))
-		invalidate_resolved_resources(state);
-
-	Profiling::injected_draw_calls++;
 
 	const bool dx12_override = state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context;
 	const auto *saved_override = dx12_override ? Dx12SetSkinDrawOverride(state->texture_override) : nullptr;
 	auto dispatch = [state, mOrigContext1](UINT x, UINT y, UINT z) {
-		if (state->dx12)
-			state->dx12->RecordDispatch(x, y, z);
+		if (state->shim)
+			state->shim->RecordDispatch(x, y, z);
 		else
 			mOrigContext1->Dispatch(x, y, z);
 	};
@@ -2439,8 +2557,8 @@ void DrawCommand::run(CommandListState *state)
 				COMMAND_LIST_LOG(state, "[%S] drawindexedinstanced = auto -> NO ACTIVE DRAW CALL\n", ini_section.c_str());
 				break;
 			}
-			auto *dx12 = state->dx12;
-			const UINT auto_count = auto_draw_count(mOrigContext1, dx12, indexed);
+			auto *shim = state->shim;
+			const UINT auto_count = auto_draw_count(mOrigContext1, shim, indexed);
 			if (instanced) {
 				COMMAND_LIST_LOG(state, "[%S] drawindexedinstanced = auto -> DrawIndexedInstanced(%u, %u, 0, 0, %u)\n", ini_section.c_str(), auto_count, info->InstanceCount, info->FirstInstance);
 			} else if (indexed) {
@@ -2450,7 +2568,7 @@ void DrawCommand::run(CommandListState *state)
 			}
 			if (!auto_count)
 				COMMAND_LIST_LOG(state, "  Unable to determine %s count\n", indexed ? "index" : "vertex");
-			else if (dx12 && Dx12InDrawScope())
+			else if (shim && Dx12InDrawScope())
 				Dx12ScopeDraw(indexed, auto_count, instanced ? info->InstanceCount : 1, 0, 0, instanced ? info->FirstInstance : 0);
 			else if (instanced)
 				mOrigContext1->DrawIndexedInstanced(auto_count, info->InstanceCount, 0, 0, info->FirstInstance);
@@ -3537,10 +3655,10 @@ static void note_buffer_srv_slots(ID3DBlob *bytecode, UINT64 slots[2])
 		get_buffer_srv_slots(bindings, slots);
 }
 
-static Dx12ShaderRestore dx12_shader_restore(CommandList *list, unsigned depth,
-		std::unordered_map<CommandList*, Dx12ShaderRestore> &checked)
+static ShimShaderRestore shim_shader_restore(CommandList *list, unsigned depth,
+		std::unordered_map<CommandList*, ShimShaderRestore> &checked)
 {
-	using Restore = Dx12ShaderRestore;
+	using Restore = ShimShaderRestore;
 	using Type = ResourceCopyTargetType;
 	if (!list || list->runtime_populated || list->ResolveCommandList() != list || depth > MAX_COMMAND_LIST_RECURSION)
 		return Restore::OUTPUTS_AND_VIEWPORTS;
@@ -3551,7 +3669,7 @@ static Dx12ShaderRestore dx12_shader_restore(CommandList *list, unsigned depth,
 
 	auto restore = Restore::NONE;
 	auto include = [&](CommandList *child) {
-		restore = (std::max)(restore, dx12_shader_restore(child, depth + 1, checked));
+		restore = (std::max)(restore, shim_shader_restore(child, depth + 1, checked));
 	};
 	for (const auto &command : list->commands) {
 		auto *cmd = command.get();
@@ -3606,13 +3724,13 @@ static Dx12ShaderRestore dx12_shader_restore(CommandList *list, unsigned depth,
 	return restore;
 }
 
-static void analyse_dx12_custom_shaders()
+static void analyse_shim_custom_shaders()
 {
-	std::unordered_map<CommandList*, Dx12ShaderRestore> checked;
+	std::unordered_map<CommandList*, ShimShaderRestore> checked;
 	for (auto &[name, shader] : customShaders) {
-		const auto pre = dx12_shader_restore(&shader.command_list, 0, checked);
-		const auto post = dx12_shader_restore(&shader.post_command_list, 0, checked);
-		shader.dx12_restore = (std::max)(pre, post);
+		const auto pre = shim_shader_restore(&shader.command_list, 0, checked);
+		const auto post = shim_shader_restore(&shader.post_command_list, 0, checked);
+		shader.shim_restore = (std::max)(pre, post);
 	}
 }
 
@@ -3663,12 +3781,13 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 	if (cs_bytecode) {
 		note_buffer_srv_slots(cs_bytecode, buffer_srv_slots[5]);
 		mOrigDevice1->CreateComputeShader(cs_bytecode->GetBufferPointer(), cs_bytecode->GetBufferSize(), NULL, &cs);
-		if (cs && dx12_shim && mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device) && !VkModsHaveDevice()) {
-			dx12_compute_only = cs_override && !vs_override && !hs_override && !ds_override && !gs_override && !ps_override
+		if (cs && dx12_shim && mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device) && direct_shim_commands()) {
+			compute_only = cs_override && !vs_override && !hs_override && !ds_override && !gs_override && !ps_override
 				&& !blend_override && !depth_stencil_override && !rs_override && !sampler_override
 				&& topology == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED
 				&& std::ranges::none_of(sampler_slots, [](UINT16 slots) { return slots != 0; });
-			compute_cache = Dx12ComputeCache::Match(command_list, *ShimShaderOf(cs));
+			if (!ShimNative())
+				compute_cache = Dx12ComputeCache::Match(command_list, *ShimShaderOf(cs));
 		}
 		CleanupShaderMaps(cs);
 		cs_bytecode->Release();
@@ -4118,7 +4237,7 @@ static const ShimBuffer *compute_buffer(ResourceCopyOperation *copy, UINT stride
 
 void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const ShimShader &shader)
 {
-	auto *context = state->dx12;
+	auto *context = state->shim;
 	const auto &cs = context->mState->stages[DX12_STAGE_CS];
 	auto output = compute_buffer(reset, shader.uav_buffer[reset->dst.slot], dispatches);
 	bool hit = output && output->id == output_id && output->r.version == output_version;
@@ -4194,7 +4313,7 @@ static void run_shader_lists(CustomShader *shader, CommandListState *state)
 {
 	const bool saved_post = state->post;
 	state->post = false;
-	if (shader->compute_cache && state->dx12 && (state->present || Dx12InSkinDispatch())
+	if (shader->compute_cache && state->shim && (state->present || Dx12InSkinDispatch())
 	    && state->recursion <= MAX_COMMAND_LIST_RECURSION && state->input_layout_overrides.empty()
 	    && !(state->call_info && state->call_info->hunting_skip))
 		shader->compute_cache->Run(shader->command_list, state, *ShimShaderOf(shader->cs));
@@ -4203,6 +4322,41 @@ static void run_shader_lists(CustomShader *shader, CommandListState *state)
 	state->post = true;
 	_RunCommandList(&shader->post_command_list, state);
 	state->post = saved_post;
+}
+
+static bool save_shader_outputs(const CustomShader &shader, ShimContext *shim)
+{
+	if (!shim || shader.shim_restore >= ShimShaderRestore::OUTPUTS)
+		return true;
+	const auto &bound = *shim->mState;
+	if (shader.shim_restore == ShimShaderRestore::COMPUTE_UAV) {
+		// A compute UAV can displace an overlapping graphics output.
+		return bound.dsv || bound.om_uav_mask
+			|| std::ranges::any_of(bound.rtvs, [](auto *view) { return view != nullptr; });
+	}
+	// The legacy OM restore clears UAVs beyond its eight saved slots.
+	return (bound.om_uav_mask >> D3D11_PS_CS_UAV_REGISTER_COUNT) != 0;
+}
+
+static void run_compute_shader(CustomShader &shader, CommandListState *state, const VkIniProgram *direct = nullptr)
+{
+	auto &slots = state->mHackerContext->mCustomShaderSrvSlots[5];
+	const auto *saved_slots = std::exchange(slots, shader.buffer_srv_slots[5]);
+	if (direct) {
+		const bool post = std::exchange(state->post, false);
+		++state->recursion;
+		direct->execute(state, ShimShaderOf(shader.cs));
+		--state->recursion;
+		state->post = post;
+	} else {
+		Microsoft::WRL::ComPtr<ID3D11DeviceChild> previous;
+		state->shim->GetShader(DX12_STAGE_CS, &previous, nullptr);
+		state->shim->SetShader(DX12_STAGE_CS, shader.cs);
+		run_shader_lists(&shader, state);
+		state->shim->SetShader(DX12_STAGE_CS, previous.Get());
+	}
+	slots = saved_slots;
+	invalidate_resolved_resources(state);
 }
 
 void RunCustomShaderCommand::run(CommandListState *state)
@@ -4245,30 +4399,10 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	}
 
 	custom_shader->substantiate(mOrigDevice1);
-	using Restore = Dx12ShaderRestore;
-	auto *dx12 = state->dx12;
-	const auto restore = dx12 ? custom_shader->dx12_restore : Restore::OUTPUTS_AND_VIEWPORTS;
-	const bool save_viewports = restore == Restore::OUTPUTS_AND_VIEWPORTS;
-	bool save_outputs = restore >= Restore::OUTPUTS;
-	if (restore == Restore::COMPUTE_UAV) {
-		// A compute UAV can displace an overlapping graphics output.
-		const auto &bound = *dx12->mState;
-		save_outputs = bound.dsv || bound.om_uav_mask
-			|| std::ranges::any_of(bound.rtvs, [](auto *view) { return view != nullptr; });
-	} else if (restore == Restore::NONE) {
-		// The legacy OM restore clears UAVs beyond its eight saved slots.
-		save_outputs = (dx12->mState->om_uav_mask >> D3D11_PS_CS_UAV_REGISTER_COUNT) != 0;
-	}
-	if (!save_outputs && custom_shader->dx12_compute_only) {
-		auto &slots = state->mHackerContext->mCustomShaderSrvSlots[5];
-		const auto *saved_slots = std::exchange(slots, custom_shader->buffer_srv_slots[5]);
-		Microsoft::WRL::ComPtr<ID3D11DeviceChild> previous;
-		dx12->GetShader(DX12_STAGE_CS, &previous, nullptr);
-		dx12->SetShader(DX12_STAGE_CS, custom_shader->cs);
-		run_shader_lists(custom_shader, state);
-		dx12->SetShader(DX12_STAGE_CS, previous.Get());
-		slots = saved_slots;
-		invalidate_resolved_resources(state);
+	const bool save_viewports = !state->shim || custom_shader->shim_restore == ShimShaderRestore::OUTPUTS_AND_VIEWPORTS;
+	const bool save_outputs = save_shader_outputs(*custom_shader, state->shim);
+	if (!save_outputs && custom_shader->compute_only) {
+		run_compute_shader(*custom_shader, state);
 		return;
 	}
 	save_samplers = sampler_slots_to_save(custom_shader, sampler_slots);
@@ -4471,14 +4605,15 @@ bool RunExplicitCommandList::noop(bool post, bool ignore_cto_pre, bool ignore_ct
 	return command_list_section->command_list.noop();
 }
 
-std::shared_ptr<RunLinkedCommandList>
-LinkCommandLists(CommandList *dst, CommandList *link, const wstring *ini_line)
+void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 {
-	RunLinkedCommandList *operation = new RunLinkedCommandList(link);
-	operation->ini_line = *ini_line;
-	std::shared_ptr<RunLinkedCommandList> p(operation);
-	dst->commands.push_back(p);
-	return p;
+	// ShaderRegex also links new pipelines after the INI optimiser has run.
+	const bool compiled = vk_program || (commands.empty() && entry->link->vk_program);
+	commands.push_back(entry);
+	if (compiled && !runtime_populated)
+		CompileVulkan();
+	else
+		vk_program.reset();
 }
 
 void RunLinkedCommandList::run(CommandListState *state)
@@ -4895,6 +5030,7 @@ float CommandListOperand::process_resource_filter(CommandListState* state)
 
 void CommandList::clear()
 {
+	vk_program.reset();
 	commands.clear();
 	static_vars.clear();
 }
@@ -7571,18 +7707,12 @@ static __forceinline float apply_operator(const ExpressionStep &step, float lhs,
 }
 
 // The value of a step that is a plain operand, as the loop of evaluate() reads
-// it into the stack. False for a call or an operator, which needs the loop:
-static inline bool expression_step_value(const ExpressionStep &step, float *value)
+// it into the stack. Calls and operators require the evaluation loop.
+static inline const float *expression_operand(const ExpressionStep &step)
 {
-	if (step.kind == ExpressionStep::Kind::VALUE) {
-		*value = step.value;
-		return true;
-	}
-	if (step.kind == ExpressionStep::Kind::VARIABLE) {
-		*value = *step.variable;
-		return true;
-	}
-	return false;
+	if (step.kind == ExpressionStep::Kind::VALUE)
+		return &step.value;
+	return step.kind == ExpressionStep::Kind::VARIABLE ? step.variable : nullptr;
 }
 
 // Deep enough for any expression written by hand; a deeper one is evaluated
@@ -7650,12 +7780,15 @@ float CommandListExpression::evaluate(CommandListState *state, HackerDevice *dev
 	// often a variable with a constant. That needs neither the stack nor the
 	// loop:
 	float stack[MAX_EXPRESSION_STACK], lhs, rhs;
-	if (steps.size() == 3 && steps[2].kind == ExpressionStep::Kind::BINARY
-			&& expression_step_value(steps[0], &rhs) && expression_step_value(steps[1], &lhs))
-		return apply_operator(steps[2], lhs, rhs);
-	if (steps.size() == 2 && steps[1].kind == ExpressionStep::Kind::UNARY
-			&& expression_step_value(steps[0], &rhs))
-		return apply_operator(steps[1], std::numeric_limits<float>::quiet_NaN(), rhs);
+	if (steps.size() == 3 && steps[2].kind == ExpressionStep::Kind::BINARY) {
+		const float *right = expression_operand(steps[0]), *left = expression_operand(steps[1]);
+		if (right && left)
+			return apply_operator(steps[2], *left, *right);
+	}
+	if (steps.size() == 2 && steps[1].kind == ExpressionStep::Kind::UNARY) {
+		if (const float *right = expression_operand(steps[0]))
+			return apply_operator(steps[1], std::numeric_limits<float>::quiet_NaN(), *right);
+	}
 
 	size_t top = 0;
 	for (const ExpressionStep &step : steps) {
@@ -13296,8 +13429,8 @@ static void SetUnorderedAccessViewsBatch(CommandListState *state, wchar_t shader
 {
 	switch (shader_type) {
 		case L'c':
-			if (state->dx12)
-				state->dx12->SetComputeUavs(first, count, views);
+			if (state->shim)
+				state->shim->SetComputeUavs(first, count, views);
 			else
 				state->mOrigContext1->CSSetUnorderedAccessViews(first, count, views, initial_counts);
 			break;
@@ -13755,8 +13888,8 @@ void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopy
 		buf = (ID3D11Buffer*)binding.resource;
 		vb_stride = binding.stride;
 		vb_offset = binding.offset;
-		if (state->dx12)
-			state->dx12->SetVertexBuffers(slot, 1, &buf, &vb_stride, &vb_offset);
+		if (state->shim)
+			state->shim->SetVertexBuffers(slot, 1, &buf, &vb_stride, &vb_offset);
 		else
 			mOrigContext1->IASetVertexBuffers(slot, 1, &buf, &vb_stride, &vb_offset);
 		if (slot == 1 && operation && binding.resource && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
@@ -13765,8 +13898,8 @@ void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopy
 
 	case ResourceCopyTargetType::INDEX_BUFFER:
 		buf = (ID3D11Buffer*)binding.resource;
-		if (state->dx12)
-			state->dx12->SetIndexBuffer(buf, binding.format, binding.offset);
+		if (state->shim)
+			state->shim->SetIndexBuffer(buf, binding.format, binding.offset);
 		else
 			mOrigContext1->IASetIndexBuffer(buf, binding.format, binding.offset);
 		if (operation && binding.resource && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
@@ -15827,7 +15960,7 @@ static UINT SpecialCopyBufferRegion(ID3D11Resource *dst_resource, ID3D11Resource
 	// Only structured destinations require whole elements. A constant buffer's
 	// inferred stride can be its full size even for a smaller copy.
 	D3D11_BUFFER_DESC dst_desc;
-	if (state->dx12)
+	if (state->shim)
 		dst_desc = static_cast<ShimBuffer*>(dst_resource)->mDesc;
 	else
 		static_cast<ID3D11Buffer*>(dst_resource)->GetDesc(&dst_desc);
@@ -15836,7 +15969,7 @@ static UINT SpecialCopyBufferRegion(ID3D11Resource *dst_resource, ID3D11Resource
 	if (!copy_size)
 		return 0;
 
-	if (state->dx12) {
+	if (state->shim) {
 		ShimContext::CopyBuffer(static_cast<ShimBuffer*>(dst_resource), 0,
 			static_cast<ShimBuffer*>(src_resource), first, copy_size);
 	} else {
@@ -16362,8 +16495,8 @@ bool ResourceCopyOperation::CopyToCachedResource(CommandListState* state, Resour
 	RecreateCompatibleResource(&ini_line, &src, &dst_target, src_info->resource, cache.resource, cache.pool, src_info->view, cache.view,
 		state, options, src_info->stride, src_info->offset, src_info->format, &src_info->size, &dst_info->size);
 
-	const bool dx12_buffer = state->dx12 && cache.source_dimension == D3D11_RESOURCE_DIMENSION_BUFFER;
-	if (!*cache.resource || (dx12_buffer && ShimResourceOf(*cache.resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)) {
+	const bool shim_buffer = state->shim && cache.source_dimension == D3D11_RESOURCE_DIMENSION_BUFFER;
+	if (!*cache.resource || (shim_buffer && ShimResourceOf(*cache.resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)) {
 		COMMAND_LIST_LOG(state, "  error creating/updating destination resource\n");
 		return false;
 	}
@@ -16414,7 +16547,7 @@ bool ResourceCopyOperation::CopyToCachedResource(CommandListState* state, Resour
 	} else {
 		COMMAND_LIST_LOG(state, "  performing full copy (src_stride=%d src_offset=%d src_size=%d)\n", src_info->stride, src_info->offset, src_info->size);
 		Profiling::resource_full_copies++;
-		if (dx12_buffer)
+		if (shim_buffer)
 			ShimContext::CopyBuffer(static_cast<ShimBuffer*>(dst_info->resource), 0,
 				static_cast<ShimBuffer*>(src_info->resource), 0, UINT64_MAX);
 		else
@@ -16604,40 +16737,541 @@ void ResourceCopyOperation::run(CommandListState *state)
 	RunWithBinding(state, nullptr);
 }
 
-bool ResourceCopyOperation::TryBindDx12Reference(CommandListState *state, DeferredBinding *deferred)
+static bool fixed_shim_reference(const ResourceCopyOperation &op)
+{
+	const auto *source = op.src.StaticCustomResource();
+	return source && op.options == ResourceCopyOptions::REFERENCE && !op.src.forbid_view_cache
+		&& op.src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE
+		&& !op.dst.slot_expression && !op.dst.slot_filter && source->override_type != CustomResourceType::VIDEO;
+}
+
+static bool live_shim_resource(const CustomResource &source, CommandListState *state)
+{
+	return source.substantiated && source.device == state->mOrigDevice1 && !source.is_null && source.resource;
+}
+
+static ID3D11View *borrow_shim_view(const ResourceCopyOperation &op, const CustomResource &source, CommandListState *state)
+{
+	if (!live_shim_resource(source, state))
+		return nullptr;
+	if (source.view) {
+		const auto *view = ShimViewOf(source.view);
+		const auto kind = op.dst.type == ResourceCopyTargetType::SHADER_RESOURCE ? ShimView::SRV : ShimView::UAV;
+		return view->resource11 == source.resource && view->kind == kind ? source.view : nullptr;
+	}
+	// The operation's cached view can predate a device change.
+	return op.cached_view && ViewMatchesResource(op.cached_view, source.resource) ? op.cached_view : nullptr;
+}
+
+VkIniProgram::Value::Value(CommandListExpression &source) : expression(&source)
+{
+	const auto &steps = source.steps;
+	if (steps.empty()) {
+		auto *operand = source.evaluatable->as_operand;
+		if (operand && operand->type == ParamOverrideType::VALUE)
+			right = &operand->val;
+		else if (operand && operand->type == ParamOverrideType::VARIABLE)
+			right = operand->var_ftarget;
+	} else if (steps.size() == 3 && steps[2].kind == ExpressionStep::Kind::BINARY) {
+		left = expression_operand(steps[1]);
+		if (left) {
+			right = expression_operand(steps[0]);
+			operation = &steps[2];
+		}
+	} else if (steps.size() == 2 && steps[1].kind == ExpressionStep::Kind::UNARY) {
+		right = expression_operand(steps[0]);
+		operation = &steps[1];
+	}
+}
+
+inline float VkIniProgram::Value::evaluate(CommandListState *state) const
+{
+	if (!right)
+		return expression->evaluate(state);
+	if (!operation)
+		return *right;
+	return apply_operator(*operation, left ? *left : std::numeric_limits<float>::quiet_NaN(), *right);
+}
+
+void CommandList::CompileVulkan()
+{
+	auto program = std::make_shared<VkIniProgram>();
+	program->compile(*this);
+	program->plan_draws();
+	// Only leaf programs can take a pipeline directly. A nested command may
+	// query the current shader or dispatch through the compatibility context.
+	program->dispatch_only = std::ranges::all_of(program->code, [](const VkIniProgram::Instruction &inst) {
+		using Op = VkIniProgram::Op;
+		switch (inst.op) {
+		case Op::BranchFalse:
+		case Op::Jump:
+		case Op::Assign:
+		case Op::Parameter:
+		case Op::Binding:
+			return true;
+		case Op::Draw:
+			return static_cast<DrawCommand*>(inst.command)->type == DrawCommandType::DISPATCH;
+		default:
+			return dynamic_cast<ConstantAssignmentBatch*>(inst.command)
+				|| dynamic_cast<ShaderResourceBindBatch*>(inst.command);
+		}
+	});
+	vk_program = std::move(program);
+}
+
+bool VkIniProgram::compile_binding(ResourceCopyOperation &copy)
 {
 	using Type = ResourceCopyTargetType;
-	auto *source = src.StaticCustomResource();
-	if (!source || options != ResourceCopyOptions::REFERENCE || src.forbid_view_cache
-	    || src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE
-	    || dst.slot_expression || dst.slot_filter || source->override_type == CustomResourceType::VIDEO
-	    || !source->substantiated || source->device != state->mOrigDevice1 || source->is_null || !source->resource)
+	using Mode = ResourceCopyTargetEvaluationMode;
+	const auto &dst = copy.dst;
+	const auto *source = copy.src.StaticCustomResource();
+	const bool clear = copy.src.type == Type::EMPTY;
+	Dx12ShaderStage stage;
+	if (dst.slot_expression || dst.slot_filter || dst.evaluation_mode != Mode::RESOURCE ||
+			!Dx12ShaderStageFromType(dst.shader_type, &stage))
 		return false;
+	if (!clear && (copy.src.type != Type::CUSTOM_RESOURCE || !source ||
+			source->override_type == CustomResourceType::VIDEO || copy.src.forbid_view_cache))
+		return false;
+
+	Binding::Kind kind;
+	if (!clear && dst.type == Type::CONSTANT_BUFFER && copy.options == ResourceCopyOptions::REFERENCE &&
+			copy.src.evaluation_mode == Mode::RESOURCE_REGION) {
+		kind = Binding::Region;
+	} else if (!clear && dst.type == Type::CONSTANT_BUFFER && copy.options == ResourceCopyOptions::COPY &&
+			copy.src.evaluation_mode == Mode::RESOURCE) {
+		kind = Binding::Snapshot;
+	} else {
+		if (!clear && (copy.options != ResourceCopyOptions::REFERENCE || copy.src.evaluation_mode != Mode::RESOURCE))
+			return false;
+		if (dst.type == Type::SHADER_RESOURCE)
+			kind = Binding::Srv;
+		else if (dst.type == Type::UNORDERED_ACCESS_VIEW && stage == DX12_STAGE_CS)
+			kind = Binding::ComputeUav;
+		else if (dst.type == Type::CONSTANT_BUFFER)
+			kind = Binding::Constant;
+		else
+			return false;
+	}
+	code.push_back({&copy, Op::Binding, (uint32_t)bindings.size()});
+	bindings.push_back({source, stage, kind, dst.slot});
+	return true;
+}
+
+bool VkIniProgram::Binding::apply(ResourceCopyOperation &copy, CommandListState *state) const
+{
+	auto *context = state->shim;
+	if (kind == Srv || kind == ComputeUav) {
+		auto *view = source ? borrow_shim_view(copy, *source, state) : nullptr;
+		if (source && !view)
+			return false;
+		if (kind == Srv) {
+			invalidate_resolved_slot(state, copy.dst.type, copy.dst.shader_type, slot);
+			auto *srv = static_cast<ID3D11ShaderResourceView*>(view);
+			context->SetShaderResources(stage, slot, 1, &srv);
+		} else {
+			// An output can also remove overlapping inputs in other stages.
+			invalidate_resolved_resources(state);
+			auto *uav = static_cast<ID3D11UnorderedAccessView*>(view);
+			context->SetComputeUavs(slot, 1, &uav);
+		}
+	} else {
+		if (source && (!live_shim_resource(*source, state) ||
+				ShimResourceOf(source->resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER))
+			return false;
+		ID3D11Buffer *buffer = source ? static_cast<ID3D11Buffer*>(source->resource) : nullptr;
+		UINT first = 0, count = 0;
+		if (kind == Snapshot) {
+			auto *from = static_cast<ShimBuffer*>(buffer);
+			const UINT bytes = from->mDesc.ByteWidth;
+			if (source->offset || source->view || bytes % 16 || bytes > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16)
+				return false;
+			// Let the resource pool establish the compatible pair. The objects
+			// can change on a rebind, including while profiling bypasses this plan.
+			auto destination = [&]() -> ShimBuffer* {
+				auto *resource = ShimResourceOf(copy.cached_resource);
+				return resource && resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER
+					? static_cast<ShimBuffer*>(copy.cached_resource) : nullptr;
+			};
+			auto *to = destination();
+			if (!source_id || source_id != from->id || !to || to->id != destination_id) {
+				copy.RunWithBinding(state, nullptr);
+				to = destination();
+				source_id = to ? from->id : 0;
+				destination_id = to ? to->id : 0;
+				return true;
+			}
+			invalidate_resolved_resources(state);
+			ShimContext::CopyBuffer(to, 0, from, 0, bytes);
+			Profiling::resource_full_copies++;
+			buffer = to;
+		} else {
+			if (kind == Region) {
+				const UINT offset = (UINT)copy.src.member_args[0].GetValue(state);
+				const UINT size = (UINT)copy.src.member_args[1].GetValue(state);
+				first = size ? offset / 16 : 0;
+				count = size / 16;
+			}
+			invalidate_resolved_slot(state, copy.dst.type, copy.dst.shader_type, slot);
+		}
+		context->SetConstantBuffers(stage, slot, 1, &buffer, &first, &count);
+	}
+	if (source && kind != Snapshot)
+		Profiling::resource_reference_copies++;
+	return true;
+}
+
+void VkIniProgram::compile(CommandList &list, unsigned depth)
+{
+	for (const auto &entry : list.commands) {
+		auto *cmd = entry.get();
+		if (auto *branch = dynamic_cast<IfCommand*>(cmd); branch && depth < MAX_COMMAND_LIST_RECURSION) {
+			const auto test = code.size();
+			code.push_back({cmd, Op::BranchFalse, (uint32_t)values.size()});
+			values.emplace_back(branch->expression);
+			compile(*(list.post ? branch->true_commands_post : branch->true_commands_pre), depth + 1);
+			auto &alternate = *(list.post ? branch->false_commands_post : branch->false_commands_pre);
+			if (alternate.commands.empty()) {
+				code[test].target = (uint32_t)code.size();
+			} else {
+				const auto jump = code.size();
+				code.push_back({nullptr, Op::Jump});
+				code[test].target = (uint32_t)code.size();
+				compile(alternate, depth + 1);
+				code[jump].target = (uint32_t)code.size();
+			}
+			continue;
+		}
+		if (auto *run = dynamic_cast<RunExplicitCommandList*>(cmd)) {
+			auto &section = *run->command_list_section;
+			if (!list.post || run->run_pre_and_post_together) {
+				code.push_back({cmd, Op::Call, (uint32_t)calls.size()});
+				calls.push_back(&section.command_list);
+			}
+			if (list.post || run->run_pre_and_post_together) {
+				code.push_back({cmd, Op::Call, (uint32_t)calls.size()});
+				calls.push_back(&section.post_command_list);
+			}
+			continue;
+		}
+		if (auto *link = dynamic_cast<RunLinkedCommandList*>(cmd)) {
+			code.push_back({cmd, Op::Link, (uint32_t)calls.size()});
+			calls.push_back(link->link);
+			continue;
+		}
+		if (auto *run = dynamic_cast<RunCustomShaderCommand*>(cmd); run && run->custom_shader->cs_override
+				&& !run->custom_shader->max_executions_per_frame) {
+			code.push_back({cmd, Op::Compute});
+			continue;
+		}
+		if (auto *variable = dynamic_cast<VariableAssignment*>(cmd)) {
+			code.push_back({cmd, Op::Assign, (uint32_t)values.size()});
+			values.emplace_back(variable->expression);
+			continue;
+		}
+		if (auto *param = dynamic_cast<ParamOverride*>(cmd)) {
+			code.push_back({cmd, Op::Parameter, (uint32_t)values.size()});
+			values.emplace_back(param->expression);
+			continue;
+		}
+		if (auto *draw = dynamic_cast<DrawCommand*>(cmd)) {
+			unsigned count = 0;
+			switch (draw->type) {
+			case DrawCommandType::DRAW: count = 2; break;
+			case DrawCommandType::DRAW_INDEXED:
+			case DrawCommandType::DISPATCH: count = 3; break;
+			case DrawCommandType::DRAW_INSTANCED: count = 4; break;
+			case DrawCommandType::DRAW_INDEXED_INSTANCED: count = 5; break;
+			default: break;
+			}
+			if (count) {
+				code.push_back({cmd, Op::Draw, (uint32_t)values.size()});
+				for (unsigned i = 0; i < count; ++i)
+					values.emplace_back(draw->args[i]);
+				continue;
+			}
+		}
+		if (typeid(*cmd) == typeid(ResourceCopyOperation) && compile_binding(*static_cast<ResourceCopyOperation*>(cmd)))
+			continue;
+		code.push_back({cmd, cmd->leaves_bindings_alone ? Op::Execute :
+				cmd->binds_known_slots ? Op::Bind : Op::ExecuteWithChanges});
+	}
+}
+
+// A runtime redirect or ShaderRegex relink can change the destination program.
+void VkIniProgram::call(CommandList &list, CommandListState *state, bool recursive)
+{
+	auto *target = list.ResolveCommandList();
+	if (target->commands.empty())
+		return;
+	const bool saved_post = state->post;
+	if (recursive)
+		state->post = list.post;
+	if (target->vk_program && state->post == target->post && state->recursion < MAX_COMMAND_LIST_RECURSION) {
+		state->recursion += recursive;
+		target->vk_program->execute(state);
+		state->recursion -= recursive;
+	} else {
+		_RunCommandList(target, state, recursive);
+	}
+	state->post = saved_post;
+}
+
+static bool indexed_draw(DrawCommandType type)
+{
+	return type == DrawCommandType::DRAW_INDEXED || type == DrawCommandType::DRAW_INDEXED_INSTANCED;
+}
+
+bool VkIniProgram::DrawBatch::track(CommandListEvaluatable *node)
+{
+	if (auto *op = dynamic_cast<CommandListOperator*>(node))
+		return is_deterministic_operator(op) && (!op->lhs || track(op->lhs.get())) && track(op->rhs.get());
+
+	auto *operand = node->as_operand;
+	if (!operand || !expression_is_stateless(operand, true))
+		return false;
+	if (operand->type == ParamOverrideType::VALUE)
+		return true;
+	// The same instance count and offsets often occur in every draw.
+	if (operand->type != ParamOverrideType::VARIABLE && operand->type != ParamOverrideType::INI_PARAM)
+		for (auto &input : inputs)
+			if (input.operand->type == operand->type)
+				return true;
+	inputs.push_back({operand});
+	return true;
+}
+
+void VkIniProgram::plan_draws()
+{
+	if (std::ranges::count(code, Op::Draw, &Instruction::op) < 2)
+		return;
+	for (uint32_t pc = 0; pc < code.size();) {
+		if (code[pc].op != Op::Draw && code[pc].op != Op::BranchFalse) {
+			++pc;
+			continue;
+		}
+		const uint32_t start = pc;
+		DrawBatch batch;
+		unsigned draws = 0;
+		for (; pc < code.size(); ++pc) {
+			const auto &inst = code[pc];
+			if (inst.op == Op::Jump)
+				continue;
+			if (inst.op != Op::Draw && inst.op != Op::BranchFalse)
+				break;
+			const auto before = batch.inputs.size();
+			if (inst.op == Op::BranchFalse) {
+				if (batch.track(values[inst.operand].expression->evaluatable.get()))
+					continue;
+				batch.inputs.resize(before);
+				break;
+			}
+			const auto &draw = *static_cast<DrawCommand*>(inst.command);
+			if (draw.type == DrawCommandType::DISPATCH || (draws && batch.indexed != indexed_draw(draw.type)))
+				break;
+			if (!std::ranges::all_of(draw.args, [&](const CommandListExpression &arg) {
+					return !arg.evaluatable || batch.track(arg.evaluatable.get());
+				})) {
+				batch.inputs.resize(before);
+				break;
+			}
+			batch.indexed = indexed_draw(draw.type);
+			++draws;
+		}
+		if (draws > 1) {
+			batch.end = pc;
+			batch.draws.reserve(draws);
+			batches.push_back(std::move(batch));
+			code[start].batch = (uint32_t)batches.size();
+		}
+		if (pc == start)
+			++pc;
+	}
+}
+
+VkModDraw VkIniProgram::arguments(const Instruction &instruction, CommandListState *state) const
+{
+	const auto type = static_cast<DrawCommand*>(instruction.command)->type;
+	const bool instanced = type == DrawCommandType::DRAW_INSTANCED || type == DrawCommandType::DRAW_INDEXED_INSTANCED;
+	const Value *arg = values.data() + instruction.operand;
+	auto next = [&] { return (INT)(arg++)->evaluate(state); };
+	return {(UINT)next(), instanced ? (UINT)next() : 1u, (UINT)next(),
+		indexed_draw(type) ? next() : 0, instanced ? (UINT)next() : 0u};
+}
+
+void VkIniProgram::draw(const Instruction &instruction, CommandListState *state, ShimShader *compute) const
+{
+	auto &draw = *static_cast<DrawCommand*>(instruction.command);
+	if (!prepare_draw(draw, state))
+		return;
+	const auto &bindings = *state->shim->mState;
+	if (draw.type == DrawCommandType::DISPATCH) {
+		const Value *arg = values.data() + instruction.operand;
+		const UINT x = (INT)arg[0].evaluate(state);
+		const UINT y = (INT)arg[1].evaluate(state);
+		const UINT z = (INT)arg[2].evaluate(state);
+		VkShimDispatch(bindings, compute ? compute : ShimShaderOf(bindings.stages[DX12_STAGE_CS].shader), x, y, z);
+		return;
+	}
+	const auto args = arguments(instruction, state);
+	if (VkInDrawScope())
+		VkScopeDraw(indexed_draw(draw.type), {&args, 1});
+	else
+		VkShimDraw(bindings, indexed_draw(draw.type), args.count, args.instances, args.start, args.base_vertex, args.start_instance);
+}
+
+// Only the draw scope under the shim lock uses this cache. The bindings are
+// resolved for each invocation, even when the control flow and arguments match.
+uint32_t VkIniProgram::draw_batch(DrawBatch &batch, uint32_t start, CommandListState *state) const
+{
+	bool changed = !batch.next;
+	for (auto &input : batch.inputs) {
+		const UINT bits = std::bit_cast<UINT>(input.operand->evaluate(state));
+		changed |= input.bits != bits;
+		input.bits = bits;
+	}
+	if (changed) {
+		batch.draws.clear();
+		uint32_t pc = start;
+		while (pc < batch.end) {
+			const auto &inst = code[pc++];
+			if (inst.op == Op::Draw) {
+				if (batch.draws.empty())
+					batch.first = static_cast<DrawCommand*>(inst.command);
+				batch.draws.push_back(arguments(inst, state));
+			} else if (inst.op == Op::Jump || !values[inst.operand].evaluate(state)) {
+				pc = inst.target;
+			}
+		}
+		batch.next = pc;
+	}
+	if (!batch.draws.empty()) {
+		begin_binding_changes(state);
+		if (prepare_draw(*batch.first, state)) {
+			if (!state->input_layout_overrides.empty() || state->update_params) {
+				// A failed layout lookup or parameter upload is retried at the next draw.
+				for (auto &args : batch.draws)
+					if (&args == batch.draws.data() || prepare_draw(*batch.first, state))
+						VkScopeDraw(batch.indexed, {&args, 1});
+			} else {
+				Profiling::injected_draw_calls += (unsigned)batch.draws.size() - 1;
+				VkScopeDraw(batch.indexed, batch.draws);
+			}
+		}
+		forget_command_bindings(state);
+	}
+	return batch.next;
+}
+
+void VkIniProgram::execute(CommandListState *state, ShimShader *compute) const
+{
+	for (size_t pc = 0; pc < code.size() && !state->aborted;) {
+		const auto &instruction = code[pc++];
+		if (instruction.batch && VkInDrawScope() && !state->shim->mState->stages[DX12_STAGE_VS].shader
+				&& !state->shim->mState->stages[DX12_STAGE_PS].shader) {
+			pc = draw_batch(batches[instruction.batch - 1], (uint32_t)pc - 1, state);
+			continue;
+		}
+		auto *cmd = instruction.command;
+		switch (instruction.op) {
+		case Op::BranchFalse:
+			if (!values[instruction.operand].evaluate(state))
+				pc = instruction.target;
+			break;
+		case Op::Jump:
+			pc = instruction.target;
+			break;
+		case Op::Call:
+		case Op::Link:
+			call(*calls[instruction.operand], state, instruction.op == Op::Call);
+			break;
+		case Op::Compute: {
+			auto *shader = static_cast<RunCustomShaderCommand*>(cmd)->custom_shader;
+			if (!shader->compute_only || !shader->dxc_added || save_shader_outputs(*shader, state->shim)) {
+				run_with_binding_changes(cmd, state);
+				break;
+			}
+			begin_binding_changes(state);
+			auto *body = shader->command_list.ResolveCommandList();
+			const bool direct = body->vk_program && body->vk_program->dispatch_only && !body->post &&
+				shader->post_command_list.ResolveCommandList()->commands.empty() &&
+				state->recursion < MAX_COMMAND_LIST_RECURSION;
+			run_compute_shader(*shader, state, direct ? body->vk_program.get() : nullptr);
+			forget_command_bindings(state);
+			break;
+		}
+		case Op::Assign: {
+			auto &var = *static_cast<VariableAssignment*>(cmd)->var;
+			const float old = var.fval;
+			LogVariableWrite(&var.fval);
+			var.fval = values[instruction.operand].evaluate(state);
+			if ((var.flags & VariableFlags::PERSIST) && var.fval != old)
+				G->user_config_dirty = true;
+			break;
+		}
+		case Op::Parameter: {
+			auto &param = *static_cast<ParamOverride*>(cmd);
+			auto &dest = G->iniParams[param.param_idx].*param.param_component;
+			const float old = dest;
+			dest = values[instruction.operand].evaluate(state);
+			state->update_params |= dest != old;
+			break;
+		}
+		case Op::Draw:
+			begin_binding_changes(state);
+			draw(instruction, state, compute);
+			forget_command_bindings(state);
+			break;
+		case Op::Binding: {
+			auto &copy = *static_cast<ResourceCopyOperation*>(cmd);
+			if (!copy.binds_known_slots)
+				begin_binding_changes(state);
+			else if (state->active_check_texture_bindings)
+				forget_active_check_texture_bindings(state, cmd);
+			if (!bindings[instruction.operand].apply(copy, state))
+				copy.RunWithBinding(state, nullptr);
+			if (copy.binds_known_slots)
+				forget_written_slots(cmd, state);
+			else
+				forget_command_bindings(state);
+			break;
+		}
+		case Op::Bind:
+			run_binding(cmd, state);
+			break;
+		case Op::Execute:
+			cmd->run(state);
+			break;
+		case Op::ExecuteWithChanges:
+			run_with_binding_changes(cmd, state);
+			break;
+		}
+	}
+}
+
+bool ResourceCopyOperation::TryBindShimReference(CommandListState *state, DeferredBinding *deferred)
+{
+	using Type = ResourceCopyTargetType;
+	if (!fixed_shim_reference(*this))
+		return false;
+	auto *source = src.StaticCustomResource();
 
 	// The section owns the resource until this fixed-slot bind takes its reference.
 	ResourceCopyInfo binding;
 	switch (dst.type) {
 	case Type::VERTEX_BUFFER:
 	case Type::INDEX_BUFFER:
-		if (source->view || (dst.type == Type::VERTEX_BUFFER ? !source->stride : source->format == DXGI_FORMAT_UNKNOWN)
+		if (!live_shim_resource(*source, state) || source->view ||
+		    (dst.type == Type::VERTEX_BUFFER ? !source->stride : source->format == DXGI_FORMAT_UNKNOWN)
 		    || ShimResourceOf(source->resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
 			return false;
 		binding = ResourceCopyInfo(source->resource, nullptr, source->stride, source->offset, source->format);
 		break;
 	case Type::SHADER_RESOURCE:
 	case Type::UNORDERED_ACCESS_VIEW:
-		if (source->view) {
-			const auto *view = ShimViewOf(source->view);
-			if (view->resource11 != source->resource
-			    || view->kind != (dst.type == Type::SHADER_RESOURCE ? ShimView::SRV : ShimView::UAV))
-				return false;
-			binding.view = source->view;
-		} else {
-			// The operation's cached view can predate a device change.
-			if (!cached_view || !ViewMatchesResource(cached_view, source->resource))
-				return false;
-			binding.view = cached_view;
-		}
+		binding.view = borrow_shim_view(*this, *source, state);
+		if (!binding.view)
+			return false;
 		break;
 	default:
 		return false;
@@ -16657,7 +17291,7 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 		SetOrDeferResource(state, dst, ResourceCopyInfo(), deferred);
 		return;
 	}
-	if (state->dx12 && src.type == ResourceCopyTargetType::CUSTOM_RESOURCE && TryBindDx12Reference(state, deferred))
+	if (state->shim && src.type == ResourceCopyTargetType::CUSTOM_RESOURCE && TryBindShimReference(state, deferred))
 		return;
 
 	ResourceCopyInfo src_info;
@@ -16708,8 +17342,8 @@ static void BindCommandListSrvs(CommandListState *state, wchar_t shader_type, UI
 	ID3D11ShaderResourceView *const *views, const bool *assigned)
 {
 	Dx12ShaderStage stage;
-	if (state->dx12 && Dx12ShaderStageFromType(shader_type, &stage)) {
-		state->dx12->SetShaderResources(stage, first, count, views);
+	if (state->shim && Dx12ShaderStageFromType(shader_type, &stage)) {
+		state->shim->SetShaderResources(stage, first, count, views);
 		return;
 	}
 	if (state->slot_cache)
@@ -16721,9 +17355,30 @@ static void BindCommandListSrvs(CommandListState *state, wchar_t shader_type, UI
 			state->mHackerContext->NoteCommandListSrv(shader_type, first + i, views[i] != nullptr);
 }
 
+bool ShaderResourceBindBatch::TryBindReferences(CommandListState *state)
+{
+	// Validate the whole range before binding. Each view stays owned by its
+	// source or operation until SetShaderResources takes the context's reference.
+	ID3D11ShaderResourceView *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+	for (const auto &op : operations) {
+		const auto *source = op->src.StaticCustomResource();
+		auto *view = borrow_shim_view(*op, *source, state);
+		if (!view)
+			return false;
+		views[op->dst.slot - first_slot] = static_cast<ID3D11ShaderResourceView*>(view);
+	}
+	Profiling::resource_reference_copies += (unsigned)operations.size();
+	BindCommandListSrvs(state, shader_type, first_slot, count, views);
+	invalidate_resolved_resources(state);
+	return true;
+}
+
 void ShaderResourceBindBatch::run(CommandListState *state)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_BINDINGS);
+	if (fixed_references && state->shim && !Profiling::Spike::command_detail && gLogVerbosity < LogVerbosity::DEBUG
+	    && TryBindReferences(state))
+		return;
 	if (null_only && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG) {
 		static ID3D11ShaderResourceView *const null_views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
 		BindCommandListSrvs(state, shader_type, first_slot, count, null_views);
@@ -17353,11 +18008,15 @@ static void emit_slot_batch(const std::vector<std::shared_ptr<ResourceCopyOperat
 	batch->first_slot = first;
 	batch->count = last - first + 1;
 	batch->prefetch_current_bindings = prefetch_current_bindings;
-	if (direction == BatchDirection::Bind && !prefetch_current_bindings)
-		static_cast<ShaderResourceBindBatch*>(batch.get())->null_only =
-			std::all_of(batch->operations.begin(), batch->operations.end(), [](const auto &op) {
-				return op->src.type == ResourceCopyTargetType::EMPTY;
-			});
+	if (direction == BatchDirection::Bind && !prefetch_current_bindings) {
+		auto *bind = static_cast<ShaderResourceBindBatch*>(batch.get());
+		bind->null_only = std::ranges::all_of(batch->operations, [](const auto &op) {
+			return op->src.type == ResourceCopyTargetType::EMPTY;
+		});
+		bind->fixed_references = ShimNative() && std::ranges::all_of(batch->operations, [](const auto &op) {
+			return typeid(*op) == typeid(ResourceCopyOperation) && fixed_shim_reference(*op);
+		});
+	}
 	// Shown in the frame analysis log in place of the individual lines:
 	batch->ini_line = batch->operations[0]->ini_line + L" ... +" + std::to_wstring(batch->operations.size() - 1);
 	out.push_back(batch);

@@ -928,6 +928,7 @@ static bool pipeline_wanted(Pipeline *pipeline)
 // Buffers, and the memory behind them
 
 struct Buffer {
+	UINT64 serial;
 	VkDeviceSize size;
 	VkBufferUsageFlags usage;
 	VkDeviceMemory memory;
@@ -1042,6 +1043,8 @@ void VkModsBufferCreated(VkBuffer buffer, const VkBufferCreateInfo *info)
 
 	forget_uploads(buffer);
 	AcquireSRWLockExclusive(&memory_lock);
+	static UINT64 serial;
+	created.serial = ++serial;
 	buffers[buffer] = created;
 	ReleaseSRWLockExclusive(&memory_lock);
 }
@@ -2062,28 +2065,28 @@ static bool published_this_frame(const ConstantsKey &key)
 	return entry != published_constants.end() && entry->second.shown && entry->second.used_frame == mods_frame;
 }
 
-bool VkModsGameBuffer(ShimResource *resource, VkBufferUsageFlags usage, VkBuffer *buffer, VkDeviceSize *offset, VkDeviceSize *bytes)
+UINT64 VkModsGameBuffer(ShimResource *resource, VkBufferUsageFlags usage, VkBuffer *buffer, VkDeviceSize *offset, VkDeviceSize *bytes)
 {
 	auto source = constants_sources.find(resource);
 	if (source == constants_sources.end())
-		return false;
+		return 0;
 	const ConstantsKey &key = source->second.key;
 	// The shader reads the buffer when it runs, in the frame it was published
 	// for. Read in a later one, as by a mod that kept it, it has to have what
 	// the game had then, from the retained copy.
 	if (!published_this_frame(key))
-		return false;
+		return 0;
 	AcquireSRWLockShared(&memory_lock);
 	auto info = buffers.find(std::get<0>(key));
-	const bool usable = info != buffers.end() && (info->second.usage & usage) == usage;
+	const UINT64 serial = info != buffers.end() && (info->second.usage & usage) == usage ? info->second.serial : 0;
 	ReleaseSRWLockShared(&memory_lock);
-	if (!usable)
-		return false;
+	if (!serial)
+		return 0;
 	*buffer = std::get<0>(key);
 	*offset = std::get<1>(key);
 	*bytes = std::get<2>(key);
 	stats.constants_direct++;
-	return true;
+	return serial;
 }
 
 std::shared_ptr<VkBufferBinding> VkScopeRetainBuffer(ID3D11Resource *resource)
@@ -6463,8 +6466,7 @@ struct Scope {
 	INT vertex_offset;
 };
 
-// A draw of a mod, with the bindings that are not to be the game's
-struct ModDraw {
+struct ModDrawBatch {
 	UINT vbs_set;
 	VkBuffer vbs[MAX_VBS];
 	VkDeviceSize vb_offsets[MAX_VBS];
@@ -6476,8 +6478,7 @@ struct ModDraw {
 	VkDeviceSize ib_bytes;
 	VkIndexType index_type;
 	bool indexed;
-	UINT count, instances, start, start_instance;
-	INT base_vertex;
+	UINT draw_count;
 	// Descriptor sets, and the offsets each is bound with: as many as the
 	// game's in its place
 	UINT sets_set;
@@ -6500,7 +6501,8 @@ struct ModDraw {
 // When the original draw is skipped, pre and post commands can each supply
 // part of the replacement. Keep them together so a failed part leaves the
 // original mesh visible.
-static std::vector<ModDraw> mod_draws;
+static std::vector<ModDrawBatch> mod_batches;
+static std::vector<VkModDraw> mod_draws;
 
 // Where the GPU was when the game's device was lost (VkModsDeviceLost), with
 // VK_NV_device_diagnostic_checkpoints: a checkpoint recorded to a command
@@ -7176,7 +7178,7 @@ static void mod_draw_failed(const char *why)
 		VkDumpNote("*** Mods: a draw of a mod could not be made: %s.\n", why);
 }
 
-static void bind_vbs(const ModDraw *draw)
+static void bind_vbs(const ModDrawBatch *draw)
 {
 	const CmdState &game = scope->state;
 	UINT changed = 0;
@@ -7259,7 +7261,7 @@ static void restore_bindings()
 
 // For the report: what the first few draws of mods with other vertex bindings
 // than those before found bound, and what became of each binding
-static void note_mod_bindings(const ModDraw *draw, Mirror *const *replaced)
+static void note_mod_bindings(const ModDrawBatch *draw, Mirror *const *replaced)
 {
 	static std::unordered_set<std::string> noted;
 	const CmdState *game = &scope->state;
@@ -7294,13 +7296,13 @@ static void note_mod_bindings(const ModDraw *draw, Mirror *const *replaced)
 // The vertex and index buffers the mod has set, in place of the game's. The
 // pipeline stays the game's: a buffer is read the way the game's in its place
 // would be.
-static bool bind_for_mod(const ShimState *mod, ModDraw *draw)
+static bool bind_for_mod(const ShimState *mod, ModDrawBatch *draw)
 {
 	const CmdState *game = &scope->state;
 	const Pipeline *pipeline = game->pipeline;
 	const ShimInputLayout *layout = NULL;
 	Mirror *replaced[MAX_VBS] = {};
-	UINT64 vertices = UINT64_MAX, indices;
+	UINT64 vertices = UINT64_MAX;
 	UINT strides[MAX_VBS];
 	VkDeviceSize size;
 	Mirror *mirror;
@@ -7415,22 +7417,26 @@ static bool bind_for_mod(const ShimState *mod, ModDraw *draw)
 	draw->ib_offset = mirror->offset + mod->ib_offset;
 	draw->ib_bytes = mirror->size - mod->ib_offset;
 	draw->index_type = mod->ib_format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+	return true;
+}
+
+static void limit_indices(VkModDraw &draw, const ModDrawBatch &batch)
+{
 	// D3D11 reads an index past the end as 0, Vulkan leaves it to the GPU to
 	// read what is there, if anything. In a triangle list those zeros only
 	// make triangles without area, so drawing the indices there are is what
 	// D3D11 shows. Mods exported with a larger count than their buffer holds
 	// rely on that.
-	indices = draw->ib_bytes / (mod->ib_format == DXGI_FORMAT_R16_UINT ? 2 : 4);
-	if ((UINT64)draw->start + draw->count > indices) {
+	const auto indices = batch.ib_bytes / (batch.index_type == VK_INDEX_TYPE_UINT16 ? 2 : 4);
+	if ((UINT64)draw.start + draw.count > indices) {
 		static bool noted;
 
-		draw->count = draw->start < indices ? (UINT)(indices - draw->start) : 0;
+		draw.count = draw.start < indices ? (UINT)(indices - draw.start) : 0;
 		if (G->vk_dump_hashes && !noted) {
 			noted = true;
 			VkDumpNote("Mods: a draw of a mod reads indices past the end of its index buffer; it is drawn as far as there are indices\n");
 		}
 	}
-	return true;
 }
 
 static bool record_mod_draws()
@@ -7443,52 +7449,58 @@ static bool record_mod_draws()
 	Timed timed(TIMED_RECORDING);
 	unsigned long slot;
 
-	for (const ModDraw &draw : mod_draws) {
-		bind_pipeline(draw.pipeline ? draw.pipeline : game->pipeline->handle);
-		bind_vbs(&draw);
-		if (draw.ib_set)
-			bind_ib(draw.ib, draw.ib_offset, draw.index_type);
-		else if (draw.indexed)
+	size_t first = 0;
+	for (const ModDrawBatch &batch : mod_batches) {
+		bind_pipeline(batch.pipeline ? batch.pipeline : game->pipeline->handle);
+		bind_vbs(&batch);
+		if (batch.ib_set)
+			bind_ib(batch.ib, batch.ib_offset, batch.index_type);
+		else if (batch.indexed)
 			bind_ib(game->ib, game->ib_offset, game->index_type);
-		for (UINT sets = draw.sets_set | scope->sets_changed; _BitScanForward(&slot, sets); sets &= sets - 1) {
-			if (draw.sets_set & 1u << slot)
-				bind_set(slot, draw.sets[slot], draw.dynamic[slot]);
+		for (UINT sets = batch.sets_set | scope->sets_changed; _BitScanForward(&slot, sets); sets &= sets - 1) {
+			if (batch.sets_set & 1u << slot)
+				bind_set(slot, batch.sets[slot], batch.dynamic[slot]);
 			else
 				bind_set(slot, game->sets[slot], game->dynamic[slot]);
 		}
 		// After those: binding one of the game's with the game's layout
 		// takes it away again
-		if (draw.patch_set) {
-			api.CmdBindDescriptorSets(scope->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.patch_layout, draw.patch_slot, 1,
-				&draw.patch_set, draw.patch_dynamic, &draw.patch_offset);
+		if (batch.patch_set) {
+			api.CmdBindDescriptorSets(scope->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, batch.patch_layout, batch.patch_slot, 1,
+				&batch.patch_set, batch.patch_dynamic, &batch.patch_offset);
 		}
 
-		if (set_checkpoint) {
-			Checkpoint *point = checkpoint(scope->cmd, "a draw of a mod");
+		const size_t end = first + batch.draw_count;
+		for (size_t i = first; i < end; ++i) {
+			const auto &draw = mod_draws[i];
+			if (set_checkpoint) {
+				Checkpoint *point = checkpoint(scope->cmd, "a draw of a mod");
 
-			point->game_count = scope->count;
-			point->game_first = scope->first;
-			point->game_base_vertex = scope->vertex_offset;
-			point->draw = (UINT)(&draw - mod_draws.data());
-			point->draws = (UINT)mod_draws.size();
-			point->count = draw.count;
-			point->start = draw.start;
-			point->instances = draw.instances;
-			point->base_vertex = draw.base_vertex;
-			if (draw.indexed) {
-				point->ib = draw.ib_set ? draw.ib : game->ib;
-				point->ib_offset = draw.ib_set ? draw.ib_offset : game->ib_offset;
-				point->ib_bytes = draw.ib_set ? draw.ib_bytes : 0;
-				point->index_bits = (draw.ib_set ? draw.index_type : game->index_type) == VK_INDEX_TYPE_UINT16 ? 16 : 32;
+				point->game_count = scope->count;
+				point->game_first = scope->first;
+				point->game_base_vertex = scope->vertex_offset;
+				point->draw = (UINT)i;
+				point->draws = (UINT)mod_draws.size();
+				point->count = draw.count;
+				point->start = draw.start;
+				point->instances = draw.instances;
+				point->base_vertex = draw.base_vertex;
+				if (batch.indexed) {
+					point->ib = batch.ib_set ? batch.ib : game->ib;
+					point->ib_offset = batch.ib_set ? batch.ib_offset : game->ib_offset;
+					point->ib_bytes = batch.ib_set ? batch.ib_bytes : 0;
+					point->index_bits = (batch.ib_set ? batch.index_type : game->index_type) == VK_INDEX_TYPE_UINT16 ? 16 : 32;
+				}
+				point->vb0 = batch.vbs_set & 1 ? batch.vbs[0] : game->vbs[0];
+				point->vb0_offset = batch.vbs_set & 1 ? batch.vb_offsets[0] : game->vb_offsets[0];
+				set_checkpoint(scope->cmd, point);
 			}
-			point->vb0 = draw.vbs_set & 1 ? draw.vbs[0] : game->vbs[0];
-			point->vb0_offset = draw.vbs_set & 1 ? draw.vb_offsets[0] : game->vb_offsets[0];
-			set_checkpoint(scope->cmd, point);
+			if (batch.indexed)
+				api.CmdDrawIndexed(scope->cmd, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
+			else
+				api.CmdDraw(scope->cmd, draw.count, draw.instances, draw.start, draw.start_instance);
 		}
-		if (draw.indexed)
-			api.CmdDrawIndexed(scope->cmd, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
-		else
-			api.CmdDraw(scope->cmd, draw.count, draw.instances, draw.start, draw.start_instance);
+		first = end;
 	}
 	restore_bindings();
 	return true;
@@ -7633,7 +7645,7 @@ static void note_mod_texture(UINT i, const ShaderLayout *shader, const ShimView 
 // vertices name by their place in that. Drawn with the game's instead, such a
 // mesh is anywhere, and vertices that are not numbers stay in what the game
 // keeps from frame to frame. A texture that is missing only looks wrong.
-static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *count)
+static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *count, UINT draws)
 {
 	const ID3D11ShaderResourceView *ini_params = dx12_shim->hacker_device->mIniResourceView;
 	const CmdState *game = &scope->state;
@@ -7716,7 +7728,7 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 						note_mod_texture(i, shader, view, replaced[*count].view != VK_NULL_HANDLE);
 					if (!replaced[*count].view)
 						continue;
-					stats.textures_set++;
+					stats.textures_set += draws;
 					replaced[(*count)++].slot = &shader->views[i];
 					continue;
 				}
@@ -7758,7 +7770,7 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 
 // The descriptor sets the draw of a mod is made with, where they are not the
 // game's as the game has them bound
-static bool replace_buffers(const ShimState *mod, ModDraw *draw)
+static bool replace_buffers(const ShimState *mod, ModDrawBatch *draw)
 {
 	const CmdState *game = &scope->state;
 	Replaced replaced[MAX_REPLACED] = {};
@@ -7768,7 +7780,7 @@ static bool replace_buffers(const ShimState *mod, ModDraw *draw)
 	UINT i, count = 0, set;
 	GameSet tracked;
 
-	if (!collect_replaced(mod, replaced, &count))
+	if (!collect_replaced(mod, replaced, &count, draw->draw_count))
 		return false;
 
 	descriptors.clear();
@@ -8369,7 +8381,7 @@ static bool extended_layout(VkPipelineLayout game, VkPipelineLayout *layout, uin
 
 // The pipeline of the draw with the patched shaders, those of the stages in
 // that mask, none while it is being made or if it could not be
-static VkPipeline patched_variant(Pipeline *pipeline, const ModDraw *draw, const std::shared_ptr<PatchedShader> *shaders,
+static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, const std::shared_ptr<PatchedShader> *shaders,
 		UINT patched, VkPipelineLayout layout, uint32_t set, bool *pending)
 {
 	UINT64 layout_id = draw->input_layout ? draw->input_layout->mId : 0;
@@ -8730,7 +8742,7 @@ static void patching_reloaded()
 // sections patch them, where the mod has set a texture for one of the stage
 // or a section for it declares none, once they are ready. As it was
 // otherwise.
-static void patch_for_mod(const ShimState *mod, ModDraw *draw)
+static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 {
 	static const SpirvBinding texture_slot = { 0, 0, SPIRV_TEXTURE, 0, 0, true, 1, false };
 	static const int supplying_stages[] = { DX12_STAGE_PS, DX12_STAGE_VS };
@@ -8776,13 +8788,13 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 	}
 	if (!counted)
 		return;
-	stats.patch_wanted++;
+	stats.patch_wanted += draw->draw_count;
 	if (shader_pending) {
-		stats.patch_shader_pending++;
+		stats.patch_shader_pending += draw->draw_count;
 		return;
 	}
 	if (!stages) {
-		stats.patch_impossible++;
+		stats.patch_impossible += draw->draw_count;
 		return;
 	}
 	MemoryBarrier();
@@ -8813,7 +8825,7 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 		state = &mod->stages[from];
 		// The game's shader has one of its own there
 		if (declaration.reg < shader->views.size()) {
-			stats.patch_impossible++;
+			stats.patch_impossible += draw->draw_count;
 			return;
 		}
 		view = (state->srv_mask[declaration.reg / 32] & 1u << (declaration.reg % 32)) && state->srvs[declaration.reg] != ini_params
@@ -8821,23 +8833,23 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 		if (view)
 			image = bring_texture(view, &texture_slot);
 		if (view && !image) {
-			stats.patch_texture_pending++;
+			stats.patch_texture_pending += draw->draw_count;
 			return;
 		}
 		if (!image && !null_descriptor) {
-			stats.patch_impossible++;
+			stats.patch_impossible += draw->draw_count;
 			return;
 		}
 		images.push_back(image);
 	}
 
 	if (!patch_set_layout() || !extended_layout(pipeline->pipeline_layout, &layout, &set)) {
-		stats.patch_impossible++;
+		stats.patch_impossible += draw->draw_count;
 		return;
 	}
 	made = patched_variant(pipeline, draw, patched, stages, layout, set, &pending);
 	if (!made) {
-		(pending ? stats.patch_pipeline_pending : stats.patch_impossible)++;
+		(pending ? stats.patch_pipeline_pending : stats.patch_impossible) += draw->draw_count;
 		return;
 	}
 
@@ -8848,7 +8860,7 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 		ini_bytes = patching.ini_param_count * sizeof(DirectX::XMFLOAT4);
 		data = transient_bytes(ini_bytes, ini_bytes, &ini_buffer, &ini_offset);
 		if (!data || ini_offset > UINT32_MAX) {
-			stats.patch_impossible++;
+			stats.patch_impossible += draw->draw_count;
 			return;
 		}
 		memcpy(data, G->iniParams.data(), have);
@@ -8856,7 +8868,7 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 	}
 	draw->patch_set = patch_set(ini_buffer, ini_bytes, images);
 	if (!draw->patch_set) {
-		stats.patch_impossible++;
+		stats.patch_impossible += draw->draw_count;
 		return;
 	}
 	draw->pipeline = made;
@@ -8864,26 +8876,23 @@ static void patch_for_mod(const ShimState *mod, ModDraw *draw)
 	draw->patch_offset = (uint32_t)ini_offset;
 	draw->patch_dynamic = patching.ini_params;
 	draw->patch_layout = layout;
-	stats.patch_drawn++;
+	stats.patch_drawn += draw->draw_count;
 }
 
-void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance)
+void VkScopeDraw(bool indexed, std::span<const VkModDraw> draws)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_MOD_BINDINGS);
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_VK_MOD_BINDINGS);
 	const ShimState *mod = dx12_shim->shim_context->mState;
 	Timed timed(TIMED_MOD_DRAWS);
-	ModDraw draw = {};
-
-	stats.mod_draws++;
-	// Nothing of this is the game's: what it writes to a buffer of the
-	// mod's, which is all it can reach, is made on the D3D12 device as a
-	// dispatch of the mod's is
+	stats.mod_draws += (UINT)draws.size();
 	if (mod->stages[DX12_STAGE_VS].shader && mod->stages[DX12_STAGE_PS].shader) {
-		if (dx12_shim->shim_context->DrawApart(indexed, count, instances, start, base_vertex, start_instance))
-			stats.apart_draws++;
-		else
-			mod_draw_failed("the mod draws with shaders of its own, which need a target of the game or could not be put together");
+		for (const auto &draw : draws) {
+			if (dx12_shim->shim_context->DrawApart(indexed, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance))
+				stats.apart_draws++;
+			else
+				mod_draw_failed("the mod draws with shaders of its own, which need a target of the game or could not be put together");
+		}
 		return;
 	}
 	// D3D11 reads every index as 0 without an index buffer, which draws
@@ -8899,16 +8908,18 @@ void VkScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_
 		return;
 	}
 
-	draw.indexed = indexed;
-	draw.count = count;
-	draw.instances = instances;
-	draw.start = start;
-	draw.base_vertex = base_vertex;
-	draw.start_instance = start_instance;
-	if (mod_draw_possible(mod) && bind_for_mod(mod, &draw) && replace_buffers(mod, &draw)) {
-		patch_for_mod(mod, &draw);
-		mod_draws.push_back(draw);
+	auto &batch = mod_batches.emplace_back();
+	batch.indexed = indexed;
+	batch.draw_count = (UINT)draws.size();
+	if (!mod_draw_possible(mod) || !bind_for_mod(mod, &batch) || !replace_buffers(mod, &batch)) {
+		mod_batches.pop_back();
+		return;
 	}
+	patch_for_mod(mod, &batch);
+	auto first = mod_draws.insert(mod_draws.end(), draws.begin(), draws.end());
+	if (batch.ib_bytes)
+		for (; first != mod_draws.end(); ++first)
+			limit_indices(*first, batch);
 }
 
 bool VkScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT size, uint32_t *hash)
@@ -9034,6 +9045,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	opened.count = count;
 	opened.first = first;
 	opened.vertex_offset = vertex_offset;
+	mod_batches.clear();
 	mod_draws.clear();
 	scope = &opened;
 	Dx12OpenForeignScope();
@@ -9059,6 +9071,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	bool recorded_pre_draws = false;
 	if (game_drawn) {
 		recorded_pre_draws = record_mod_draws();
+		mod_batches.clear();
 		mod_draws.clear();
 		draw_game();
 	}

@@ -86,7 +86,7 @@ public:
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
-	class ShimContext *dx12 = nullptr;
+	class ShimContext *shim = nullptr;
 	// The context's t and cb slots, as the run sees them:
 	SlotCache *slot_cache;
 
@@ -278,6 +278,7 @@ public:
 	// destruction of each object:
 	typedef std::vector<std::shared_ptr<CommandListCommand>> Commands;
 	Commands commands;
+	std::shared_ptr<const struct VkIniProgram> vk_program;
 
 	// For local/static variables. These are only used in the main pre
 	// command list as the post command list and any sub command lists (if
@@ -300,6 +301,8 @@ public:
 	bool runtime_populated = false;
 
 	void clear();
+	void CompileVulkan();
+	void AppendLink(const std::shared_ptr<class RunLinkedCommandList> &entry);
 
 	bool SetSourceCommandList(CommandList* source);
 	CommandList* ResolveCommandList();
@@ -471,7 +474,7 @@ static EnumName_t<const wchar_t *, D3DCompileFlags> D3DCompileFlagNames[] = {
 	{NULL, D3DCompileFlags::INVALID} // End of list marker
 };
 
-enum class Dx12ShaderRestore : uint8_t {
+enum class ShimShaderRestore : uint8_t {
 	NONE,
 	COMPUTE_UAV,
 	OUTPUTS,
@@ -532,8 +535,8 @@ public:
 
 	bool substantiated;
 	bool dxc_added;
-	Dx12ShaderRestore dx12_restore = Dx12ShaderRestore::OUTPUTS_AND_VIEWPORTS;
-	bool dx12_compute_only = false;
+	ShimShaderRestore shim_restore = ShimShaderRestore::OUTPUTS_AND_VIEWPORTS;
+	bool compute_only = false;
 	std::unique_ptr<struct Dx12ComputeCache> compute_cache;
 
 	int max_executions_per_frame;
@@ -1890,7 +1893,7 @@ private:
 	void ReferenceSource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
 	void BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred);
 	void SetOrDeferResource(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& binding, DeferredBinding *deferred);
-	bool TryBindDx12Reference(CommandListState *state, DeferredBinding *deferred);
+	bool TryBindShimReference(CommandListState *state, DeferredBinding *deferred);
 	ResourceCopyTargetType ViewTargetType(CommandListState *state, const ResourceCopyTarget &target) const;
 	bool RepeatsFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const;
 	void NoteFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size);
@@ -1919,7 +1922,11 @@ public:
 class ShaderResourceBindBatch : public ShaderResourceBatch {
 public:
 	bool null_only = false;
+	bool fixed_references = false;
 	void run(CommandListState*) override;
+
+private:
+	bool TryBindReferences(CommandListState *state);
 };
 
 // "ResourceFoo = ref <stage>-tN" lines: one XXGetShaderResources
@@ -2921,8 +2928,6 @@ bool ParseCommandListResourceFilterTargetDirective(const wchar_t* section,
 bool ParseCommandListFlowControl(const wchar_t *section, const wstring *line,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);
-std::shared_ptr<RunLinkedCommandList>
-		LinkCommandLists(CommandList *dst, CommandList *link, const wstring *ini_line);
 void optimise_command_lists(HackerDevice *device);
 bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespace, CommandListVariable **target);
 bool valid_variable_name(const wstring &name);

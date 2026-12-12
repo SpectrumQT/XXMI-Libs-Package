@@ -537,7 +537,7 @@ bool check_include_condition(wstring *val, const wstring *ini_namespace)
 		return false;
 	}
 
-	if (!condition.static_evaluate(&ret, NULL)) {
+	if (!condition.static_evaluate(&ret, StaticEvaluation::INCLUDE_CONDITION)) {
 		IniWarningW(L"Include condition could not be statically evaluated: %ls\n - [%ls]\n", val->c_str(), ini_namespace->c_str());
 		return false;
 	}
@@ -1209,7 +1209,7 @@ bool ParseIniExpression(
 
 	float expression_value;
 
-	if (!expression.static_evaluate(&expression_value, nullptr, true))
+	if (!expression.static_evaluate(&expression_value, StaticEvaluation::CONFIG_VALUE))
 	{
 		if (warn)
 		{

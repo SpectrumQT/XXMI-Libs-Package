@@ -86,6 +86,7 @@ public:
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
+	class ShimContext *dx12 = nullptr;
 	// The context's t and cb slots, as the run sees them:
 	SlotCache *slot_cache;
 
@@ -470,6 +471,13 @@ static EnumName_t<const wchar_t *, D3DCompileFlags> D3DCompileFlagNames[] = {
 	{NULL, D3DCompileFlags::INVALID} // End of list marker
 };
 
+enum class Dx12ShaderRestore : uint8_t {
+	NONE,
+	COMPUTE_UAV,
+	OUTPUTS,
+	OUTPUTS_AND_VIEWPORTS,
+};
+
 class CustomShader
 {
 public:
@@ -525,6 +533,8 @@ public:
 
 	bool substantiated;
 	bool dxil_added;
+	Dx12ShaderRestore dx12_restore = Dx12ShaderRestore::OUTPUTS_AND_VIEWPORTS;
+	bool dx12_compute_only = false;
 	std::unique_ptr<struct Dx12ComputeCache> compute_cache;
 
 	int max_executions_per_frame;
@@ -1881,6 +1891,7 @@ private:
 	void ReferenceSource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
 	void BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred);
 	void SetOrDeferResource(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& binding, DeferredBinding *deferred);
+	bool TryBindDx12Reference(CommandListState *state, DeferredBinding *deferred);
 	ResourceCopyTargetType ViewTargetType(CommandListState *state, const ResourceCopyTarget &target) const;
 	bool RepeatsFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const;
 	void NoteFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size);
@@ -2085,6 +2096,12 @@ public:
 // that inherit from this class.
 class CommandListOperand;
 
+enum class StaticEvaluation {
+	CONSTANT,
+	INCLUDE_CONDITION,
+	CONFIG_VALUE,
+};
+
 class CommandListEvaluatable {
 public:
 	// The object itself where it is an operand, for whoever evaluates it
@@ -2095,7 +2112,7 @@ public:
 	virtual ~CommandListEvaluatable() {}; // Because C++
 
 	virtual float evaluate(CommandListState *state, HackerDevice *device=NULL) = 0;
-	virtual bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false) = 0;
+	virtual bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT) = 0;
 	virtual bool optimise(HackerDevice *device, std::shared_ptr<CommandListEvaluatable> *replacement) = 0;
 };
 
@@ -2176,7 +2193,7 @@ public:
 
 	std::shared_ptr<CommandListEvaluatable> finalise() override;
 	float evaluate(CommandListState *state, HackerDevice *device=NULL) override;
-	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false) override;
+	bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT) override;
 	bool optimise(HackerDevice *device, std::shared_ptr<CommandListEvaluatable> *replacement) override;
 	Walk walk() override;
 
@@ -2370,7 +2387,7 @@ public:
 	bool parse_ini_keywords(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 
 	float evaluate(CommandListState *state, HackerDevice *device=NULL) override;
-	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false) override;
+	bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT) override;
 	bool optimise(HackerDevice *device, std::shared_ptr<CommandListEvaluatable> *replacement) override;
 };
 
@@ -2425,7 +2442,7 @@ public:
 
 	bool parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope);
 	float evaluate(CommandListState *state, HackerDevice *device=NULL);
-	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false);
+	bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT);
 	bool optimise(HackerDevice *device);
 
 private:

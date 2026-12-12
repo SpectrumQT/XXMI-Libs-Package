@@ -24,6 +24,8 @@ public:
 	// vertex and a pixel shader of its own: recorded on our list, where
 	// none of the targets of the game are. False if it could not be.
 	bool DrawApart(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance);
+	void RecordDispatch(UINT x, UINT y, UINT z);
+	static void CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *source, UINT64 src_offset, UINT64 size);
 
 	ShimContext();
 
@@ -37,6 +39,9 @@ public:
 	void GetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT count, ID3D11Buffer **buffers,
 			UINT *first, UINT *constants);
 	void SetShaderResources(Dx12ShaderStage stage, UINT start, UINT count, ID3D11ShaderResourceView *const *views);
+	void SetComputeUavs(UINT start, UINT count, ID3D11UnorderedAccessView *const *views);
+	void SetVertexBuffers(UINT start, UINT count, ID3D11Buffer *const *buffers, const UINT *strides, const UINT *offsets);
+	void SetIndexBuffer(ID3D11Buffer *buffer, DXGI_FORMAT format, UINT offset);
 	void GetShaderResources(Dx12ShaderStage stage, UINT start, UINT count, ID3D11ShaderResourceView **views);
 	// Borrowed for immediate use under the shim lock, before another lookup or binding change.
 	ID3D11Resource *BorrowDx12PixelResource(UINT slot);

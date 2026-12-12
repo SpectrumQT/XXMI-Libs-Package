@@ -40,6 +40,7 @@
 # Modes 61 and 62 exercise pending skinning with a decoration draw or a non-indexed caller.
 # Mode 63 draws the decoration with the pending mesh's IB binding.
 # Mode 64 retries the pending mesh with its positions and rebinds the same IB.
+# Mode 65 changes an elementwise transform's parameter, then its inherited buffer.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 candidate_fanout = mode == 60
@@ -68,10 +69,32 @@ open(os.path.join(out, 'pos.buf'), 'wb').write(pos)
 open(os.path.join(out, 'blend.buf'), 'wb').write(blend)
 open(os.path.join(out, 'ib.buf'), 'wb').write(ib)
 V = GX * GY
-open(os.path.join(out, 'anim.hlsl'), 'w').write('''struct Vertex { float3 position; float3 normal; float4 tangent; };
+animation = '''struct Vertex { float3 position; float3 normal; float4 tangent; };
 StructuredBuffer<Vertex> Live : register(t50);
 RWStructuredBuffer<Vertex> Output : register(u5);
-[numthreads(64, 1, 1)]
+'''
+animate = '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated'
+if mode == 65:
+    open(os.path.join(out, 'zero.buf'), 'wb').write(bytes(len(pos)))
+    animation += '''Texture1D<float4> params : register(t120);
+[numthreads(1, 1, 1)]
+void main(uint i : SV_DispatchThreadID) {
+	Output[i].position.x += Live[i].normal.z * params[88].x;
+}
+'''
+    animation_groups = V
+    animation_inputs = ''
+    animate = '''	x88 = (FRAME_NUMBER >= 10) * 0.4
+	if FRAME_NUMBER >= 20
+		cs-t50 = copy ResourceZero
+	else
+		cs-t50 = copy ResourceSkinPosition
+	endif
+''' + animate
+else:
+    animation_groups = (V + 63) // 64
+    animation_inputs = 'ResourceLive = copy vb0\ncs-t50 = ref ResourceLive'
+    animation += '''[numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
 	uint i = id.x;
 	if (i >= %d) return;
@@ -88,7 +111,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 		v.position.y += 0.3;
 	Output[i] = v;
 }
-''' % V)
+''' % V
+open(os.path.join(out, 'anim.hlsl'), 'w').write(animation)
 open(os.path.join(out, 'skin.ini'), 'w').write('''[TextureOverrideSkinBlend]
 hash = 69bfccb7
 vb2 = ResourceSkinBlend
@@ -105,8 +129,7 @@ drawindexed = %d, 0, 0
 
 [CustomShaderAnim]
 cs = anim.hlsl
-ResourceLive = copy vb0
-cs-t50 = ref ResourceLive
+%s
 cs-u5 = copy ResourceSkinPosition
 ResourceAnimated = ref cs-u5
 Dispatch = %d, 1, 1
@@ -138,9 +161,18 @@ filename = ib.buf
 ''' % ('' if mode in (2, 3, 4) else '\thandling = skip\n',
       '\tResourceGameVb0 = ref vb0\n\tvb0 = ResourceSkinPosition' if mode == 3 else
       '\tResourceGameVb0 = copy vb0\n\tvb0 = ResourceSkinPosition' if mode == 4 else
-      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26) else '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated',
+      '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26) else animate,
       V, '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
-      count, (V + 63) // 64))
+      count, animation_inputs, animation_groups))
+
+if mode == 65:
+    with open(os.path.join(out, 'skin.ini'), 'a') as f:
+        f.write('''
+[ResourceZero]
+type = Buffer
+stride = 40
+filename = zero.buf
+''')
 
 if mode in (17, 19, 20):
     path = os.path.join(out, 'skin.ini')

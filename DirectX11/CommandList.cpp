@@ -739,6 +739,8 @@ static void RunCommandListComplete(HackerDevice *mHackerDevice,
 	// Shim bindings already track inherited game views and buffer windows.
 	if (!mHackerContext->IsDx12ShimContext())
 		state.slot_cache = &mHackerContext->mSlotCache;
+	else if (state.mOrigContext1 == dx12_shim->shim_context && !VkModsHaveDevice() && !G->analyse_frame)
+		state.dx12 = dx12_shim->shim_context;
 
 	state.call_info = call_info;
 	state.resource = resource;
@@ -831,6 +833,7 @@ void RunViewCommandList(HackerDevice *mHackerDevice,
 }
 
 static void note_frame_state_commands(CommandList *list);
+static void analyse_dx12_custom_shaders();
 
 void optimise_command_lists(HackerDevice *device)
 {
@@ -907,6 +910,8 @@ void optimise_command_lists(HackerDevice *device)
 		note_bound_slots(command_list);
 		note_frame_state_commands(command_list);
 	}
+	if (dx12_shim && device == dx12_shim->hacker_device && !VkModsHaveDevice())
+		analyse_dx12_custom_shaders();
 
 	Profiling::update_cto_warning(!ignore_cto_post);
 
@@ -2227,58 +2232,31 @@ void PresetCommand::run(CommandListState *state)
 		preset->Trigger(this);
 }
 
-static UINT get_vertex_count_from_current_vb(ID3D11DeviceContext* mOrigContext1)
+// Non-indexed auto draws assume vb0 holds one element per vertex.
+static UINT auto_draw_count(ID3D11DeviceContext *context, ShimContext *dx12, bool indexed)
 {
-	ID3D11Buffer* vb;
-	D3D11_BUFFER_DESC desc;
-	UINT stride;
-	UINT offset;
-
-	// Using vb slot 0. This is kind of making an assumption that vb0 is
-	// assigned and has per-vertex (not per-instance) data, but that's probably
-	// going to be a fairly safe bet in almost every game. We could go to more
-	// heorics to check other vertex buffers if slot 0 isn't assigned, and to
-	// check the input layout to make sure it holds per-vertex data, but it's
-	// probably not worth it, especially as there's no API to get the input
-	// layout description, and while we have stored it in private data for
-	// frame analysis purposes, querying private data is a slow and not
-	// something we want to do in the hot path of the render pipeline.
-	//
-	// Let's just keep this simple and fast, and if a game comes along that
-	// doesn't work with this the modder can always specify the vertex count
-	// manually.
-	mOrigContext1->IAGetVertexBuffers(0, 1, &vb, &stride, &offset);
-	if (!vb)
-		return 0;
-
-	vb->GetDesc(&desc);
-	vb->Release();
-
-	return (desc.ByteWidth - offset) / stride;
-}
-
-static UINT get_index_count_from_current_ib(ID3D11DeviceContext *mOrigContext1)
-{
-	ID3D11Buffer *ib;
-	D3D11_BUFFER_DESC desc;
+	UINT stride, offset, bytes;
 	DXGI_FORMAT format;
-	UINT offset;
-
-	mOrigContext1->IAGetIndexBuffer(&ib, &format, &offset);
-	if (!ib)
-		return 0;
-
-	ib->GetDesc(&desc);
-	ib->Release();
-
-	switch(format) {
-		case DXGI_FORMAT_R16_UINT:
-			return (desc.ByteWidth - offset) / 2;
-		case DXGI_FORMAT_R32_UINT:
-			return (desc.ByteWidth - offset) / 4;
+	if (dx12) {
+		auto *buffer = indexed ? dx12->BorrowIndexBuffer(&format, &offset) : dx12->BorrowVertexBuffer(0, &stride, &offset);
+		if (!buffer)
+			return 0;
+		bytes = static_cast<ShimBuffer*>(buffer)->mDesc.ByteWidth;
+	} else {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+		if (indexed)
+			context->IAGetIndexBuffer(&buffer, &format, &offset);
+		else
+			context->IAGetVertexBuffers(0, 1, &buffer, &stride, &offset);
+		if (!buffer)
+			return 0;
+		D3D11_BUFFER_DESC desc;
+		buffer->GetDesc(&desc);
+		bytes = desc.ByteWidth;
 	}
-
-	return 0;
+	if (indexed)
+		stride = format == DXGI_FORMAT_R16_UINT ? 2 : format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+	return stride && offset < bytes ? (bytes - offset) / stride : 0;
 }
 
 void DrawCommand::do_indirect_draw_call(CommandListState *state, const char *name,
@@ -2318,7 +2296,6 @@ void DrawCommand::run(CommandListState *state)
 	HackerContext *mHackerContext = state->mHackerContext;
 	ID3D11DeviceContext *mOrigContext1 = state->mOrigContext1;
 	DrawCallInfo *info = state->call_info;
-	UINT auto_count = 0;
 	INT eargs[5];
 
 	// If this command list was triggered from something currently skipped
@@ -2348,6 +2325,12 @@ void DrawCommand::run(CommandListState *state)
 
 	const bool dx12_override = state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context;
 	const auto *saved_override = dx12_override ? Dx12SetSkinDrawOverride(state->texture_override) : nullptr;
+	auto dispatch = [state, mOrigContext1](UINT x, UINT y, UINT z) {
+		if (state->dx12)
+			state->dx12->RecordDispatch(x, y, z);
+		else
+			mOrigContext1->Dispatch(x, y, z);
+	};
 	switch (type) {
 		case DrawCommandType::DRAW:
 			eval_args(2, eargs, state);
@@ -2376,7 +2359,7 @@ void DrawCommand::run(CommandListState *state)
 		case DrawCommandType::DISPATCH:
 			eval_args(3, eargs, state);
 			COMMAND_LIST_LOG(state, "[%S] Dispatch(%u, %u, %u)\n", ini_section.c_str(), eargs[0], eargs[1], eargs[2]);
-			mOrigContext1->Dispatch(eargs[0], eargs[1], eargs[2]);
+			dispatch(eargs[0], eargs[1], eargs[2]);
 			break;
 		case DrawCommandType::DRAW_INDEXED_INSTANCED_INDIRECT:
 			do_indirect_draw_call(state, "DrawIndexedInstancedIndirect", &ID3D11DeviceContext::DrawIndexedInstancedIndirect);
@@ -2435,7 +2418,7 @@ void DrawCommand::run(CommandListState *state)
 					break;
 				case DrawCall::Dispatch:
 					COMMAND_LIST_LOG(state, "[%S] Draw = from_caller -> Dispatch(%u, %u, %u)\n", ini_section.c_str(), info->ThreadGroupCountX, info->ThreadGroupCountY, info->ThreadGroupCountZ);
-					mOrigContext1->Dispatch(info->ThreadGroupCountX, info->ThreadGroupCountY, info->ThreadGroupCountZ);
+					dispatch(info->ThreadGroupCountX, info->ThreadGroupCountY, info->ThreadGroupCountZ);
 					break;
 				case DrawCall::DrawAuto:
 					COMMAND_LIST_LOG(state, "[%S] Draw = from_caller -> DrawAuto()\n", ini_section.c_str());
@@ -2447,33 +2430,35 @@ void DrawCommand::run(CommandListState *state)
 			}
 			break;
 		case DrawCommandType::AUTO_VERTEX_COUNT:
-			auto_count = get_vertex_count_from_current_vb(mOrigContext1);
-			COMMAND_LIST_LOG(state, "[%S] draw = auto -> Draw(%u, 0)\n", ini_section.c_str(), auto_count);
-			if (auto_count)
-				mOrigContext1->Draw(auto_count, 0);
-			else
-				COMMAND_LIST_LOG(state, "  Unable to determine vertex count\n");
-			break;
 		case DrawCommandType::AUTO_INDEX_COUNT:
-			auto_count = get_index_count_from_current_ib(mOrigContext1);
-			COMMAND_LIST_LOG(state, "[%S] drawindexed = auto -> DrawIndexed(%u, 0, 0)\n", ini_section.c_str(), auto_count);
-			if (auto_count)
-				mOrigContext1->DrawIndexed(auto_count, 0, 0);
-			else
-				COMMAND_LIST_LOG(state, "  Unable to determine index count\n");
-			break;
-		case DrawCommandType::AUTO_INDEX_INSTANCE_COUNT:
-			if (!info) {
+		case DrawCommandType::AUTO_INDEX_INSTANCE_COUNT: {
+			const bool indexed = type != DrawCommandType::AUTO_VERTEX_COUNT;
+			const bool instanced = type == DrawCommandType::AUTO_INDEX_INSTANCE_COUNT;
+			if (instanced && !info) {
 				COMMAND_LIST_LOG(state, "[%S] drawindexedinstanced = auto -> NO ACTIVE DRAW CALL\n", ini_section.c_str());
 				break;
 			}
-			auto_count = get_index_count_from_current_ib(mOrigContext1);
-			COMMAND_LIST_LOG(state, "[%S] drawindexedinstanced = auto -> DrawIndexedInstanced(%u, %u, 0, 0, %u)\n", ini_section.c_str(), auto_count, info->InstanceCount, info->FirstInstance);
-			if (auto_count)
+			auto *dx12 = state->dx12;
+			const UINT auto_count = auto_draw_count(mOrigContext1, dx12, indexed);
+			if (instanced) {
+				COMMAND_LIST_LOG(state, "[%S] drawindexedinstanced = auto -> DrawIndexedInstanced(%u, %u, 0, 0, %u)\n", ini_section.c_str(), auto_count, info->InstanceCount, info->FirstInstance);
+			} else if (indexed) {
+				COMMAND_LIST_LOG(state, "[%S] drawindexed = auto -> DrawIndexed(%u, 0, 0)\n", ini_section.c_str(), auto_count);
+			} else {
+				COMMAND_LIST_LOG(state, "[%S] draw = auto -> Draw(%u, 0)\n", ini_section.c_str(), auto_count);
+			}
+			if (!auto_count)
+				COMMAND_LIST_LOG(state, "  Unable to determine %s count\n", indexed ? "index" : "vertex");
+			else if (dx12 && Dx12InDrawScope())
+				Dx12ScopeDraw(indexed, auto_count, instanced ? info->InstanceCount : 1, 0, 0, instanced ? info->FirstInstance : 0);
+			else if (instanced)
 				mOrigContext1->DrawIndexedInstanced(auto_count, info->InstanceCount, 0, 0, info->FirstInstance);
+			else if (indexed)
+				mOrigContext1->DrawIndexed(auto_count, 0, 0);
 			else
-				COMMAND_LIST_LOG(state, "  Unable to determine index count\n");
+				mOrigContext1->Draw(auto_count, 0);
 			break;
+		}
 	}
 
 	if (dx12_override)
@@ -3560,6 +3545,85 @@ static void note_buffer_srv_slots(ID3DBlob *bytecode, UINT64 slots[2])
 		get_buffer_srv_slots(bindings, slots);
 }
 
+static Dx12ShaderRestore dx12_shader_restore(CommandList *list, unsigned depth,
+		std::unordered_map<CommandList*, Dx12ShaderRestore> &checked)
+{
+	using Restore = Dx12ShaderRestore;
+	using Type = ResourceCopyTargetType;
+	if (!list || list->runtime_populated || list->ResolveCommandList() != list || depth > MAX_COMMAND_LIST_RECURSION)
+		return Restore::OUTPUTS_AND_VIEWPORTS;
+	// A recursive call sees the conservative value until the walk finishes.
+	auto [entry, inserted] = checked.try_emplace(list, Restore::OUTPUTS_AND_VIEWPORTS);
+	if (!inserted)
+		return entry->second;
+
+	auto restore = Restore::NONE;
+	auto include = [&](CommandList *child) {
+		restore = (std::max)(restore, dx12_shader_restore(child, depth + 1, checked));
+	};
+	for (const auto &command : list->commands) {
+		auto *cmd = command.get();
+		// A nested custom shader restores its own outputs and viewports.
+		if (dynamic_cast<RunCustomShaderCommand*>(cmd))
+			continue;
+		if (auto branch = dynamic_cast<IfCommand*>(cmd)) {
+			include((list->post ? branch->true_commands_post : branch->true_commands_pre).get());
+			include((list->post ? branch->false_commands_post : branch->false_commands_pre).get());
+		} else if (auto run = dynamic_cast<RunExplicitCommandList*>(cmd)) {
+			if (!run->command_list_section)
+				return Restore::OUTPUTS_AND_VIEWPORTS;
+			if (!list->post || run->run_pre_and_post_together)
+				include(&run->command_list_section->command_list);
+			if (list->post || run->run_pre_and_post_together)
+				include(&run->command_list_section->post_command_list);
+		} else if (typeid(*cmd) == typeid(ResourceCopyOperation)) {
+			auto *copy = static_cast<ResourceCopyOperation*>(cmd);
+			if (copy->options & ResourceCopyOptions::SET_VIEWPORT)
+				return Restore::OUTPUTS_AND_VIEWPORTS;
+			const auto &dst = copy->dst;
+			switch (dst.type) {
+			case Type::RENDER_TARGET:
+			case Type::DEPTH_STENCIL_TARGET:
+				restore = Restore::OUTPUTS;
+				break;
+			case Type::UNORDERED_ACCESS_VIEW:
+				restore = (std::max)(restore, dst.shader_type == L'c' ? Restore::COMPUTE_UAV : Restore::OUTPUTS);
+				break;
+			case Type::SHADER_RESOURCE:
+			case Type::CONSTANT_BUFFER:
+			case Type::VERTEX_BUFFER:
+			case Type::INDEX_BUFFER:
+			case Type::CUSTOM_RESOURCE:
+				break;
+			default:
+				return Restore::OUTPUTS_AND_VIEWPORTS;
+			}
+		} else if (auto batch = dynamic_cast<ShaderResourceBatch*>(cmd)) {
+			for (const auto &op : batch->operations)
+				if (typeid(*op) != typeid(ResourceCopyOperation) || (op->options & ResourceCopyOptions::SET_VIEWPORT))
+					return Restore::OUTPUTS_AND_VIEWPORTS;
+		} else if (!dynamic_cast<DrawCommand*>(cmd)
+		    && !dynamic_cast<AssignmentCommand*>(cmd) && !dynamic_cast<ConstantAssignmentBatch*>(cmd)
+		    && !dynamic_cast<SamplerBindCommand*>(cmd)) {
+			return Restore::OUTPUTS_AND_VIEWPORTS;
+		}
+		if (restore == Restore::OUTPUTS_AND_VIEWPORTS)
+			return restore;
+	}
+	checked[list] = restore;
+	return restore;
+}
+
+static void analyse_dx12_custom_shaders()
+{
+	std::unordered_map<CommandList*, Dx12ShaderRestore> checked;
+	for (auto &[name, shader] : customShaders) {
+		const auto pre = dx12_shader_restore(&shader.command_list, 0, checked);
+		const auto post = dx12_shader_restore(&shader.post_command_list, 0, checked);
+		shader.dx12_restore = (std::max)(pre, post);
+	}
+}
+
 void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 {
 	if (substantiated) {
@@ -3607,8 +3671,13 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 	if (cs_bytecode) {
 		note_buffer_srv_slots(cs_bytecode, buffer_srv_slots[5]);
 		mOrigDevice1->CreateComputeShader(cs_bytecode->GetBufferPointer(), cs_bytecode->GetBufferSize(), NULL, &cs);
-		if (cs && dx12_shim && mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device) && !VkModsHaveDevice())
+		if (cs && dx12_shim && mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device) && !VkModsHaveDevice()) {
+			dx12_compute_only = cs_override && !vs_override && !hs_override && !ds_override && !gs_override && !ps_override
+				&& !blend_override && !depth_stencil_override && !rs_override && !sampler_override
+				&& topology == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED
+				&& std::ranges::none_of(sampler_slots, [](UINT16 slots) { return slots != 0; });
 			compute_cache = Dx12ComputeCache::Match(command_list, *ShimShaderOf(cs));
+		}
 		CleanupShaderMaps(cs);
 		cs_bytecode->Release();
 		cs_bytecode = NULL;
@@ -3918,10 +3987,13 @@ struct saved_shader_inst
 	}
 };
 
+static bool is_deterministic_operator(const CommandListOperator *op);
+
 static bool compute_expression(const CommandListEvaluatable *node)
 {
 	if (auto op = dynamic_cast<const CommandListOperator*>(node))
-		return (!op->lhs || compute_expression(op->lhs.get())) && compute_expression(op->rhs.get());
+		return is_deterministic_operator(op) && (!op->lhs || compute_expression(op->lhs.get()))
+			&& compute_expression(op->rhs.get());
 	auto value = dynamic_cast<const CommandListOperand*>(node);
 	return value && (value->type == ParamOverrideType::VALUE || value->type == ParamOverrideType::VARIABLE);
 }
@@ -4040,7 +4112,7 @@ std::unique_ptr<Dx12ComputeCache> Dx12ComputeCache::Match(CommandList &list, con
 static const ShimBuffer *compute_buffer(ResourceCopyOperation *copy, UINT stride, size_t writes = 0)
 {
 	auto input = copy->src.StaticCustomResource();
-	if (input->is_null || !input->resource || !is_shim_device(input->device)
+	if (input->override_type == CustomResourceType::VIDEO || input->is_null || !input->resource || !is_shim_device(input->device)
 	    || input->offset || input->stride != stride || !copy->cached_resource || !copy->cached_view
 	    || ShimResourceOf(input->resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER
 	    || ShimResourceOf(copy->cached_resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
@@ -4054,7 +4126,7 @@ static const ShimBuffer *compute_buffer(ResourceCopyOperation *copy, UINT stride
 
 void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const ShimShader &shader)
 {
-	auto *context = dx12_shim->shim_context;
+	auto *context = state->dx12;
 	const auto &cs = context->mState->stages[DX12_STAGE_CS];
 	auto output = compute_buffer(reset, shader.uav_buffer[reset->dst.slot], dispatches);
 	bool hit = output && output->id == output_id && output->r.version == output_version;
@@ -4110,7 +4182,7 @@ void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const Shi
 	};
 	if (hit && inputs_valid()) {
 		auto *view = static_cast<ID3D11UnorderedAccessView*>(reset->cached_view);
-		context->CSSetUnorderedAccessViews(reset->dst.slot, 1, &view, nullptr);
+		context->SetComputeUavs(reset->dst.slot, 1, &view);
 		_RunCommandList(&replay, state);
 		CommandListFlushState(state);
 	} else {
@@ -4124,6 +4196,21 @@ void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const Shi
 	}
 	output_id = output->id;
 	output_version = output->r.version;
+}
+
+static void run_shader_lists(CustomShader *shader, CommandListState *state)
+{
+	const bool saved_post = state->post;
+	state->post = false;
+	if (shader->compute_cache && state->dx12 && (state->present || Dx12InSkinDispatch())
+	    && state->recursion <= MAX_COMMAND_LIST_RECURSION && state->input_layout_overrides.empty()
+	    && !(state->call_info && state->call_info->hunting_skip))
+		shader->compute_cache->Run(shader->command_list, state, *ShimShaderOf(shader->cs));
+	else
+		_RunCommandList(&shader->command_list, state);
+	state->post = true;
+	_RunCommandList(&shader->post_command_list, state);
+	state->post = saved_post;
 }
 
 void RunCustomShaderCommand::run(CommandListState *state)
@@ -4145,7 +4232,6 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	FLOAT saved_blend_factor[4];
 	UINT saved_sample_mask;
 	UINT saved_stencil_ref;
-	bool saved_post;
 	struct OMState om_state;
 	D3D11_PRIMITIVE_TOPOLOGY saved_topology;
 	UINT16 sampler_slots[6];
@@ -4167,6 +4253,32 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	}
 
 	custom_shader->substantiate(mOrigDevice1);
+	using Restore = Dx12ShaderRestore;
+	auto *dx12 = state->dx12;
+	const auto restore = dx12 ? custom_shader->dx12_restore : Restore::OUTPUTS_AND_VIEWPORTS;
+	const bool save_viewports = restore == Restore::OUTPUTS_AND_VIEWPORTS;
+	bool save_outputs = restore >= Restore::OUTPUTS;
+	if (restore == Restore::COMPUTE_UAV) {
+		// A compute UAV can displace an overlapping graphics output.
+		const auto &bound = *dx12->mState;
+		save_outputs = bound.dsv || bound.om_uav_mask
+			|| std::ranges::any_of(bound.rtvs, [](auto *view) { return view != nullptr; });
+	} else if (restore == Restore::NONE) {
+		// The legacy OM restore clears UAVs beyond its eight saved slots.
+		save_outputs = (dx12->mState->om_uav_mask >> D3D11_PS_CS_UAV_REGISTER_COUNT) != 0;
+	}
+	if (!save_outputs && custom_shader->dx12_compute_only) {
+		auto &slots = state->mHackerContext->mCustomShaderSrvSlots[5];
+		const auto *saved_slots = std::exchange(slots, custom_shader->buffer_srv_slots[5]);
+		Microsoft::WRL::ComPtr<ID3D11DeviceChild> previous;
+		dx12->GetShader(DX12_STAGE_CS, &previous, nullptr);
+		dx12->SetShader(DX12_STAGE_CS, custom_shader->cs);
+		run_shader_lists(custom_shader, state);
+		dx12->SetShader(DX12_STAGE_CS, previous.Get());
+		slots = saved_slots;
+		invalidate_resolved_resources(state);
+		return;
+	}
 	save_samplers = sampler_slots_to_save(custom_shader, sampler_slots);
 
 	saved_shader_inst vs_inst, hs_inst, ds_inst, gs_inst, ps_inst, cs_inst;
@@ -4237,30 +4349,19 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	// A ps-s0 = ... of the command list comes after this and so wins
 	if (custom_shader->sampler_override)
 		mOrigContext1->PSSetSamplers(0, 1, &custom_shader->sampler_state);
-	// We save off the viewports unconditionally for now. We could
-	// potentially skip this by flagging if a command list may alter them,
-	// but that probably wouldn't buy us anything:
-	mOrigContext1->RSGetViewports(&num_viewports, saved_viewports);
-	// Likewise, save off all RTVs, UAVs and DSVs unconditionally:
-	save_om_state(state->mOrigContext1, &om_state);
+	if (save_viewports)
+		mOrigContext1->RSGetViewports(&num_viewports, saved_viewports);
+	if (save_outputs)
+		save_om_state(mOrigContext1, &om_state);
 
 	// Run the command lists. This should generally include a draw or
 	// dispatch call, or call out to another command list which does.
 	// The reason for having a post command list is so that people can
 	// write 'ps-t100 = ResourceFoo; post ps-t100 = null' and have it work.
-	saved_post = state->post;
-	state->post = false;
-	if (custom_shader->compute_cache && state->present && is_shim_device(state->mOrigDevice1)
-	    && !VkModsHaveDevice() && !G->analyse_frame && state->recursion <= MAX_COMMAND_LIST_RECURSION)
-		custom_shader->compute_cache->Run(custom_shader->command_list, state, *ShimShaderOf(custom_shader->cs));
-	else
-		_RunCommandList(&custom_shader->command_list, state);
-	state->post = true;
-	_RunCommandList(&custom_shader->post_command_list, state);
+	run_shader_lists(custom_shader, state);
 
 	for (int i = 0; i < 6; i++)
 		state->mHackerContext->mCustomShaderSrvSlots[i] = saved_srv_slots[i];
-	state->post = saved_post;
 
 	// Finally restore the original shaders
 	if (custom_shader->vs_override)
@@ -4286,18 +4387,16 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	if (save_samplers)
 		restore_sampler_slots(mOrigContext1, sampler_slots, saved_samplers);
 
-	mOrigContext1->RSSetViewports(num_viewports, saved_viewports);
-
-	// Rebinding the outputs unbinds any t slot that views them, so a pending write has to land first:
-	flush_slot_cache(state);
-	restore_om_state(mOrigContext1, &om_state);
-	state->mHackerContext->ForgetDrawOutputViews();
-	if (state->slot_cache)
-		state->slot_cache->OnOutputsChanged();
-
-	// restore_om_state() rebinds the render targets, the depth target and the UAVs with one OMSetRenderTargetsAndUnorderedAccessViews() of its own,
-	// so it is the one bind in a command list run that does not pass through SetResource().
-	// A resolve of o#, oD or u# made while this custom shader ran describes what it bound, not what is bound now:
+	if (save_viewports)
+		mOrigContext1->RSSetViewports(num_viewports, saved_viewports);
+	if (save_outputs) {
+		// Rebinding the outputs unbinds any t slot that views them, so a pending write has to land first:
+		flush_slot_cache(state);
+		restore_om_state(mOrigContext1, &om_state);
+		state->mHackerContext->ForgetDrawOutputViews();
+		if (state->slot_cache)
+			state->slot_cache->OnOutputsChanged();
+	}
 	invalidate_resolved_resources(state);
 
 	if (saved_vs)
@@ -5429,8 +5528,9 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 	return 0;
 }
 
-bool CommandListOperand::static_evaluate(float *ret, HackerDevice *device, bool evaluate_variables)
+bool CommandListOperand::static_evaluate(float *ret, StaticEvaluation mode)
 {
+	const bool evaluate_variables = mode == StaticEvaluation::CONFIG_VALUE;
 	switch (type) {
 		case ParamOverrideType::VALUE:
 			*ret = val;
@@ -5485,7 +5585,7 @@ bool CommandListOperand::optimise(HackerDevice *device, std::shared_ptr<CommandL
 	if (type == ParamOverrideType::VALUE)
 		return false;
 
-	if (!static_evaluate(&val, device))
+	if (!static_evaluate(&val))
 		return false;
 
 	LogInfo("Statically evaluated %S as %f\n",
@@ -6861,9 +6961,9 @@ DEFINE_OPERATOR(saturate_operator,      "saturate",  max(0.0, min(rhs, 1.0)));
 
 DEFINE_OPERATOR(random_operator,        "random",    random(rhs));
 
-static bool is_deterministic_operator(CommandListOperator *op)
+static bool is_deterministic_operator(const CommandListOperator *op)
 {
-	return op->rhs && !dynamic_cast<random_operatorT*>(op);
+	return op->rhs && !dynamic_cast<const random_operatorT*>(op);
 }
 
 // Whether the value depends on nothing but IniParams and global variables, see
@@ -7591,9 +7691,9 @@ float CommandListExpression::evaluate(CommandListState *state, HackerDevice *dev
 	return stack[0];
 }
 
-bool CommandListExpression::static_evaluate(float *ret, HackerDevice *device, bool evaluate_variables)
+bool CommandListExpression::static_evaluate(float *ret, StaticEvaluation mode)
 {
-	return evaluatable->static_evaluate(ret, device, evaluate_variables);
+	return evaluatable->static_evaluate(ret, mode);
 }
 
 bool CommandListExpression::optimise(HackerDevice *device)
@@ -7725,14 +7825,18 @@ float CommandListOperator::evaluate(CommandListState *state, HackerDevice *devic
 	return evaluate(std::numeric_limits<float>::quiet_NaN(), evaluate_operand_or_call(rhs.get(), state, device));
 }
 
-bool CommandListOperator::static_evaluate(float *ret, HackerDevice *device, bool evaluate_variables)
+bool CommandListOperator::static_evaluate(float *ret, StaticEvaluation mode)
 {
 	float lhs_static = std::numeric_limits<float>::quiet_NaN(), rhs_static;
 	bool is_static;
 
-	is_static = rhs->static_evaluate(&rhs_static, device, evaluate_variables);
+	// Folding random() would reuse one sample across command executions.
+	if (mode == StaticEvaluation::CONSTANT && !is_deterministic_operator(this))
+		return false;
+
+	is_static = rhs->static_evaluate(&rhs_static, mode);
 	if (lhs) // Binary operator
-		is_static = lhs->static_evaluate(&lhs_static, device, evaluate_variables) && is_static;
+		is_static = lhs->static_evaluate(&lhs_static, mode) && is_static;
 
 	if (is_static) {
 		if (ret)
@@ -7762,7 +7866,7 @@ bool CommandListOperator::optimise(HackerDevice *device, std::shared_ptr<Command
 	if (rhs_replacement)
 		rhs = rhs_replacement;
 
-	if (!static_evaluate(&static_val, device))
+	if (!static_evaluate(&static_val))
 		return making_progress;
 
 	// FIXME: Pretty print rather than dumping syntax tree
@@ -13195,12 +13299,15 @@ static void GetUnorderedAccessViewsBatch(ID3D11DeviceContext1 *context, wchar_t 
 	}
 }
 
-static void SetUnorderedAccessViewsBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count,
+static void SetUnorderedAccessViewsBatch(CommandListState *state, wchar_t shader_type, UINT first, UINT count,
 		ID3D11UnorderedAccessView *const *views, const UINT *initial_counts)
 {
 	switch (shader_type) {
 		case L'c':
-			context->CSSetUnorderedAccessViews(first, count, views, initial_counts);
+			if (state->dx12)
+				state->dx12->SetComputeUavs(first, count, views);
+			else
+				state->mOrigContext1->CSSetUnorderedAccessViews(first, count, views, initial_counts);
 			break;
 		case L'p':
 			// Other UAV slots keep their bindings, but render targets do not:
@@ -13208,7 +13315,7 @@ static void SetUnorderedAccessViewsBatch(ID3D11DeviceContext1 *context, wchar_t 
 			// along with anything sharing a subresource with these views
 			// (render target, shader resource, stream output target).
 			// Binding ps-u2 therefore drops o2 and above.
-			context->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
+			state->mOrigContext1->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL,
 				NULL, NULL, first, count, views, initial_counts);
 			break;
 		default:
@@ -13656,14 +13763,20 @@ void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopy
 		buf = (ID3D11Buffer*)binding.resource;
 		vb_stride = binding.stride;
 		vb_offset = binding.offset;
-		mOrigContext1->IASetVertexBuffers(slot, 1, &buf, &vb_stride, &vb_offset);
+		if (state->dx12)
+			state->dx12->SetVertexBuffers(slot, 1, &buf, &vb_stride, &vb_offset);
+		else
+			mOrigContext1->IASetVertexBuffers(slot, 1, &buf, &vb_stride, &vb_offset);
 		if (slot == 1 && operation && binding.resource && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
 			Dx12NoteSkinBinding(false, state->texture_override, operation);
 		break;
 
 	case ResourceCopyTargetType::INDEX_BUFFER:
 		buf = (ID3D11Buffer*)binding.resource;
-		mOrigContext1->IASetIndexBuffer(buf, binding.format, binding.offset);
+		if (state->dx12)
+			state->dx12->SetIndexBuffer(buf, binding.format, binding.offset);
+		else
+			mOrigContext1->IASetIndexBuffer(buf, binding.format, binding.offset);
 		if (operation && binding.resource && state->texture_override && dx12_shim && mOrigContext1 == dx12_shim->shim_context)
 			Dx12NoteSkinBinding(true, state->texture_override, operation);
 		break;
@@ -13685,7 +13798,7 @@ void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopy
 		unordered_view = (ID3D11UnorderedAccessView*)binding.view;
 		// XXX: Not clear if this will unbind other UAVs or not?
 		// TODO: Allow pUAVInitialCounts to optionally be set
-		SetUnorderedAccessViewsBatch(mOrigContext1, shader_type, slot, 1, &unordered_view, &uav_counter);
+		SetUnorderedAccessViewsBatch(state, shader_type, slot, 1, &unordered_view, &uav_counter);
 		break;
 
 	case ResourceCopyTargetType::CUSTOM_RESOURCE:
@@ -14538,15 +14651,8 @@ float ResourceCopyTarget::GetResourceConstant(CommandListState* state, bool as_f
 		return ResourcePropertyResult::UNKNOWN;
 
 	Dx12ShaderStage stage;
-	switch (shader_type) {
-		case L'v': stage = DX12_STAGE_VS; break;
-		case L'h': stage = DX12_STAGE_HS; break;
-		case L'd': stage = DX12_STAGE_DS; break;
-		case L'g': stage = DX12_STAGE_GS; break;
-		case L'p': stage = DX12_STAGE_PS; break;
-		case L'c': stage = DX12_STAGE_CS; break;
-		default: return ResourcePropertyResult::UNKNOWN;
-	}
+	if (!Dx12ShaderStageFromType(shader_type, &stage))
+		return ResourcePropertyResult::UNKNOWN;
 
 	const float offset = member_args[0].GetValue(state);
 	if (!(offset >= 0.0f && offset < 4294967296.0f))
@@ -15716,50 +15822,36 @@ static void PublishBufferCopy(ID3D11Resource *destination, ID3D11Resource *sourc
 	}
 }
 
-static UINT SpecialCopyBufferRegion(ID3D11Resource *dst_resource,ID3D11Resource *src_resource,
+static UINT SpecialCopyBufferRegion(ID3D11Resource *dst_resource, ID3D11Resource *src_resource,
 		CommandListState *state, UINT *src_offset,
 		UINT buf_src_size, UINT buf_dst_size)
 {
-	// Copy a byte range from the source buffer into the destination, starting
-	// at destination offset 0. This also handles buffer conversions that require
-	// a region copy, including constant-buffer size and alignment constraints.
-	D3D11_BOX src_box;
+	// The destination starts at zero even when the source is a window into a larger buffer.
+	const UINT first = std::exchange(*src_offset, 0u);
+	if (first >= buf_src_size)
+		return 0;
+	UINT copy_size = min(buf_dst_size, buf_src_size - first);
+
+	// Only structured destinations require whole elements. A constant buffer's
+	// inferred stride can be its full size even for a smaller copy.
 	D3D11_BUFFER_DESC dst_desc;
+	if (state->dx12)
+		dst_desc = static_cast<ShimBuffer*>(dst_resource)->mDesc;
+	else
+		static_cast<ID3D11Buffer*>(dst_resource)->GetDesc(&dst_desc);
+	if ((dst_desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) && dst_desc.StructureByteStride)
+		copy_size -= copy_size % dst_desc.StructureByteStride;
+	if (!copy_size)
+		return 0;
 
-	// D3D11_BOX::right is an exclusive end offset, whereas buf_dst_size is a
-	// byte count. Calculate the requested end and clamp it to the source buffer's
-	// total size so the copy does not extend beyond the source.
-	UINT available_size = *src_offset < buf_src_size ? buf_src_size - *src_offset : 0;
-	UINT copy_size = min(buf_dst_size, available_size);
-	src_box.left = *src_offset;
-	src_box.right = *src_offset + copy_size;
-
-	// The copied byte range must contain whole elements when copying into
-	// a structured buffer. Round the end down to the nearest stride boundary.
-	// The stride of the copy is not used for this: for a buffer with neither
-	// a format nor a structure, such as a constant buffer, it is the size of
-	// the whole buffer, which would round a part of it down to nothing.
-	static_cast<ID3D11Buffer*>(dst_resource)->GetDesc(&dst_desc);
-	if ((dst_desc.MiscFlags & D3D11_RESOURCE_MISC_BUFFER_STRUCTURED) && dst_desc.StructureByteStride) {
-		UINT stride = dst_desc.StructureByteStride;
-		src_box.right = (src_box.right - src_box.left) / stride * stride + src_box.left;
-	}
-
-	src_box.top = 0;
-	src_box.bottom = 1;
-	src_box.front = 0;
-	src_box.back = 1;
-
-	// An offset past the end of the source leaves nothing to copy. The
-	// D3D12 shim takes right - left as the size, so an empty box is not
-	// passed on:
-	if (src_box.right > src_box.left)
+	if (state->dx12) {
+		ShimContext::CopyBuffer(static_cast<ShimBuffer*>(dst_resource), 0,
+			static_cast<ShimBuffer*>(src_resource), first, copy_size);
+	} else {
+		const D3D11_BOX src_box = { first, 0, 0, first + copy_size, 1, 1 };
 		state->mOrigContext1->CopySubresourceRegion(dst_resource, 0, 0, 0, 0, src_resource, 0, &src_box);
-
-	// We have effectively removed the offset during the region copy, so
-	// set it to 0 to make sure nothing will try to use it again elsewhere:
-	*src_offset = 0;
-	return src_box.right - src_box.left;
+	}
+	return copy_size;
 }
 
 static UINT get_resource_bind_flags(ID3D11Resource *resource)
@@ -16278,7 +16370,8 @@ bool ResourceCopyOperation::CopyToCachedResource(CommandListState* state, Resour
 	RecreateCompatibleResource(&ini_line, &src, &dst_target, src_info->resource, cache.resource, cache.pool, src_info->view, cache.view,
 		state, options, src_info->stride, src_info->offset, src_info->format, &src_info->size, &dst_info->size);
 
-	if (!*cache.resource) {
+	const bool dx12_buffer = state->dx12 && cache.source_dimension == D3D11_RESOURCE_DIMENSION_BUFFER;
+	if (!*cache.resource || (dx12_buffer && ShimResourceOf(*cache.resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)) {
 		COMMAND_LIST_LOG(state, "  error creating/updating destination resource\n");
 		return false;
 	}
@@ -16329,7 +16422,11 @@ bool ResourceCopyOperation::CopyToCachedResource(CommandListState* state, Resour
 	} else {
 		COMMAND_LIST_LOG(state, "  performing full copy (src_stride=%d src_offset=%d src_size=%d)\n", src_info->stride, src_info->offset, src_info->size);
 		Profiling::resource_full_copies++;
-		state->mOrigContext1->CopyResource(dst_info->resource, src_info->resource);
+		if (dx12_buffer)
+			ShimContext::CopyBuffer(static_cast<ShimBuffer*>(dst_info->resource), 0,
+				static_cast<ShimBuffer*>(src_info->resource), 0, UINT64_MAX);
+		else
+			state->mOrigContext1->CopyResource(dst_info->resource, src_info->resource);
 		if (native_buffer) {
 			if (state->mHackerContext->IsImmediateContext())
 				PublishBufferCopy(dst_info->resource, src_info->resource, 0, src_info->size);
@@ -16513,6 +16610,50 @@ void ResourceCopyOperation::run(CommandListState *state)
 	RunWithBinding(state, nullptr);
 }
 
+bool ResourceCopyOperation::TryBindDx12Reference(CommandListState *state, DeferredBinding *deferred)
+{
+	using Type = ResourceCopyTargetType;
+	auto *source = src.StaticCustomResource();
+	if (!source || options != ResourceCopyOptions::REFERENCE || src.forbid_view_cache
+	    || src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE
+	    || dst.slot_expression || dst.slot_filter || source->override_type == CustomResourceType::VIDEO
+	    || !source->substantiated || source->device != state->mOrigDevice1 || source->is_null || !source->resource)
+		return false;
+
+	// The section owns the resource until this fixed-slot bind takes its reference.
+	ResourceCopyInfo binding;
+	switch (dst.type) {
+	case Type::VERTEX_BUFFER:
+	case Type::INDEX_BUFFER:
+		if (source->view || (dst.type == Type::VERTEX_BUFFER ? !source->stride : source->format == DXGI_FORMAT_UNKNOWN)
+		    || ShimResourceOf(source->resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+			return false;
+		binding = ResourceCopyInfo(source->resource, nullptr, source->stride, source->offset, source->format);
+		break;
+	case Type::SHADER_RESOURCE:
+	case Type::UNORDERED_ACCESS_VIEW:
+		if (source->view) {
+			const auto *view = ShimViewOf(source->view);
+			if (view->resource11 != source->resource
+			    || view->kind != (dst.type == Type::SHADER_RESOURCE ? ShimView::SRV : ShimView::UAV))
+				return false;
+			binding.view = source->view;
+		} else {
+			// The operation's cached view can predate a device change.
+			if (!cached_view || !ViewMatchesResource(cached_view, source->resource))
+				return false;
+			binding.view = cached_view;
+		}
+		break;
+	default:
+		return false;
+	}
+
+	Profiling::resource_reference_copies++;
+	SetOrDeferResource(state, dst, binding, deferred);
+	return true;
+}
+
 void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBinding *deferred)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_COPY);
@@ -16522,6 +16663,8 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 		SetOrDeferResource(state, dst, ResourceCopyInfo(), deferred);
 		return;
 	}
+	if (state->dx12 && src.type == ResourceCopyTargetType::CUSTOM_RESOURCE && TryBindDx12Reference(state, deferred))
+		return;
 
 	ResourceCopyInfo src_info;
 	src_info.resource = src.GetResource(state, &src_info, (options & ResourceCopyOptions::REFERENCE) ? &dst : nullptr);
@@ -16570,6 +16713,11 @@ void ResourceCopyOperation::CopyResolvedSource(CommandListState *state, const Re
 static void BindCommandListSrvs(CommandListState *state, wchar_t shader_type, UINT first, UINT count,
 	ID3D11ShaderResourceView *const *views, const bool *assigned)
 {
+	Dx12ShaderStage stage;
+	if (state->dx12 && Dx12ShaderStageFromType(shader_type, &stage)) {
+		state->dx12->SetShaderResources(stage, first, count, views);
+		return;
+	}
 	if (state->slot_cache)
 		state->slot_cache->SetShaderResources(state->mOrigContext1, shader_type, first, count, views);
 	else
@@ -18039,7 +18187,7 @@ static void SetSlotRange(CommandListState *state, ResourceCopyTarget &target, un
 	case ResourceCopyTargetType::UNORDERED_ACCESS_VIEW:
 		// As in SetResource(): the t writes pending until now must land before the outputs change.
 		flush_slot_cache(state);
-		SetUnorderedAccessViewsBatch(context, target.shader_type, first, count,
+		SetUnorderedAccessViewsBatch(state, target.shader_type, first, count,
 				(ID3D11UnorderedAccessView *const *)bindings.views, uav_counters);
 		if (state->slot_cache)
 			state->slot_cache->OnOutputsChanged();

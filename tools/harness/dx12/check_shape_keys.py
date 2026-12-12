@@ -30,25 +30,29 @@ def check(root, case, expected_values, expected_calls, shader=None):
                    cwd=root, check=True)
     config = configparser.ConfigParser()
     config.read(root / "d3dx_user.ini", encoding="utf-8-sig")
+    label = case if shader == case else f"{case} ({shader})"
     for name, expected in expected_values.items():
         value = config.getfloat("Constants", rf"$\mods\{case}.ini\{name}")
         if value != expected:
-            sys.exit(f"{shader} {name}: expected {expected}, got {value}")
+            sys.exit(f"{label} {name}: expected {expected}, got {value}")
 
     # The only injected draws in these fixtures are compute dispatches.
     log = (root / "d3d11_spike_log.txt").read_text(encoding="utf-8-sig")
     calls = sum(map(int, re.findall(r"injected draw calls (\d+)", log)))
     if calls != expected_calls:
-        sys.exit(f"{shader}: expected {expected_calls} dispatches, got {calls}")
-    print(f"{shader}: OK")
+        sys.exit(f"{label}: expected {expected_calls} dispatches, got {calls}")
+    print(f"{label}: OK")
 
 
 with tempfile.TemporaryDirectory(dir=here / "bin") as folder:
     check(Path(folder), "shape-keys",
-          dict(reused=2.5, changed=3, replaced=5, overwritten=1, restored=1), 10)
+          dict(reused=2.5, changed=3, replaced=5, overwritten=1, restored=1, rebound=5), 10)
 with tempfile.TemporaryDirectory(dir=here / "bin") as folder:
     check(Path(folder), "compute-reuse", dict(first=2.5, external=4, scaled=5.5, swapped=8.5), 4)
 with tempfile.TemporaryDirectory(dir=here / "bin") as folder:
     # A runtime-selected parameter row is not covered by literal load tracking.
     check(Path(folder), "compute-reuse", dict(first=2.5, external=4, scaled=5.5, swapped=6), 28,
           shader="compute-indexed")
+with tempfile.TemporaryDirectory(dir=here / "bin") as folder:
+    # Both random expressions must run once per dispatch, even when the sampled bit repeats.
+    check(Path(folder), "compute-random", dict(matches=20), 20, shader="compute-reuse")

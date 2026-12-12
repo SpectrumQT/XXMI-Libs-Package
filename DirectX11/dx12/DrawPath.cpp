@@ -6412,7 +6412,7 @@ static const wchar_t *const slow_reason_names[SLOW_REASONS] = {
 	L"vb not known", L"vb wanted", L"vb written since", L"ib", L"cb", L"skinned buffer", L"texture",
 };
 
-static bool stage_of_shader_type(wchar_t shader_type, Dx12ShaderStage *stage)
+bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage)
 {
 	switch (shader_type) {
 	case L'v': *stage = DX12_STAGE_VS; return true;
@@ -6528,7 +6528,7 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, bool p
 	}
 
 	for (i = 0; only_checks && i < slots.cb_count; i++) {
-		if (!stage_of_shader_type(slots.cbs[i].shader_type, &stage) || slots.cbs[i].slot > 255) {
+		if (!Dx12ShaderStageFromType(slots.cbs[i].shader_type, &stage) || slots.cbs[i].slot > 255) {
 			only_checks = false;
 			break;
 		}
@@ -6537,7 +6537,7 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, bool p
 	}
 
 	for (i = 0; only_checks && i < slots.texture_count; i++) {
-		if (!stage_of_shader_type(slots.textures[i].shader_type, &stage) || slots.textures[i].slot > 255) {
+		if (!Dx12ShaderStageFromType(slots.textures[i].shader_type, &stage) || slots.textures[i].slot > 255) {
 			only_checks = false;
 			break;
 		}

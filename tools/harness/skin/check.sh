@@ -154,6 +154,16 @@ while IFS='|' read -r mode args want colour frames; do
 	run_case "$mode" "$args" "$want" "$colour" "$frames"
 done <<< "$cases"
 
+run_case 65 '' 'bar low' '' 6
+run_case 65 'skinmotion' 'moved-second-bone' '' 14
+run_case 65 'skinmotion' 'moved' '' 15
+run_case 65 '' 'bar low' '' 301
+dispatches=$(sed -n 's/^Frame .* and dispatched \([0-9]*\);.*/\1/p' run/dx12_report.txt)
+if [ "$dispatches" != 3 ]; then
+	echo "skin transform: FAILED (expected 3 dispatches, got ${dispatches:-none})"
+	ok=0
+fi
+
 run_case 60 'second' 'bar low second' '' 20
 run_case 60 'second second_shader_at=5' 'bar low' '' 7
 run_case 60 'second second_shader_at=5' 'bar low' '' 20

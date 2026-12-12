@@ -131,7 +131,16 @@ static void shim_copy_probe(const ShimInterfaces &shim) {
     expect_buffer(shim, dst.Get(), other, sizeof(other), "a valid copy failed after an invalid copy");
 }
 
-static void shim_texture_replay_probe(const ShimInterfaces &shim, const ShimSymbols &symbols) {
+static void wait_for_shim(const ShimInterfaces &shim) {
+    ComPtr<ID3D12Fence> fence;
+    check(shim.native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    auto close_event = [](HANDLE handle) { CloseHandle(handle); };
+    std::unique_ptr<void, decltype(close_event)> event(CreateEventW(nullptr, FALSE, FALSE, nullptr), close_event);
+    expect(!!event, "create fence event");
+    wait(shim.native_queue, fence.Get(), 1, event.get());
+}
+
+static void shim_texture_replay_probe(const ShimInterfaces &shim, IDXGISwapChain1 *swap) {
     D3D11_TEXTURE3D_DESC desc = {};
     desc.Width = desc.Height = desc.Depth = 2;
     desc.MipLevels = 1;
@@ -153,30 +162,29 @@ static void shim_texture_replay_probe(const ShimInterfaces &shim, const ShimSymb
     expect(resource->deferred_writes.size() == 1, "the blocked texture write was not deferred");
     const size_t deferred_bytes = resource->deferred_writes.front().data.size();
 
-    auto transition = symbols.find<decltype(&Dx12ShimTransition)>("xxmishim!Dx12ShimTransition");
-    auto list = symbols.find<decltype(&Dx12ShimList)>("xxmishim!Dx12ShimList");
-    auto submit = symbols.find<decltype(&Dx12ShimSubmitAndWait)>("xxmishim!Dx12ShimSubmitAndWait");
-    expect(transition(resource, D3D12_RESOURCE_STATE_COPY_SOURCE, false), "the deferred texture write did not replay");
+    ComPtr<ID3D11Texture3D> copy;
+    check(shim.device->CreateTexture3D(&desc, nullptr, &copy));
+    shim.context->CopyResource(copy.Get(), texture.Get());
+    expect(resource->deferred_writes.empty(), "the deferred texture write did not replay");
+    check(swap->Present(0, 0));
 
     D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
-    src.pResource = resource->resource;
+    src.pResource = ShimResourceOf(copy.Get())->resource;
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     UINT64 bytes;
     shim.native_device->GetCopyableFootprints(&resource->desc, 0, 1, 0, &dst.PlacedFootprint, nullptr, nullptr, &bytes);
-    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_READBACK};
-    D3D12_RESOURCE_DESC readback_desc = {};
-    readback_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    readback_desc.Width = bytes;
-    readback_desc.Height = readback_desc.DepthOrArraySize = readback_desc.MipLevels = 1;
-    readback_desc.SampleDesc.Count = 1;
-    readback_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    ComPtr<ID3D12Resource> readback;
-    check(shim.native_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &readback_desc,
-        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)));
+    auto readback = buffer(shim.native_device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     dst.pResource = readback.Get();
-    list()->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    submit();
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    check(shim.native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+    check(shim.native_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    check(list->Close());
+    ID3D12CommandList *lists[] = {list.Get()};
+    shim.native_queue->ExecuteCommandLists(1, lists);
+    wait_for_shim(shim);
 
     const UINT expected[4][2] = {{1, 2}, {3, 4}, {5, 6}, {7, 8}};
     void *mapped = nullptr;
@@ -767,7 +775,7 @@ static void shim_probe(const wchar_t *mode, const fs::path &dll, const fs::path 
         if (!wcscmp(mode, L"copy"))
             shim_copy_probe(*shim);
         else if (!wcscmp(mode, L"texture-replay"))
-            shim_texture_replay_probe(*shim, symbols);
+            shim_texture_replay_probe(*shim, swap.Get());
         else if (!wcscmp(mode, L"game-upload"))
             shim_game_upload_probe(*shim, symbols, device.Get());
         else if (!wcscmp(mode, L"depth"))
@@ -797,12 +805,7 @@ static void shim_probe(const wchar_t *mode, const fs::path &dll, const fs::path 
         throw;
     }
     check(swap->Present(0, 0));
-    ComPtr<ID3D12Fence> fence;
-    check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
-    auto close_event = [](HANDLE handle) { CloseHandle(handle); };
-    std::unique_ptr<void, decltype(close_event)> event(CreateEventW(nullptr, FALSE, FALSE, nullptr), close_event);
-    expect(!!event, "create fence event");
-    wait(shim->native_queue, fence.Get(), 1, event.get());
+    wait_for_shim(*shim);
     check(device->GetDeviceRemovedReason());
     check_messages(messages.Get());
     swap.Reset();

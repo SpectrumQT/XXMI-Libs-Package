@@ -519,6 +519,23 @@ public:
 		}
 		return NULL;
 	}
+	bool AllTextureChecksMissed(const std::vector<CheckTextureOverrideBatch::Check> &checks, const DrawCallInfo *call_info) const
+	{
+		if (checks.size() > mCheckTextureOverrideResultCount || !InDrawCommandLists(call_info))
+			return false;
+		// Slot writes can remove results and reorder the survivors. Only skip
+		// the batch if every command still has its own empty result.
+		unsigned first = mCheckTextureOverrideResultHint;
+		if (first + checks.size() > mCheckTextureOverrideResultCount)
+			first = 0;
+		for (size_t i = 0; i < checks.size(); ++i) {
+			const auto &result = mCheckTextureOverrideResults[first + i];
+			if (result.command != checks[i].command.get() || result.count)
+				return false;
+		}
+		mCheckTextureOverrideResultHint = first + static_cast<unsigned>(checks.size());
+		return true;
+	}
 	unsigned CheckTextureOverrideResultCount() const { return mCheckTextureOverrideResultCount; }
 	void ForgetCheckTextureOverrideResults() { mCheckTextureOverrideResultCount = 0; };
 	// As above, for a command known to have bound to these slots only, see

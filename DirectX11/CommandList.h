@@ -1846,6 +1846,7 @@ public:
 	ResourceCopyTarget dst;
 	ResourceCopyOptions options;
 
+	const CustomResource *fixed_source = nullptr;
 	ID3D11Resource *cached_resource;
 	ResourcePool resource_pool;
 	ID3D11View *cached_view;
@@ -1873,6 +1874,7 @@ public:
 	void CopyResolvedSource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
 
 	void run(CommandListState*) override;
+	bool optimise(HackerDevice *device) override;
 	virtual void RunWithBinding(CommandListState *state, DeferredBinding *deferred);
 	// Used by ShaderResourceFetchBatch, which fetched the source itself:
 	virtual void RunWithSource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view);
@@ -1894,7 +1896,7 @@ private:
 	void ReferenceSource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
 	void BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred);
 	void SetOrDeferResource(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& binding, DeferredBinding *deferred);
-	bool TryBindShimReference(CommandListState *state, DeferredBinding *deferred);
+	bool TryBindReference(CommandListState *state, DeferredBinding *deferred);
 	ResourceCopyTargetType ViewTargetType(CommandListState *state, const ResourceCopyTarget &target) const;
 	bool RepeatsFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const;
 	void NoteFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size);
@@ -2584,6 +2586,8 @@ public:
 	// For processing command lists in TextureOverride sections:
 	ResourceCopyTarget target;
 	bool run_pre_and_post_together;
+	bool static_slot = false;
+	int8_t srv_stage_index = -1;
 
 	CheckTextureOverrideCommand() :
 		run_pre_and_post_together(false)
@@ -2592,6 +2596,7 @@ public:
 	}
 
 	void run(CommandListState*) override;
+	bool optimise(HackerDevice *device) override;
 	bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) override;
 
 	// Runs the command lists of the TextureOverride sections that matched.
@@ -2615,6 +2620,7 @@ public:
 	struct Fetch {
 		ResourceCopyTargetType type;
 		wchar_t shader_type;
+		int8_t srv_stage_index;
 		unsigned first_slot;
 		unsigned count;
 		unsigned first_binding;

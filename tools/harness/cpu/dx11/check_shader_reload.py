@@ -316,6 +316,56 @@ run = CommandListAppend
         assert "$result = 22345" in settings.read_text().splitlines(), "a repeated run lost a write or used stale inputs"
 
 
+def check_reference_bindings(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+
+    def configure_buffers(data):
+        (directory / "d3dx.ini").write_text(f"""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+global $sizes = 0
+[ResourceA]
+type = Buffer
+bind_flags = shader_resource
+format = R32_UINT
+data = 7
+[ResourceB]
+type = Buffer
+bind_flags = shader_resource
+format = R32_UINT
+data = {data}
+[ResourceAlias]
+[CommandListBind]
+ps-t63 = ref ResourceAlias
+ps-t64 = ref ResourceA
+vs-t127 = ref ResourceAlias
+$sizes = $sizes * 10 + ps-t63->size / 4
+$sizes = $sizes * 10 + vs-t127->size / 4
+[Present]
+$sizes = 0
+pre ResourceAlias = ref ResourceA
+pre run = CommandListBind
+pre ResourceAlias = ref ResourceB
+pre run = CommandListBind
+post $result = $sizes * 10 + ps-t64->size / 4
+post $result = $result * 10 + vs-t127->size / 4
+""")
+
+    configure_buffers("8 9")
+    with harness(directory) as reload:
+        configure_buffers("8 9 10")
+        reload()
+        assert "$result = 112212" in settings.read_text().splitlines(), "a batch or single bind lost a view across Present"
+        reload()
+        assert "$result = 113313" in settings.read_text().splitlines(), "F10 kept the old resource binding"
+
+
 def check_locked_user_config(directory):
     ini = directory / "d3dx.ini"
     settings = directory / "d3dx_user.ini"
@@ -373,5 +423,6 @@ if __name__ == "__main__":
         check_disk_cache_preprocessor_warning(directory)
         check_command_list_redirect(directory)
         check_command_dependencies(directory)
+        check_reference_bindings(directory)
         check_locked_user_config(directory)
     print("F10 cursor, window position, custom shader and persistent settings checks passed")

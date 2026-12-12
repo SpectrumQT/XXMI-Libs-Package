@@ -1854,7 +1854,12 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 
 static std::string slot_log_name(const ResourceCopyTarget &target, unsigned slot);
 static CustomResource* pool_element(CustomResourcePool *pool, int pool_first, unsigned index, bool is_assignment);
-static bool is_batchable_check(const CheckTextureOverrideCommand *command);
+static bool game_binding_known_miss(HackerContext *context, ResourceCopyTargetType type, int srv_stage_index, unsigned slot);
+static bool can_use_game_bindings()
+{
+	return !dx12_shim && !G->track_region_hashes && !G->analyse_frame
+		&& !game_has_unwrapped_context.load(std::memory_order_relaxed);
+}
 static void GetShaderResourcesBatch(ID3D11DeviceContext1 *context, wchar_t shader_type, UINT first, UINT count, ID3D11ShaderResourceView **views);
 
 static void GetCommandListSrvs(CommandListState *state, wchar_t shader_type, UINT first, UINT count, ID3D11ShaderResourceView **views)
@@ -1920,16 +1925,16 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	}
 
 	TextureOverrideMatches matches;
-	ResourceCopyTarget resolved;
+	std::optional<ResourceCopyTarget> resolved;
 	auto *checked = &target;
 	const bool skin_vertex = target.type == ResourceCopyTargetType::VERTEX_BUFFER
 		&& dx12_shim && state->mOrigContext1 == dx12_shim->shim_context && Dx12InSkinDispatch();
 	if (skin_vertex && target.slot_expression && target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE) {
-		resolved.type = target.type;
-		resolved.slot = target.ResolveSlot(state);
-		if (resolved.slot == UINT_MAX)
+		checked = &resolved.emplace();
+		checked->type = target.type;
+		checked->slot = target.ResolveSlot(state);
+		if (checked->slot == UINT_MAX)
 			return;
-		checked = &resolved;
 	}
 	Dx12NativeSkinWeightCheck native_weights(skin_vertex && !checked->slot_expression ? checked->slot : UINT_MAX);
 
@@ -1941,12 +1946,16 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	// call all being the same) cannot differ later in the same draw call
 	// unless something touched the binding in between, so only look it up
 	// the first time:
-	bool memoise = is_static_pipeline_slot(target) && !native_weights.Active();
+	bool memoise = static_slot && !native_weights.Active();
 
 	if (!memoise || !RecallMatches(state, &matches)) {
 		COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
 
-		if (memoise && target.type == ResourceCopyTargetType::SHADER_RESOURCE && is_batchable_check(this)) {
+		if (memoise && can_use_game_bindings() && game_binding_known_miss(state->mHackerContext, target.type, srv_stage_index, target.slot)) {
+			state->mHackerContext->NoteCheckTextureOverrideResult(this, state->call_info, matches);
+			return;
+		}
+		if (srv_stage_index >= 0) {
 			// As FindTextureOverrides() for a texture slot, less
 			// asking the view for a resource known to match nothing:
 			ID3D11ShaderResourceView *view = NULL;
@@ -16288,7 +16297,7 @@ static ResourceCopyTargetType EquivTarget(ResourceCopyTargetType type)
 // not reused here: it is a member of the range operation, covers only shader
 // resource and unordered access views, and returns a reference its caller
 // owns, where this borrows the source's.
-static ID3D11View* UsableRefView(ResourceCopyTarget *dst, CommandListState *state,
+static ID3D11View* UsableRefView(const ResourceCopyTarget *dst, CommandListState *state,
 		ID3D11View *view, ID3D11Resource *resource)
 {
 	ResourceCopyTargetType type = dst->type;
@@ -16758,24 +16767,37 @@ void ResourceCopyOperation::run(CommandListState *state)
 	RunWithBinding(state, nullptr);
 }
 
-static bool fixed_shim_reference(const ResourceCopyOperation &op)
+bool ResourceCopyOperation::optimise(HackerDevice *)
 {
-	const auto *source = op.src.StaticCustomResource();
-	return source && op.options == ResourceCopyOptions::REFERENCE && !op.src.forbid_view_cache
-		&& op.src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE
-		&& !op.dst.slot_expression && !op.dst.slot_filter && source->override_type != CustomResourceType::VIDEO;
+	using Type = ResourceCopyTargetType;
+	if (src.type != Type::CUSTOM_RESOURCE || options != ResourceCopyOptions::REFERENCE || src.forbid_view_cache
+			|| src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE
+			|| dst.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE || dst.slot_expression || dst.slot_filter
+			|| typeid(*this) != typeid(ResourceCopyOperation))
+		return false;
+	if (dst.type != Type::SHADER_RESOURCE && dst.type != Type::UNORDERED_ACCESS_VIEW && dst.type != Type::VERTEX_BUFFER
+			&& dst.type != Type::INDEX_BUFFER && dst.type != Type::CONSTANT_BUFFER)
+		return false;
+	const auto *source = src.StaticCustomResource();
+	if (!source || source->override_type == CustomResourceType::VIDEO)
+		return false;
+	// Only the section is fixed. It can acquire a different resource or view between calls.
+	fixed_source = source;
+	return true;
 }
 
-static bool live_shim_resource(const CustomResource &source, CommandListState *state)
+static bool live_resource(const CustomResource &source, CommandListState *state)
 {
 	return source.substantiated && source.device == state->mOrigDevice1 && !source.is_null && source.resource;
 }
 
-static ID3D11View *borrow_shim_view(const ResourceCopyOperation &op, const CustomResource &source, CommandListState *state)
+static ID3D11View *borrow_reference_view(const ResourceCopyOperation &op, const CustomResource &source, CommandListState *state)
 {
-	if (!live_shim_resource(source, state))
+	if (!live_resource(source, state))
 		return nullptr;
 	if (source.view) {
+		if (!state->shim)
+			return UsableRefView(&op.dst, state, source.view, source.resource);
 		const auto *view = ShimViewOf(source.view);
 		const auto kind = op.dst.type == ResourceCopyTargetType::SHADER_RESOURCE ? ShimView::SRV : ShimView::UAV;
 		return view->resource11 == source.resource && view->kind == kind ? source.view : nullptr;
@@ -16917,7 +16939,7 @@ bool CommandProgram::VulkanCommands::Binding::apply(ResourceCopyOperation &copy,
 {
 	auto *context = state->shim;
 	if (kind == Srv || kind == ComputeUav) {
-		auto *view = source ? borrow_shim_view(copy, *source, state) : nullptr;
+		auto *view = source ? borrow_reference_view(copy, *source, state) : nullptr;
 		if (source && !view)
 			return false;
 		if (kind == Srv) {
@@ -16931,7 +16953,7 @@ bool CommandProgram::VulkanCommands::Binding::apply(ResourceCopyOperation &copy,
 			context->SetComputeUavs(slot, 1, &uav);
 		}
 	} else {
-		if (source && (!live_shim_resource(*source, state) ||
+		if (source && (!live_resource(*source, state) ||
 				ShimResourceOf(source->resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER))
 			return false;
 		ID3D11Buffer *buffer = source ? static_cast<ID3D11Buffer*>(source->resource) : nullptr;
@@ -17431,27 +17453,33 @@ void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 	}
 }
 
-bool ResourceCopyOperation::TryBindShimReference(CommandListState *state, DeferredBinding *deferred)
+bool ResourceCopyOperation::TryBindReference(CommandListState *state, DeferredBinding *deferred)
 {
 	using Type = ResourceCopyTargetType;
-	if (!fixed_shim_reference(*this))
-		return false;
-	auto *source = src.StaticCustomResource();
-
-	// The section owns the resource until this fixed-slot bind takes its reference.
+	const auto &source = *fixed_source;
 	ResourceCopyInfo binding;
 	switch (dst.type) {
 	case Type::VERTEX_BUFFER:
 	case Type::INDEX_BUFFER:
-		if (!live_shim_resource(*source, state) || source->view ||
-		    (dst.type == Type::VERTEX_BUFFER ? !source->stride : source->format == DXGI_FORMAT_UNKNOWN)
-		    || ShimResourceOf(source->resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+	case Type::CONSTANT_BUFFER: {
+		if (!live_resource(source, state) || source.view ||
+				(dst.type == Type::VERTEX_BUFFER && !source.stride) ||
+				(dst.type == Type::CONSTANT_BUFFER && source.offset) ||
+				(dst.type == Type::INDEX_BUFFER && source.format == DXGI_FORMAT_UNKNOWN))
 			return false;
-		binding = ResourceCopyInfo(source->resource, nullptr, source->stride, source->offset, source->format);
+		D3D11_RESOURCE_DIMENSION dimension;
+		if (state->shim)
+			dimension = ShimResourceOf(source.resource)->dimension;
+		else
+			source.resource->GetType(&dimension);
+		if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+			return false;
+		binding = ResourceCopyInfo(source.resource, nullptr, source.stride, source.offset, source.format);
 		break;
+	}
 	case Type::SHADER_RESOURCE:
 	case Type::UNORDERED_ACCESS_VIEW:
-		binding.view = borrow_shim_view(*this, *source, state);
+		binding.view = borrow_reference_view(*this, source, state);
 		if (!binding.view)
 			return false;
 		break;
@@ -17473,7 +17501,7 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 		SetOrDeferResource(state, dst, ResourceCopyInfo(), deferred);
 		return;
 	}
-	if (state->shim && src.type == ResourceCopyTargetType::CUSTOM_RESOURCE && TryBindShimReference(state, deferred))
+	if (fixed_source && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG && TryBindReference(state, deferred))
 		return;
 
 	ResourceCopyInfo src_info;
@@ -17543,8 +17571,7 @@ bool ShaderResourceBindBatch::TryBindReferences(CommandListState *state)
 	// source or operation until SetShaderResources takes the context's reference.
 	ID3D11ShaderResourceView *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 	for (const auto &op : operations) {
-		const auto *source = op->src.StaticCustomResource();
-		auto *view = borrow_shim_view(*op, *source, state);
+		auto *view = borrow_reference_view(*op, *op->fixed_source, state);
 		if (!view)
 			return false;
 		views[op->dst.slot - first_slot] = static_cast<ID3D11ShaderResourceView*>(view);
@@ -17558,7 +17585,7 @@ bool ShaderResourceBindBatch::TryBindReferences(CommandListState *state)
 void ShaderResourceBindBatch::run(CommandListState *state)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_BINDINGS);
-	if (fixed_references && state->shim && !Profiling::Spike::command_detail && gLogVerbosity < LogVerbosity::DEBUG
+	if (fixed_references && !G->analyse_frame && !Profiling::Spike::command_detail && gLogVerbosity < LogVerbosity::DEBUG
 	    && TryBindReferences(state))
 		return;
 	if (null_only && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG) {
@@ -18195,8 +18222,8 @@ static void emit_slot_batch(const std::vector<std::shared_ptr<ResourceCopyOperat
 		bind->null_only = std::ranges::all_of(batch->operations, [](const auto &op) {
 			return op->src.type == ResourceCopyTargetType::EMPTY;
 		});
-		bind->fixed_references = ShimNative() && std::ranges::all_of(batch->operations, [](const auto &op) {
-			return typeid(*op) == typeid(ResourceCopyOperation) && fixed_shim_reference(*op);
+		bind->fixed_references = std::ranges::all_of(batch->operations, [](const auto &op) {
+			return op->fixed_source != nullptr;
 		});
 	}
 	// Shown in the frame analysis log in place of the individual lines:
@@ -18392,17 +18419,16 @@ static void forget_active_check_texture_bindings(CommandListState *state, const 
 
 // Whether the slot holds what the game bound there and that is known to match
 // nothing, see HackerContext::mGameSrvs:
-static bool game_binding_known_miss(HackerContext *context, const CheckTextureOverrideBatch::Fetch &fetch, unsigned slot)
+static bool game_binding_known_miss(HackerContext *context, ResourceCopyTargetType type, int srv_stage_index, unsigned slot)
 {
 	if (slot >= HackerContext::GAME_BINDING_SLOTS)
 		return false;
 
-	switch (fetch.type) {
+	switch (type) {
 		case ResourceCopyTargetType::SHADER_RESOURCE: {
-			int stage = srv_stage(fetch.shader_type);
-			if (stage < 0 || !(context->mGameSrvsKnown[stage] & (1u << slot)))
+			if (srv_stage_index < 0 || !(context->mGameSrvsKnown[srv_stage_index] & (1u << slot)))
 				return false;
-			ID3D11ShaderResourceView *view = context->mGameSrvs[stage][slot];
+			ID3D11ShaderResourceView *view = context->mGameSrvs[srv_stage_index][slot];
 			return !view || TextureOverrideViewKnownMiss(view);
 		}
 		case ResourceCopyTargetType::VERTEX_BUFFER: {
@@ -18420,6 +18446,9 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_CHECK_BATCH);
 	HackerContext *context = state->mHackerContext;
+	if (!dx12_shim && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
+			&& context->AllTextureChecksMissed(checks, state->call_info))
+		return;
 	ID3D11DeviceContext1 *mOrigContext1 = state->mOrigContext1;
 	ShimContext *shim = dx12_shim && mOrigContext1 == dx12_shim->shim_context && !VkInDrawScope()
 		? dx12_shim->shim_context : NULL;
@@ -18433,8 +18462,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 	// See HackerContext::mGameSrvs. Region hashes are looked up by more than
 	// the resource, the D3D12 and Vulkan paths do not bind through the
 	// context, and frame analysis logs each lookup:
-	const bool use_game_bindings = !dx12_shim && !track_regions && !G->analyse_frame
-		&& !game_has_unwrapped_context.load(std::memory_order_relaxed);
+	const bool use_game_bindings = can_use_game_bindings();
 
 	auto run_matches = [&](CheckTextureOverrideCommand *command, TextureOverrideMatches &matches) {
 		if (bindings.fetched) {
@@ -18475,7 +18503,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		}
 
 		COMMAND_LIST_LOG(state, "%S\n", command->ini_line.c_str());
-		if (use_game_bindings && game_binding_known_miss(context, fetch, fetch.first_slot + (b - fetch.first_binding))) {
+		if (use_game_bindings && game_binding_known_miss(context, fetch.type, fetch.srv_stage_index, fetch.first_slot + (b - fetch.first_binding))) {
 			context->NoteCheckTextureOverrideResult(command, state->call_info, matches);
 			continue;
 		}
@@ -18548,29 +18576,12 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 	bindings.Release(bindings.fetched);
 }
 
-static bool is_batchable_check(const CheckTextureOverrideCommand *command)
+bool CheckTextureOverrideCommand::optimise(HackerDevice *)
 {
-	const ResourceCopyTarget &target = command->target;
-
-	if (!is_static_pipeline_slot(target))
-		return false;
-
-	switch (target.type) {
-		case ResourceCopyTargetType::SHADER_RESOURCE: {
-			// Only the stages srv_stage() and sampler_stage() know:
-			switch (target.shader_type) {
-				case L'v': case L'h': case L'd':
-				case L'g': case L'p': case L'c':
-					return true;
-			}
-			return false;
-		}
-		case ResourceCopyTargetType::VERTEX_BUFFER:
-		case ResourceCopyTargetType::INDEX_BUFFER:
-			return true;
-		default:
-			return false;
-	}
+	static_slot = is_static_pipeline_slot(target);
+	if (static_slot && target.type == ResourceCopyTargetType::SHADER_RESOURCE)
+		srv_stage_index = static_cast<int8_t>(srv_stage(target.shader_type));
+	return static_slot;
 }
 
 // Turns a run of batchable checktextureoverride commands into one batch and
@@ -18598,7 +18609,7 @@ static void emit_check_texture_override_batch(const std::vector<std::shared_ptr<
 				break;
 		}
 		if (f == batch->fetches.size()) {
-			batch->fetches.push_back({target.type, shader_type, slot, 0, 0});
+			batch->fetches.push_back({target.type, shader_type, command->srv_stage_index, slot, 0, 0});
 			last_slots.push_back(slot);
 			uses.push_back(0);
 		}
@@ -18669,7 +18680,8 @@ void merge_check_texture_override_batches(CommandList *command_list)
 	for (auto &command : command_list->commands) {
 		auto check = std::dynamic_pointer_cast<CheckTextureOverrideCommand>(command);
 
-		if (check && is_batchable_check(check.get())) {
+		if (check && check->static_slot && (check->srv_stage_index >= 0 || check->target.type == ResourceCopyTargetType::VERTEX_BUFFER
+				|| check->target.type == ResourceCopyTargetType::INDEX_BUFFER)) {
 			run.push_back(check);
 			continue;
 		}

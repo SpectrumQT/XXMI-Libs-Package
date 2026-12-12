@@ -13,7 +13,7 @@ struct ShimResource;
 // the next one like they do on D3D11. With the end of the game's frame known
 // apart from the presents (FrameBoundary.h), both run at that end for what
 // they do to variables and the like, and both before each picture is
-// presented for the rest (PresentPass.cpp).
+// presented for the rest (FrameDriver.cpp).
 uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain);
 void Dx12PresentEnd(Dx12SwapChain *swap_chain, uint64_t serial, HRESULT result);
 

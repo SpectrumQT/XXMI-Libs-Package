@@ -69,6 +69,14 @@ HackerContext* HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext
 	return new HackerContext(pDevice1, pContext1);
 }
 
+void HackerContext::FrameAnalysisLog(const char *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	vLogDebug(fmt, ap);
+	va_end(ap);
+}
+
 HackerContext::HackerContext(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1)
 {
 	mOrigDevice1 = pDevice1;

@@ -492,8 +492,7 @@ public:
 
 	ID3DBlob *vs_bytecode, *hs_bytecode, *ds_bytecode;
 	ID3DBlob *gs_bytecode, *ps_bytecode, *cs_bytecode;
-	// The HLSL those were compiled from, for compiling it again for the
-	// D3D12 game's shader model (add_dxil)
+	// The HLSL those were compiled from, for compiling again to DXIL or SPIR-V
 	wstring vs_source, hs_source, ds_source, gs_source, ps_source, cs_source;
 
 	int blend_override;
@@ -532,7 +531,7 @@ public:
 	CommandList post_command_list;
 
 	bool substantiated;
-	bool dxil_added;
+	bool dxc_added;
 	Dx12ShaderRestore dx12_restore = Dx12ShaderRestore::OUTPUTS_AND_VIEWPORTS;
 	bool dx12_compute_only = false;
 	std::unique_ptr<struct Dx12ComputeCache> compute_cache;
@@ -547,7 +546,7 @@ public:
 	bool compile(char type, wchar_t *filename, const wstring *wname, const wstring *mod_namespace);
 	static void prune_compile_cache();
 	void substantiate(ID3D11Device *mOrigDevice);
-	void add_dxil(ID3D11Device *mOrigDevice);
+	void add_dxc_shaders(ID3D11Device *mOrigDevice);
 	// Fills sampler_slots in, once the section's command lists are parsed
 	void find_sampler_slots();
 

@@ -156,6 +156,22 @@ machines, for example `CHECK_SECONDS=2 bash check.sh`. The harness accepts
 to require a minimum duration as well. Timing and profiling runs retain
 their existing duration defaults.
 
+`run` and `ref` use the default `vk_backend` of their DLL: `native`, or
+`d3d12` for a DLL without the setting. To run the checks on the D3D12
+backend, make another folder and name it in `CHECK_DIR`:
+
+```
+bash setup.sh run-d3d12 "" Rendering.vk_backend=d3d12
+CHECK_DIR=run-d3d12 bash check.sh tests fg filter submits upload lowmip bind2
+```
+
+The `native*` checks make folders for both backends themselves.
+
+For a live reload, build `cpu/dx11/build.bat` for the desktop client, then run
+`bash setup.sh reload ../../../x64/Release/d3d11.dll Desktop.channel=1 Rendering.vk_backend=native`
+and `python check_reload.py reload` from `tools/harness/vk`. The same pipeline
+must draw the compute shader's output after replacing the plain override.
+
 - `check.sh tests`: draws every `case/tests/test_*.ini` and `bench_*.ini`
   with `run` and with `ref`. The pixels and the picture checksum have to match.
   `test_srv_ranges.ini` reads a 4 KiB SRV at offset 4096, then an 8 KiB SRV
@@ -189,10 +205,12 @@ timings and byte counts with hash dumping and general logging disabled. It
 also switches a namespaced mod variable ON/OFF/ON to check summary boundaries,
 checks that the `spike_log_command_detail` self times add up to the command list
 execution, then disables spike logging to check that no log is created. Prepare an isolated
-folder with `vk/setup.sh` first; the check restores its ini files.
+folder with `vk/setup.sh` first; the check keeps the folder's `vk_backend` and
+restores its ini files.
 After both custom bindings are cleared, metadata-only draws compare no shadow pages.
 The spike check also runs the two overlapping SRVs without the intervening CBV,
-checks the picture at frame 100, and expects 8192 compared bytes per frame. The
+checks the picture at frame 100, and expects 8192 compared bytes per frame on the
+d3d12 backend and none on the native backend, which binds the game's buffer. The
 `vkQueueSubmit` timing sums the elapsed time inside the scene's submit calls per frame
 and reports the median after the first 30 frames.
 

@@ -39,6 +39,11 @@ private:
 	DXGI_FORMAT mBackBufferFormat;
 	Microsoft::WRL::ComPtr<ID3D11PixelShader> mLinearTextureShader;
 	bool mLinearTextureShaderFailed = false;
+	// DirectXTK's shaders are DXBC only, which the native Vulkan backend
+	// cannot run: there the overlay draws with these instead
+	Microsoft::WRL::ComPtr<ID3D11VertexShader> mSpriteVS, mColourVS;
+	Microsoft::WRL::ComPtr<ID3D11PixelShader> mSpritePS, mColourPS;
+	Microsoft::WRL::ComPtr<ID3D11Buffer> mColourCB;
 	std::unique_ptr<DirectX::SpriteBatch> mSpriteBatch;
 	std::unique_ptr<DirectX::CommonStates> mStates;
 	std::unique_ptr<DirectX::BasicEffect> mEffect;
@@ -113,6 +118,9 @@ private:
 	void DrawRectangle(float x, float y, float w, float h, float r, float g, float b, float opacity);
 	void DrawOutlinedString(DirectX::SpriteFont *font, wchar_t const *text, DirectX::XMFLOAT2 const &position, DirectX::FXMVECTOR color);
 	ID3D11PixelShader *LinearTextureShader();
+	void BeginSprites(ID3D11BlendState *blend = nullptr, ID3D11SamplerState *sampler = nullptr,
+		ID3D11DepthStencilState *depth = nullptr, ID3D11RasterizerState *raster = nullptr,
+		ID3D11PixelShader *ps = nullptr);
 
 public:
 	std::unique_ptr<DirectX::SpriteFont> mFont;

@@ -31,6 +31,7 @@
 #include "dx12/Bridge.h"
 #include "dx12/ShimDevice.h"
 #include "dx12/ShimObjects.h"
+#include "vk/shim/VkShimBridge.h"
 
 // Only the GUIDs, which are in the library itself
 #pragma comment(lib, "mfuuid.lib")
@@ -260,6 +261,12 @@ bool adapter_luid(ID3D11Device *device, bool shim, LUID *luid)
 	ComPtr<IDXGIAdapter> adapter;
 	DXGI_ADAPTER_DESC desc;
 
+	if (shim && ShimNative()) {
+		if (VkShimAdapterLuid(luid))
+			return true;
+		LogOverlay(LOG_WARNING, "Video textures: the Vulkan device does not give the LUID of its adapter\n");
+		return false;
+	}
 	if (shim) {
 		*luid = dx12_shim->device->GetAdapterLuid();
 		return true;
@@ -284,6 +291,9 @@ struct VideoSlot {
 	// opened on the D3D12 device
 	ID3D11Texture2D *source = nullptr;
 	ID3D12Resource *source12 = nullptr;
+	// The native Vulkan backend takes the frame from the CPU
+	ComPtr<ID3D11Texture2D> staging;
+	std::vector<BYTE> pixels;
 
 	// The rest is under VideoStream::mutex
 	enum class State { FREE, READY, COPIED } state = State::FREE;
@@ -299,6 +309,9 @@ struct VideoStream {
 	std::wstring path;
 	VideoSettings settings;
 	bool shim = false;
+	// The shim of the native Vulkan backend, which cannot open the shared
+	// textures: the decoding thread reads each frame back to slot.pixels
+	bool readback = false;
 	LUID adapter = {};
 	D3D11_BIND_FLAG initial_bind_flags = (D3D11_BIND_FLAG)0;
 	std::shared_ptr<VideoDevice> vdev;
@@ -363,6 +376,9 @@ void list_reopen(VideoStream *s);
 
 bool slot_released(VideoStream *s, const VideoSlot &slot)
 {
+	// copy_frame has the pixels uploaded before it returns
+	if (s->readback)
+		return true;
 	if (s->shim)
 		return s->done12->GetCompletedValue() >= slot.release_value;
 	return s->done11->GetCompletedValue() >= slot.release_value;
@@ -500,6 +516,7 @@ private:
 	bool publish_frame(IMFSample *sample, INT64 position, INT64 valid_until, bool wait_for_slot = false);
 	bool update_format();
 	bool convert(IMFSample *sample, VideoSlot *slot);
+	bool read_back(VideoSlot *slot);
 	void fail(const char *what, HRESULT hr);
 };
 
@@ -687,7 +704,8 @@ bool Decoder::make_slots()
 	desc.SampleDesc.Count = 1;
 	desc.Usage = D3D11_USAGE_DEFAULT;
 	desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-	desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+	if (!s->readback)
+		desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
 
 	for (VideoSlot &slot : s->slots) {
 		ComPtr<IDXGIResource1> shared;
@@ -695,21 +713,32 @@ bool Decoder::make_slots()
 		hr = vdev->device->CreateTexture2D(&desc, NULL, &slot.texture);
 		if (SUCCEEDED(hr))
 			hr = vdev->device->CreateRenderTargetView(slot.texture.Get(), NULL, &slot.rtv);
-		if (SUCCEEDED(hr))
-			hr = slot.texture.As(&shared);
-		if (SUCCEEDED(hr))
-			hr = shared->CreateSharedHandle(NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &slot.handle);
+		if (s->readback) {
+			D3D11_TEXTURE2D_DESC staging = desc;
+			staging.Usage = D3D11_USAGE_STAGING;
+			staging.BindFlags = 0;
+			staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+			if (SUCCEEDED(hr))
+				hr = vdev->device->CreateTexture2D(&staging, NULL, &slot.staging);
+			if (SUCCEEDED(hr))
+				slot.pixels.resize((size_t)s->width * s->height * 4);
+		} else {
+			if (SUCCEEDED(hr))
+				hr = slot.texture.As(&shared);
+			if (SUCCEEDED(hr))
+				hr = shared->CreateSharedHandle(NULL, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &slot.handle);
+		}
 		if (FAILED(hr)) {
-			fail("creating a shared frame texture", hr);
+			fail(s->readback ? "creating a frame texture" : "creating a shared frame texture", hr);
 			return false;
 		}
 	}
 
-	hr = vdev->device->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&s->fence));
-	if (SUCCEEDED(hr))
+	hr = vdev->device->CreateFence(0, s->readback ? D3D11_FENCE_FLAG_NONE : D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&s->fence));
+	if (SUCCEEDED(hr) && !s->readback)
 		hr = s->fence->CreateSharedHandle(NULL, GENERIC_ALL, NULL, &s->fence_handle);
 	if (FAILED(hr))
-		fail("creating a shared fence", hr);
+		fail(s->readback ? "creating a fence" : "creating a shared fence", hr);
 	return SUCCEEDED(hr);
 }
 
@@ -953,8 +982,33 @@ bool Decoder::convert(IMFSample *sample, VideoSlot *slot)
 	context->PSSetShaderResources(0, 2, no_views);
 	context->OMSetRenderTargets(0, NULL, NULL);
 	context->Signal(s->fence.Get(), ++fence_value);
-	context->Flush();
 	slot->ready_value = fence_value;
+	if (s->readback)
+		return read_back(slot);
+	context->Flush();
+	return true;
+}
+
+// With the conversion mutex held. Map waits for the conversion.
+bool Decoder::read_back(VideoSlot *slot)
+{
+	ID3D11DeviceContext4 *context = vdev->context.Get();
+	D3D11_MAPPED_SUBRESOURCE mapped;
+	const size_t row = (size_t)s->width * 4;
+
+	context->CopyResource(slot->staging.Get(), slot->texture.Get());
+	HRESULT hr = context->Map(slot->staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+	if (FAILED(hr)) {
+		fail("reading back a frame", hr);
+		if (FAILED(vdev->device->GetDeviceRemovedReason())) {
+			std::lock_guard<std::mutex> lock(s->mutex);
+			s->reopen = true;
+		}
+		return false;
+	}
+	for (UINT y = 0; y < s->height; y++)
+		memcpy(slot->pixels.data() + y * row, (const BYTE*)mapped.pData + (size_t)y * mapped.RowPitch, row);
+	context->Unmap(slot->staging.Get(), 0);
 	return true;
 }
 
@@ -1359,6 +1413,8 @@ bool open_shared(VideoStream *s, ID3D11Device *device)
 {
 	HRESULT hr = S_OK;
 
+	if (s->readback)
+		return true;
 	if (s->shim) {
 		ID3D12Device *device12 = dx12_shim->device;
 		UINT64 signalled;
@@ -1409,7 +1465,9 @@ void copy_frame(VideoStream *s, ID3D11DeviceContext *context, int index)
 {
 	VideoSlot &slot = s->slots[index];
 
-	if (s->shim) {
+	if (s->readback) {
+		context->UpdateSubresource(s->texture.Get(), 0, NULL, slot.pixels.data(), s->width * 4, 0);
+	} else if (s->shim) {
 		Dx12ShimWaitFence(s->fence12, slot.ready_value);
 		context->CopyResource(s->texture.Get(), slot.source);
 		// For the decoding device to write it again
@@ -1690,6 +1748,7 @@ VideoStream *VideoSubstantiate(CustomResource *resource, ID3D11Device *device, I
 		stream->path = resource->filename;
 		stream->settings = resource->video_settings;
 		stream->shim = shim;
+		stream->readback = shim && ShimNative();
 		stream->adapter = luid;
 		stream->owner = resource;
 		stream->retry_opening = retry;

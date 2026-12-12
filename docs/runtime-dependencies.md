@@ -21,7 +21,8 @@ What the libraries do now:
 
 | Library | Used for |
 | --- | --- |
-| `dxcompiler.dll`, `dxil.dll` | Shaders of mods on D3D12 games whose own shaders are DXIL |
+| `dxcompiler.dll` | Shaders of mods on D3D12 games whose own shaders are DXIL, and on Vulkan games with `vk_backend = native` (DXC 1.9 or later) |
+| `dxil.dll` | Signing the DXIL that `dxcompiler.dll` compiles for D3D12 games |
 | `SPIRV-Tools-shared.dll` | [SPIR-V ShaderRegex](ini-language-extensions/spirv-shader-regex/README.md) on Vulkan games |
 
 Without one of them only its feature is missing, and the log says so.

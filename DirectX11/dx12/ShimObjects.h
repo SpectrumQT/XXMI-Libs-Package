@@ -93,6 +93,7 @@ public:
 struct ShimView;
 
 struct ShimResource {
+	struct VkShimResourceState *vk = nullptr;
 	D3D11_RESOURCE_DIMENSION dimension;
 
 	// NULL for a buffer that only exists in shadow, and for a resource
@@ -369,6 +370,7 @@ UINT64 Dx12ShimBufferAddress(ID3D11Buffer *buffer, D3D12_RESOURCE_STATES state,
 // Views
 
 struct ShimView {
+	struct VkShimViewState *vk = nullptr;
 	D3D12_DESCRIPTOR_HEAP_TYPE heap_type;
 	D3D12_CPU_DESCRIPTOR_HANDLE handle;
 	D3D12_GPU_DESCRIPTOR_HANDLE compute_uav_table;
@@ -485,6 +487,7 @@ const UINT SHIM_SAMPLER_SLOTS = D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT;
 const UINT SHIM_UAV_SLOTS = D3D11_1_UAV_SLOT_COUNT;
 
 struct ShimShader {
+	struct VkShimShaderState *vk = nullptr;
 	Dx12ShaderStage stage;
 	// Identifies the shader in pipeline keys. An address would not do,
 	// as it can pass on to another shader.
@@ -586,6 +589,7 @@ public:
 class ShimSamplerState final : public ShimChild<ID3D11SamplerState>
 {
 public:
+	struct VkShimSampler *vk = nullptr;
 	D3D11_SAMPLER_DESC mDesc;
 	D3D12_CPU_DESCRIPTOR_HANDLE mHandle;
 

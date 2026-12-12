@@ -39,6 +39,7 @@
 #include "dx12/ShimContext.h"
 #include "dx12/ShimDevice.h"
 #include "vk/VkScope.h"
+#include "vk/shim/VkShimShader.h"
 
 #include <D3DCompiler.h>
 
@@ -3073,7 +3074,7 @@ CustomShader::CustomShader() :
 	stencil_ref(0), stencil_ref_mask(~0),
 	rs_override(0), rs_state(NULL),
 	topology(D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED),
-	substantiated(false), dxil_added(false),
+	substantiated(false), dxc_added(false),
 	max_executions_per_frame(0),
 	frame_no(0),
 	executions_this_frame(0),
@@ -3438,104 +3439,95 @@ err:
 	return true;
 }
 
-// A shader of a mod drawn with a pipeline of a D3D12 game whose shaders are
-// DXIL has to be DXIL too (Dx12PipelineVariant), which takes compiling the
-// HLSL again with the DirectX Shader Compiler. Cached next to the source like
-// the output of D3DCompile. The shader keeps its DXBC for the pipelines that
-// are, and is given the DXIL as well.
-static void compile_dxil(char type, const wstring &source, D3DCompileFlags compile_flags, ID3D11DeviceChild *shader)
+static void compile_dxc(const wstring &source, D3DCompileFlags compile_flags, ID3D11DeviceChild *shader)
 {
+	if (!shader || source.empty())
+		return;
+
+	const auto stage = ShimShaderOf(shader)->stage;
 	static const struct {
-		char type;
 		const wchar_t *target;
 		const D3D_SHADER_MACRO *macros;
-	} stages[] = {
-		{ 'v', L"vs_6_0", vs_macros }, { 'h', L"hs_6_0", hs_macros }, { 'd', L"ds_6_0", ds_macros },
-		{ 'g', L"gs_6_0", gs_macros }, { 'p', L"ps_6_0", ps_macros }, { 'c', L"cs_6_0", cs_macros },
+	} stages[DX12_STAGE_COUNT] = {
+		{ L"vs_6_0", vs_macros }, { L"ps_6_0", ps_macros }, { L"gs_6_0", gs_macros },
+		{ L"hs_6_0", hs_macros }, { L"ds_6_0", ds_macros }, { L"cs_6_0", cs_macros },
 	};
-	const wchar_t *target = NULL;
-	const D3D_SHADER_MACRO *macros = NULL;
-	vector<char> src;
-	DWORD size, read;
-	ID3DBlob *dxil = NULL;
+	const auto &[target, macros] = stages[stage];
+	const bool native = ShimNative();
+	auto args = native ? VkShimSpirvArgs(stage) : vector<wstring>{};
+	Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
 	string errors;
-	HANDLE f;
-
-	for (const auto &stage : stages) {
-		if (stage.type == type) {
-			target = stage.target;
-			macros = stage.macros;
-		}
-	}
-	if (!shader || source.empty() || !target)
-		return;
-
-	f = CreateFile(source.c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	HANDLE f = CreateFile(source.c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (f == INVALID_HANDLE_VALUE)
 		return;
-	size = GetFileSize(f, 0);
-	src.resize(size);
-	if (!ReadFile(f, src.data(), size, &read, 0) || size != read) {
-		CloseHandle(f);
-		return;
-	}
+	DWORD read, size = GetFileSize(f, nullptr);
+	vector<char> src(size == INVALID_FILE_SIZE ? 0 : size);
+	bool loaded = size != INVALID_FILE_SIZE && ReadFile(f, src.data(), size, &read, nullptr) && size == read;
 	CloseHandle(f);
+	if (!loaded)
+		return;
 
 	wstring cache_path;
-	std::string preprocessed, diagnostics;
+	string preprocessed, diagnostics;
 	std::optional<UINT64> disk_hash;
-	// Like the DXBC cache, only for sources whose preprocessing says nothing,
-	// as compiling the preprocessed text would not repeat it
+	// Compiling preprocessed text would lose warnings from preprocessing.
 	if (G->CACHE_SHADERS && Dx12DxcPreprocess(src.data(), size, source.c_str(), target, macros,
-			(UINT)compile_flags, &preprocessed, &diagnostics) && diagnostics.empty()) {
-		cache_path = shader_cache_path(source, target, compile_flags);
+			(UINT)compile_flags, &preprocessed, &diagnostics, args) && diagnostics.empty()) {
+		wstring profile = target;
+		if (native)
+			profile += L"_spv13";
+		cache_path = shader_cache_path(source, profile.c_str(), compile_flags);
 		disk_hash = fnv_64_buf(preprocessed.data(), preprocessed.size());
-		load_cached_shader(*disk_hash, cache_path.c_str(), &dxil);
+		load_cached_shader(*disk_hash, cache_path.c_str(), &bytecode);
 	}
-	if (!dxil) {
+	if (!bytecode) {
 		if (disk_hash)
 			Dx12DxcCompile(preprocessed.data(), preprocessed.size(), source.c_str(), target, nullptr,
-				(UINT)compile_flags, true, &dxil, &errors);
+				(UINT)compile_flags, true, &bytecode, &errors, args);
 		else
-			Dx12DxcCompile(src.data(), size, source.c_str(), target, macros, (UINT)compile_flags, false, &dxil, &errors);
-		if (dxil) {
+			Dx12DxcCompile(src.data(), size, source.c_str(), target, macros, (UINT)compile_flags, false, &bytecode, &errors, args);
+		if (bytecode) {
 			Dx12DumpNote("Compiled %S as %S\n", source.c_str(), target);
 			if (disk_hash)
-				store_cached_shader(*disk_hash, cache_path, dxil);
+				store_cached_shader(*disk_hash, cache_path, bytecode.Get());
 		}
 	}
 	if (!errors.empty()) {
 		LogInfo("--------------------------------------------- BEGIN ---------------------------------------------\n");
-		LogOverlay(dxil ? LOG_NOTICE : LOG_WARNING, "%s\n", errors.c_str());
+		LogOverlay(bytecode ? LOG_NOTICE : LOG_WARNING, "%s\n", errors.c_str());
 		LogInfo("---------------------------------------------- END ----------------------------------------------\n");
 	}
-	if (!dxil) {
+	if (!bytecode) {
 		LogOverlayW(LOG_WARNING, L"Error compiling custom shader %ls as %ls\n", strip_long_path_prefix(source).c_str(), target);
-		Dx12DumpNote("*** %S could not be compiled as %S, so it stays DXBC: %s\n", source.c_str(), target, errors.c_str());
 		return;
 	}
-	Dx12DxcRemember(dxil->GetBufferPointer(), dxil->GetBufferSize(), source.c_str(), target, macros, (UINT)compile_flags);
-
-	ShimSetShaderDxil(shader, dxil->GetBufferPointer(), dxil->GetBufferSize());
-	dxil->Release();
+	if (native) {
+		if (!ShimSetShaderSpirv(shader, bytecode.Get(), &errors))
+			LogOverlayW(LOG_WARNING, L"Could not attach Vulkan shader %ls: %S\n", strip_long_path_prefix(source).c_str(), errors.c_str());
+		return;
+	}
+	Dx12DxcRemember(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), source.c_str(), target, macros, (UINT)compile_flags);
+	ShimSetShaderDxil(shader, bytecode->GetBufferPointer(), bytecode->GetBufferSize());
 }
 
-// Once the game has made a pipeline of DXIL, which it may not have by the time
-// the shaders are first run. A compute shader is dispatched on its own and
-// stays as it is.
-void CustomShader::add_dxil(ID3D11Device *mOrigDevice1)
+// A D3D12 game may create its first DXIL pipeline after a mod shader has already run.
+void CustomShader::add_dxc_shaders(ID3D11Device *device)
 {
-	if (dxil_added || !dx12_shim || mOrigDevice1 != static_cast<ID3D11Device*>(dx12_shim->shim_device) || !Dx12GameHasDxilShaders())
+	if (dxc_added || !dx12_shim || device != static_cast<ID3D11Device*>(dx12_shim->shim_device)
+	    || (!ShimNative() && !Dx12GameHasDxilShaders()))
 		return;
-	dxil_added = true;
-
+	dxc_added = true;
 	if (!Dx12DxcAvailable())
 		return;
-	compile_dxil('v', vs_source, compile_flags, vs);
-	compile_dxil('h', hs_source, compile_flags, hs);
-	compile_dxil('d', ds_source, compile_flags, ds);
-	compile_dxil('g', gs_source, compile_flags, gs);
-	compile_dxil('p', ps_source, compile_flags, ps);
+	compile_dxc(vs_source, compile_flags, vs);
+	compile_dxc(gs_source, compile_flags, gs);
+	compile_dxc(ps_source, compile_flags, ps);
+	if (ShimNative()) {
+		compile_dxc(cs_source, compile_flags, cs);
+	} else {
+		compile_dxc(hs_source, compile_flags, hs);
+		compile_dxc(ds_source, compile_flags, ds);
+	}
 }
 
 static void note_buffer_srv_slots(ID3DBlob *bytecode, UINT64 slots[2])
@@ -3627,7 +3619,7 @@ static void analyse_dx12_custom_shaders()
 void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 {
 	if (substantiated) {
-		add_dxil(mOrigDevice1);
+		add_dxc_shaders(mOrigDevice1);
 		return;
 	}
 	Profiling::Spike::Scope spike(Profiling::Spike::MOD_SHADER_ON_USE, command_list.ini_section.c_str());
@@ -3695,7 +3687,7 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 	if (sampler_override == 1)
 		mOrigDevice1->CreateSamplerState(&sampler_desc, &sampler_state);
 
-	add_dxil(mOrigDevice1);
+	add_dxc_shaders(mOrigDevice1);
 }
 
 // Similar to memcpy, but also takes a mask. Any bits in the mask that are set
@@ -16550,6 +16542,8 @@ void ResourceCopyOperation::BindCopyResult(CommandListState* state, ResourceCopy
 		dst_target.SetResource(state, *dst_info, &cache.source_stride);
 	else
 		SetOrDeferResource(state, dst_target, *dst_info, deferred);
+	if ((options & ResourceCopyOptions::SET_VIEWPORT) && dst_info->resource)
+		SetViewportFromResource(state, dst_info->resource);
 }
 
 void ResourceCopyOperation::CopyResourceToPool(

@@ -8,7 +8,8 @@
 // own on the game's adapter, into a few shared textures. Where the resource
 // is used, once per frame, the frame its clock is at is copied from one of
 // those into its texture, on the device the engine runs on: the game's D3D11
-// device, or the D3D12 shim's.
+// device, or the D3D12 shim's. The shim of the native Vulkan backend takes
+// the frame from the CPU instead: the decoding thread reads each one back.
 
 class CustomResource;
 

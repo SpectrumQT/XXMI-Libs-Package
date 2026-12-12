@@ -1,3 +1,4 @@
+#include "../vk/shim/VkShimBridge.h"
 #include "Bridge.h"
 
 #include <algorithm>
@@ -20,7 +21,7 @@
 #include "ShimPipeline.h"
 #include "HashDump.h"
 #include "PipelineRegistry.h"
-#include "PresentPass.h"
+#include "FrameDriver.h"
 #include "ResourceTracker.h"
 
 #include "util.h"
@@ -37,6 +38,7 @@ std::atomic<bool> dx12_d3d11_presented;
 
 // dx12_shim for Dx12IsD3D11Game, which is called without the shim's lock
 static std::atomic<bool> shim_created;
+static bool reload_host_resources;
 
 bool Dx12IsD3D11Game()
 {
@@ -223,7 +225,10 @@ void Dx12ShimNotImplemented(const char *method, bool *reported)
 	if (*reported)
 		return;
 	*reported = true;
-	Dx12LogInfo("*** %s is not implemented on D3D12\n", method);
+	if (ShimNative())
+		VkLogInfo("*** %s is not implemented on the native Vulkan shim\n", method);
+	else
+		Dx12LogInfo("*** %s is not implemented on D3D12\n", method);
 }
 
 void Dx12LogCloseFailure(ID3D12GraphicsCommandList *list, HRESULT hr)
@@ -763,6 +768,27 @@ static bool read_only(D3D12_RESOURCE_STATES state)
 	return state && !(state & ~READ_STATES);
 }
 
+bool ShimPrepareAccess(ShimResource *resource, bool write, bool overwrite, bool *retry)
+{
+	if (resource->write_pending && !ShimFlushWrite(resource)) {
+		if (retry)
+			*retry = true;
+		return false;
+	}
+	// What is about to be written is in use by lists of the game that
+	// were recorded before and will be executed after: they keep it as it
+	// is, see Bridge.h
+	if (!ShimNative() && write && !resource->foreign && game_list_uses(resource->resource)
+	    && !ShimRenameResource(resource, !overwrite)) {
+		if (retry)
+			*retry = true;
+		return false;
+	}
+	if (write)
+		resource->version++;
+	return true;
+}
+
 // The states D3D12 promotes a resource to out of the common state on its first
 // use in an ExecuteCommandLists, without a barrier. Depth states are left out
 // of both, and a texture without simultaneous access only goes to these.
@@ -825,8 +851,7 @@ static bool prepare_transition(ShimResource *resource, bool write, bool overwrit
 		return false;
 	}
 	if (!resource->resource || !Dx12ShimUseResource(resource)
-	    || (!resource->deferred_writes.empty() && !ShimApplyDeferredWrites(resource))
-	    || (resource->write_pending && !ShimFlushWrite(resource))) {
+	    || (!resource->deferred_writes.empty() && !ShimApplyDeferredWrites(resource))) {
 		if (retry)
 			*retry = ShimNotReady(resource);
 		return false;
@@ -839,17 +864,8 @@ static bool prepare_transition(ShimResource *resource, bool write, bool overwrit
 		return false;
 	}
 
-	// What is about to be written is in use by lists of the game that
-	// were recorded before and will be executed after: they keep it as it
-	// is, see Bridge.h
-	if (write && !resource->foreign && game_list_uses(resource->resource)
-	    && !ShimRenameResource(resource, !overwrite)) {
-		if (retry)
-			*retry = true;
+	if (!ShimPrepareAccess(resource, write, overwrite, retry))
 		return false;
-	}
-	if (write)
-		resource->version++;
 
 	if ((!resource->foreign || resource->present_queue) && resource->touched_epoch != dx12_shim_epoch) {
 		resource->touched_epoch = dx12_shim_epoch;
@@ -1028,6 +1044,8 @@ static UINT presents = 1, failed_present;
 
 void Dx12ShimTrackResidency(ShimResource *resource, bool tracked)
 {
+	if (ShimNative())
+		return;
 	if (tracked) {
 		resource->residency_index = residents.size();
 		resource->used_time = present_time;
@@ -1047,6 +1065,8 @@ void Dx12ShimTrackResidency(ShimResource *resource, bool tracked)
 
 bool Dx12ShimProcessMemory(DXGI_QUERY_VIDEO_MEMORY_INFO *info)
 {
+	if (ShimNative())
+		return false;
 	static IDXGIAdapter3 *adapter;
 	static bool failed;
 	IDXGIFactory4 *factory;
@@ -1297,6 +1317,8 @@ static HRESULT make_resident_again(ID3D12Pageable *pageable)
 
 bool Dx12ShimReadGameResource(ID3D12Resource *resource)
 {
+	if (ShimNative())
+		return false;
 	static unsigned noted;
 	Dx12GameReadResult result = Dx12GameRead(resource, GetTickCount64(), Dx12ShimPendingFence(), make_resident_again);
 	D3D12_RESOURCE_DESC desc;
@@ -1363,6 +1385,8 @@ void Dx12ShimResidencyWait(ID3D12CommandQueue *queue)
 
 bool Dx12ShimUseResource(ShimResource *resource)
 {
+	if (ShimNative())
+		return resource && resource->vk;
 	static bool failed;
 	LARGE_INTEGER start, end;
 	ID3D12Pageable *pageable = resource->resource;
@@ -1443,6 +1467,8 @@ static bool next_game_upload(UploadPage *page)
 
 bool Dx12ShimPin(Dx12GraphicsCommandList *list, IUnknown *object)
 {
+	if (ShimNative())
+		return false;
 	IUnknown **pinned = &list->mPinned[((UINT64)(uintptr_t)object * 0x9e3779b97f4a7c15ull) >> 59];
 
 	// What was done to the object for the list is in the submission being
@@ -1510,6 +1536,8 @@ static bool signal_foreign_queue(ForeignQueue *foreign)
 
 void Dx12ShimPinsExecuted(ID3D12CommandQueue *queue, std::vector<IUnknown*> *pins, std::vector<IUnknown*> *first)
 {
+	if (ShimNative())
+		return;
 	Dx12ShimLock();
 	if (dx12_shim && queue == shim.queue) {
 		end_game_uses(first, &GameUses::pending);
@@ -1543,6 +1571,8 @@ void Dx12ShimPinsExecuted(ID3D12CommandQueue *queue, std::vector<IUnknown*> *pin
 
 bool Dx12ShimQueueUnordered(ID3D12CommandQueue *queue)
 {
+	if (ShimNative())
+		return true;
 	if (!queue || !have_unordered_queues.load())
 		return false;
 	AcquireSRWLockShared(&unordered_queues_lock);
@@ -1582,6 +1612,8 @@ static void set_queue_unordered(ForeignQueue *foreign, bool unordered, const cha
 
 void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods)
 {
+	if (ShimNative())
+		return;
 	ForeignQueue *foreign;
 	bool ordered = true;
 	char why[512] = "";
@@ -1637,6 +1669,8 @@ void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods
 
 void Dx12ShimPinsInherited(Dx12GraphicsCommandList *list, Dx12GraphicsCommandList *bundle)
 {
+	if (ShimNative())
+		return;
 	Dx12ShimLock();
 	for (IUnknown *object : bundle->mPins) {
 		ID3D12Resource *resource;
@@ -1659,6 +1693,8 @@ void Dx12ShimPinsInherited(Dx12GraphicsCommandList *list, Dx12GraphicsCommandLis
 
 void Dx12ShimPinsAbandoned(std::vector<IUnknown*> *pins, bool executed)
 {
+	if (ShimNative())
+		return;
 	if (!executed) {
 		Dx12ShimLock();
 		end_game_uses(pins, &GameUses::pending);
@@ -1671,6 +1707,8 @@ void Dx12ShimPinsAbandoned(std::vector<IUnknown*> *pins, bool executed)
 
 void Dx12ShimFramePresented()
 {
+	if (ShimNative())
+		return;
 	Dx12ReleaseRetiredRootSignatures();
 	release_retired();
 	present_time = GetTickCount64();
@@ -1691,7 +1729,7 @@ static void pin_game_resource(Dx12GraphicsCommandList *list, ID3D12Resource *res
 
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list)
 {
-	if (resource->foreign || pending_game_write(resource->resource, list)
+	if (ShimNative() || !resource->resource || resource->foreign || pending_game_write(resource->resource, list)
 	    || !prepare_transition(resource, false, false, nullptr, true))
 		return false;
 	Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);
@@ -1858,6 +1896,8 @@ static bool upload_for_game_lists(ShimResource *resource, UINT64 bytes, bool alo
 // The shader-scope harness calls this through the Release PDB.
 __declspec(noinline) UINT64 Dx12ShimGameBufferAddress(ID3D11Buffer *buffer, Dx12GraphicsCommandList *list, UINT *size)
 {
+	if (ShimNative())
+		return 0;
 	ShimResource *resource = ShimResourceOf(buffer);
 	UINT64 bytes;
 
@@ -1884,6 +1924,8 @@ __declspec(noinline) UINT64 Dx12ShimGameBufferAddress(ID3D11Buffer *buffer, Dx12
 bool Dx12ShimGameBufferView(ID3D11Buffer *buffer, Dx12GraphicsCommandList *list, UINT stride, ID3D12Resource **view_resource,
 		UINT64 *offset, UINT *size)
 {
+	if (ShimNative())
+		return false;
 	ShimResource *resource = ShimResourceOf(buffer);
 	D3D11_BUFFER_DESC desc;
 	UINT64 bytes;
@@ -2040,11 +2082,15 @@ static ForeignQueue* foreign_queue(ID3D12CommandQueue *queue)
 
 UINT64 Dx12ShimPendingFence()
 {
+	if (ShimNative())
+		return VkShimPendingValue();
 	return fence_signalled + 1;
 }
 
 bool Dx12ShimFenceReached(UINT64 value)
 {
+	if (ShimNative())
+		return VkShimValueReached(value);
 	return fence->GetCompletedValue() >= value;
 }
 
@@ -2293,6 +2339,8 @@ static void release_fence_waits(bool wait)
 
 void Dx12ShimSubmit()
 {
+	if (ShimNative())
+		return VkShimSubmit();
 	// With room on both sides for Dx12TimedExecution
 	ID3D12CommandList *room[4], **lists = room + 1;
 	UINT count = 0;
@@ -2383,6 +2431,8 @@ void Dx12ShimFlush()
 
 HRESULT Dx12ShimSubmitAndWait()
 {
+	if (ShimNative())
+		return VkShimSubmitAndWait();
 	Dx12ShimSubmit();
 
 	UINT64 completed = fence->GetCompletedValue();
@@ -2417,6 +2467,8 @@ ID3D12Fence* Dx12ShimFence(UINT64 *signalled)
 
 bool Dx12ShimSetQueue(ID3D12CommandQueue *queue)
 {
+	if (ShimNative())
+		return false;
 	if (shim.queue == queue)
 		return true;
 
@@ -2448,12 +2500,84 @@ bool Dx12ShimSetQueue(ID3D12CommandQueue *queue)
 	return true;
 }
 
+static bool create_engine_host()
+{
+	shim.shim_device = new ShimDevice();
+	shim.shim_context = new ShimContext();
+
+	shim.hacker_device = new HackerDevice(shim.shim_device, shim.shim_context);
+	// Not HackerContextFactory: frame analysis reads back what the game
+	// renders in ways the shim has no answer to yet
+	shim.hacker_context = new HackerContext(shim.shim_device, shim.shim_context);
+	shim.hacker_device->SetHackerContext(shim.hacker_context);
+	// The constructor leaves it uninitialised, and the engine takes
+	// anything but NULL for a D3D11 swap chain
+	shim.hacker_device->SetHackerSwapChain(NULL);
+	shim.hacker_context->SetHackerDevice(shim.hacker_device);
+
+	shim.hacker_device->Create3DMigotoResources();
+	shim.hacker_context->Bind3DMigotoResources();
+	if (reload_host_resources) {
+		reload_host_resources = false;
+		FrameReloadConfig();
+	} else if (!G->constants_run)
+		shim.hacker_context->InitIniParams();
+
+	if (ShimNative()) {
+		VkLogInfo("HackerDevice %p and HackerContext %p created on the native Vulkan shim\n",
+			shim.hacker_device, shim.hacker_context);
+	} else {
+		Dx12LogInfo("HackerDevice %p and HackerContext %p created on the D3D11 shim of ID3D12Device %p, commands go to ID3D12CommandQueue %p\n",
+			shim.hacker_device, shim.hacker_context, shim.device, shim.queue);
+	}
+	shim_created = true;
+	if (!ShimNative())
+		Dx12WatchDevice(shim.device);
+
+	// The shader overrides were read before the game was known to be
+	// D3D12, and are not read again at the first present when
+	// config_initialization_delay says not to
+	if (G->gConfigInitialized && !G->gReloadConfigPending && IniDx12HashesProvisional()) {
+		Dx12LogInfo("Reloading the configuration for the hash_dx12 of the shader overrides\n");
+		G->gReloadConfigPending = true;
+	}
+	return true;
+}
+
+bool ShimCreateNativeHost(bool hardware_adapter)
+{
+	if (dx12_shim)
+		return ShimNative();
+	shim = {};
+	shim.backend = DX12_SHIM_BACKEND_VULKAN;
+	shim.hardware_adapter = hardware_adapter;
+	dx12_shim = &shim;
+	return create_engine_host();
+}
+
+void ShimDetachNativeHost()
+{
+	if (ShimNative()) {
+		dx12_shim = nullptr;
+		shim_created = false;
+		reload_host_resources = true;
+	}
+}
+
 bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_adapter)
 {
 	static bool failed;
 	Allocator allocator = {};
 	UINT type;
 
+	if (VkShimDeviceActive()) {
+		static bool reported;
+		if (!reported) {
+			Dx12LogInfo("Vulkan device selected the native backend, skipping D3D12 shim creation\n");
+			reported = true;
+		}
+		return false;
+	}
 	if (dx12_shim)
 		return true;
 	if (failed)
@@ -2468,6 +2592,7 @@ bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_a
 
 	// Our objects are created on the original device: they are not the
 	// game's, so nothing about them belongs in what the proxies record.
+	shim.backend = DX12_SHIM_BACKEND_D3D12;
 	shim.device = device->mOrig;
 	shim.hardware_adapter = hardware_adapter;
 	shim.queue = queue->mOrig;
@@ -2510,35 +2635,5 @@ bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_a
 		return false;
 	}
 
-	shim.shim_device = new ShimDevice();
-	shim.shim_context = new ShimContext();
-
-	shim.hacker_device = new HackerDevice(shim.shim_device, shim.shim_context);
-	// Not HackerContextFactory: frame analysis reads back what the game
-	// renders in ways the shim has no answer to yet
-	shim.hacker_context = new HackerContext(shim.shim_device, shim.shim_context);
-	shim.hacker_device->SetHackerContext(shim.hacker_context);
-	// The constructor leaves it uninitialised, and the engine takes
-	// anything but NULL for a D3D11 swap chain
-	shim.hacker_device->SetHackerSwapChain(NULL);
-	shim.hacker_context->SetHackerDevice(shim.hacker_device);
-
-	shim.hacker_device->Create3DMigotoResources();
-	shim.hacker_context->Bind3DMigotoResources();
-	if (!G->constants_run)
-		shim.hacker_context->InitIniParams();
-
-	Dx12LogInfo("HackerDevice %p and HackerContext %p created on the D3D11 shim of ID3D12Device %p, commands go to ID3D12CommandQueue %p\n",
-		shim.hacker_device, shim.hacker_context, shim.device, shim.queue);
-	shim_created = true;
-	Dx12WatchDevice(shim.device);
-
-	// The shader overrides were read before the game was known to be
-	// D3D12, and are not read again at the first present when
-	// config_initialization_delay says not to
-	if (G->gConfigInitialized && !G->gReloadConfigPending && IniDx12HashesProvisional()) {
-		Dx12LogInfo("Reloading the configuration for the hash_dx12 of the shader overrides\n");
-		G->gReloadConfigPending = true;
-	}
-	return true;
+	return create_engine_host();
 }

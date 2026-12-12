@@ -3,8 +3,8 @@
   "files": [
     {
       "name": "dxcompiler.dll",
-      "for": ["dx12"],
-      "purpose": "Compiles the HLSL shaders of mods to DXIL for D3D12 games whose own shaders are DXIL"
+      "for": ["dx12", "vulkan"],
+      "purpose": "Compiles the HLSL shaders of mods to DXIL for D3D12 games whose own shaders are DXIL, and to SPIR-V for Vulkan games"
     },
     {
       "name": "dxil.dll",

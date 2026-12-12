@@ -3,6 +3,8 @@
 #include "ShimObjects.h"
 
 bool ShimAnalyzeElementwiseCompute(const ShimShader &shader, std::vector<UINT> &param_rows);
+HRESULT ShimCreateBuffer(const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *data, ID3D11Buffer **out,
+		bool prefer_mapped);
 
 // The D3D11 device the engine creates its objects on. There is one, and it
 // lives as long as the process.
@@ -56,6 +58,9 @@ bool Dx12ShimBufferDesc(const D3D11_BUFFER_DESC &buffer, D3D12_RESOURCE_DESC *de
 // Gives a shader of ours the DXIL it was compiled to as well, see
 // ShimShader::dxil_form
 void ShimSetShaderDxil(ID3D11DeviceChild *shader, const void *bytecode, size_t length);
+
+bool ShimSupportsShaderSpirv(const std::vector<uint32_t> &code);
+bool ShimSetShaderSpirv(ID3D11DeviceChild *shader, ID3DBlob *bytecode, std::string *errors);
 
 static inline UINT64 ShimAlign(UINT64 value, UINT64 alignment)
 {

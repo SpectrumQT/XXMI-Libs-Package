@@ -1,3 +1,4 @@
+#include "../vk/shim/VkShimBridge.h"
 #include "ShimObjects.h"
 
 #include <algorithm>
@@ -130,6 +131,8 @@ HRESULT ShimPrivateData::SetInterface(REFGUID guid, const IUnknown *pData)
 
 void ShimDestroyResource(ShimResource *resource)
 {
+	if (resource->vk || ShimNative())
+		return VkShimDestroyResource(resource);
 	Dx12ShimForgetResource(resource);
 	if (resource->mirrored)
 		VkScopeForgetResource(resource);
@@ -152,7 +155,10 @@ void ShimDestroyResource(ShimResource *resource)
 
 void ShimDestroyView(ShimView *view)
 {
-	Dx12ShimFreeDescriptor(view->heap_type, view->handle);
+	if (view->vk || ShimNative())
+		VkShimDestroyView(view);
+	else
+		Dx12ShimFreeDescriptor(view->heap_type, view->handle);
 	// A view made up for a resource of the game (new_game_view) has no
 	// descriptor, and is not among its resource's
 	if (view->resource) {
@@ -175,6 +181,8 @@ UINT ShimPlaneCount(ShimResource *resource)
 {
 	if (resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
 		return 1;
+	if (ShimNative())
+		return resource->plane_count;
 	if (!resource->plane_count) {
 		D3D12_FEATURE_DATA_FORMAT_INFO info = {resource->desc.Format};
 		resource->plane_count = SUCCEEDED(dx12_shim->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info)))
@@ -300,18 +308,27 @@ void ShimRecreateView(ShimView *view)
 
 void ShimDestroyShader(ShimShader *shader)
 {
-	Dx12ShimForgetPipelines(shader->id);
+	if (shader->vk || ShimNative())
+		VkShimDestroyShader(shader);
+	else
+		Dx12ShimForgetPipelines(shader->id);
 	delete shader->dxil_form;
 }
 
 ShimSamplerState::~ShimSamplerState()
 {
-	Dx12ShimFreeDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, mHandle);
+	if (vk || ShimNative())
+		VkShimDestroySampler(this);
+	else
+		Dx12ShimFreeDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, mHandle);
 }
 
 ShimInputLayout::~ShimInputLayout()
 {
-	Dx12ShimForgetPipelines(mId);
+	if (ShimNative())
+		VkShimForgetInputLayout(mId);
+	else
+		Dx12ShimForgetPipelines(mId);
 }
 
 void ShimGetResourceDesc(ID3D11Resource *resource, ShimResourceDesc *desc)
@@ -413,6 +430,8 @@ bool Dx12ShimIsGameConstants(ID3D11Resource *resource)
 
 UINT64 Dx12ShimBufferAddress(ID3D11Buffer *buffer, D3D12_RESOURCE_STATES state, UINT64 offset, UINT64 size)
 {
+	if (ShimNative())
+		return 0;
 	ShimResource *resource = ShimResourceOf(buffer);
 	BYTE *upload;
 	UINT64 va;

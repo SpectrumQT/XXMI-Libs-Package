@@ -89,11 +89,13 @@
     <ClCompile Include="dx12\DeviceRemoved.cpp" />
     <ClCompile Include="dx12\DrawPath.cpp" />
     <ClCompile Include="dx12\Dxc.cpp" />
+    <ClCompile Include="dx12\HlslSignature.cpp" />
     <ClCompile Include="dx12\DxilPatch.cpp" />
     <ClCompile Include="dx12\DxilAtlas.cpp" />
     <ClCompile Include="dx12\DxilMetadata.cpp" />
     <ClCompile Include="dx12\LatencyMarkers.cpp" />
     <ClCompile Include="dx12\PresentPass.cpp" />
+    <ClCompile Include="dx12\FrameDriver.cpp" />
     <ClCompile Include="dx12\ShimContext.cpp" />
     <ClCompile Include="dx12\ShimDevice.cpp" />
     <ClCompile Include="dx12\ShimObjects.cpp" />
@@ -103,6 +105,13 @@
     <ClCompile Include="vk\SpirvPatch.cpp" />
     <ClCompile Include="vk\SpirvPatchCache.cpp" />
     <ClCompile Include="vk\SpirvTools.cpp" />
+    <ClCompile Include="vk\shim\VkShimShader.cpp" />
+    <ClCompile Include="vk\shim\VkShimBridge.cpp" />
+    <ClCompile Include="vk\shim\VkShimResources.cpp" />
+    <ClCompile Include="vk\shim\VkShimCommands.cpp" />
+    <ClCompile Include="vk\shim\VkShimCompute.cpp" />
+    <ClCompile Include="vk\shim\VkShimGraphics.cpp" />
+    <ClCompile Include="vk\shim\VkShimPresent.cpp" />
     <ClCompile Include="vk\VkDrawPath.cpp" />
     <ClCompile Include="vk\VkTextureDHash.cpp">
       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
@@ -173,10 +182,12 @@
     <ClInclude Include="dx12\DeviceRemoved.h" />
     <ClInclude Include="dx12\DrawPath.h" />
     <ClInclude Include="dx12\Dxc.h" />
+    <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />
     <ClInclude Include="dx12\DxilAtlas.h" />
     <ClInclude Include="dx12\DxilMetadata.h" />
     <ClInclude Include="dx12\PresentPass.h" />
+    <ClInclude Include="dx12\FrameDriver.h" />
     <ClInclude Include="dx12\FrameBoundary.h" />
     <ClInclude Include="dx12\PresentTimeline.h" />
     <ClInclude Include="dx12\ShimContext.h" />
@@ -188,6 +199,10 @@
     <ClInclude Include="vk\SpirvPatch.h" />
     <ClInclude Include="vk\SpirvPatchCache.h" />
     <ClInclude Include="vk\SpirvTools.h" />
+    <ClInclude Include="vk\shim\VkShimShader.h" />
+    <ClInclude Include="vk\shim\VkShimBridge.h" />
+    <ClInclude Include="vk\shim\VkShimInternal.h" />
+    <ClInclude Include="vk\VkBlockSpace.h" />
     <ClInclude Include="vk\VkCommon.h" />
     <ClInclude Include="vk\VkDrawPath.h" />
     <ClInclude Include="vk\VkDump.h" />

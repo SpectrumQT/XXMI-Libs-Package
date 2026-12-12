@@ -19,7 +19,12 @@
 
 #include "HackerDevice.h"
 #include "HackerContext.h"
+#include "dx12/Bridge.h"
+#include "dx12/Dxc.h"
+#include "dx12/PipelineRegistry.h"
 #include "dx12/PresentPass.h"
+#include "dx12/ShimDevice.h"
+#include "vk/shim/VkShimShader.h"
 
 #include <stdexcept>
 #include <functional>
@@ -79,6 +84,64 @@ struct LogLevelParams log_levels[] = {
 
 // Max expected on-screen string size, used for buffer safe calls.
 const int maxstring = 1024;
+
+// SpriteBatch's and BasicEffect's shaders, for the native Vulkan backend
+static const char sprite_vs_hlsl[] =
+	"cbuffer Parameters : register(b0) { row_major float4x4 MatrixTransform; };\n"
+	"struct Vertex { float4 color : COLOR0; float2 texCoord : TEXCOORD0; float4 position : SV_Position; };\n"
+	"Vertex main(Vertex v) { v.position = mul(v.position, MatrixTransform); return v; }\n";
+static const char sprite_ps_hlsl[] =
+	"Texture2D<float4> Texture : register(t0);\n"
+	"sampler TextureSampler : register(s0);\n"
+	"float4 main(float4 color : COLOR0, float2 texCoord : TEXCOORD0) : SV_Target0\n"
+	"{ return Texture.Sample(TextureSampler, texCoord) * color; }\n";
+static const char colour_vs_hlsl[] =
+	"cbuffer Parameters : register(b0) { row_major float4x4 WorldViewProj; };\n"
+	"struct Out { float4 color : COLOR0; float4 position : SV_Position; };\n"
+	"Out main(float4 position : SV_Position, float4 color : COLOR0)\n"
+	"{ Out o; o.position = mul(position, WorldViewProj); o.color = color; return o; }\n";
+static const char colour_ps_hlsl[] =
+	"float4 main(float4 color : COLOR0) : SV_Target0 { return color; }\n";
+
+static bool attach_spirv(ID3D11DeviceChild *shader, bool vertex, const char *source, size_t size, std::string *errors)
+{
+	const Dx12ShaderStage stage = vertex ? DX12_STAGE_VS : DX12_STAGE_PS;
+	Microsoft::WRL::ComPtr<ID3DBlob> code;
+	return Dx12DxcCompile(source, size, L"Overlay", vertex ? L"vs_6_0" : L"ps_6_0", nullptr, 0, false,
+			&code, errors, VkShimSpirvArgs(stage)) && ShimSetShaderSpirv(shader, code.Get(), errors);
+}
+
+template <typename Shader>
+static HRESULT create_overlay_shader(ID3D11Device *device, const char *source, size_t size, const char *name,
+	Microsoft::WRL::ComPtr<Shader> &shader)
+{
+	constexpr bool vertex = std::is_same_v<Shader, ID3D11VertexShader>;
+	ID3DBlob *blob = NULL, *errors = NULL;
+	std::string native_errors;
+	HRESULT hr = D3DCompile(source, size, name, NULL, NULL, "main", vertex ? "vs_4_0" : "ps_4_0",
+		D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
+	if (SUCCEEDED(hr)) {
+		if constexpr (vertex)
+			hr = device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, shader.ReleaseAndGetAddressOf());
+		else
+			hr = device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, shader.ReleaseAndGetAddressOf());
+	}
+	if (SUCCEEDED(hr)) {
+		CleanupShaderMaps(shader.Get());
+		if (ShimNative() && !attach_spirv(shader.Get(), vertex, source, size, &native_errors)) {
+			shader.Reset();
+			hr = E_FAIL;
+		}
+	}
+	if (FAILED(hr))
+		LogInfo("Overlay: %s shader 0x%08x %s%s\n", name, (unsigned)hr,
+			errors ? (const char*)errors->GetBufferPointer() : "", native_errors.c_str());
+	if (blob)
+		blob->Release();
+	if (errors)
+		errors->Release();
+	return hr;
+}
 
 
 Overlay::Overlay(HackerDevice *pDevice, HackerContext *pContext, IDXGISwapChain *pSwapChain)
@@ -183,6 +246,16 @@ Overlay::Overlay(HackerDevice *pDevice, HackerContext *pContext, IDXGISwapChain 
 		throw std::runtime_error("CreateInputLayout failed");
 
 	mPrimitiveBatch.reset(new DirectX::PrimitiveBatch<DirectX::VertexPositionColor>(mOrigContext));
+
+	if (ShimNative()) {
+		CD3D11_BUFFER_DESC cb(sizeof(DirectX::XMFLOAT4X4), D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE);
+		if (FAILED(create_overlay_shader(mOrigDevice, sprite_vs_hlsl, sizeof(sprite_vs_hlsl) - 1, "OverlaySpriteVS", mSpriteVS))
+		    || FAILED(create_overlay_shader(mOrigDevice, sprite_ps_hlsl, sizeof(sprite_ps_hlsl) - 1, "OverlaySpritePS", mSpritePS))
+		    || FAILED(create_overlay_shader(mOrigDevice, colour_vs_hlsl, sizeof(colour_vs_hlsl) - 1, "OverlayColourVS", mColourVS))
+		    || FAILED(create_overlay_shader(mOrigDevice, colour_ps_hlsl, sizeof(colour_ps_hlsl) - 1, "OverlayColourPS", mColourPS))
+		    || FAILED(mOrigDevice->CreateBuffer(&cb, NULL, mColourCB.ReleaseAndGetAddressOf())))
+			throw std::runtime_error("Overlay shaders for the native Vulkan backend failed");
+	}
 
 	mHackerDevice->AddRef();
 	mHackerContext->AddRef();
@@ -559,10 +632,21 @@ void Overlay::DrawRectangle(float x, float y, float w, float h, float r, float g
 	// Use pixel coordinates to match SpriteBatch:
 	Matrix proj = Matrix::CreateScale(2.0f / mResolution.x, -2.0f / mResolution.y, 1)
 		* Matrix::CreateTranslation(-1, 1, 0);
-	mEffect->SetProjection(proj);
-
-	// This call will change VS + PS + constant buffer state:
-	mEffect->Apply(mOrigContext);
+	if (mColourVS) {
+		D3D11_MAPPED_SUBRESOURCE mapped;
+		if (FAILED(mOrigContext->Map(mColourCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+			return;
+		memcpy(mapped.pData, &proj, sizeof(proj));
+		mOrigContext->Unmap(mColourCB.Get(), 0);
+		ID3D11Buffer *cb = mColourCB.Get();
+		mOrigContext->VSSetConstantBuffers(0, 1, &cb);
+		mOrigContext->VSSetShader(mColourVS.Get(), NULL, 0);
+		mOrigContext->PSSetShader(mColourPS.Get(), NULL, 0);
+	} else {
+		mEffect->SetProjection(proj);
+		// This call will change VS + PS + constant buffer state:
+		mEffect->Apply(mOrigContext);
+	}
 
 	mOrigContext->IASetInputLayout(mInputLayout.Get());
 
@@ -863,7 +947,7 @@ bool Overlay::DrawOverlay(void)
 		if (FAILED(hr))
 			goto fail_restore;
 
-		mSpriteBatch->Begin();
+		BeginSprites();
 		{
 			wchar_t osdString[maxstring];
 			Vector2 strSize;
@@ -938,25 +1022,25 @@ ID3D11PixelShader *Overlay::LinearTextureShader()
 	if (mLinearTextureShader || mLinearTextureShaderFailed)
 		return mLinearTextureShader.Get();
 
-	mLinearTextureShaderFailed = true;
-	ID3DBlob *blob = NULL, *errors = NULL;
-	HRESULT hr = D3DCompile(linear_texture_hlsl, sizeof(linear_texture_hlsl) - 1, "OverlayLinearTexture", NULL, NULL,
-		"main", "ps_4_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
-	if (SUCCEEDED(hr)) {
-		hr = mOrigDevice->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL,
-			&mLinearTextureShader);
-		CleanupShaderMaps(mLinearTextureShader.Get());
-	}
-	if (FAILED(hr))
-		LogInfo("Overlay: linear texture shader 0x%08x %s\n", (unsigned)hr,
-			errors ? (const char*)errors->GetBufferPointer() : "");
-	else
-		mLinearTextureShaderFailed = false;
-	if (blob)
-		blob->Release();
-	if (errors)
-		errors->Release();
+	mLinearTextureShaderFailed = FAILED(create_overlay_shader(mOrigDevice, linear_texture_hlsl,
+		sizeof(linear_texture_hlsl) - 1, "OverlayLinearTexture", mLinearTextureShader));
 	return mLinearTextureShader.Get();
+}
+
+void Overlay::BeginSprites(ID3D11BlendState *blend, ID3D11SamplerState *sampler,
+	ID3D11DepthStencilState *depth, ID3D11RasterizerState *raster, ID3D11PixelShader *ps)
+{
+	std::function<void()> set_shaders;
+	if (mSpriteVS) {
+		ID3D11PixelShader *pixel = ps ? ps : mSpritePS.Get();
+		set_shaders = [this, pixel] {
+			mOrigContext->VSSetShader(mSpriteVS.Get(), NULL, 0);
+			mOrigContext->PSSetShader(pixel, NULL, 0);
+		};
+	} else if (ps) {
+		set_shaders = [this, ps] { mOrigContext->PSSetShader(ps, NULL, 0); };
+	}
+	mSpriteBatch->Begin(DirectX::SpriteSortMode_Deferred, blend, sampler, depth, raster, set_shaders);
 }
 
 bool Overlay::DrawTexture(ID3D11ShaderResourceView *view)
@@ -967,12 +1051,8 @@ bool Overlay::DrawTexture(ID3D11ShaderResourceView *view)
 	hr = InitDrawState();
 	if (SUCCEEDED(hr)) {
 		ID3D11PixelShader *shader = linear_render_target(mBackBufferFormat) ? LinearTextureShader() : NULL;
-		std::function<void()> set_shader;
-		if (shader)
-			set_shader = [this, shader] { mOrigContext->PSSetShader(shader, NULL, 0); };
 		// SpriteBatch's AlphaBlend is the premultiplied blend
-		mSpriteBatch->Begin(DirectX::SpriteSortMode_Deferred, mStates->AlphaBlend(), mStates->PointClamp(),
-			mStates->DepthNone(), mStates->CullNone(), set_shader);
+		BeginSprites(mStates->AlphaBlend(), mStates->PointClamp(), mStates->DepthNone(), mStates->CullNone(), shader);
 		mSpriteBatch->Draw(view, DirectX::XMFLOAT2(0, 0));
 		mSpriteBatch->End();
 	}

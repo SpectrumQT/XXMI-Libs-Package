@@ -5868,6 +5868,10 @@ void LoadConfigFile()
 	G->dx12_dump_hashes = GetIniBool(L"Hunting", L"dx12_dump_hashes", false, NULL);
 	Dx12ConfigureHashCollection(G->dx12_dump_hashes, gLogDebug);
 	G->vk_dump_hashes = GetIniBool(L"Hunting", L"vk_dump_hashes", false, NULL);
+	GetIniStringAndLog(L"Rendering", L"vk_backend", L"native", setting, MAX_PATH);
+	G->vk_native_backend = !!_wcsicmp(setting, L"d3d12");
+	if (G->vk_native_backend && _wcsicmp(setting, L"native"))
+		IniWarningW(L"Unknown vk_backend %ls, using native\n", setting);
 	G->vk_buffers_first = GetIniBool(L"Rendering", L"vk_buffers_first", false, NULL);
 	G->vk_cache_patched_shaders = GetIniBool(L"Rendering", L"vk_cache_patched_shaders", true, NULL);
 	G->dx12_debug_layer = GetIniBool(L"Rendering", L"dx12_debug_layer", false, NULL);

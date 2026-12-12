@@ -953,9 +953,10 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 	list->RSSetViewports(state->viewport_count, (const D3D12_VIEWPORT*)state->viewports);
 	if (state->rasterizer && static_cast<ShimRasterizerState*>(state->rasterizer)->mDesc.ScissorEnable) {
 		// D3D11 clips everything away for a viewport without a
-		// rectangle, D3D12 leaves it undefined
+		// rectangle. An all-zero rectangle can still cover a fullscreen quad
+		// on NVIDIA. A zero width with nonzero height clips it away.
 		for (i = 0; i < state->viewport_count; i++)
-			scissors[i] = i < state->scissor_count ? state->scissors[i] : D3D12_RECT{};
+			scissors[i] = i < state->scissor_count ? state->scissors[i] : D3D12_RECT{0, 0, 0, 1};
 	} else {
 		for (i = 0; i < state->viewport_count; i++)
 			scissors[i] = no_scissor;

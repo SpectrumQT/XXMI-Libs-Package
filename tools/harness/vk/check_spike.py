@@ -10,10 +10,10 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def run(folder, seconds, frames=60):
+def run(folder, seconds, frames=60, *, pool_transfer=False):
     result = subprocess.run(
         [str(folder / "harness.exe"), "--pool", "--bonetick", "--frames", str(frames),
-         "--min-seconds", str(seconds)],
+         "--min-seconds", str(seconds), *(["--pool-transfer"] if pool_transfer else [])],
         cwd=folder, capture_output=True, text=True, timeout=60,
     )
     require(result.returncode == 0 and "FAILED" not in result.stdout,
@@ -40,9 +40,33 @@ def main():
         "Hunting.vk_dump_hashes=0", "Logging.log_level=disabled",
         "Logging.spike_log_relative=0", r"Logging.spike_log_mod_state=$\SpikeTest\enable_mods",
     ]
+    # The ini is written anew from the stock one, so keep the backend setup.sh chose
+    backend = re.search(rb"^vk_backend\s*=\s*(\S+)", original_ini, re.M)
+    backend = backend.group(1).decode().lower() if backend else "native"
+    settings.append("Rendering.vk_backend=" + backend)
     try:
         subprocess.run([sys.executable, str(maker), str(ini), *settings,
                         "Logging.spike_log_threshold=1000"], check=True)
+        if backend == "native":
+            mod.write_bytes(template.with_name("test_srv_retained.ini").read_bytes())
+            for transfer in (False, True):
+                recent = run(folder, 0, frames=65, pool_transfer=transfer)
+                expired = run(folder, 0, frames=75, pool_transfer=transfer)
+                for point in ("middle", "corner"):
+                    pixel = f"{point}: 0 173 0 255"
+                    require(pixel in recent and pixel in expired,
+                            f"Retained vertex SRV changed after capture (transfer={transfer}): {recent}\n{expired}")
+            picture = run(folder, 0, frames=100, pool_transfer=True)
+            for point in ("middle", "corner"):
+                require(f"{point}: 255 255 255 255" in picture, "Lost the previous frame's retained SRV")
+            mod.write_bytes(template.read_bytes())
+            run(folder, 6, pool_transfer=True)
+            summary = log.read_text(encoding="utf-8-sig").rsplit("summary of 5.0s with mods on:", 1)
+            require(len(summary) == 2 and "publishing a game buffer" in summary[1],
+                    "Missing steady-state game buffer publication")
+            require("reading and comparing shadow pages" not in summary[1],
+                    "Retaining a transfer source still reads its pages on the CPU")
+            log.rename(folder / "spike-srv-transfer.txt")
         mod.write_text("""[Constants]
 global $captured = 0
 
@@ -85,10 +109,14 @@ endif
         summary = log.read_text(encoding="utf-8-sig").rsplit("summary of ", 1)[-1]
         frames = re.search(r"with mods on: (\d+) frames", summary)
         read = re.search(r"reading and comparing shadow pages[^\n]*\n\s+bytes/frame: render ([\d.]+), other ([\d.]+)", summary)
-        require(frames and read, "Missing SRV range byte summary")
-        compared = sum(map(float, read.groups()))
-        require(abs(compared - 8192) <= 2 * 8192 / int(frames[1]) + 0.1,
-                f"Overlapping 4 KiB and 8 KiB SRVs compared {compared} bytes per frame, expected 8192")
+        if backend == "d3d12":
+            require(frames and read, "Missing SRV range byte summary")
+            compared = sum(map(float, read.groups()))
+            require(abs(compared - 8192) <= 2 * 8192 / int(frames[1]) + 0.1,
+                    f"Overlapping 4 KiB and 8 KiB SRVs compared {compared} bytes per frame, expected 8192")
+        else:
+            # The native backend binds the game's buffer itself, which has nothing to compare
+            require(frames and not read, "Directly bound SRVs compared shadow pages")
         log.rename(folder / "spike-srv-ranges.txt")
         mod.write_text("namespace = SpikeTest\n" + template.read_text(encoding="utf-8") + """
 [Constants]
@@ -134,6 +162,9 @@ endif
         processed = sum(map(float, refreshed.groups()))
         require(abs(processed - (8 << 20)) <= 2 * (8 << 20) / frames + 0.1,
                 f"Concurrent refresh accounting did not preserve the 8 MiB buffer size: {processed}")
+        if backend == "native":
+            require(float(refreshed[1]) == 0,
+                    f"Retaining a directly bound SRV read {refreshed[1]} bytes/frame on the render thread")
         require(not (folder / "vk_report.txt").exists() and not (folder / "vk_shaders").exists(),
                 "Spike measurements enabled Vulkan hash dumping")
         require("command list self time" not in text, "Self times were measured without being asked for")

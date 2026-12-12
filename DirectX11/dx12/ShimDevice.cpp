@@ -1,4 +1,6 @@
 #include "ShimDevice.h"
+#include "../vk/shim/VkShimBridge.h"
+#include "../vk/shim/VkShimShader.h"
 
 #include <algorithm>
 #include <bit>
@@ -67,7 +69,7 @@ UINT STDMETHODCALLTYPE ShimDevice::GetCreationFlags()
 
 HRESULT STDMETHODCALLTYPE ShimDevice::GetDeviceRemovedReason()
 {
-	return dx12_shim->device->GetDeviceRemovedReason();
+	return ShimNative() ? VkShimDeviceStatus() : dx12_shim->device->GetDeviceRemovedReason();
 }
 
 void STDMETHODCALLTYPE ShimDevice::GetImmediateContext(ID3D11DeviceContext **ppImmediateContext)
@@ -84,6 +86,8 @@ void STDMETHODCALLTYPE ShimDevice::GetImmediateContext1(ID3D11DeviceContext1 **p
 
 HRESULT STDMETHODCALLTYPE ShimDevice::CheckFormatSupport(DXGI_FORMAT Format, UINT *pFormatSupport)
 {
+	if (ShimNative())
+		return VkShimFormatSupport(Format, pFormatSupport);
 	D3D12_FEATURE_DATA_FORMAT_SUPPORT support = { Format };
 	HRESULT hr = dx12_shim->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support));
 
@@ -143,6 +147,8 @@ bool ShimApplyDeferredWrites(ShimResource *resource)
 
 bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UINT64 size, bool allow_defer)
 {
+	if (ShimNative())
+		return VkShimWriteBuffer(resource, offset, data, size);
 	// Past byte_width is the padding to 256 bytes, which has no D3D11 contents
 	const bool whole = resource->byte_width && !offset && size >= resource->byte_width;
 	ID3D12Resource *upload_buffer;
@@ -175,7 +181,10 @@ bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UI
 void ShimFootprint(ShimResource *resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layout, UINT *rows, UINT64 *row_size, UINT64 *total)
 {
 	if (!resource->footprint_known) {
-		dx12_shim->device->GetCopyableFootprints(&resource->desc, 0, 1, 0, &resource->footprint, &resource->footprint_rows,
+		if (ShimNative())
+			VkShimFootprint(resource, 0, &resource->footprint, &resource->footprint_rows, &resource->footprint_row_size, &resource->footprint_total);
+		else
+			dx12_shim->device->GetCopyableFootprints(&resource->desc, 0, 1, 0, &resource->footprint, &resource->footprint_rows,
 			&resource->footprint_row_size, &resource->footprint_total);
 		resource->footprint_known = true;
 	}
@@ -201,6 +210,8 @@ static void copy_texture_rows(BYTE *dst, SIZE_T dst_pitch, const BYTE *src, SIZE
 bool ShimWriteSubresource(ShimResource *resource, UINT subresource, const void *data, UINT row_pitch, UINT slice_pitch,
 		bool allow_defer)
 {
+	if (ShimNative())
+		return VkShimWriteImage(resource, subresource, data, row_pitch, slice_pitch);
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
 	D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
 	UINT64 row_size, total, upload_offset;
@@ -299,8 +310,10 @@ void ShimCountResource(ShimResource *resource, int sign)
 	Dx12ShimTrackResidency(resource, sign > 0);
 }
 
-static HRESULT create_resource(ShimResource *resource, const D3D12_RESOURCE_DESC *desc)
+static HRESULT create_resource(ShimResource *resource, const D3D12_RESOURCE_DESC *desc, UINT misc = 0, bool prefer_mapped = false)
 {
+	if (ShimNative())
+		return VkShimCreateResource(resource, *desc, misc, prefer_mapped);
 	HRESULT hr;
 
 	{
@@ -421,6 +434,8 @@ struct RenameSpike {
 
 bool ShimRenameResource(ShimResource *resource, bool keep_contents)
 {
+	if (ShimNative())
+		return false;
 	static bool failed;
 	ID3D12Resource *old = resource->resource, *fresh = NULL;
 	D3D12_RESOURCE_BARRIER barrier = {};
@@ -528,6 +543,12 @@ bool Dx12ShimBufferDesc(const D3D11_BUFFER_DESC &buffer, D3D12_RESOURCE_DESC *de
 
 HRESULT STDMETHODCALLTYPE ShimDevice::CreateBuffer(const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Buffer **ppBuffer)
 {
+	return ShimCreateBuffer(pDesc, pInitialData, ppBuffer, false);
+}
+
+HRESULT ShimCreateBuffer(const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData, ID3D11Buffer **ppBuffer,
+		bool prefer_mapped)
+{
 	D3D12_RESOURCE_DESC desc = {};
 	ShimBuffer *buffer;
 	bool keep_contents;
@@ -554,7 +575,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateBuffer(const D3D11_BUFFER_DESC *pDes
 	r->cpu_only = !Dx12ShimBufferDesc(*pDesc, &desc);
 
 	if (!r->cpu_only) {
-		hr = create_resource(r, &desc);
+		hr = create_resource(r, &desc, 0, prefer_mapped);
 		if (FAILED(hr)) {
 			buffer->Release();
 			return hr;
@@ -574,8 +595,11 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateBuffer(const D3D11_BUFFER_DESC *pDes
 			r->shadow.assign((const BYTE*)pInitialData->pSysMem, (const BYTE*)pInitialData->pSysMem + pDesc->ByteWidth);
 		r->shadow.resize((size_t)ShimAlign(pDesc->ByteWidth, 256));
 	}
-	if (!r->cpu_only && pInitialData && pInitialData->pSysMem)
-		ShimWriteBuffer(r, 0, pInitialData->pSysMem, pDesc->ByteWidth);
+	if (!r->cpu_only && pInitialData && pInitialData->pSysMem &&
+			!ShimWriteBuffer(r, 0, pInitialData->pSysMem, pDesc->ByteWidth) && ShimNative()) {
+		buffer->Release();
+		return E_FAIL;
+	}
 	r->shadow_version = r->version;
 
 	*ppBuffer = buffer;
@@ -583,7 +607,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateBuffer(const D3D11_BUFFER_DESC *pDes
 }
 
 static HRESULT create_texture(ShimResource *r, D3D12_RESOURCE_DESC *desc, D3D11_USAGE usage, UINT bind_flags,
-		UINT cpu_access, const D3D11_SUBRESOURCE_DATA *initial_data, UINT *mips)
+		UINT cpu_access, UINT misc, const D3D11_SUBRESOURCE_DATA *initial_data, UINT *mips)
 {
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout;
 	UINT64 row_size;
@@ -591,14 +615,14 @@ static HRESULT create_texture(ShimResource *r, D3D12_RESOURCE_DESC *desc, D3D11_
 	HRESULT hr;
 
 	desc->Flags = resource_flags(bind_flags);
-	hr = create_resource(r, desc);
+	hr = create_resource(r, desc, misc);
 	if (FAILED(hr))
 		return hr;
 	// 0 asks for the full chain in both APIs
 	*mips = r->desc.MipLevels;
 
 	if (usage == D3D11_USAGE_DYNAMIC || (cpu_access & D3D11_CPU_ACCESS_WRITE)) {
-		dx12_shim->device->GetCopyableFootprints(&r->desc, 0, 1, 0, &layout, &rows, &row_size, NULL);
+		ShimFootprint(r, &layout, &rows, &row_size, NULL);
 		r->shadow.resize((size_t)(row_size * rows * layout.Footprint.Depth));
 	}
 
@@ -610,10 +634,13 @@ static HRESULT create_texture(ShimResource *r, D3D12_RESOURCE_DESC *desc, D3D11_
 		subresources *= r->desc.DepthOrArraySize;
 	for (i = 0; i < subresources; i++) {
 		if (!ShimWriteSubresource(r, i, initial_data[i].pSysMem, initial_data[i].SysMemPitch,
-				initial_data[i].SysMemSlicePitch))
+				initial_data[i].SysMemSlicePitch)) {
+			if (ShimNative())
+				return E_FAIL;
 			continue;
+		}
 		if (!i && !r->shadow.empty()) {
-			dx12_shim->device->GetCopyableFootprints(&r->desc, 0, 1, 0, &layout, &rows, &row_size, NULL);
+			ShimFootprint(r, &layout, &rows, &row_size, NULL);
 			for (UINT y = 0; y < rows * layout.Footprint.Depth; y++) {
 				memcpy(r->shadow.data() + y * row_size, (const BYTE*)initial_data[0].pSysMem
 					+ (SIZE_T)y * (initial_data[0].SysMemPitch ? initial_data[0].SysMemPitch : row_size),
@@ -648,7 +675,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateTexture1D(const D3D11_TEXTURE1D_DESC
 	desc.Format = pDesc->Format;
 	desc.SampleDesc.Count = 1;
 
-	hr = create_texture(&texture->r, &desc, pDesc->Usage, pDesc->BindFlags, pDesc->CPUAccessFlags,
+	hr = create_texture(&texture->r, &desc, pDesc->Usage, pDesc->BindFlags, pDesc->CPUAccessFlags, pDesc->MiscFlags,
 			pInitialData, &texture->mDesc.MipLevels);
 	if (FAILED(hr)) {
 		texture->Release();
@@ -683,7 +710,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateTexture2D(const D3D11_TEXTURE2D_DESC
 	desc.Format = pDesc->Format;
 	desc.SampleDesc = pDesc->SampleDesc;
 
-	hr = create_texture(&texture->r, &desc, pDesc->Usage, pDesc->BindFlags, pDesc->CPUAccessFlags,
+	hr = create_texture(&texture->r, &desc, pDesc->Usage, pDesc->BindFlags, pDesc->CPUAccessFlags, pDesc->MiscFlags,
 			pInitialData, &texture->mDesc.MipLevels);
 	if (FAILED(hr)) {
 		texture->Release();
@@ -718,7 +745,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateTexture3D(const D3D11_TEXTURE3D_DESC
 	desc.Format = pDesc->Format;
 	desc.SampleDesc.Count = 1;
 
-	hr = create_texture(&texture->r, &desc, pDesc->Usage, pDesc->BindFlags, pDesc->CPUAccessFlags,
+	hr = create_texture(&texture->r, &desc, pDesc->Usage, pDesc->BindFlags, pDesc->CPUAccessFlags, pDesc->MiscFlags,
 			pInitialData, &texture->mDesc.MipLevels);
 	if (FAILED(hr)) {
 		texture->Release();
@@ -742,15 +769,16 @@ static HRESULT begin_view(ID3D11Resource *resource11, D3D12_DESCRIPTOR_HEAP_TYPE
 	ShimResource *resource = ShimResourceOf(resource11);
 	View *view;
 
-	if (!resource || (!resource->resource && !allow_unbacked)) {
+	if (!resource || !(ShimNative() ? resource->vk != nullptr && !resource->cpu_only : resource->resource != nullptr || allow_unbacked)) {
 		Dx12LogDebug("No view can be made of %p: it has no D3D12 resource\n", resource11);
 		return E_INVALIDARG;
 	}
 
 	view = new View();
 	view->v.heap_type = heap_type;
-	view->v.handle = Dx12ShimAllocDescriptor(heap_type);
-	if (!view->v.handle.ptr) {
+	if (!ShimNative())
+		view->v.handle = Dx12ShimAllocDescriptor(heap_type);
+	if (!ShimNative() && !view->v.handle.ptr) {
 		view->Release();
 		return E_OUTOFMEMORY;
 	}
@@ -767,6 +795,23 @@ static HRESULT begin_view(ID3D11Resource *resource11, D3D12_DESCRIPTOR_HEAP_TYPE
 static UINT buffer_elements(const ShimResourceDesc *resource)
 {
 	return resource->byte_width / (resource->stride ? resource->stride : 4);
+}
+
+template <class View, class Interface>
+static HRESULT finish_view(View *view, Interface **out)
+{
+	ShimSetViewRange(&view->v);
+	if (ShimNative()) {
+		HRESULT hr = VkShimCreateView(&view->v);
+		if (FAILED(hr)) {
+			view->Release();
+			return hr;
+		}
+	} else
+		ShimRecreateView(&view->v);
+
+	*out = view;
+	return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE ShimDevice::CreateShaderResourceView(ID3D11Resource *pResource, const D3D11_SHADER_RESOURCE_VIEW_DESC *pDesc, ID3D11ShaderResourceView **ppSRView)
@@ -898,11 +943,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateShaderResourceView(ID3D11Resource *p
 	view->mDesc = desc;
 	view->v.kind = ShimView::SRV;
 	view->v.desc12.srv = desc12;
-	ShimSetViewRange(&view->v);
-	ShimRecreateView(&view->v);
-
-	*ppSRView = view;
-	return S_OK;
+	return finish_view(view, ppSRView);
 }
 
 HRESULT STDMETHODCALLTYPE ShimDevice::CreateUnorderedAccessView(ID3D11Resource *pResource, const D3D11_UNORDERED_ACCESS_VIEW_DESC *pDesc, ID3D11UnorderedAccessView **ppUAView)
@@ -994,11 +1035,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateUnorderedAccessView(ID3D11Resource *
 	view->mDesc = desc;
 	view->v.kind = ShimView::UAV;
 	view->v.desc12.uav = desc12;
-	ShimSetViewRange(&view->v);
-	ShimRecreateView(&view->v);
-
-	*ppUAView = view;
-	return S_OK;
+	return finish_view(view, ppUAView);
 }
 
 HRESULT STDMETHODCALLTYPE ShimDevice::CreateRenderTargetView(ID3D11Resource *pResource, const D3D11_RENDER_TARGET_VIEW_DESC *pDesc, ID3D11RenderTargetView **ppRTView)
@@ -1045,10 +1082,10 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateRenderTargetView(ID3D11Resource *pRe
 
 	desc12.Format = desc.Format;
 	if (!pDesc || desc.Format == DXGI_FORMAT_UNKNOWN) {
-		D3D12_FEATURE_DATA_FORMAT_SUPPORT support = {resource.format};
+		UINT support = 0;
 		if (resource.format == DXGI_FORMAT_UNKNOWN
-		    || FAILED(dx12_shim->device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))
-		    || !(support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+		    || FAILED(CheckFormatSupport(resource.format, &support))
+		    || !(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET))
 			return E_INVALIDARG;
 		desc12.Format = desc.Format = resource.format;
 	}
@@ -1095,11 +1132,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateRenderTargetView(ID3D11Resource *pRe
 	view->mDesc = desc;
 	view->v.kind = ShimView::RTV;
 	view->v.desc12.rtv = desc12;
-	ShimSetViewRange(&view->v);
-	ShimRecreateView(&view->v);
-
-	*ppRTView = view;
-	return S_OK;
+	return finish_view(view, ppRTView);
 }
 
 HRESULT STDMETHODCALLTYPE ShimDevice::CreateDepthStencilView(ID3D11Resource *pResource, const D3D11_DEPTH_STENCIL_VIEW_DESC *pDesc, ID3D11DepthStencilView **ppDepthStencilView)
@@ -1185,11 +1218,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateDepthStencilView(ID3D11Resource *pRe
 	view->mDesc = desc;
 	view->v.kind = ShimView::DSV;
 	view->v.desc12.dsv = desc12;
-	ShimSetViewRange(&view->v);
-	ShimRecreateView(&view->v);
-
-	*ppDepthStencilView = view;
-	return S_OK;
+	return finish_view(view, ppDepthStencilView);
 }
 
 // -----------------------------------------------------------------------------
@@ -1571,6 +1600,18 @@ void ShimReflectShader(ShimShader *shader)
 	reflect_shader(shader);
 }
 
+bool ShimSetShaderSpirv(ID3D11DeviceChild *shader, ID3DBlob *bytecode, std::string *errors)
+{
+	if (bytecode->GetBufferSize() % sizeof(uint32_t))
+		return false;
+	auto *object = ShimShaderOf(shader);
+	std::vector<uint32_t> code(bytecode->GetBufferSize() / sizeof(uint32_t));
+	memcpy(code.data(), bytecode->GetBufferPointer(), bytecode->GetBufferSize());
+	VkShimShaderInfo info{};
+	return ShimSupportsShaderSpirv(code) && VkShimFinishSpirv(&code, object->stage, &info, errors)
+		&& VkShimAttachShader(object, code, info);
+}
+
 void ShimSetShaderDxil(ID3D11DeviceChild *shader, const void *bytecode, size_t length)
 {
 	ShimShader *dxbc = ShimShaderOf(shader), *dxil = new ShimShader();
@@ -1722,6 +1763,16 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateSamplerState(const D3D11_SAMPLER_DES
 
 	state = new ShimSamplerState();
 	state->mDesc = *pSamplerDesc;
+	if (ShimNative()) {
+		HRESULT hr = VkShimCreateSampler(state);
+		if (FAILED(hr)) {
+			state->Release();
+			*ppSamplerState = nullptr;
+			return hr;
+		}
+		*ppSamplerState = state;
+		return S_OK;
+	}
 	state->mHandle = Dx12ShimAllocDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 	if (!state->mHandle.ptr) {
 		state->Release();

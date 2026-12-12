@@ -1,3 +1,4 @@
+#include "../vk/shim/VkShimBridge.h"
 #include "Dx12Hooks.h"
 
 #include <vector>
@@ -115,6 +116,14 @@ static void device_created(const char *func, IUnknown *adapter, D3D_FEATURE_LEVE
 
 	if (Dx12IsD3D11Game()) {
 		Dx12LogInfo("  The game presents with D3D11, not wrapping\n");
+		return;
+	}
+
+	// The driver's own device for presenting Vulkan through DXGI. Its
+	// submission thread must not wait on the shim lock, which the native
+	// backend holds while it waits for Vulkan work behind that thread.
+	if (VkShimDeviceActive()) {
+		Dx12LogInfo("  A Vulkan device uses the native backend, not wrapping\n");
 		return;
 	}
 

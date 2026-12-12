@@ -67,7 +67,14 @@ class ShimDevice;
 struct ShimResource;
 struct ShimView;
 
+enum Dx12ShimBackend {
+	DX12_SHIM_BACKEND_D3D12 = 0,
+	DX12_SHIM_BACKEND_VULKAN,
+};
+
 struct Dx12Shim {
+	Dx12ShimBackend backend;
+	// Both D3D12 interfaces are NULL on the Vulkan backend.
 	ID3D12Device *device;
 	// The game's queue our commands are executed on
 	ID3D12CommandQueue *queue;
@@ -79,8 +86,17 @@ struct Dx12Shim {
 	bool hardware_adapter;
 };
 
-// NULL until Dx12ShimCreate succeeded
+// Published before [Constants] runs so its commands can use the host.
 extern Dx12Shim *dx12_shim;
+
+static inline bool ShimNative()
+{
+	return dx12_shim && dx12_shim->backend == DX12_SHIM_BACKEND_VULKAN;
+}
+
+bool ShimCreateNativeHost(bool hardware_adapter);
+void ShimDetachNativeHost();
+bool ShimPrepareAccess(ShimResource *resource, bool write, bool overwrite, bool *retry = nullptr);
 
 // Set when the DLL is being unloaded. What the engine keeps in static
 // variables is released after that, when neither the D3D12 objects behind it

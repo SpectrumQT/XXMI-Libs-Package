@@ -66,6 +66,8 @@ bool VkScopeUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size);
 // Before the shadow of a resource is written: what the above has threads of
 // its own fill in is waited for
 void VkScopeFinishRefresh(const ShimResource *resource);
+// Before returning the game's mapped buffers to it at submission.
+void VkScopeFinishRefresh();
 
 // After the configuration was read again
 void VkModsConfigReloaded();

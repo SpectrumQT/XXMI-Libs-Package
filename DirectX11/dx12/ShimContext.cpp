@@ -1,3 +1,4 @@
+#include "../vk/shim/VkShimBridge.h"
 #include "ShimContext.h"
 
 #include <bit>
@@ -822,6 +823,8 @@ void STDMETHODCALLTYPE ShimContext::Draw(UINT VertexCount, UINT StartVertexLocat
 {
 	if (Dx12InDrawScope())
 		Dx12ScopeDraw(false, VertexCount, 1, StartVertexLocation, 0, 0);
+	else if (ShimNative())
+		VkShimDraw(*mState, false, VertexCount, 1, StartVertexLocation, 0, 0);
 	else if (Dx12ShimPrepareDraw(mState, false))
 		Dx12ShimList()->DrawInstanced(VertexCount, 1, StartVertexLocation, 0);
 }
@@ -830,6 +833,8 @@ void STDMETHODCALLTYPE ShimContext::DrawInstanced(UINT VertexCountPerInstance, U
 {
 	if (Dx12InDrawScope())
 		Dx12ScopeDraw(false, VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation);
+	else if (ShimNative())
+		VkShimDraw(*mState, false, VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation);
 	else if (Dx12ShimPrepareDraw(mState, false))
 		Dx12ShimList()->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 }
@@ -838,6 +843,8 @@ void STDMETHODCALLTYPE ShimContext::DrawIndexed(UINT IndexCount, UINT StartIndex
 {
 	if (Dx12InDrawScope())
 		Dx12ScopeDraw(true, IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0);
+	else if (ShimNative())
+		VkShimDraw(*mState, true, IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0);
 	else if (Dx12ShimPrepareDraw(mState, true))
 		Dx12ShimList()->DrawIndexedInstanced(IndexCount, 1, StartIndexLocation, BaseVertexLocation, 0);
 }
@@ -846,6 +853,8 @@ void STDMETHODCALLTYPE ShimContext::DrawIndexedInstanced(UINT IndexCountPerInsta
 {
 	if (Dx12InDrawScope()) {
 		Dx12ScopeDraw(true, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+	} else if (ShimNative()) {
+		VkShimDraw(*mState, true, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 	} else if (Dx12ShimPrepareDraw(mState, true)) {
 		Dx12ShimList()->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
 			BaseVertexLocation, StartInstanceLocation);
@@ -876,15 +885,16 @@ bool ShimContext::DrawApart(bool indexed, UINT count, UINT instances, UINT start
 		mState->viewports[0] = viewport;
 		mState->viewport_count = 1;
 	}
-	prepared = Dx12ShimPrepareDraw(mState, indexed);
+	prepared = ShimNative() ? VkShimDraw(*mState, indexed, count, instances, start, base_vertex, start_instance)
+		: Dx12ShimPrepareDraw(mState, indexed);
 	if (viewport_lent)
 		mState->viewport_count = 0;
 	for (i = 0; i < ARRAYSIZE(stages); i++) {
 		for (UINT mask = cbs[i]; mask; mask &= mask - 1)
 			mState->stages[stages[i]].cbs[std::countr_zero(mask)] = NULL;
 	}
-	if (!prepared)
-		return false;
+	if (!prepared || ShimNative())
+		return prepared;
 
 	if (indexed)
 		Dx12ShimList()->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
@@ -922,6 +932,8 @@ static Dx12GraphicsCommandList* post_skin_dispatch_list(const ShimState *state, 
 
 static bool dispatch_mod(const ShimState *state, Dx12GraphicsCommandList *game_list, UINT x, UINT y, UINT z)
 {
+	if (ShimNative())
+		return VkShimDispatch(*state, x, y, z);
 	if (!game_list) {
 		if (!Dx12ShimPrepareDispatch(state))
 			return false;
@@ -978,7 +990,7 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 				uavs |= 1ull << slot;
 			}
 		}
-		auto *game_list = post_skin_dispatch_list(mState, shader);
+		auto *game_list = ShimNative() ? nullptr : post_skin_dispatch_list(mState, shader);
 		prepared = dispatch_mod(mState, game_list, x, y, z);
 		for (UINT mask = cbs; mask; mask &= mask - 1)
 			stage->cbs[std::countr_zero(mask)] = NULL;
@@ -996,6 +1008,8 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 
 void STDMETHODCALLTYPE ShimContext::ClearRenderTargetView(ID3D11RenderTargetView *pRenderTargetView, const FLOAT ColorRGBA[4])
 {
+	if (ShimNative())
+		return VkShimClearColor(ShimViewOf(pRenderTargetView), ColorRGBA, false);
 	ShimView *view = ShimViewOf(pRenderTargetView);
 
 	if (!view || !Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_RENDER_TARGET))
@@ -1006,6 +1020,8 @@ void STDMETHODCALLTYPE ShimContext::ClearRenderTargetView(ID3D11RenderTargetView
 
 void STDMETHODCALLTYPE ShimContext::ClearDepthStencilView(ID3D11DepthStencilView *pDepthStencilView, UINT ClearFlags, FLOAT Depth, UINT8 Stencil)
 {
+	if (ShimNative())
+		return VkShimClearDepth(ShimViewOf(pDepthStencilView), ClearFlags, Depth, Stencil);
 	ShimView *view = ShimViewOf(pDepthStencilView);
 
 	if (!view)
@@ -1042,6 +1058,8 @@ static bool prepare_uav_clear(ShimView *view, D3D12_GPU_DESCRIPTOR_HANDLE *gpu)
 
 void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView *pUnorderedAccessView, const UINT Values[4])
 {
+	if (ShimNative())
+		return VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, true);
 	ShimView *view = ShimViewOf(pUnorderedAccessView);
 	D3D12_UNORDERED_ACCESS_VIEW_DESC words = {};
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu, shown;
@@ -1082,6 +1100,8 @@ void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11Unordered
 
 void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView *pUnorderedAccessView, const FLOAT Values[4])
 {
+	if (ShimNative())
+		return VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, false);
 	ShimView *view = ShimViewOf(pUnorderedAccessView);
 	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
 
@@ -1127,6 +1147,8 @@ static HRESULT fetch_readback(ShimResource *resource, UINT byte_width, bool wait
 	if (!resource->readback_pending)
 		return resource->readback_lost ? E_FAIL : S_OK;
 
+	if (ShimNative())
+		return VkShimFetchReadback(resource, byte_width, wait);
 	UINT64 completed = Dx12ShimFence(nullptr)->GetCompletedValue();
 	if (completed == UINT64_MAX)
 		return DXGI_ERROR_DEVICE_REMOVED;
@@ -1217,7 +1239,9 @@ void STDMETHODCALLTYPE ShimContext::UpdateSubresource(ID3D11Resource *pDstResour
 		return;
 
 	if (!is_buffer(resource)) {
-		if (pDstBox)
+		if (pDstBox && ShimNative())
+			VkShimWriteImage(resource, DstSubresource, pSrcData, SrcRowPitch, SrcDepthPitch, pDstBox);
+		else if (pDstBox)
 			Dx12ShimNotImplemented("ShimContext::UpdateSubresource of part of a texture", &reported);
 		else
 			ShimWriteSubresource(resource, DstSubresource, pSrcData, SrcRowPitch, SrcDepthPitch);
@@ -1231,6 +1255,13 @@ void STDMETHODCALLTYPE ShimContext::UpdateSubresource(ID3D11Resource *pDstResour
 		return;
 	size = min(size, desc.byte_width - offset);
 
+	if (resource->vk && !ShimUploadShadow(resource, 0, UINT64_MAX))
+		return;
+	if (resource->vk && !resource->cpu_only && resource->readback_pending) {
+		if (size != desc.byte_width && FAILED(fetch_readback(resource, desc.byte_width, true)))
+			return;
+		resource->readback_pending = false;
+	}
 	VkScopeFinishRefresh(resource);
 	shadow_whole = !resource->shadow.empty() && resource->shadow_version == resource->version;
 	if (!resource->shadow.empty())
@@ -1338,13 +1369,15 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 		}
 		upload_bytes = info.desc.Width - upload_offset;
 	}
-	if (!ShimUploadShadow(src, src_offset, size)) {
+	if (!ShimUploadShadow(src, src_offset, size) || (dst->vk && !ShimUploadShadow(dst, 0, UINT64_MAX))) {
 		if (game_list)
 			Dx12ScopePostSkinFailed();
 		return;
 	}
 	src_in_shadow = src->cpu_only && !src->readback_pending && !src->readback_lost;
 	ShimReadShadow(src, src_offset, size);
+	if (ShimNative() && src->cpu_only && !src_in_shadow && SUCCEEDED(fetch_readback(src, src_desc.ByteWidth, true)))
+		src_in_shadow = true;
 	if (src->cpu_only && !src_in_shadow) {
 		// Possible once the GPU is done, but nothing asks for it
 		Dx12ShimNotImplemented("Copying from a staging buffer the GPU has not filled yet", &from_staging_reported);
@@ -1428,8 +1461,15 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 				dst->readback_pending = false;
 				dst->readback_lost = false;
 			}
-		} else if (src->resource && create_readback(dst) && Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
-			Dx12ShimList()->CopyBufferRegion(dst->readback, dst_offset, src->resource, src_offset, size);
+		} else {
+			if (ShimNative()) {
+				if (!VkShimCopyBuffer(dst, dst_offset, src, src_offset, size))
+					return;
+			} else {
+				if (!src->resource || !create_readback(dst) || !Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE))
+					return;
+				Dx12ShimList()->CopyBufferRegion(dst->readback, dst_offset, src->resource, src_offset, size);
+			}
 			// The fence of a copy not read yet is about to be forgotten
 			if (dst->readback_pending && Dx12ShimSubmissionDiscarded(dst->readback_fence))
 				dst->readback_lost = true;
@@ -1443,6 +1483,8 @@ void ShimContext::CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *
 
 	if (src_in_shadow) {
 		ShimWriteBuffer(dst, dst_offset, src->shadow.data() + src_offset, size);
+	} else if (ShimNative()) {
+		VkShimCopyBuffer(dst, dst_offset, src, src_offset, size);
 	} else if (dst->resource && (game = game_source(src, &game_offset, &game_bytes))) {
 		// Reading past the end of the game's buffer fails our list's
 		// Close(), and executing that removes the device
@@ -1499,6 +1541,8 @@ void STDMETHODCALLTYPE ShimContext::CopySubresourceRegion(ID3D11Resource *pDstRe
 	if (dst->dimension != src->dimension || (dst == src && DstSubresource == SrcSubresource))
 		return;
 
+	if (ShimNative())
+		return VkShimCopyImage(dst, DstSubresource, DstX, DstY, DstZ, src, SrcSubresource, pSrcBox);
 	dst_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	src_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 	if (!src->resource || !dst->resource)
@@ -1537,6 +1581,12 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		return;
 	}
 
+	if (ShimNative()) {
+		if (dst != src && dst->dimension == src->dimension && subresource_count(src) == subresource_count(dst))
+			for (UINT i = 0; i < subresource_count(src); ++i)
+				VkShimCopyImage(dst, i, 0, 0, 0, src, i, nullptr);
+		return;
+	}
 	if (dst == src || !Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)
 	    || !Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, true))
 		return;

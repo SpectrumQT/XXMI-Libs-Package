@@ -8,11 +8,13 @@
 #include <DDSTextureLoader.h>
 #include "ResourceLoading.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cfloat>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <immintrin.h>
 #include <optional>
 #include <ranges>
 #include <sstream>
@@ -412,15 +414,19 @@ static void run_with_binding_changes(CommandListCommand *command, CommandListSta
 
 struct CommandProgram {
 	enum class Op : uint8_t {
-		BranchFalse, Jump, Call, Link, Assign, Parameter, Bind, Execute, ExecuteWithChanges,
+		BranchFalse, CachedBranch, Jump, Call, Link, Assign, Parameter, Bind, Execute, ExecuteWithChanges,
 		VulkanCompute, VulkanDraw, VulkanBinding
 	};
 	struct Instruction {
 		CommandListCommand *command;
 		Op op;
-		uint32_t operand{};
+		uint16_t cache{};
+		uint32_t operand;
 		uint32_t target{};
 		uint32_t batch{};
+
+		Instruction(CommandListCommand *command, Op op, uint32_t operand = 0)
+			: command(command), op(op), operand(operand) {}
 	};
 	struct Value {
 		CommandListExpression *expression;
@@ -430,14 +436,35 @@ struct CommandProgram {
 		explicit Value(CommandListExpression &expression);
 		float evaluate(CommandListState *state) const;
 	};
+	struct CachePlan {
+		static constexpr size_t max_inputs = 4;
+		struct Slot {
+			uint64_t id;
+			UINT inputs[max_inputs];
+			unsigned control;
+			union {
+				uint32_t next;
+				float value;
+			};
+		};
+		uint64_t id{};
+		std::array<CommandListOperand *, max_inputs> inputs{};
+
+		bool track(CommandListEvaluatable *node);
+		Slot &lookup(bool &hit) const;
+	};
 	std::vector<Instruction> code;
 	std::vector<Value> values;
 	std::vector<CommandList*> calls;
+	std::vector<CachePlan> caches;
 	struct VulkanCommands;
 	std::unique_ptr<VulkanCommands> vulkan;
 
 	void compile(CommandList &list, unsigned depth = 0);
 	void compile_call(CommandList &target, bool post);
+	void plan_caches();
+	float assignment_value(const Instruction &inst, CommandListState *state) const;
+	uint32_t branch(uint32_t pc, CommandListState *state) const;
 	bool can_run(const CommandList &list, const CommandListState &state) const;
 	void execute(CommandListState *state, ShimShader *compute = nullptr) const;
 	static void call(CommandList &list, CommandListState *state, bool recursive);
@@ -16796,6 +16823,7 @@ void CommandList::Compile()
 		compiled->vulkan = std::make_unique<CommandProgram::VulkanCommands>();
 		compiled->vulkan->specialize(*compiled);
 	}
+	compiled->plan_caches();
 	program = std::move(compiled);
 }
 
@@ -17033,6 +17061,127 @@ void CommandProgram::call(CommandList &list, CommandListState *state, bool recur
 	state->post = saved_post;
 }
 
+bool CommandProgram::CachePlan::track(CommandListEvaluatable *node)
+{
+	auto *operand = node->as_operand;
+	if (!operand) {
+		auto *op = dynamic_cast<CommandListOperator*>(node);
+		return op && is_deterministic_operator(op) && (!op->lhs || track(op->lhs.get())) && track(op->rhs.get());
+	}
+	if (operand->type == ParamOverrideType::VALUE)
+		return true;
+	if (operand->type != ParamOverrideType::INI_PARAM &&
+			(operand->type != ParamOverrideType::VARIABLE || !expression_is_stateless(operand)))
+		return false;
+
+	for (auto &input : inputs) {
+		if (!input) {
+			input = operand;
+			return true;
+		}
+		if (input->type != operand->type)
+			continue;
+		if (input->type == ParamOverrideType::VARIABLE ? input->var_ftarget == operand->var_ftarget :
+				input->param_idx == operand->param_idx && input->param_component == operand->param_component)
+			return true;
+	}
+	return false;
+}
+
+void CommandProgram::plan_caches()
+{
+	// A new program can reuse the previous program's address after F10 or a ShaderRegex relink.
+	static std::atomic<uint64_t> next_id{1};
+	for (uint32_t start = 0; start < code.size() && caches.size() < UINT16_MAX; ++start) {
+		auto &first = code[start];
+		if (first.cache || first.batch || (first.op != Op::BranchFalse && first.op != Op::Assign && first.op != Op::Parameter))
+			continue;
+		const auto &value = values[first.operand];
+		// A load or a single fast operator is cheaper than a lookup on its own.
+		const bool simple = value.expression->steps.empty() || (value.operation && value.operation->fast_op != FAST_OP_NONE);
+		if (simple && first.op != Op::BranchFalse)
+			continue;
+		CachePlan plan;
+		if (!plan.track(value.expression->evaluatable.get()))
+			continue;
+
+		// Follow nested tests or the false edges of an else-if chain. Only tests
+		// with this plan's index can be traversed without executing a command.
+		const auto index = static_cast<uint16_t>(caches.size() + 1);
+		if (first.op == Op::BranchFalse) {
+			uint32_t pc = start;
+			for (;;) {
+				const auto next = pc + 1 < code.size() && code[pc + 1].op == Op::BranchFalse ? pc + 1 : code[pc].target;
+				if (next >= code.size())
+					break;
+				auto &test = code[next];
+				if (test.op != Op::BranchFalse || test.cache || test.batch)
+					break;
+				CachePlan extended = plan;
+				if (!extended.track(values[test.operand].expression->evaluatable.get()))
+					break;
+				plan = extended;
+				test.cache = index;
+				pc = next;
+			}
+			if (simple && pc == start)
+				continue;
+			first.op = Op::CachedBranch;
+		}
+		first.cache = index;
+		plan.id = next_id.fetch_add(1, std::memory_order_relaxed);
+		caches.push_back(plan);
+	}
+}
+
+CommandProgram::CachePlan::Slot &CommandProgram::CachePlan::lookup(bool &hit) const
+{
+	// Programs can run on multiple contexts. Keep results thread-local and
+	// compare exact bits: INI's === distinguishes signed zeros and NaN payloads.
+	static thread_local Slot slots[256]{};
+	auto &slot = slots[id % std::size(slots)];
+	// Rounding and denormal modes affect arithmetic, sticky exception flags do not.
+	const unsigned control = _mm_getcsr() & ~_MM_EXCEPT_MASK;
+	hit = slot.id == id && slot.control == control;
+	for (size_t i = 0; i < inputs.size() && inputs[i]; ++i) {
+		const auto &input = *inputs[i];
+		const float current = input.type == ParamOverrideType::VARIABLE ? *input.var_ftarget :
+			G->iniParams[input.param_idx].*input.param_component;
+		const auto bits = std::bit_cast<UINT>(current);
+		hit &= slot.inputs[i] == bits;
+		slot.inputs[i] = bits;
+	}
+	slot.id = id;
+	slot.control = control;
+	return slot;
+}
+
+float CommandProgram::assignment_value(const Instruction &inst, CommandListState *state) const
+{
+	if (!inst.cache)
+		return values[inst.operand].evaluate(state);
+	bool hit;
+	auto &slot = caches[inst.cache - 1].lookup(hit);
+	if (!hit)
+		slot.value = values[inst.operand].evaluate(state);
+	return slot.value;
+}
+
+uint32_t CommandProgram::branch(uint32_t pc, CommandListState *state) const
+{
+	const uint16_t index = code[pc].cache;
+	bool hit;
+	auto &slot = caches[index - 1].lookup(hit);
+	if (!hit) {
+		do {
+			const auto &test = code[pc];
+			pc = values[test.operand].evaluate(state) ? pc + 1 : test.target;
+		} while (pc < code.size() && code[pc].cache == index);
+		slot.next = pc;
+	}
+	return slot.next;
+}
+
 static bool indexed_draw(DrawCommandType type)
 {
 	return type == DrawCommandType::DRAW_INDEXED || type == DrawCommandType::DRAW_INDEXED_INSTANCED;
@@ -17227,6 +17376,9 @@ void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 			continue;
 		auto *cmd = instruction.command;
 		switch (instruction.op) {
+		case Op::CachedBranch:
+			pc = branch(static_cast<uint32_t>(pc - 1), state);
+			break;
 		case Op::BranchFalse:
 			if (!values[instruction.operand].evaluate(state))
 				pc = instruction.target;
@@ -17245,7 +17397,7 @@ void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 			auto &var = *static_cast<VariableAssignment*>(cmd)->var;
 			const float old = var.fval;
 			LogVariableWrite(&var.fval);
-			var.fval = values[instruction.operand].evaluate(state);
+			var.fval = assignment_value(instruction, state);
 			if ((var.flags & VariableFlags::PERSIST) && var.fval != old)
 				G->user_config_dirty = true;
 			break;
@@ -17254,7 +17406,7 @@ void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 			auto &param = *static_cast<ParamOverride*>(cmd);
 			auto &dest = G->iniParams[param.param_idx].*param.param_component;
 			const float old = dest;
-			dest = values[instruction.operand].evaluate(state);
+			dest = assignment_value(instruction, state);
 			state->update_params |= dest != old;
 			break;
 		}

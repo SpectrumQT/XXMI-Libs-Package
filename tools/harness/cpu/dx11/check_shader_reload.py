@@ -270,6 +270,52 @@ pre run = CommandListDefault
         assert "$result = 5412" in settings.read_text().splitlines(), "F10 kept the previous command list"
 
 
+def check_command_dependencies(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+    (directory / "d3dx.ini").write_text("""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+global $mode = 0
+global $digit = 0
+[CommandListAppend]
+if $mode == 0
+    if x0 === -0.0
+        $digit = 2
+    else
+        $digit = 1
+    endif
+else if $mode == 1
+    $digit = 3
+else
+    $digit = 4
+endif
+y0 = ($digit + 1) * 2
+$result = $result * 10 + y0 / 2
+[Present]
+$result = 0
+$mode = 0
+x0 = 0
+run = CommandListAppend
+y0 = 0
+run = CommandListAppend
+x0 = -0.0
+run = CommandListAppend
+$mode = 1
+run = CommandListAppend
+$mode = 2
+run = CommandListAppend
+""")
+    with harness(directory) as reload:
+        reload()
+        assert "$result = 22345" in settings.read_text().splitlines(), "a repeated run lost a write or used stale inputs"
+
+
 def check_locked_user_config(directory):
     ini = directory / "d3dx.ini"
     settings = directory / "d3dx_user.ini"
@@ -326,5 +372,6 @@ if __name__ == "__main__":
         check_disk_cache(directory)
         check_disk_cache_preprocessor_warning(directory)
         check_command_list_redirect(directory)
+        check_command_dependencies(directory)
         check_locked_user_config(directory)
     print("F10 cursor, window position, custom shader and persistent settings checks passed")

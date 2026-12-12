@@ -137,6 +137,11 @@ struct Dx12RootSignatureInfo {
 		BYTE type{}, reg{}, parameter{};
 	};
 	mutable std::atomic<RegisterEntry> registers[64]{};
+	struct PixelTable {
+		UINT offset{};
+		UINT parameter = UINT_MAX;
+	};
+	PixelTable pixel_srvs[32];
 	// What it was created from, for Dx12ExtendRootSignature
 	std::vector<BYTE> blob;
 	// For DrawPath: whether a register is one its shaders can be given

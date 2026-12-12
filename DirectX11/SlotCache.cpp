@@ -1,4 +1,5 @@
 #include "SlotCache.h"
+#include "CommandSimd.h"
 
 #include <algorithm>
 #include <bit>
@@ -408,6 +409,14 @@ void SlotCache::SetShaderResources(ID3D11DeviceContext1 *context, wchar_t shader
 		return;
 
 	Stage &stage = stages[index];
+	if (count >= 8 && count <= 32) {
+		const auto range = std::bitset<SRV_SLOT_COUNT>((1ull << count) - 1) << first;
+		if ((stage.srv.has & range) == range &&
+				!CommandSimd::differences(stage.srv.current + first, views, count) &&
+				std::all_of(stage.srv_generation + first, stage.srv_generation + first + count,
+					[this](uint32_t generation) { return generation == output_generation; }))
+			return;
+	}
 
 	for (UINT i = 0; i < count; i++) {
 		UINT slot = first + i;
@@ -417,6 +426,8 @@ void SlotCache::SetShaderResources(ID3D11DeviceContext1 *context, wchar_t shader
 			// so a match with what was known says nothing about what it holds now.
 			// It is bound by the next flush, together with the slots around it.
 			Helpers::forget_context(stage.srv, slot);
+		} else if (stage.srv.has[slot] && stage.srv.current[slot] == views[i]) {
+			continue;
 		}
 
 		Helpers::set_current(stage.srv, slot, views[i]);

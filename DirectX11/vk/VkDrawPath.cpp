@@ -178,6 +178,8 @@ static int stage_of(VkShaderStageFlagBits stage)
 
 // The vertex bindings kept track of, which are more than a mesh has streams
 const UINT MAX_VBS = 16;
+const UINT MAX_SETS = 8;
+const UINT SCOPE_SRVS = 32;
 
 // What a shader reads, by the register a D3D11 one would have it at. Vulkan
 // has none for a mod to name it by, a shader says which binding of which
@@ -187,6 +189,8 @@ const UINT MAX_VBS = 16;
 // mods of the game this was written for expect what they look for.
 struct ShaderLayout {
 	std::vector<SpirvBinding> cbs, views;
+	UINT textures_by_set[MAX_SETS]{};
+	UINT texture_sets{};
 	// Which of the views the code samples, in the order it first does
 	std::vector<uint8_t> sampled;
 	// What the assembly of the shader would declare were it a D3D11 one,
@@ -387,6 +391,15 @@ static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
 	if (G->vk_buffers_first && stage >= 0 && stage != DX12_STAGE_PS && stage != DX12_STAGE_CS) {
 		std::stable_partition(layout->views.begin(), layout->views.end(),
 			[](const SpirvBinding &view) { return view.kind == SPIRV_SSBO; });
+	}
+	if (stage == DX12_STAGE_PS) {
+		for (UINT slot = 0; slot < layout->views.size() && slot < SCOPE_SRVS; ++slot) {
+			const auto &view = layout->views[slot];
+			if ((view.kind == SPIRV_TEXTURE || view.kind == SPIRV_TEXTURE_SAMPLER) && view.set < MAX_SETS) {
+				layout->textures_by_set[view.set] |= 1u << slot;
+				layout->texture_sets |= 1u << view.set;
+			}
+		}
 	}
 	for (uint32_t sampled : info.sampled) {
 		for (i = 0; i < layout->views.size() && i < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT; i++) {
@@ -4111,9 +4124,6 @@ void VkModsForgetDevice(VkDevice device)
 // -----------------------------------------------------------------------------
 // Descriptor sets: the buffers the game has at the bindings its shaders read
 
-// How many sets of a command buffer are kept track of, and how many of the
-// offsets each is bound with
-const UINT MAX_SETS = 8;
 const UINT MAX_DYNAMIC = 16;
 const UINT MAX_BINDINGS = 256;
 
@@ -6415,8 +6425,6 @@ static bool draw_is_boring(Pipeline *pipeline, const CmdState *state, bool index
 // -----------------------------------------------------------------------------
 // The engine, for a draw of the game
 
-const UINT SCOPE_SRVS = 32;
-
 struct Scope {
 	VkCommandBuffer cmd;
 	CmdState state;
@@ -7001,36 +7009,33 @@ void VkScopePrefetchShaderResources(int stage, UINT slots)
 	const ShaderLayout *shader = scope->state.pipeline->layouts[stage];
 	if (!shader)
 		return;
-	unsigned long slot;
-	UINT textures = 0;
-	for (UINT pending = slots; _BitScanForward(&slot, pending); pending &= pending - 1) {
-		if (slot >= shader->views.size())
-			continue;
-		const SpirvBinding &view = shader->views[slot];
-		if ((view.kind == SPIRV_TEXTURE || view.kind == SPIRV_TEXTURE_SAMPLER)
-		    && view.set < MAX_SETS && scope->state.sets[view.set])
-			textures |= 1u << slot;
+	unsigned long slot, set;
+	UINT textures = 0, sets = 0;
+	for (UINT pending = shader->texture_sets; _BitScanForward(&set, pending); pending &= pending - 1) {
+		const UINT mask = shader->textures_by_set[set] & slots;
+		if (mask && scope->state.sets[set]) {
+			textures |= mask;
+			sets |= 1u << set;
+		}
 	}
 	if (!textures || !(textures & (textures - 1)))
 		return;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_SRV_LOOKUP);
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_VK_SRV);
 	Timed timed(TIMED_ANSWERS);
-	const DescriptorSet *sets[MAX_SETS] = {};
-	UINT found_sets = 0;
 	VkImageView images[SCOPE_SRVS] = {};
 
 	const bool track_views = G->track_texture_subresources;
 	const UINT known = track_views ? 0 : textures & scope->original_formats_asked;
 	if (textures != known) {
 		AcquireSRWLockShared(&descriptor_lock);
-		for (UINT pending = textures & ~known; _BitScanForward(&slot, pending); pending &= pending - 1) {
-			const SpirvBinding &view = shader->views[slot];
-			if (!(found_sets & (1u << view.set))) {
-				sets[view.set] = find_set(scope->state.sets[view.set]);
-				found_sets |= 1u << view.set;
-			}
-			images[slot] = bound_image(sets[view.set], view.binding);
+		for (; _BitScanForward(&set, sets); sets &= sets - 1) {
+			UINT pending = shader->textures_by_set[set] & textures & ~known;
+			if (!pending)
+				continue;
+			const auto *bound = find_set(scope->state.sets[set]);
+			for (; _BitScanForward(&slot, pending); pending &= pending - 1)
+				images[slot] = bound_image(bound, shader->views[slot].binding);
 		}
 		ReleaseSRWLockShared(&descriptor_lock);
 	}

@@ -651,6 +651,11 @@ void Dx12RegisterRootSignature(void **ppvRootSignature, const void *blob, SIZE_T
 		info->parameters.clear();
 	} else {
 		info->blob.assign((const BYTE*)blob, (const BYTE*)blob + size);
+		for (UINT reg = 0; reg < std::size(info->pixel_srvs); ++reg) {
+			Dx12RegisterLocation location;
+			if (Dx12LocateRegister(info, DX12_STAGE_PS, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, &location) && location.table)
+				info->pixel_srvs[reg] = { location.offset, location.parameter };
+		}
 		for (int stage = DX12_STAGE_VS; stage < DX12_STAGE_CS; stage++) {
 			for (UINT reg = 0; reg < DX12_CB_SIZES; reg++) {
 				Dx12RegisterLocation location;

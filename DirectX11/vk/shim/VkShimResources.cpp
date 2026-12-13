@@ -410,7 +410,48 @@ HRESULT VkShimFormatSupport(DXGI_FORMAT format, UINT *support)
 	return S_OK;
 }
 
-void VkShimDestroyResource(ShimResource *r) { VkShimRetire(r->vk); }
+// The game and the shim retire commands on separate timelines. A draw
+// using the original allocation keeps it until both are finished.
+void VkShimReleaseResource(VkShimResourceState *state)
+{
+	if (state && !--state->owners)
+		VkShimRetire(state);
+}
+
+void VkShimDestroyResource(ShimResource *r) { VkShimReleaseResource(r->vk); }
+
+static bool shareable(VkDevice device, ShimResource *r)
+{
+	return r->read_only_file && !r->cpu_only && !r->foreign && !r->write_pending && !r->upload_pending
+		&& vkshim && vkshim->device == device && VkShimAccessible(r, false);
+}
+
+VkShimResourceState *VkShimAcquireFileBuffer(VkDevice device, ShimResource *r, VkBuffer *buffer)
+{
+	if (!shareable(device, r) || !r->vk->buffer || r->vk->mapped)
+		return nullptr;
+	*buffer = r->vk->buffer;
+	++r->vk->owners;
+	return r->vk;
+}
+
+VkShimResourceState *VkShimAcquireFileImage(VkDevice device, ShimResource *r, VkFormat format, VkImageView *view)
+{
+	if (!shareable(device, r) || !r->vk->image || r->vk->format != format
+			|| r->vk->rest != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || r->vk->aspects != VK_IMAGE_ASPECT_COLOR_BIT)
+		return nullptr;
+	VkImageViewCreateInfo info = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	info.image = r->vk->image;
+	info.format = format;
+	info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	info.subresourceRange = r->vk->range;
+	VkImageView created;
+	if (vkshim->api.CreateImageView(device, &info, nullptr, &created) != VK_SUCCESS)
+		return nullptr;
+	*view = created;
+	++r->vk->owners;
+	return r->vk;
+}
 void VkShimDestroyView(ShimView *v)
 {
 	VkShimForgetFramebuffers(v->vk);

@@ -115,6 +115,7 @@ static struct {
 	// being brought, or it cannot be
 	unsigned patch_wanted, patch_drawn, patch_shader_pending, patch_pipeline_pending, patch_texture_pending, patch_impossible;
 	unsigned textures_made, textures_failed, textures_set, textures_shared;
+	unsigned direct_buffers, direct_images;
 	unsigned apart_draws, textures_shown;
 	UINT64 textures_bytes;
 	UINT64 wait_ticks, engine_ticks;
@@ -2370,6 +2371,7 @@ struct MirrorBlock {
 
 struct Mirror {
 	VkBuffer buffer;
+	VkShimResourceState *native;
 	MirrorBlock *block;
 	// The part of the block the buffer has
 	VkDeviceSize block_offset, block_bytes;
@@ -2393,6 +2395,7 @@ struct RetiredMirror {
 	MirrorBlock *block;
 	VkDeviceSize block_offset, block_bytes;
 	UINT frame;
+	VkShimResourceState *native;
 };
 
 // Frames before this one gave out nothing for mods that a command buffer of
@@ -2492,7 +2495,7 @@ static void unplace(MirrorBlock *block, VkDeviceSize offset, VkDeviceSize bytes)
 static void retire_mirror(const Mirror *mirror)
 {
 	if (!mirror->shared)
-		retired_mirrors.push_back({ mirror->buffer, mirror->block, mirror->block_offset, mirror->block_bytes, mods_frame });
+		retired_mirrors.push_back({ mirror->buffer, mirror->block, mirror->block_offset, mirror->block_bytes, mods_frame, mirror->native });
 }
 
 static void destroy_retired_mirrors(bool all)
@@ -2504,8 +2507,12 @@ static void destroy_retired_mirrors(bool all)
 			retired_mirrors[kept++] = retired;
 			continue;
 		}
-		api.DestroyBuffer(mods_device, retired.buffer, NULL);
-		unplace(retired.block, retired.block_offset, retired.block_bytes);
+		if (retired.native)
+			VkShimReleaseResource(retired.native);
+		else {
+			api.DestroyBuffer(mods_device, retired.buffer, NULL);
+			unplace(retired.block, retired.block_offset, retired.block_bytes);
+		}
 	}
 	retired_mirrors.resize(kept);
 }
@@ -2553,6 +2560,14 @@ static Mirror* mirror_of(ShimBuffer *buffer)
 	}
 
 	info.size = data ? min((size_t)buffer->mDesc.ByteWidth, resource->shadow.size()) : buffer->mDesc.ByteWidth;
+	if (ShimNative() && (mirror.native = VkShimAcquireFileBuffer(mods_device, resource, &mirror.buffer))) {
+		mirror.size = info.size;
+		mirror.version = resource->version;
+		mirror.used = mods_frame;
+		resource->mirrored = true;
+		stats.direct_buffers++;
+		return &(mirrors[resource] = mirror);
+	}
 	if (!data && !ShimNative() && share_from_gpu(resource, 0, info.size, info.size, &mirror.buffer, &mirror.offset)) {
 		mirror.size = info.size;
 		mirror.version = resource->version;
@@ -3500,6 +3515,8 @@ struct ModTexture {
 	VkImage image;
 	VkImageView view;
 	VkImageViewType view_type;
+	VkShimResourceState *native;
+	VkFormat format;
 	ImageBlock *block;
 	VkDeviceSize block_offset, block_bytes;
 	// ShimResource::version of the contents
@@ -3594,6 +3611,8 @@ static void destroy_texture(const ModTexture *texture)
 {
 	if (texture->view)
 		api.DestroyImageView(mods_device, texture->view, NULL);
+	if (texture->native)
+		VkShimReleaseResource(texture->native);
 	if (texture->image)
 		api.DestroyImage(mods_device, texture->image, NULL);
 	if (texture->block) {
@@ -3881,13 +3900,22 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
 	ShimResource *resource = view->resource;
 	D3D12_RESOURCE_DESC desc;
 	ModTexture *texture;
-	VkFormat format;
+	VkFormat format = vk_texture_format(view->format);
 	UINT64 copied;
 
 	if ((ShimNative() ? !resource->vk : !resource->resource) || queue_families.empty())
 		return VK_NULL_HANDLE;
 
+	const bool direct = ShimNative() && resource->read_only_file && format && slot->dim == 1 && !slot->arrayed
+		&& resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && resource->desc.SampleDesc.Count == 1
+		&& resource->desc.DepthOrArraySize == 1 && !view->range.mip && view->range.mips == resource->desc.MipLevels;
 	auto found = mod_textures.find(resource);
+	if (found != mod_textures.end() && found->second.native && (!direct || found->second.version != resource->version
+			|| resource->write_pending || found->second.format != format)) {
+		retired_textures.push_back({ found->second, mods_frame });
+		mod_textures.erase(found);
+		found = mod_textures.end();
+	}
 	if (found != mod_textures.end()) {
 		texture = &found->second;
 		if (!texture->view)
@@ -3896,12 +3924,18 @@ static VkImageView bring_texture(const ShimView *view, const SpirvBinding *slot)
 			return texture->view;
 	} else {
 		desc = ShimNative() ? resource->desc : resource->resource->GetDesc();
-		format = vk_texture_format(view->format);
 		if (!format)
 			format = vk_texture_format(desc.Format);
 
 		texture = &mod_textures[resource];
 		resource->mirrored = true;
+		if (direct && (texture->native = VkShimAcquireFileImage(mods_device, resource, format, &texture->view))) {
+			texture->version = resource->version;
+			texture->format = format;
+			texture->filled = true;
+			stats.direct_images++;
+			return texture->view;
+		}
 		if (resource->dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 || !format
 		    || !make_image(texture, &desc, format, slot)) {
 			destroy_texture(texture);
@@ -4113,7 +4147,9 @@ void VkModsForgetDevice(VkDevice device)
 		forget_patching();
 		for (auto &mirror : mirrors) {
 			mirror.first->mirrored = false;
-			if (!mirror.second.shared)
+			if (mirror.second.native)
+				VkShimReleaseResource(mirror.second.native);
+			else if (!mirror.second.shared)
 				api.DestroyBuffer(mods_device, mirror.second.buffer, NULL);
 		}
 		mirrors.clear();
@@ -9268,6 +9304,8 @@ static void report()
 		sprintf_s(dx12_frame_text, " (D3D12 frame %u)", dx12_frame);
 
 	// A note is cut off past a thousand characters
+	if (stats.direct_buffers || stats.direct_images)
+		VkDumpNote("  Native file allocations used directly: %u buffers, %u images\n", stats.direct_buffers, stats.direct_images);
 	VkDumpNote("Mods, frame %u%s, since the last of these lines: the engine saw %u draws and skipped %u, mods drew %u times "
 		"of which %u could not be made, %u buffers of mods copied (%llu KB, %u from the GPU), %Iu held; "
 		"index regions hashed %u, found as they were %u, by the copy that uploaded them %u, not mapped %u; per frame the draws took %.2f ms "

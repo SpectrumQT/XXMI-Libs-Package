@@ -1540,7 +1540,13 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 	SharedResourceKey key{ device, loader, buffer ? desc.BindFlags : (UINT)bind_flags,
 		buffer ? desc.MiscFlags : (UINT)misc_flags, buffer ? CustomColorSpace::DEFAULT : override_color_space,
 		desc.ByteWidth, desc.StructureByteStride };
-	const bool share = ShareableFromFile((D3D11_BIND_FLAG)key.bind_flags) && file.query_usn();
+	const bool read_only = ShareableFromFile((D3D11_BIND_FLAG)key.bind_flags);
+	const bool share = read_only && file.query_usn();
+	auto register_file = [&](ID3D11Resource *resource) {
+		TrackResourceAllocation(resource, ResourceOrigin::File);
+		if (read_only && dx12_shim && device == dx12_shim->shim_device && ShimNative())
+			ShimResourceOf(resource)->read_only_file = true;
+	};
 	const bool detect_srgb = loader == ResourceLoader::WIC && key.color_space == CustomColorSpace::DEFAULT
 		&& G->gForceDetectColorSpace;
 	ID3D11Resource *result = share ? FindByIdentity(key, file.identity, detect_srgb) : nullptr;
@@ -1564,7 +1570,7 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 		if (!share || !NextCandidate(key, length, hash, candidate)) {
 			Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_FILE_UPLOAD, filename.c_str(), length);
 			if (auto *uploaded = UploadFile(key, desc, file, samples)) {
-				TrackResourceAllocation(uploaded, ResourceOrigin::File);
+				register_file(uploaded);
 				spike.add_bytes(length);
 				if (share)
 					ShareFileResource(key, filename, file.identity, uploaded, hash, false);
@@ -1601,7 +1607,7 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 				result = buffer ? CreateBuffer(device, desc, file.data)
 					: CreateFileTexture(key, filename, file, wic ? &*wic : nullptr);
 				if (result)
-					TrackResourceAllocation(result, ResourceOrigin::File);
+					register_file(result);
 				if (result && share)
 					ShareFileResource(key, filename, file.identity, result, hash, png_srgb, candidate.full_hash);
 				break;

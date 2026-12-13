@@ -33,6 +33,7 @@ struct VkShimObject {
 };
 
 struct VkShimResourceState final : VkShimObject {
+	unsigned owners = 1;
 	UINT64 access_epoch{}, write_epoch{};
 	UINT64 last_write{};
 	struct BufferCopy {

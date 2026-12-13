@@ -94,6 +94,7 @@ struct ShimView;
 
 struct ShimResource {
 	struct VkShimResourceState *vk = nullptr;
+	bool read_only_file = false;
 	D3D11_RESOURCE_DIMENSION dimension;
 
 	// NULL for a buffer that only exists in shadow, and for a resource

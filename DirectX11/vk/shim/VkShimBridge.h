@@ -141,6 +141,9 @@ bool VkShimWriteBuffer(ShimResource *r, UINT64 offset, const void *data, UINT64 
 bool VkShimWriteImage(ShimResource *r, UINT index, const void *data, UINT pitch, UINT slice, const D3D11_BOX *box = nullptr);
 bool VkShimCopyBuffer(ShimResource *dst, UINT64 offset, ShimResource *src, UINT64 first, UINT64 bytes);
 bool VkShimRetainBuffer(ShimResource *dst, VkBuffer src, VkDeviceSize offset);
+VkShimResourceState *VkShimAcquireFileBuffer(VkDevice device, ShimResource *resource, VkBuffer *buffer);
+VkShimResourceState *VkShimAcquireFileImage(VkDevice device, ShimResource *resource, VkFormat format, VkImageView *view);
+void VkShimReleaseResource(VkShimResourceState *state);
 void VkShimCopyTexture(ShimResource *dst, ShimResource *src);
 void VkShimCopyImage(ShimResource *dst, UINT index, UINT x, UINT y, UINT z, ShimResource *src, UINT first, const D3D11_BOX *box);
 HRESULT VkShimFetchReadback(ShimResource *r, UINT bytes, bool wait);

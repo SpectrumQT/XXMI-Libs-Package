@@ -1,10 +1,15 @@
-"""Check a live shader override replacement in an isolated Vulkan run folder."""
+"""Check live config reloads in an isolated Vulkan run folder."""
 import argparse
+import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from threading import Timer
+import time
 
+
+EVENT_RELOADED = 1
 
 here = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
@@ -13,30 +18,106 @@ folder = parser.parse_args().folder.resolve()
 client = here.parent / "cpu/dx11/bin/client.exe"
 mod = folder / "Mods/test.ini"
 original = mod.read_bytes()
-try:
-    shutil.copyfile(here / "case/tests/test_plain.ini", mod)
-    with subprocess.Popen([folder / "harness.exe", "--pool", "--frames", "80", "--min-seconds", "5"],
-                          cwd=folder, stdout=subprocess.PIPE, text=True) as game:
-        timeout = Timer(30, game.kill)
+
+
+def picture_lines(output):
+    return [line for line in output.splitlines()
+            if line.startswith(("middle:", "corner:", "picture checksum "))]
+
+
+def run_with_reloads(initial_ini, steps, frames, min_seconds):
+    shutil.copyfile(here / "case/tests" / initial_ini, mod)
+    with subprocess.Popen([folder / "harness.exe", "--pool", "--frames", str(frames),
+                           "--min-seconds", str(min_seconds)],
+                          cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as game:
+        timeout = Timer(45, game.kill)
         timeout.start()
         try:
             with subprocess.Popen([client, str(game.pid), "--log", "reload.log"], cwd=folder,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as channel:
                 for line in channel.stdout:
                     if "connected in " in line:
-                        shutil.copyfile(here / "case/tests/test_compute.ini", mod)
-                        channel.stdin.write("reload\n")
-                        channel.stdin.flush()
                         break
                 else:
-                    raise RuntimeError("No desktop connection. Check Desktop.channel and the harness process.")
+                    output = game.communicate()[0]
+                    raise RuntimeError(
+                        f"No desktop connection (exit {game.returncode}). Check Desktop.channel.\n{output}"
+                    )
+
+                for next_ini, settle in steps:
+                    if settle:
+                        time.sleep(settle)
+                    shutil.copyfile(here / "case/tests" / next_ini, mod)
+                    try:
+                        channel.stdin.write("reload\n")
+                        channel.stdin.flush()
+                    except BrokenPipeError:
+                        output = game.communicate()[0]
+                        raise RuntimeError(
+                            f"Desktop channel closed before reloading {next_ini} (exit {game.returncode}).\n{output}"
+                        ) from None
+                    for line in channel.stdout:
+                        if not line.startswith("{"):
+                            continue
+                        event = json.loads(line)
+                        if event.get("type") == "Event" and event.get("message", {}).get("kind") == EVENT_RELOADED:
+                            break
+                    else:
+                        output = game.communicate()[0]
+                        raise RuntimeError(
+                            f"Reload of {next_ini} did not complete (exit {game.returncode}).\n{output}"
+                        )
                 output = game.communicate()[0]
                 if game.returncode:
-                    raise RuntimeError(output)
+                    raise RuntimeError(f"harness exited with {game.returncode}\n{output}")
+                return output
         finally:
             timeout.cancel()
+
+
+try:
+    output = run_with_reloads("test_plain.ini", [("test_compute.ini", 0)], frames=80, min_seconds=5)
     if "middle: 191 127 64 255" not in output or "corner: 191 127 64 255" not in output:
         raise AssertionError(f"Expected the compute override after reload.\n{output}")
     print("PASS: new compute override on the existing Vulkan pipeline")
+
+    shutil.copyfile(here / "case/tests/test_bc7.ini", mod)
+    expected = subprocess.run([folder / "harness.exe", "--pool", "--frames", "60", "--min-seconds", "0.5"],
+                              cwd=folder, capture_output=True, text=True, check=True)
+    want_bc7 = picture_lines(expected.stdout)
+    if len(want_bc7) != 3:
+        raise AssertionError(f"Unexpected test_bc7 baseline output:\n{expected.stdout}")
+
+    # Swap between small 4-mip RGBA/BC1 textures and a 4096x4096 13-mip BC7 texture
+    # across live reloads so freed ShimResource addresses are reused and retired
+    # mod textures/mirrors must be released rather than leaked or aliased.
+    output = run_with_reloads(
+        "test_texture.ini",
+        [("test_bc7.ini", 0.3), ("test_bc1.ini", 0.5), ("test_bc7.ini", 0.5)],
+        frames=700,
+        min_seconds=5,
+    )
+    got_bc7 = picture_lines(output)
+    if got_bc7 != want_bc7:
+        raise AssertionError(f"Picture after texture reloads differed.\nwant: {want_bc7}\ngot:  {got_bc7}")
+
+    log = (folder / "d3d11_log.txt").read_text(encoding="utf-8", errors="replace")
+    sections = log.split("> Reloaded config")
+    if len(sections) < 4:
+        raise AssertionError(f"Expected 3 config reloads in d3d11_log.txt, found {len(sections) - 1}.")
+    after_last_reload = sections[-1]
+    held = re.findall(r"(\d+) held in (\d+) blocks of memory", after_last_reload)
+    meshes = re.findall(r"(\d+) meshes copied\)", after_last_reload)
+    if not held or not meshes:
+        raise AssertionError("Expected 300-frame Vulkan report after the final reload in d3d11_log.txt.")
+    textures_held, texture_blocks = map(int, held[-1])
+    meshes_copied = int(meshes[-1])
+    if textures_held != 1 or texture_blocks != 1 or meshes_copied != 2:
+        raise AssertionError(
+            f"Stale Vulkan mod resources survived reload: "
+            f"textures_held={textures_held} (want 1), texture_blocks={texture_blocks} (want 1), "
+            f"meshes_copied={meshes_copied} (want 2)"
+        )
+    print(f"PASS: texture and mesh reloads released prior Vulkan resources ({textures_held} texture in {texture_blocks} block, {meshes_copied} meshes)")
 finally:
     mod.write_bytes(original)

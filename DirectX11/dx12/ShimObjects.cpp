@@ -131,11 +131,11 @@ HRESULT ShimPrivateData::SetInterface(REFGUID guid, const IUnknown *pData)
 
 void ShimDestroyResource(ShimResource *resource)
 {
+	if (resource->mirrored)
+		VkScopeForgetResource(resource);
 	if (resource->vk || ShimNative())
 		return VkShimDestroyResource(resource);
 	Dx12ShimForgetResource(resource);
-	if (resource->mirrored)
-		VkScopeForgetResource(resource);
 
 	if (resource->resource && !resource->foreign) {
 		Dx12ShimDeferRelease(resource->resource);

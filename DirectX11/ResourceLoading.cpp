@@ -1523,7 +1523,20 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 		return nullptr;
 	}
 
-	const auto desc = buffer ? BufferDesc((UINT)file.identity.size) : D3D11_BUFFER_DESC{};
+	auto desc = buffer ? BufferDesc((UINT)file.identity.size) : D3D11_BUFFER_DESC{};
+	// The only consumer would copy the entire file into an SRV of this
+	// layout. No other target may observe the original buffer descriptor.
+	if (has_shader_copy && parsed_targets == 1 && override_type == CustomResourceType::BUFFER
+			&& ShareableFromFile(bind_flags) && !bind_flags && !misc_flags
+			&& override_bind_flags == CustomResourceBindFlags::INVALID && override_misc_flags == ResourceMiscFlags::INVALID
+			&& override_format == (DXGI_FORMAT)-1 && override_array == -1 && override_byte_width == -1
+			&& desc.ByteWidth && desc.StructureByteStride && !(desc.StructureByteStride % 4)
+			&& desc.StructureByteStride <= D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES
+			&& !(desc.ByteWidth % desc.StructureByteStride)) {
+		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+		direct_shader_buffer = true;
+	}
 	SharedResourceKey key{ device, loader, buffer ? desc.BindFlags : (UINT)bind_flags,
 		buffer ? desc.MiscFlags : (UINT)misc_flags, buffer ? CustomColorSpace::DEFAULT : override_color_space,
 		desc.ByteWidth, desc.StructureByteStride };

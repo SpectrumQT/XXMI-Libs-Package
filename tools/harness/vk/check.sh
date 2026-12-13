@@ -472,7 +472,7 @@ log = Path(path).read_text(errors="replace")
 expected = dict(typed=2.5, structured=6.5, rw_typed=7.5, rw_structured=8.5,
                 gpu_copy=2.5, cpu_round_trip=2.5, clear_uint=12.0, clear_float=13.5,
                 pair_x=11, pair_y=29, pixel=14, cb_first=10, cb_second=32,
-                dds=1, clamp=1, bound=23, unbound=0, typed_as_structured=36)
+                dds=1, clamp=1, bound=23, unbound=0, typed_as_structured=36, file_buffer=3)
 if fixture == "draw":
     expected = dict(top=7, bottom=1, left=7, right=8, sum=14, near=7, far=7, empty_scissor=1,
                     texture_cb=12, linked=19, clockwise=7, counterclockwise=1, gs_source=1, gs_offset=7)

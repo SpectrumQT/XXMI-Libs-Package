@@ -9213,6 +9213,11 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 		|| override_type == CustomResourceType::RAW_BUFFER;
 	if (!filename.empty() || buffer) {
 		resource = filename.empty() ? SubstantiateBuffer(mOrigDevice1) : LoadFile(mOrigDevice1, buffer);
+		if (!resource && direct_shader_buffer) {
+			direct_shader_buffer = false;
+			has_shader_copy = false;
+			resource = LoadFile(mOrigDevice1, buffer);
+		}
 		if (resource) {
 			if (filename.empty())
 				TrackResourceAllocation(resource, ResourceOrigin::Generated);
@@ -9484,6 +9489,7 @@ void CustomResource::OverrideOutOfBandInfo(DXGI_FORMAT *format, UINT *stride)
 
 void CustomResource::ResetRuntimeState()
 {
+	direct_shader_buffer = false;
 	vk_buffer_binding.reset();
 	if (resource) {
 		resource->Release();
@@ -11031,6 +11037,7 @@ IniParserResult ResourceCopyTarget::ParseTargetCustomResource(const wchar_t*& ta
 		return IniParserResult::SYNTAX_ERROR;
 
 	static_custom_resource = &res->second;
+	++static_custom_resource->parsed_targets;
 	type = ResourceCopyTargetType::CUSTOM_RESOURCE;
 
 	return IniParserResult::TOKEN_FOUND;
@@ -12122,6 +12129,12 @@ static CommandListCommand* parse_resource_copy_operation(
 		if (dst_custom_resource)
 			dst_custom_resource->written_by_command_list = true;
 	}
+
+	if (options == ResourceCopyOptions::COPY && src.type == ResourceCopyTargetType::CUSTOM_RESOURCE
+			&& src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE
+			&& dst.type == ResourceCopyTargetType::SHADER_RESOURCE && !dst.slot_filter && !dst.slot_expression
+			&& dst.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE && src.StaticCustomResource())
+		src.StaticCustomResource()->has_shader_copy = true;
 
 	ResourceCopyOperation* operation = new ResourceCopyOperation();
 
@@ -16195,7 +16208,12 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 		dst_info.size = (UINT)src.member_args[1].GetValue(state);
 	}
 
-	if (options & ResourceCopyOptions::COPY_MASK)
+	const auto *file = src.StaticCustomResource();
+	const bool direct = file && file->direct_shader_buffer && file->resource == src_info.resource
+		&& options == ResourceCopyOptions::COPY && dst_target.type == ResourceCopyTargetType::SHADER_RESOURCE
+		&& !cache.source_region && !src_info.offset && !src_info.view && src_info.format == DXGI_FORMAT_UNKNOWN
+		&& src_info.stride == file->stride && src_info.size == file->buf_size;
+	if ((options & ResourceCopyOptions::COPY_MASK) && !direct)
 		have_destination = CopyToCachedResource(state, dst_target, &src_info, cache, &dst_info);
 	else
 		ReferenceSource(state, dst_target, &src_info, cache, &dst_info);

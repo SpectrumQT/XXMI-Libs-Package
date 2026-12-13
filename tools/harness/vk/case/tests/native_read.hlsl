@@ -8,6 +8,7 @@ Texture2D<float4> pixels : register(t1);
 StructuredBuffer<float2> pairs : register(t2);
 StructuredBuffer<float4> vectors : register(t3);
 Texture2D<float4> dds : register(t4);
+StructuredBuffer<float4> fileBuffer : register(t5);
 Buffer<float> probe : register(t7);
 SamplerState defaultSampler : register(s3);
 RWBuffer<float> result : register(u0);
@@ -24,4 +25,5 @@ void main()
 	result[6] = dds.SampleLevel(defaultSampler, float2(-1, 0.375), 1).g;
 	result[7] = probe[1];
 	result[8] = vectors[2].w;
+	result[9] = fileBuffer[22].x + 2 * fileBuffer[38].y;
 }

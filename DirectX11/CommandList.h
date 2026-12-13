@@ -814,6 +814,9 @@ public:
 	// copies or clears into. Such a resource may not share a GPU resource
 	// loaded from a file with another section, see ShareableFromFile():
 	bool written_by_command_list;
+	unsigned parsed_targets = 0;
+	bool has_shader_copy = false;
+	bool direct_shader_buffer = false;
 
 	// Used to override description when copying or synthesise resources
 	// from scratch:

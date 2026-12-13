@@ -14,6 +14,14 @@ to apply this behavior there; the DLL does not need rebuilding.
 
 ## Timing
 
+To profile shader work on D3D11, D3D12 or Vulkan, set `shader_cache_stats = 1`
+and `log_level = info` in `[Logging]`. The log gives cumulative counts and CPU
+times through frame 4 and every 300 frames. Patch time includes nested compiler
+operations. Queue wait measures the delay before a patch worker starts a job.
+Pending draws include D3D11 dispatches. Keep `vk_dump_hashes = 0` when measuring
+reuse since a dump needs the assembly text and bypasses SPIR-V cache reads.
+Use a fresh process for each disk-cache measurement.
+
 The `cpu/dx11`, `dx12` and `vk` harnesses run their frame thread on logical
 processor 4 at high priority and keep their other threads, including the
 driver's and the DLL's, off the logical processors of that core. When Windows

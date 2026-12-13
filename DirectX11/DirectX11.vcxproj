@@ -239,6 +239,7 @@
     <ClInclude Include="BindHazards.h" />
     <ClInclude Include="ResourceHash.h" />
     <ClInclude Include="ResourceLoading.h" />
+    <ClInclude Include="ShaderStats.h" />
     <ClInclude Include="ShaderRegex.h" />
     <ClInclude Include="..\vkeys.h" />
   </ItemGroup>

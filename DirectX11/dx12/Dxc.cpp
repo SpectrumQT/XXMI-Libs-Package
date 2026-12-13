@@ -1,4 +1,5 @@
 #include "Dxc.h"
+#include "../ShaderStats.h"
 
 #include <d3dcompiler.h>
 #include <dxcapi.h>
@@ -104,6 +105,7 @@ uint64_t Dx12DxcCacheIdentity()
 
 bool Dx12DxcValidate(const std::vector<BYTE> &bytecode)
 {
+	ShaderStats::Timer timer(ShaderStats::validate);
 	ComPtr<IDxcBlobEncoding> source;
 	ComPtr<IDxcOperationResult> result;
 	HRESULT status = E_FAIL;
@@ -118,6 +120,7 @@ bool Dx12DxcValidate(const std::vector<BYTE> &bytecode)
 
 bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, std::string *errors)
 {
+	ShaderStats::Timer timer(ShaderStats::disassemble);
 	DxcBuffer buffer = { bytecode, size, DXC_CP_ACP };
 	IDxcResult *result = NULL;
 	IDxcBlobUtf8 *disassembly = NULL, *diagnostics = NULL;
@@ -511,6 +514,7 @@ bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const 
 		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool preprocessed, ID3DBlob **bytecode, std::string *errors,
 		const std::vector<std::wstring> &extra)
 {
+	ShaderStats::Timer timer(ShaderStats::compile);
 	auto result = compile_hlsl(source, size, path, target, macros, compile_flags,
 		preprocessed ? HlslSource::Preprocessed : HlslSource::Original, errors, extra);
 	return get_bytecode(result.Get(), bytecode);
@@ -520,6 +524,7 @@ bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, con
 		const D3D_SHADER_MACRO *macros, UINT compile_flags, std::string *text, std::string *errors,
 		const std::vector<std::wstring> &extra)
 {
+	ShaderStats::Timer timer(ShaderStats::preprocess);
 	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, HlslSource::Preprocess, errors, extra);
 	ComPtr<IDxcBlobUtf8> preprocessed;
 	if (!result || FAILED(result->GetOutput(DXC_OUT_HLSL, IID_PPV_ARGS(&preprocessed), nullptr)) || !preprocessed)
@@ -543,6 +548,7 @@ bool Dx12DxcSpirvAvailable()
 
 bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **reflection)
 {
+	ShaderStats::Timer timer(ShaderStats::reflect);
 	DxcBuffer buffer = { bytecode, size, DXC_CP_ACP };
 	HRESULT hr;
 

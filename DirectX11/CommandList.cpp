@@ -1,6 +1,7 @@
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
 #include "lock.h"
+#include "ShaderStats.h"
 
 #include "CommandList.h"
 #include "CommandSimd.h"
@@ -3346,6 +3347,7 @@ static constexpr UINT64 custom_shader_cache_version = 1;
 
 static bool load_cached_shader(UINT64 source_hash, const wchar_t *path, ID3DBlob **bytecode)
 {
+	ShaderStats::Timer timer(ShaderStats::reads);
 	HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
 		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (file == INVALID_HANDLE_VALUE)
@@ -3364,6 +3366,7 @@ static bool load_cached_shader(UINT64 source_hash, const wchar_t *path, ID3DBlob
 		&& read == header.bytecode_size;
 	CloseHandle(file);
 	if (loaded) {
+		ShaderStats::disk_hits.add();
 		LogInfo("    Loaded cached shader: %S\n", path);
 		*bytecode = blob.Detach();
 	}
@@ -3372,6 +3375,7 @@ static bool load_cached_shader(UINT64 source_hash, const wchar_t *path, ID3DBlob
 
 static bool store_cached_shader(UINT64 source_hash, const wstring &path, ID3DBlob *bytecode)
 {
+	ShaderStats::Timer timer(ShaderStats::writes);
 	const size_t size = bytecode->GetBufferSize();
 	if (size > MAXDWORD)
 		return false;
@@ -3454,6 +3458,7 @@ static HRESULT compile_custom_shader(vector<char> &source, const string &path, c
 				cached.generation = custom_shaders_generation.load();
 				cached.bytecode.CopyTo(bytecode);
 				cached.messages.CopyTo(messages);
+				ShaderStats::memory_hits.add();
 				LogInfo("    Reused compiled custom shader: %s (%s)\n", path.c_str(), model);
 				if (!cache_path.empty() && cached.disk_hash && store_cached_shader(*cached.disk_hash, cache_path, *bytecode))
 					custom_shader_compile_cache.erase(it);
@@ -3471,7 +3476,9 @@ static HRESULT compile_custom_shader(vector<char> &source, const string &path, c
 	std::optional<UINT64> disk_hash;
 	if (!cache_path.empty()) {
 		Microsoft::WRL::ComPtr<ID3DBlob> diagnostics;
+		auto start = ShaderStats::now();
 		HRESULT hr = D3DPreprocess(input, size, path.c_str(), macros, include, &preprocessed, &diagnostics);
+		ShaderStats::preprocess.elapsed(start);
 		if (FAILED(hr)) {
 			*messages = diagnostics.Detach();
 			return hr;
@@ -3490,7 +3497,9 @@ static HRESULT compile_custom_shader(vector<char> &source, const string &path, c
 		}
 	}
 
+	auto start = ShaderStats::now();
 	HRESULT hr = D3DCompile(input, size, path.c_str(), macros, include, "main", model, flags, 0, bytecode, messages);
+	ShaderStats::compile.elapsed(start);
 	if (SUCCEEDED(hr)) {
 		if (disk_hash && store_cached_shader(*disk_hash, cache_path, *bytecode)) {
 			custom_shader_compile_cache.erase(key);

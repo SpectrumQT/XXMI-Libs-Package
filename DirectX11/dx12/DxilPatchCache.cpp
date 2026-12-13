@@ -1,4 +1,5 @@
 #include "DxilPatchCache.h"
+#include "../ShaderStats.h"
 
 #include <deque>
 #include <mutex>
@@ -37,6 +38,7 @@ void CALLBACK write_patches(PTP_CALLBACK_INSTANCE instance, void *module)
 			queue.pop_front();
 			queued_bytes -= next.data.size();
 		}
+		ShaderStats::Timer write_timer(ShaderStats::writes);
 		Dx12ShaderTimer timer(dx12_shader_stats.cache_save);
 		auto temp = next.path + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
 		HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -89,6 +91,7 @@ DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<c
 
 bool DxilPatchCache::load(DxilPatchOutcome &outcome, DxilPatched &patched) const
 {
+	ShaderStats::Timer read_timer(ShaderStats::reads);
 	HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
 		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (file == INVALID_HANDLE_VALUE)

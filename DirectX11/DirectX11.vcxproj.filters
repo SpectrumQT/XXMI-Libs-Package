@@ -208,6 +208,9 @@
     <ClInclude Include="ByteCodeReader.h">
       <Filter>Shader Handling</Filter>
     </ClInclude>
+    <ClInclude Include="ShaderStats.h">
+      <Filter>Shader Handling</Filter>
+    </ClInclude>
     <ClInclude Include="ShaderRegex.h">
       <Filter>Shader Handling</Filter>
     </ClInclude>

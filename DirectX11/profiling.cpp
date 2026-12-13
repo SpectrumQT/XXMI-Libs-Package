@@ -1,4 +1,5 @@
 #include "profiling.h"
+#include "ShaderStats.h"
 #include "globals.h"
 #include "dx12/Bridge.h"
 #include "WaitTiming.h"
@@ -6,6 +7,31 @@
 #include <algorithm>
 #include <atomic>
 #include <unordered_map>
+
+void ShaderStats::report(unsigned frame)
+{
+	if (!enabled.load(std::memory_order_relaxed) || (frame > 4 && frame % 300))
+		return;
+	LARGE_INTEGER frequency;
+	QueryPerformanceFrequency(&frequency);
+	LogInfo("Shader cache at frame %u: memory hits %llu, disk hits %llu, pending draws %llu\n",
+		frame, memory_hits.count.load(), disk_hits.count.load(), pending_draws.count.load());
+	auto log = [&](const char *name, const Metric &metric) {
+		if (auto count = metric.count.load())
+			LogInfo("  Shader %s: %llu (%.3f ms)\n", name, count, metric.ticks.load() * 1000.0 / frequency.QuadPart);
+	};
+	log("read", reads);
+	log("write", writes);
+	log("preprocess", preprocess);
+	log("compile", compile);
+	log("patch", patch);
+	log("validate", validate);
+	log("disassemble", disassemble);
+	log("reflect", reflect);
+	log("driver", driver);
+	log("queue wait", queue_wait);
+	log("draw wait", draw_wait);
+}
 
 void Profiling::Overhead::clear()
 {

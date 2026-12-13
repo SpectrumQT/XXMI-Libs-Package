@@ -1,4 +1,5 @@
 #include "HashDump.h"
+#include "../ShaderStats.h"
 
 #include <share.h>
 #include <string>
@@ -27,7 +28,7 @@ Dx12ShaderStats dx12_shader_stats;
 
 Dx12ShaderTimer::Dx12ShaderTimer(Dx12ShaderTiming &timing) : timing(timing)
 {
-	if (hash_collection.load(std::memory_order_relaxed))
+	if (hash_collection.load(std::memory_order_relaxed) || ShaderStats::enabled.load(std::memory_order_relaxed))
 		QueryPerformanceCounter(&start);
 }
 
@@ -39,6 +40,8 @@ Dx12ShaderTimer::~Dx12ShaderTimer()
 	QueryPerformanceCounter(&end);
 	timing.ticks.fetch_add(end.QuadPart - start.QuadPart, std::memory_order_relaxed);
 	timing.count.fetch_add(1, std::memory_order_relaxed);
+	if (&timing == &dx12_shader_stats.pipeline && ShaderStats::enabled.load(std::memory_order_relaxed))
+		ShaderStats::driver.record(end.QuadPart - start.QuadPart);
 }
 
 static void report_shader_times()

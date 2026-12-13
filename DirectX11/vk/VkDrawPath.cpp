@@ -1,4 +1,5 @@
 #include "VkBlockSpace.h"
+#include "../ShaderStats.h"
 #include "VkDrawPath.h"
 #include "VkTextureDHash.h"
 
@@ -5971,6 +5972,7 @@ static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<I
 	}
 
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_MOD_PIPELINE, L"vkCreateGraphicsPipelines");
+	ShaderStats::Timer timer(ShaderStats::driver);
 	if (api.CreateGraphicsPipelines(mods_device, VK_NULL_HANDLE, 1, &info, NULL, &variant) != VK_SUCCESS)
 		return VK_NULL_HANDLE;
 	return variant;
@@ -7994,6 +7996,7 @@ struct PatchedShaderKeyHash {
 static std::unordered_map<PatchedShaderKey, std::shared_ptr<PatchedShader>, PatchedShaderKeyHash> patched_shaders;
 
 struct PatchJob {
+	LONGLONG queued;
 	UINT generation;
 	// Of the shader, or for a pipeline that of a patched shader of it
 	UINT64 hash;
@@ -8077,9 +8080,13 @@ static void patch_shader_job(PatchJob &job)
 			key.ini_params = job.ini_params;
 			// Cached shaders omit the text needed for vk_dump_hashes.
 			keep = key.groups != 0;
-			cached = keep && !G->vk_dump_hashes && SpirvPatchCacheLoad(key, &outcome, &patched, &groups);
+			if (keep && !G->vk_dump_hashes) {
+				ShaderStats::Timer timer(ShaderStats::reads);
+				cached = SpirvPatchCacheLoad(key, &outcome, &patched, &groups);
+			}
 		}
 		if (!cached) {
+			ShaderStats::Timer timer(ShaderStats::patch);
 			outcome = SpirvPatchShader(job.code->data(), job.code->size(), dx12_stage_names[job.stage],
 				job.entry.empty() ? NULL : job.entry.c_str(), &job.declarations, job.ini_params,
 				G->vk_dump_hashes, &patched, &why);
@@ -8093,9 +8100,12 @@ static void patch_shader_job(PatchJob &job)
 		write_patched_text(job.hash, job.stage, patched);
 	patched.before.clear();
 	patched.after.clear();
-	if (keep && !cached)
+	if (keep && !cached && outcome != SpirvPatchOutcome::FAILED) {
+		ShaderStats::Timer timer(ShaderStats::writes);
 		SpirvPatchCacheSave(key, outcome, patched, groups);
+	}
 	if (cached) {
+		ShaderStats::disk_hits.add();
 		InterlockedIncrement(&shaders_cached);
 		job.shader->cached = std::make_unique<SpirvPatchCacheKey>(std::move(key));
 	}
@@ -8228,6 +8238,7 @@ static DWORD WINAPI patch_thread(void *param)
 			WaitForSingleObject(patch_wake, INFINITE);
 			continue;
 		}
+		ShaderStats::queue_wait.elapsed(job.queued);
 		if (job.pipeline)
 			patch_pipeline_job(job);
 		else
@@ -8248,6 +8259,7 @@ static void queue_patch_job(PatchJob &&job)
 		CloseHandle(thread);
 		patch_thread_started = true;
 	}
+	job.queued = ShaderStats::now();
 	patch_jobs.push_back(std::move(job));
 	SetEvent(patch_wake);
 }
@@ -8264,8 +8276,11 @@ static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, con
 	if (found != patched_shaders.end())
 		shader = found->second;
 	ReleaseSRWLockShared(&patch_lock);
-	if (shader)
+	if (shader) {
+		if (ShaderStats::enabled.load(std::memory_order_relaxed) && (shader->state == PATCH_READY || shader->state == PATCH_NO_MATCH))
+			ShaderStats::memory_hits.add();
 		return shader;
+	}
 
 	shader = std::make_shared<PatchedShader>();
 	shader->state = layout->code ? PATCH_PENDING : PATCH_FAILED;
@@ -8835,6 +8850,7 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 		return;
 	stats.patch_wanted += draw->draw_count;
 	if (shader_pending) {
+		ShaderStats::pending_draws.add(draw->draw_count);
 		stats.patch_shader_pending += draw->draw_count;
 		return;
 	}
@@ -8894,6 +8910,8 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 	}
 	made = patched_variant(pipeline, draw, patched, stages, layout, set, &pending);
 	if (!made) {
+		if (pending)
+			ShaderStats::pending_draws.add(draw->draw_count);
 		(pending ? stats.patch_pipeline_pending : stats.patch_impossible) += draw->draw_count;
 		return;
 	}
@@ -9431,6 +9449,7 @@ void VkModsPresent(VkQueue queue)
 
 	draw_path_active = !device_lost && (all || (!dx12_mods_disabled && G->fix_enabled && !wanted_hashes.empty()));
 
+	ShaderStats::report(vk_frame);
 	if (G->vk_dump_hashes && !(vk_frame % 300))
 		report();
 

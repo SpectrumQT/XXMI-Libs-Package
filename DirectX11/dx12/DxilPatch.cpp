@@ -1,4 +1,5 @@
 #include "DxilPatch.h"
+#include "../ShaderStats.h"
 
 #include <algorithm>
 #include <cctype>
@@ -759,7 +760,9 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 		retry = bool(first.retry);
 		entry = retry ? first.retry.get() : &first;
 	}
+	bool reused = true;
 	std::call_once(entry->ready, [&] {
+		reused = false;
 		std::vector<const ShaderRegexGroup*> candidates;
 		for (const auto &item : shader_regex_groups) {
 			const ShaderRegexGroup *group = &item.second;
@@ -788,12 +791,15 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 				if (hit)
 					entry->loaded_from = disk.path;
 			}
+			if (hit)
+				ShaderStats::disk_hits.add();
 			if (hit && timer.active())
 				dx12_shader_stats.hits.fetch_add(1, std::memory_order_relaxed);
 		}
 		if (!hit) {
 			patched = {};
 			{
+				ShaderStats::Timer patch_timer(ShaderStats::patch);
 				Dx12ShaderTimer timer(dx12_shader_stats.patch);
 				entry->outcome = DxilPatchShader(shader, candidates, &patched, &why);
 			}
@@ -834,6 +840,8 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 		}
 	});
 
+	if (reused && entry->outcome != DxilPatchOutcome::FAILED)
+		ShaderStats::memory_hits.add();
 	if (link_groups) {
 		for (const std::wstring &name : entry->groups) {
 			auto group = shader_regex_groups.find(name);

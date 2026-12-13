@@ -1,4 +1,5 @@
 #include "ShaderRegex.h"
+#include "ShaderStats.h"
 #include "CommandList.h"
 #include "globals.h" // For ShaderOverride FIXME: This should be in a separate header
 #include "log.h"
@@ -723,6 +724,7 @@ struct ShaderRegexCacheHeader {
 
 static ShaderRegexCache load_shader_regex_cache(UINT64 hash, const wchar_t *shader_type, ShaderRegexResult *result, bool link)
 {
+	ShaderStats::Timer timer(ShaderStats::reads);
 	ShaderRegexCache ret = ShaderRegexCache::NO_CACHE;
 	HANDLE meta_f = INVALID_HANDLE_VALUE;
 	HANDLE bin_f = INVALID_HANDLE_VALUE;
@@ -816,6 +818,8 @@ out:
 		CloseHandle(bin_f);
 	if (meta_f != INVALID_HANDLE_VALUE)
 		CloseHandle(meta_f);
+	if (ret != ShaderRegexCache::NO_CACHE)
+		ShaderStats::disk_hits.add();
 	return ret;
 }
 
@@ -833,6 +837,7 @@ static void save_shader_regex_cache_meta(UINT64 hash, const wchar_t *shader_type
 	suffix = swprintf_s(path, MAX_PATH, L"%ls\\%016llx-%ls_regex.", G->SHADER_CACHE_PATH, hash, shader_type);
 
 	if (G->CACHE_SHADERS) {
+		ShaderStats::Timer timer(ShaderStats::writes);
 		// TODO: When we have a condition field in ShaderRegex: The evaluations
 		// of *all* valid conditions (not just those matched) must qualify the
 		// cache, either by encoding them in the filename or extending the
@@ -890,6 +895,7 @@ void save_shader_regex_cache_bin(UINT64 hash, const wchar_t *shader_type, vector
 	if (!G->CACHE_SHADERS || !G->SHADER_CACHE_PATH[0])
 		return;
 
+	ShaderStats::Timer timer(ShaderStats::writes);
 	swprintf_s(path, MAX_PATH, L"%ls\\%016llx-%ls_regex.bin", G->SHADER_CACHE_PATH, hash, shader_type);
 
 	wfopen_ensuring_access(&f, path, L"wb");
@@ -1094,6 +1100,7 @@ static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *shader_typ
 	// game. A render thread that could not use them for a shader may be in
 	// here as well:
 	std::lock_guard<std::mutex> guard(shader_regex_analysis_lock);
+	ShaderStats::Timer timer(ShaderStats::patch);
 	Profiling::Spike::Scope spike(Profiling::Spike::SHADER_REGEX_ANALYSIS);
 
 	// Process ShaderRegex sections that don't require bytecode decompilation.
@@ -1254,6 +1261,7 @@ enum class ShaderRegexJobStatus {
 // One per shader hash. Stays around once done to hand its shader object to
 // every shader of that hash, until the ShaderRegex sections change:
 struct ShaderRegexJob {
+	LONGLONG queued = 0;
 	uint64_t id = 0;
 	ShaderRegexJobState state = ShaderRegexJobState::QUEUED;
 	bool urgent = false;
@@ -1311,6 +1319,7 @@ static ID3D11DeviceChild* create_patched_shader(ID3D11Device *device, const wstr
 	SIZE_T size = patched_bytecode.size();
 	ID3D11DeviceChild *shader = NULL;
 	HRESULT hr;
+	ShaderStats::Timer timer(ShaderStats::driver);
 	Profiling::Spike::Scope spike(Profiling::Spike::SHADER_REGEX_DRIVER);
 
 	if (type == L"vs")
@@ -1417,6 +1426,7 @@ static DWORD WINAPI shader_regex_thread(void *param)
 			while (!(job = next_shader_regex_job(j, &hash)))
 				j.wake.wait(lock);
 
+			ShaderStats::queue_wait.elapsed(job->queued);
 			job->state = ShaderRegexJobState::RUNNING;
 			id = job->id;
 			shader_type = job->shader_type;
@@ -1496,6 +1506,7 @@ static bool queue_shader_regex_job(ShaderRegexJobs &j, UINT64 hash, const wchar_
 		return false;
 
 	ShaderRegexJob *job = &j.jobs[hash];
+	job->queued = ShaderStats::now();
 	job->id = j.next_id++;
 	job->urgent = urgent;
 	job->shader_type = shader_type;
@@ -1530,6 +1541,7 @@ static bool await_shader_regex_job(ShaderRegexJobs &j, std::unique_lock<std::mut
 
 	if (shader_regex_background_mode != 2)
 		return true;
+	ShaderStats::Timer timer(ShaderStats::draw_wait);
 
 	j.done.wait(lock, [&] {
 		auto i = j.jobs.find(hash);
@@ -1703,6 +1715,7 @@ static ShaderRegexResult* resolve_shader_regex(ID3D11Device *device, OriginalSha
 				valid = r->match_ids[i] < shader_regex_group_index.size();
 
 			if (valid) {
+				ShaderStats::memory_hits.add();
 				if (!background)
 					link_shader_regex_result(hash, r);
 				return r;

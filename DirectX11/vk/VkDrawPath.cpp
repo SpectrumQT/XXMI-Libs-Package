@@ -239,7 +239,6 @@ struct Pipeline {
 	std::vector<VkShaderModule> modules;
 	// Read and changed with the shim lock, after registry publication.
 	bool can_modify;
-	UINT patch_requests;
 	// NULL if it could not be kept. This and the variants with
 	// registry_lock held.
 	std::shared_ptr<PipelineRecipe> recipe;
@@ -702,8 +701,6 @@ void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInf
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
-static void prepare_shaders(const Pipeline &pipeline, UINT stages);
-
 void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateInfo *info)
 {
 	const VkGraphicsPipelineLibraryCreateInfoEXT *library = (const VkGraphicsPipelineLibraryCreateInfoEXT*)
@@ -835,9 +832,7 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	InterlockedExchange(&entry->filter.generation, 0);
 	entry->generation = 0;
 	entry->wanted = false;
-	entry->patch_requests = 0;
 	pipelines[pipeline] = entry;
-	prepare_shaders(*entry, ~0u);
 
 	ReleaseSRWLockExclusive(&registry_lock);
 }
@@ -7996,8 +7991,6 @@ enum PatchState {
 
 struct PatchedShader {
 	std::atomic<LONG> state;
-	// Published with the map entry, consumed by the first draw under the shim lock.
-	bool prepared;
 	// Written before the state is
 	SpirvPatched patched;
 	// If it came from the cache, which is patched again when no pipeline can
@@ -8066,7 +8059,6 @@ struct PatchJob {
 	std::string entry;
 	std::string declarations;
 	unsigned ini_params;
-	std::weak_ptr<PipelineRecipe> source;
 	// Or to make a pipeline with the patched shaders there are, of what this
 	// was made of. The vertex input as for a variant, if it is not the
 	// game's.
@@ -8083,10 +8075,6 @@ struct PatchJob {
 };
 
 static std::deque<PatchJob> patch_jobs;
-static std::unordered_map<PatchedShaderKey, PatchJob, PatchedShaderKeyHash> prepare_jobs;
-// Published under registry_lock only after the stage rules are complete.
-static unsigned prepare_remaining;
-static UINT prepare_stages;
 static unsigned patch_config;
 static bool patch_worker_running;
 // For the report, from either thread
@@ -8296,24 +8284,13 @@ static void CALLBACK patch_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
 	for (;;) {
 		AcquireSRWLockExclusive(&patch_lock);
-		PatchJob job;
-		if (!patch_jobs.empty()) {
-			job = std::move(patch_jobs.front());
-			patch_jobs.pop_front();
-		} else if (!prepare_jobs.empty()) {
-			auto item = prepare_jobs.extract(prepare_jobs.begin());
-			if (item.mapped().source.expired()) {
-				ReleaseSRWLockExclusive(&patch_lock);
-				continue;
-			}
-			job = std::move(item.mapped());
-			job.shader->prepared = true;
-			patched_shaders.emplace(std::move(item.key()), job.shader);
-		} else {
+		if (patch_jobs.empty()) {
 			patch_worker_running = false;
 			ReleaseSRWLockExclusive(&patch_lock);
 			return;
 		}
+		PatchJob job = std::move(patch_jobs.front());
+		patch_jobs.pop_front();
 		ReleaseSRWLockExclusive(&patch_lock);
 		ShaderStats::queue_wait.elapsed(job.queued);
 		if (job.pipeline)
@@ -8324,8 +8301,10 @@ static void CALLBACK patch_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 }
 
 // With patch_lock held
-static bool start_patch_worker()
+static bool queue_patch_job(PatchJob &&job)
 {
+	if (job.generation != patch_generation)
+		return false;
 	if (!patch_worker_running) {
 		if (!ShaderCache::submit_worker(patch_worker)) {
 			ShaderStats::submit_failed.add();
@@ -8333,68 +8312,13 @@ static bool start_patch_worker()
 		}
 		patch_worker_running = true;
 	}
-	return true;
-}
-
-static bool queue_patch_job(PatchJob &&job)
-{
-	if (job.generation != patch_generation || !start_patch_worker())
-		return false;
 	job.queued = ShaderStats::now();
 	patch_jobs.push_back(std::move(job));
 	return true;
 }
 
-static PatchJob shader_job(const PatchedShaderKey &key, const ShaderLayout &layout)
-{
-	PatchJob job = {};
-	job.generation = patch_generation;
-	job.config = patch_config;
-	job.hash = key.hash;
-	job.stage = key.stage;
-	job.shader = std::make_shared<PatchedShader>();
-	job.shader->state = PATCH_PENDING;
-	job.code = layout.code;
-	job.entry = key.entry;
-	job.declarations = layout.declarations;
-	job.ini_params = patching.ini_param_count;
-	return job;
-}
-
-// With registry_lock held. Texture bindings and vertex input are draw state.
-static void prepare_shaders(const Pipeline &pipeline, UINT stages)
-{
-	stages &= prepare_stages;
-	if (!prepare_remaining || !stages || !pipeline.recipe || !pipeline.can_modify)
-		return;
-	if (!pipeline.patch_requests) {
-		AcquireSRWLockShared(&wanted_lock);
-		bool wanted = std::any_of(std::begin(pipeline.shaders), std::end(pipeline.shaders),
-			[](UINT64 hash) { return hash && wanted_hashes.count(hash); });
-		ReleaseSRWLockShared(&wanted_lock);
-		if (!wanted)
-			return;
-	}
-	AcquireSRWLockExclusive(&patch_lock);
-	for (int stage : patch_stages) {
-		auto layout = pipeline.layouts[stage];
-		if (!(stages & 1u << stage) || !pipeline.shaders[stage] || !layout || !layout->code || pipeline.entries[stage].empty())
-			continue;
-		PatchedShaderKey key = { pipeline.shaders[stage], stage, pipeline.entries[stage] };
-		if (patched_shaders.contains(key) || prepare_jobs.contains(key))
-			continue;
-		if (!start_patch_worker())
-			break;
-		auto job = shader_job(key, *layout);
-		job.source = pipeline.recipe;
-		job.queued = ShaderStats::now();
-		prepare_jobs.emplace(std::move(key), std::move(job));
-		if (!--prepare_remaining)
-			break;
-	}
-	ReleaseSRWLockExclusive(&patch_lock);
-}
-
+// The game's shader as patched, and its state. Asked for the first time it is
+// started on.
 static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, const std::string &entry, const ShaderLayout *layout)
 {
 	PatchedShaderKey key = { hash, stage, entry };
@@ -8411,22 +8335,30 @@ static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, con
 		return shader;
 	}
 
+	shader = std::make_shared<PatchedShader>();
+	shader->state = layout->code ? PATCH_PENDING : PATCH_FAILED;
 	AcquireSRWLockExclusive(&patch_lock);
-	auto [item, inserted] = patched_shaders.try_emplace(key);
-	if (inserted) {
-		// Promote a queued shader before its dependent variant enters the FIFO.
-		auto queued = prepare_jobs.extract(key);
-		auto job = queued ? std::move(queued.mapped()) : shader_job(key, *layout);
-		shader = item->second = job.shader;
-		if (!job.code)
-			shader->state = PATCH_FAILED;
-		else if (!queue_patch_job(std::move(job))) {
+	auto [item, inserted] = patched_shaders.emplace(key, shader);
+	if (!inserted)
+		shader = item->second;
+	else if (layout->code) {
+		PatchJob job = {};
+
+		job.generation = patch_generation;
+		job.config = patch_config;
+		job.hash = hash;
+		job.stage = stage;
+		job.shader = shader;
+		job.code = layout->code;
+		job.entry = entry;
+		job.declarations = layout->declarations;
+		job.ini_params = patching.ini_param_count;
+		if (!queue_patch_job(std::move(job))) {
 			shader->state = PATCH_FAILED;
 			InterlockedIncrement(&shaders_unpatched);
 			patched_shaders.erase(item);
 		}
-	} else
-		shader = item->second;
+	}
 	ReleaseSRWLockExclusive(&patch_lock);
 	return shader;
 }
@@ -8756,7 +8688,6 @@ static void release_patch_sets(VkBuffer gone)
 static void retire_patching()
 {
 	AcquireSRWLockExclusive(&registry_lock);
-	prepare_remaining = 0;
 	for (auto &entry : pipelines) {
 		std::vector<PipelineVariant> &variants = entry.second->variants;
 
@@ -8787,7 +8718,6 @@ static void retire_patching()
 	AcquireSRWLockExclusive(&patch_lock);
 	patched_shaders.clear();
 	patch_jobs.clear();
-	prepare_jobs.clear();
 	UINT next = patch_generation + 1;
 	patch_generation = next ? next : 1;
 	ReleaseSRWLockExclusive(&patch_lock);
@@ -8863,7 +8793,6 @@ static void patching_reloaded()
 	memset(patching.textures, 0, sizeof(patching.textures));
 	memset(patching.always, 0, sizeof(patching.always));
 	patching.ini_params = false;
-	UINT stages_to_prepare = 0;
 	VkConvertShaderRegexGroups();
 	std::vector<const ShaderRegexGroup*> spirv_groups;
 	for (const ShaderRegexGroups *groups : { &shader_regex_groups, &vk_converted_regex_groups }) {
@@ -8906,7 +8835,6 @@ static void patching_reloaded()
 		}
 		for (int stage : patch_stages)
 			patching.always[stage] |= !textures && (stages & 1 << stage);
-		stages_to_prepare |= stages;
 	}
 	// In the order of their bindings, with the stages of each
 	std::vector<size_t> order(patching.declarations.size());
@@ -8935,21 +8863,6 @@ static void patching_reloaded()
 		patching.any = false;
 	}
 	patch_config = custom_shaders_generation.load();
-	if (!patching.any || !G->shader_precompile_limit || G->vk_dump_hashes)
-		return;
-	AcquireSRWLockExclusive(&registry_lock);
-	prepare_stages = stages_to_prepare;
-	prepare_remaining = G->shader_precompile_limit;
-	for (auto &[handle, pipeline] : pipelines) {
-		prepare_shaders(*pipeline, pipeline->patch_requests);
-		pipeline->patch_requests = 0;
-	}
-	for (auto &[handle, pipeline] : pipelines) {
-		if (!prepare_remaining)
-			break;
-		prepare_shaders(*pipeline, ~0u);
-	}
-	ReleaseSRWLockExclusive(&registry_lock);
 }
 
 // The draw with the game's vertex and pixel shaders as the ShaderRegex
@@ -8991,14 +8904,8 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 		if (!by_texture && !patching.always[stage])
 			continue;
 
-		pipeline->patch_requests |= 1u << stage;
 		patched[stage] = patched_shader(pipeline->shaders[stage], stage, pipeline->entries[stage], pipeline->layouts[stage]);
 		ready = patched[stage]->state;
-		if (patched[stage]->prepared) {
-			patched[stage]->prepared = false;
-			if (ready == PATCH_READY || ready == PATCH_NO_MATCH)
-				ShaderStats::prepared_hits.add();
-		}
 		shader_pending |= ready == PATCH_PENDING;
 		if (ready == PATCH_READY || ready == PATCH_PENDING)
 			stages |= 1u << stage;

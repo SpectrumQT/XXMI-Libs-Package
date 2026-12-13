@@ -545,7 +545,7 @@ public:
 	CustomShader();
 	~CustomShader();
 
-	bool compile(char type, wchar_t *filename, const wstring *wname, const wstring *mod_namespace);
+	bool compile(char type, const wchar_t *filename, const wstring &namespace_path);
 	static void prune_compile_cache();
 	void substantiate(ID3D11Device *mOrigDevice);
 	void add_dxc_shaders(ID3D11Device *mOrigDevice);

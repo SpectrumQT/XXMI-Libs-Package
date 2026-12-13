@@ -50,6 +50,9 @@
     <ClCompile Include="ShaderCache.cpp">
       <Filter>Shader Handling</Filter>
     </ClCompile>
+    <ClCompile Include="ShaderCompiler.cpp">
+      <Filter>Shader Handling</Filter>
+    </ClCompile>
     <ClCompile Include="ShaderRegex.cpp">
       <Filter>Shader Handling</Filter>
     </ClCompile>

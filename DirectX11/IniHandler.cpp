@@ -5434,17 +5434,17 @@ static void ParseCustomShaderSections()
 		get_namespaced_section_path(i->first.c_str(), &namespace_path);
 
 		if (GetIniString(shader_id->c_str(), L"vs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('v', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('v', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"hs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('h', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('h', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"ds", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('d', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('d', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"gs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('g', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('g', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"ps", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('p', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('p', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"cs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('c', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('c', setting, namespace_path);
 
 		if (failed) {
 			// Don't want to allow a shader to be run if it had an
@@ -5479,7 +5479,6 @@ static void ParseCustomShaderSections()
 		custom_shader->find_sampler_slots();
 	}
 	CustomShader::prune_compile_cache();
-	custom_shaders_generation++;
 }
 
 // "Explicit" means that this parses command lists sections that are

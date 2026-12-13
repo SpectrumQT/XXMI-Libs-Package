@@ -141,6 +141,7 @@
     <ClCompile Include="BindHazards.cpp" />
     <ClCompile Include="ResourceHash.cpp" />
     <ClCompile Include="ResourceLoading.cpp" />
+    <ClCompile Include="ShaderCache.cpp" />
     <ClCompile Include="ShaderRegex.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -152,6 +153,7 @@
     <ClInclude Include="..\shader.h" />
     <ClInclude Include="..\ThirdPartyLibs\CRC32C\crc32c.h" />
     <ClInclude Include="..\ThirdPartyLibs\WindowsSDK\um\d3d11TokenizedProgramFormat.hpp" />
+    <ClInclude Include="..\LongPath.h" />
     <ClInclude Include="..\util.h" />
     <ClInclude Include="..\version.h" />
     <ClInclude Include="ByteCodeReader.h" />
@@ -239,6 +241,8 @@
     <ClInclude Include="BindHazards.h" />
     <ClInclude Include="ResourceHash.h" />
     <ClInclude Include="ResourceLoading.h" />
+    <ClInclude Include="ShaderStats.h" />
+    <ClInclude Include="ShaderCache.h" />
     <ClInclude Include="ShaderRegex.h" />
     <ClInclude Include="..\vkeys.h" />
   </ItemGroup>

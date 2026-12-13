@@ -1,0 +1,55 @@
+#pragma once
+
+#include <atomic>
+#include <windows.h>
+
+namespace ShaderStats {
+inline std::atomic<bool> enabled;
+
+struct Metric {
+	std::atomic<UINT64> count{}, ticks{};
+
+	void add(UINT64 n = 1)
+	{
+		if (enabled.load(std::memory_order_relaxed))
+			count.fetch_add(n, std::memory_order_relaxed);
+	}
+
+	void record(UINT64 duration)
+	{
+		ticks.fetch_add(duration, std::memory_order_relaxed);
+		count.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void elapsed(LONGLONG start)
+	{
+		if (start) {
+			LARGE_INTEGER end;
+			QueryPerformanceCounter(&end);
+			record(end.QuadPart - start);
+		}
+	}
+};
+
+inline Metric memory_hits, disk_hits, reads, writes, preprocess, compile, patch;
+inline Metric validate, disassemble, reflect, driver, queue_wait, draw_wait, pending_draws;
+
+inline LONGLONG now()
+{
+	if (!enabled.load(std::memory_order_relaxed))
+		return 0;
+	LARGE_INTEGER time;
+	QueryPerformanceCounter(&time);
+	return time.QuadPart;
+}
+
+class Timer {
+	Metric &metric;
+	LONGLONG start = now();
+public:
+	explicit Timer(Metric &metric) : metric(metric) {}
+	~Timer() { metric.elapsed(start); }
+};
+
+void report(unsigned frame);
+}

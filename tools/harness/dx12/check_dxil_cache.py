@@ -33,7 +33,8 @@ with tempfile.TemporaryDirectory() as folder:
     shutil.copyfile(here / "case/dxil-iniparams.ini", fixture)
     patched = render()
     assert patched != baseline, "fixture did not change the frame"
-    entries = list((root / "ShaderCache").glob("*-ps_dxil.bin"))
+    cache = root / "ShaderCache/Shaders/v2/Patched/DX12"
+    entries = set(cache.glob("*.bin"))
     assert entries, "missing DXIL patch cache"
     # Change the PS input semantic so the shader validates but cannot link to the VS.
     fixture.write_text('''[ShaderRegexMismatch]
@@ -46,14 +47,17 @@ shader_model = ps_6_0
 !"MISSING"
 ''')
     assert render() == baseline
-    for entry in entries:
+    mismatches = set(cache.glob("*.bin")) - entries
+    assert len(mismatches) == len(entries), "different PS configurations shared a file"
+    for entry in mismatches:
         os.utime(entry, (1000000000, 1000000000))
     assert render() == baseline
-    assert all(entry.is_file() and entry.stat().st_mtime == 1000000000 for entry in entries), (
+    assert all(entry.is_file() and entry.stat().st_mtime == 1000000000 for entry in mismatches), (
         "PSO failure discarded a reproducible patch")
     shutil.copyfile(here / "case/dxil-iniparams.ini", fixture)
-    blocked = entries[0]
-    blocked.unlink()
+    for entry in entries:
+        entry.unlink()
+    blocked = next(iter(entries))
     blocked.mkdir()
     # Allow the background writer to finish before the frame 4 report.
     assert render("pause=2,250") == patched
@@ -86,21 +90,27 @@ handling = skip
 
 [ShaderRegexSkip.DxilPattern]
 """
+    previous = set(cache.glob("*.bin"))
     fixture.write_text(group + r"define void @ps\(\)")
     skipped = render()
     assert skipped != baseline and skipped != patched, "changed group did not replace the patch"
-    for entry in entries:
+    matches = set(cache.glob("*.bin")) - previous
+    assert matches, "command-only result was not saved"
+    for entry in matches:
         os.utime(entry, (1000000000, 1000000000))
     assert render() == skipped, "cached group did not link its commands"
+    assert all(entry.stat().st_mtime == 1000000000 for entry in matches), "command-only result was rewritten"
     fixture.write_text(group + r"define void @other\(\)")
     assert render() == baseline, "edited pattern reused a stale match"
-    assert all(entry.stat().st_mtime != 1000000000 for entry in entries), "negative result was not saved"
+    entries = set(cache.glob("*.bin")) - previous - matches
+    assert len(entries) == len(matches), "negative result was not saved"
     for entry in entries:
         os.utime(entry, (1000000000, 1000000000))
     assert render() == baseline
     assert all(entry.stat().st_mtime == 1000000000 for entry in entries), "negative result was not reused"
+    before = {p: p.stat().st_mtime_ns for p in cache.glob("*.bin")}
     subprocess.run([*configure, "Rendering.dx12_cache_patched_shaders=0"], check=True)
     shutil.copyfile(here / "case/dxil-iniparams.ini", fixture)
     assert render() == patched
-    assert all(entry.stat().st_mtime == 1000000000 for entry in entries), "disabled cache wrote a patch"
+    assert before == {p: p.stat().st_mtime_ns for p in cache.glob("*.bin")}, "disabled cache wrote a patch"
     print("dxil-cache: OK")

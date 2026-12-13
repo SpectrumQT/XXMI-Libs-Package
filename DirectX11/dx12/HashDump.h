@@ -32,8 +32,8 @@ struct Dx12ShaderTiming {
 };
 
 struct Dx12ShaderStats {
-	Dx12ShaderTiming hash, reflection, processing, patch, cache_load, cache_save, pipeline;
-	std::atomic<UINT64> hits{}, writes{}, write_failures{};
+	Dx12ShaderTiming hash, reflection, processing, patch, cache_load, pipeline;
+	std::atomic<UINT64> hits{};
 };
 extern Dx12ShaderStats dx12_shader_stats;
 

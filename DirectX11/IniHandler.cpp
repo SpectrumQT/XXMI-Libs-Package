@@ -1,4 +1,6 @@
 #include "IniHandler.h"
+#include "ShaderStats.h"
+#include "ShaderCache.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -5910,6 +5912,9 @@ void LoadConfigFile()
 		CreateDirectoryEnsuringAccess(G->SHADER_CACHE_PATH);
 	}
 
+	ShaderStats::enabled = GetIniBool(L"Logging", L"shader_cache_stats", false, NULL);
+	ShaderCache::disk_budget = uint64_t(std::clamp(GetIniInt(L"Rendering", L"shader_cache_size_mb", 512, NULL), 1, 16384)) << 20;
+	ShaderCache::memory_budget = uint64_t(std::clamp(GetIniInt(L"Rendering", L"shader_cache_memory_mb", 128, NULL), 0, 4096)) << 20;
 	G->CACHE_SHADERS = GetIniBool(L"Rendering", L"cache_shaders", true, NULL);
 	set_shader_regex_background(GetIniInt(L"Rendering", L"shader_regex_background", 0, NULL));
 	G->share_duplicate_resources = GetIniBool(L"Rendering", L"share_duplicate_resources", true, NULL);

@@ -94,7 +94,7 @@ def run_case(folder, mod, group=None, alpha=0, draws=1, system="", cache=False, 
     log = (folder / "d3d11_log.txt").read_text(encoding="utf-8", errors="replace")
     errors = [line for line in (log + result.stdout).splitlines()
               if re.search(r"\bWARNING\b|SYNTAX ERROR|\bFAILED\b|\*\*\* ShaderRegex", line, re.I)
-              and not re.search(r", 0 failed$", line)]
+              and not re.search(r", 0 failed(?:, 0 restored)?$", line)]
     if errors:
         raise AssertionError(f"Harness or INI failed:\n{result.stdout}\n" + "\n".join(errors))
     pixels = re.findall(r"^(middle|corner): (.+)$", result.stdout, re.M)

@@ -1,4 +1,5 @@
 #include "DrawPath.h"
+#include "../ShaderStats.h"
 
 #include <d3dcompiler.h>
 #include <immintrin.h>
@@ -7705,6 +7706,7 @@ void Dx12DrawPathFrameEnded()
 		log_selected_shaders();
 
 	link_shader_regex();
+	ShaderStats::report(dx12_frame);
 	update_reaches();
 	if (!skin_dumps.empty())
 		finish_skin_dumps();

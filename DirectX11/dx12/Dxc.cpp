@@ -1,4 +1,5 @@
 #include "Dxc.h"
+#include "../ShaderStats.h"
 
 #include <d3dcompiler.h>
 #include <dxcapi.h>
@@ -17,6 +18,7 @@
 #include "PipelineRegistry.h"
 #include "util.h"
 #include "../globals.h"
+#include "../Hunting.h"
 #include "../vk/shim/VkShimShader.h"
 
 using Microsoft::WRL::ComPtr;
@@ -104,6 +106,7 @@ uint64_t Dx12DxcCacheIdentity()
 
 bool Dx12DxcValidate(const std::vector<BYTE> &bytecode)
 {
+	ShaderStats::Timer timer(ShaderStats::validate);
 	ComPtr<IDxcBlobEncoding> source;
 	ComPtr<IDxcOperationResult> result;
 	HRESULT status = E_FAIL;
@@ -118,6 +121,7 @@ bool Dx12DxcValidate(const std::vector<BYTE> &bytecode)
 
 bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, std::string *errors)
 {
+	ShaderStats::Timer timer(ShaderStats::disassemble);
 	DxcBuffer buffer = { bytecode, size, DXC_CP_ACP };
 	IDxcResult *result = NULL;
 	IDxcBlobUtf8 *disassembly = NULL, *diagnostics = NULL;
@@ -337,8 +341,10 @@ class IncludeHandler : public IDxcIncludeHandler
 {
 	std::wstring root;
 	bool recursive;
+	std::vector<ShaderIncludeFile> *dependencies;
 public:
-	IncludeHandler(const std::wstring &root, bool recursive) : root(root), recursive(recursive) {}
+	IncludeHandler(const std::wstring &root, bool recursive, std::vector<ShaderIncludeFile> *dependencies)
+		: root(root), recursive(recursive), dependencies(dependencies) {}
 
 	std::string resolve(const char *text, size_t size, const std::wstring &path)
 	{
@@ -367,8 +373,11 @@ public:
 		HRESULT hr;
 
 		*source = NULL;
-		if (_wfopen_s(&file, long_path_for_open(filename).c_str(), L"rb") || !file)
+		if (_wfopen_s(&file, long_path_for_open(filename).c_str(), L"rb") || !file) {
+			if (dependencies)
+				dependencies->push_back({filename, std::nullopt});
 			return E_FAIL;
+		}
 		fseek(file, 0, SEEK_END);
 		size = ftell(file);
 		fseek(file, 0, SEEK_SET);
@@ -379,6 +388,8 @@ public:
 		}
 		fclose(file);
 
+		if (dependencies)
+			dependencies->push_back({filename, text});
 		text = resolve(text.data(), text.size(), filename);
 		hr = utils->CreateBlob(text.data(), (UINT32)text.size(), DXC_CP_UTF8, &blob);
 		if (FAILED(hr))
@@ -392,13 +403,13 @@ enum class HlslSource { Original, Preprocess, Preprocessed };
 
 static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
 		const D3D_SHADER_MACRO *macros, UINT compile_flags, HlslSource kind, std::string *errors,
-		const std::vector<std::wstring> &extra = {})
+		const std::vector<std::wstring> &extra = {}, std::vector<ShaderIncludeFile> *dependencies = nullptr)
 {
 	std::vector<std::wstring> owned;
 	std::vector<const wchar_t*> args;
 	std::wstring file = full_path_name(path);
 	// -1 and 0 use the same lookup locations as D3DCompile's standard handler.
-	IncludeHandler includes(dir_of(file), G->recursive_include > 0);
+	IncludeHandler includes(dir_of(file), G->recursive_include > 0, dependencies);
 	std::string resolved;
 	DxcBuffer buffer = { source, size, DXC_CP_UTF8 };
 	if (kind != HlslSource::Preprocessed) {
@@ -511,6 +522,7 @@ bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const 
 		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool preprocessed, ID3DBlob **bytecode, std::string *errors,
 		const std::vector<std::wstring> &extra)
 {
+	ShaderStats::Timer timer(ShaderStats::compile);
 	auto result = compile_hlsl(source, size, path, target, macros, compile_flags,
 		preprocessed ? HlslSource::Preprocessed : HlslSource::Original, errors, extra);
 	return get_bytecode(result.Get(), bytecode);
@@ -518,9 +530,10 @@ bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const 
 
 bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
 		const D3D_SHADER_MACRO *macros, UINT compile_flags, std::string *text, std::string *errors,
-		const std::vector<std::wstring> &extra)
+		const std::vector<std::wstring> &extra, std::vector<ShaderIncludeFile> *dependencies)
 {
-	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, HlslSource::Preprocess, errors, extra);
+	ShaderStats::Timer timer(ShaderStats::preprocess);
+	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, HlslSource::Preprocess, errors, extra, dependencies);
 	ComPtr<IDxcBlobUtf8> preprocessed;
 	if (!result || FAILED(result->GetOutput(DXC_OUT_HLSL, IID_PPV_ARGS(&preprocessed), nullptr)) || !preprocessed)
 		return false;
@@ -543,6 +556,7 @@ bool Dx12DxcSpirvAvailable()
 
 bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **reflection)
 {
+	ShaderStats::Timer timer(ShaderStats::reflect);
 	DxcBuffer buffer = { bytecode, size, DXC_CP_ACP };
 	HRESULT hr;
 

@@ -11,6 +11,7 @@
 //  HackerContext <- ID3D11DeviceContext1 <- ID3D11DeviceContext <- ID3D11DeviceChild <- IUnknown
 
 #include "Hunting.h"
+#include "ShaderStats.h"
 
 #include "log.h"
 #include "Globals.h"
@@ -840,6 +841,14 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 			(mCurrentPixelShaderHandle.Get(), mCurrentPixelShader, L"ps");
 	}
 
+	if (ShaderStats::enabled.load(std::memory_order_relaxed) &&
+		((mCurrentVertexShaderHandle && mVertexShaderDeferredPending) ||
+		 (mCurrentHullShaderHandle && mHullShaderDeferredPending) ||
+		 (mCurrentDomainShaderHandle && mDomainShaderDeferredPending) ||
+		 (mCurrentGeometryShaderHandle && mGeometryShaderDeferredPending) ||
+		 (mCurrentPixelShaderHandle && mPixelShaderDeferredPending)))
+		ShaderStats::pending_draws.add();
+
 	if (Profiling::mode == Profiling::Mode::SUMMARY)
 		Profiling::end(&profiling_state, &Profiling::shaderregex_overhead);
 }
@@ -858,6 +867,8 @@ void HackerContext::DeferredShaderReplacementBeforeDispatch()
 		&ID3D11DeviceContext::CSGetShader,
 		&ID3D11DeviceContext::CSSetShader>
 		(mCurrentComputeShaderHandle.Get(), mCurrentComputeShader, L"cs");
+	if (mComputeShaderDeferredPending)
+		ShaderStats::pending_draws.add();
 }
 
 static UINT NextPow2(UINT v)

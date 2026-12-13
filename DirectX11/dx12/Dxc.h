@@ -29,9 +29,10 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
 		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool preprocessed, ID3DBlob **bytecode, std::string *errors,
 		const std::vector<std::wstring> &extra = {});
+struct ShaderIncludeFile;
 bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
 		const D3D_SHADER_MACRO *macros, UINT compile_flags, std::string *text, std::string *errors,
-		const std::vector<std::wstring> &extra = {});
+		const std::vector<std::wstring> &extra = {}, std::vector<ShaderIncludeFile> *dependencies = nullptr);
 
 // Whether dxcompiler.dll compiles to SPIR-V. Builds without SPIR-V code
 // generation, such as DXC 1.8 as 3DMigoto shipped it, do not.

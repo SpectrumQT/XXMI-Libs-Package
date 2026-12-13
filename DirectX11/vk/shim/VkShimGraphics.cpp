@@ -1,4 +1,5 @@
 #include "VkShimInternal.h"
+#include "../../ShaderStats.h"
 #include "util.h"
 #include "../../dx12/ShimPipeline.h"
 #include <array>
@@ -561,8 +562,10 @@ VkPipeline pipeline(const PipelineKey &key, const Shaders &shaders, GraphicsLayo
 	ci.layout = layout.layout;
 	ci.renderPass = key.pass;
 	auto *p = new GraphicsPipeline();
-	if (result == VK_SUCCESS)
+	if (result == VK_SUCCESS) {
+		ShaderStats::Timer timer(ShaderStats::driver);
 		result = r.api.CreateGraphicsPipelines(r.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p->pipeline);
+	}
 	for (auto module : linked)
 		if (module)
 			r.api.DestroyShaderModule(r.device, module, nullptr);

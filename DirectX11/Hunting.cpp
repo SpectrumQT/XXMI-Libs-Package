@@ -1,4 +1,5 @@
 #include "Hunting.h"
+#include "ShaderStats.h"
 
 #include <filesystem>
 #include <string>
@@ -409,6 +410,7 @@ std::wstring ShaderIncludeRead::resolve_path(const std::wstring &path)
 
 ShaderIncludeRead::ShaderIncludeRead(const std::wstring &resolved_path)
 {
+	ShaderStats::Timer timer(ShaderStats::includes);
 	HANDLE file = CreateFileW(resolved_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
 		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	opened = file != INVALID_HANDLE_VALUE;

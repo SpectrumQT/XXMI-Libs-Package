@@ -21,7 +21,14 @@ operations. Queue wait measures the delay before a patch worker starts a job.
 Pending draws include D3D11 dispatches. Keep `export_fixed = 0` on D3D11 and
 `vk_dump_hashes = 0` on Vulkan when measuring reuse. Both options regenerate
 assembly text and bypass patch cache reads.
-Use a fresh process for each disk-cache measurement.
+Use a fresh process for each disk-cache measurement. Compile totals include
+FXC, DXIL, SPIR-V, the SPIR-V capability probe and input signature recompiles.
+Include reads and contended compiler lock waits can overlap those timings or
+preprocessing. First use times CustomShader object setup, including any
+synchronous compilation. Draw wait covers explicit waits for prepared shader
+or pipeline results. Driver time includes D3D11 shader creation and D3D12
+and Vulkan pipeline creation. These are cumulative CPU intervals across
+threads and should not be summed to estimate frame times.
 
 The six managed subdirectories of `cache_directory\Shaders\v2` share
 `[Rendering] shader_cache_size_mb` (512 MiB by default). A writer reserves

@@ -3525,7 +3525,7 @@ static HRESULT compile_custom_shader(vector<char> &source, const string &path,
 	if (!loaded) {
 		auto start = ShaderStats::now();
 		HRESULT hr = D3DCompile(input, size, path.c_str(), macros, include, "main", model, flags, 0, bytecode, messages);
-		ShaderStats::compile.elapsed(start);
+		ShaderStats::fxc.elapsed(start);
 		if (FAILED(hr))
 			return hr;
 		if (pending && store_cached_shader(*pending, *bytecode))
@@ -3874,48 +3874,34 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 		add_dxc_shaders(mOrigDevice1);
 		return;
 	}
+	ShaderStats::Timer timer(ShaderStats::first_use);
 	Profiling::Spike::Scope spike(Profiling::Spike::MOD_SHADER_ON_USE, command_list.ini_section.c_str());
 	substantiated = true;
 
-	if (vs_bytecode) {
-		note_buffer_srv_slots(vs_bytecode, buffer_srv_slots[0]);
-		mOrigDevice1->CreateVertexShader(vs_bytecode->GetBufferPointer(), vs_bytecode->GetBufferSize(), NULL, &vs);
-		CleanupShaderMaps(vs);
-		vs_bytecode->Release();
-		vs_bytecode = NULL;
-	}
-	if (hs_bytecode) {
-		note_buffer_srv_slots(hs_bytecode, buffer_srv_slots[1]);
-		mOrigDevice1->CreateHullShader(hs_bytecode->GetBufferPointer(), hs_bytecode->GetBufferSize(), NULL, &hs);
-		CleanupShaderMaps(hs);
-		hs_bytecode->Release();
-		hs_bytecode = NULL;
-	}
-	if (ds_bytecode) {
-		note_buffer_srv_slots(ds_bytecode, buffer_srv_slots[2]);
-		mOrigDevice1->CreateDomainShader(ds_bytecode->GetBufferPointer(), ds_bytecode->GetBufferSize(), NULL, &ds);
-		CleanupShaderMaps(ds);
-		ds_bytecode->Release();
-		ds_bytecode = NULL;
-	}
-	if (gs_bytecode) {
-		note_buffer_srv_slots(gs_bytecode, buffer_srv_slots[3]);
-		mOrigDevice1->CreateGeometryShader(gs_bytecode->GetBufferPointer(), gs_bytecode->GetBufferSize(), NULL, &gs);
-		CleanupShaderMaps(gs);
-		gs_bytecode->Release();
-		gs_bytecode = NULL;
-	}
-	if (ps_bytecode) {
-		note_buffer_srv_slots(ps_bytecode, buffer_srv_slots[4]);
-		mOrigDevice1->CreatePixelShader(ps_bytecode->GetBufferPointer(), ps_bytecode->GetBufferSize(), NULL, &ps);
-		CleanupShaderMaps(ps);
-		ps_bytecode->Release();
-		ps_bytecode = NULL;
-	}
+	const bool shim = dx12_shim && mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device);
+	auto create = [&](size_t stage, auto method, ID3DBlob *&bytecode, auto **shader) {
+		note_buffer_srv_slots(bytecode, buffer_srv_slots[stage]);
+		auto start = shim ? 0 : ShaderStats::now();
+		(mOrigDevice1->*method)(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, shader);
+		ShaderStats::driver.elapsed(start);
+		CleanupShaderMaps(*shader);
+		bytecode->Release();
+		bytecode = nullptr;
+	};
+
+	if (vs_bytecode)
+		create(0, &ID3D11Device::CreateVertexShader, vs_bytecode, &vs);
+	if (hs_bytecode)
+		create(1, &ID3D11Device::CreateHullShader, hs_bytecode, &hs);
+	if (ds_bytecode)
+		create(2, &ID3D11Device::CreateDomainShader, ds_bytecode, &ds);
+	if (gs_bytecode)
+		create(3, &ID3D11Device::CreateGeometryShader, gs_bytecode, &gs);
+	if (ps_bytecode)
+		create(4, &ID3D11Device::CreatePixelShader, ps_bytecode, &ps);
 	if (cs_bytecode) {
-		note_buffer_srv_slots(cs_bytecode, buffer_srv_slots[5]);
-		mOrigDevice1->CreateComputeShader(cs_bytecode->GetBufferPointer(), cs_bytecode->GetBufferSize(), NULL, &cs);
-		if (cs && dx12_shim && mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device) && direct_shim_commands()) {
+		create(5, &ID3D11Device::CreateComputeShader, cs_bytecode, &cs);
+		if (cs && shim && direct_shim_commands()) {
 			compute_only = cs_override && !vs_override && !hs_override && !ds_override && !gs_override && !ps_override
 				&& !blend_override && !depth_stencil_override && !rs_override && !sampler_override
 				&& topology == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED
@@ -3923,9 +3909,6 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 			if (!ShimNative())
 				compute_cache = Dx12ComputeCache::Match(command_list, *ShimShaderOf(cs));
 		}
-		CleanupShaderMaps(cs);
-		cs_bytecode->Release();
-		cs_bytecode = NULL;
 	}
 
 	if (blend_override == 1) // 2 will merge the blend state at draw time

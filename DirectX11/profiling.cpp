@@ -27,7 +27,21 @@ void ShaderStats::report(unsigned frame)
 	log("read", reads);
 	log("write", writes);
 	log("preprocess", preprocess);
+	log("include read", includes);
+	Metric compile;
+	for (auto *part : {&fxc, &dxil, &spirv, &spirv_probe, &signature_fit}) {
+		compile.count += part->count.load();
+		compile.ticks += part->ticks.load();
+	}
 	log("compile", compile);
+	log("FXC", fxc);
+	log("DXIL", dxil);
+	log("SPIR-V", spirv);
+	log("SPIR-V probe", spirv_probe);
+	log("signature fit compile", signature_fit);
+	log("compiler lock wait", compiler_wait);
+	log("first use", first_use);
+	log("assemble", assembly);
 	log("patch", patch);
 	log("validate", validate);
 	log("disassemble", disassemble);

@@ -436,7 +436,11 @@ run_native() {
 		if [ "$fixture" = draw ]; then
 			cp "$here"/case/tests/native_draw_*.hlsl "$dir/Mods/" || return 1
 		else
-			cp "$here/case/tests/native_write.hlsl" "$here/case/tests/native_read.hlsl" "$dir/Mods/" || return 1
+			cp "$here/case/tests/native_read.hlsl" "$dir/Mods/" || return 1
+			mkdir "$dir/Mods/셰이더" || return 1
+			cp "$here/case/tests/native_write.hlsl" "$dir/Mods/셰이더/write.hlsli" || return 1
+			printf '%s\n' '#include \' ' "write.hlsli"' > "$dir/Mods/셰이더/native_write.hlsl" || return 1
+			echo '#error Included write.hlsli from the working directory' > "$dir/write.hlsli" || return 1
 			python - "$dir/Mods" <<'PY' || return 1
 from pathlib import Path
 import struct

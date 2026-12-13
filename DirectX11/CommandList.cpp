@@ -3688,9 +3688,8 @@ static void compile_dxc(const wstring &source, D3DCompileFlags compile_flags, ID
 		}
 	}
 	if (!errors.empty()) {
-		LogInfo("--------------------------------------------- BEGIN ---------------------------------------------\n");
+		LogWarning("DXC [%ls] %s\n", target, to_utf8(strip_long_path_prefix(source)).c_str());
 		LogOverlay(bytecode ? LOG_NOTICE : LOG_WARNING, "%s\n", errors.c_str());
-		LogInfo("---------------------------------------------- END ----------------------------------------------\n");
 	}
 	if (!bytecode) {
 		LogOverlayW(LOG_WARNING, L"Error compiling custom shader %ls as %ls\n", strip_long_path_prefix(source).c_str(), target);

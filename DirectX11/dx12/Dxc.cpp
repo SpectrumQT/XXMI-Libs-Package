@@ -227,8 +227,12 @@ static std::string narrow(const std::wstring &text)
 static size_t skip_blank(const char *text, size_t pos, size_t size)
 {
 	for (;;) {
-		if (pos < size && (text[pos] == ' ' || text[pos] == '\t')) {
+		if (pos < size && (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\v' || text[pos] == '\f')) {
 			pos++;
+		} else if (pos + 1 < size && text[pos] == '\\' && text[pos + 1] == '\n') {
+			pos += 2;
+		} else if (pos + 2 < size && text[pos] == '\\' && text[pos + 1] == '\r' && text[pos + 2] == '\n') {
+			pos += 3;
 		} else if (pos + 1 < size && text[pos] == '/' && text[pos + 1] == '*') {
 			for (pos += 2; pos + 1 < size && (text[pos] != '*' || text[pos + 1] != '/'); pos++);
 			pos = pos + 1 < size ? pos + 2 : size;
@@ -265,7 +269,7 @@ static std::string resolve_includes(const char *text, size_t size, const std::ws
 		}
 		if (include)
 			name = skip_blank(text, name + 7, size);
-		// A comment may have taken this past the line it began on
+		// A comment or line continuation may have crossed a physical line.
 		newline = (const char*)memchr(text + name, '\n', size - name);
 		pos = line_end = newline ? newline - text : size;
 		if (!include || name == line_end || (text[name] != '"' && text[name] != '<'))
@@ -376,8 +380,10 @@ static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wc
 	// with a vector condition, which later versions want select() for
 	args.push_back(L"-HV");
 	args.push_back(L"2016");
-	// For what the compiler says of it
-	args.push_back(file.c_str());
+	// With a non-ASCII input name DXC can reopen the file instead of using
+	// the supplied buffer, or crash compiling preprocessed HLSL to SPIR-V.
+	if (std::ranges::all_of(file, [](wchar_t c) { return c <= 0x7f; }))
+		args.push_back(file.c_str());
 	for (; macros && macros->Name; macros++) {
 		std::wstring define(macros->Name, macros->Name + strlen(macros->Name));
 

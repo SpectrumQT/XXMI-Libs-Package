@@ -228,6 +228,7 @@ struct Dx12PipelineInfo {
 		UINT64 key;
 		ID3D12PipelineState *pipeline;
 		bool creating;
+		bool prepared = false;
 	};
 	mutable SRWLOCK variants_lock = SRWLOCK_INIT;
 	mutable CONDITION_VARIABLE variant_ready = CONDITION_VARIABLE_INIT;

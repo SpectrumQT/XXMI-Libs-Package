@@ -1037,7 +1037,11 @@ static void register_pipeline(void **ppPipelineState, Dx12PipelineInfo *info)
 		if (limit && info->shaders_known && !info->creation.empty() && info->shaders[DX12_STAGE_VS]
 				&& info->shaders[DX12_STAGE_VS]->dxil) {
 			std::lock_guard lock(prepare_lock);
-			if (prepare_queue.size() < limit && (preparing_pipelines || ShaderCache::submit_worker(prepare_worker))) {
+			if (prepare_queue.size() >= limit)
+				ShaderStats::queue_full.add();
+			else if (!preparing_pipelines && !ShaderCache::submit_worker(prepare_worker))
+				ShaderStats::submit_failed.add();
+			else {
 				preparing_pipelines = true;
 				prepare_queue.push_back({pipeline, custom_shaders_generation.load(), ShaderStats::now()});
 			}
@@ -1570,6 +1574,10 @@ ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Dev
 			break;
 		if (!entry->creating || preparing) {
 			auto pipeline = entry->pipeline;
+			if (!preparing && entry->prepared) {
+				entry->prepared = false;
+				ShaderStats::pipeline_hits.add();
+			}
 			ReleaseSRWLockExclusive(&info->variants_lock);
 			if (why_failed && !pipeline && !preparing)
 				*why_failed = "it could not be made before";
@@ -1588,7 +1596,7 @@ ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Dev
 	if (retry_patch || (!pipeline && preparing))
 		variants.erase(entry);
 	else
-		*entry = {key, pipeline, false};
+		*entry = {key, pipeline, false, preparing};
 	ReleaseSRWLockExclusive(&info->variants_lock);
 	WakeAllConditionVariable(&info->variant_ready);
 	return pipeline;

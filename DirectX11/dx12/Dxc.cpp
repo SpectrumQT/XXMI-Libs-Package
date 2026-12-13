@@ -649,7 +649,11 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 	if (!ps->bytecode || !upstream->bytecode)
 		return 0;
 
-	std::lock_guard guard(fitted_lock);
+	std::unique_lock guard(fitted_lock, std::try_to_lock);
+	if (!guard) {
+		ShaderStats::Timer timer(ShaderStats::fit_wait);
+		guard.lock();
+	}
 	const unsigned generation = custom_shaders_generation.load();
 	auto key = std::make_pair(ps->hash, upstream->hash);
 	auto made = fitted_shaders.find(key);

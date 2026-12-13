@@ -3439,7 +3439,7 @@ static const Dx12ShaderInfo* patched_game_shader(const ShimState *mod, Dx12Shade
 	textures[0] = textures[1] = 0;
 	if (!(scope->pipeline->filter.dxil_patched_stages & 1u << stage))
 		return NULL;
-	patched = DxilGameShader(scope->pipeline->shaders[stage], false, &added);
+	patched = DxilGameShader(scope->pipeline->shaders[stage], DxilPatchUse::Draw, &added);
 	if (!patched || !patch_added_textures(added, textures))
 		return patched;
 	for (word = 0; word < ARRAYSIZE(bound->srv_mask); word++) {
@@ -3469,7 +3469,7 @@ bool Dx12ScopeCanBindSampler(wchar_t shader_type, UINT slot)
 	const ShimShader *mod_shader = mod_shader_form(dx12_shim->shim_context->mState, stage);
 	if (mod_shader && (mod_shader->sampler_used & 1u << slot))
 		return true;
-	const Dx12ShaderInfo *patched = DxilGameShader(scope->pipeline->shaders[stage], false);
+	const Dx12ShaderInfo *patched = DxilGameShader(scope->pipeline->shaders[stage], DxilPatchUse::Draw);
 	return patched && (patched->samplers & 1u << slot);
 }
 
@@ -5642,7 +5642,7 @@ void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12PipelineStat
 	for (auto stage : graphics_stages) {
 		const auto *shader = info->shaders[stage];
 		const UINT64 *added;
-		const auto *replacement = DxilGameShader(shader, false, &added);
+		const auto *replacement = DxilGameShader(shader, DxilPatchUse::Prepare, &added);
 		if (!replacement)
 			continue;
 		UINT64 textures[2];
@@ -6673,7 +6673,7 @@ static void work_out_filter(const Dx12PipelineInfo *pipeline, const Dx12ShaderIn
 	for (Dx12ShaderStage stage : graphics_stages) {
 		hashes[stage] = shaders[stage] ? shaders[stage]->hash : 0;
 		if (pipeline->shaders[DX12_STAGE_CS] || !shader_regex_dxil_groups || !shaders[stage]
-		    || !DxilGameShader(shaders[stage], false, &added))
+		    || !DxilGameShader(shaders[stage], DxilPatchUse::Draw, &added))
 			continue;
 		pipeline->filter.dxil_patched_stages |= 1u << stage;
 		// One that adds no texture changes every draw of the shader

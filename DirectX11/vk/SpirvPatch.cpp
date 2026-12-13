@@ -519,7 +519,7 @@ bool make_prelude(const Module &module, const std::vector<std::string> &lines,
 	return true;
 }
 
-bool group_wants(const ShaderRegexGroup &group, const char *stage, const std::string *declarations)
+bool group_wants(const ShaderRegexGroup &group, const char *stage, const std::string *declarations, ShaderRegexScratch &scratch)
 {
 	size_t length = strlen(stage);
 
@@ -530,7 +530,7 @@ bool group_wants(const ShaderRegexGroup &group, const char *stage, const std::st
 		return false;
 	if (declarations) {
 		for (auto &pattern : group.patterns) {
-			if (!const_cast<ShaderRegexPattern&>(pattern.second).matches(const_cast<std::string*>(declarations)))
+			if (!pattern.second.matches(*declarations, scratch))
 				return false;
 		}
 	}
@@ -605,20 +605,21 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 	if (keep_text)
 		patched->before = text;
 
+	ShaderRegexScratch scratch;
 	for (const Candidate &candidate : candidates) {
 		std::string saved = text, replace;
 		bool applied = true;
 
 		for (auto &entry : candidate.group->spirv_patterns) {
-			ShaderRegexPattern &pattern = const_cast<ShaderRegexPattern&>(entry.second);
+			const auto &pattern = entry.second;
 
 			if (pattern.do_replace) {
 				replace = pattern.replace;
 				for (const std::string &temp : candidate.group->temp_regs)
 					substitute_shader_regex_temp(replace, temp, "%zz" + std::to_string(candidate.ordinal) + "_" + temp);
-				applied = pattern.patch_with(&text, replace);
+				applied = pattern.patch_with(&text, replace, scratch);
 			} else {
-				applied = pattern.matches(&text);
+				applied = pattern.matches(text, scratch);
 			}
 			if (!applied)
 				break;
@@ -697,13 +698,14 @@ uint32_t SpirvPatchBinding(const SpirvDeclaration &declaration)
 static std::vector<Candidate> candidates_for(const char *stage, const std::string *declarations)
 {
 	std::vector<Candidate> candidates;
+	ShaderRegexScratch scratch;
 	unsigned ordinal = 0;
 
 	for (const ShaderRegexGroups *groups : { &shader_regex_groups, &vk_converted_regex_groups }) {
 		for (auto &entry : *groups) {
 			if (!entry.second.spirv())
 				continue;
-			if (group_wants(entry.second, stage, declarations))
+			if (group_wants(entry.second, stage, declarations, scratch))
 				candidates.push_back({ ordinal, &entry.second });
 			ordinal++;
 		}
@@ -889,7 +891,8 @@ extern "C" __declspec(dllexport) int VkSpirvPatchFile(const wchar_t *in_path, in
 		declared_for = &declared;
 	}
 	std::string stage = group.shader_models.empty() ? "ps" : group.shader_models.begin()->substr(0, 2);
-	if (!group_wants(group, stage.c_str(), declared_for))
+	ShaderRegexScratch scratch;
+	if (!group_wants(group, stage.c_str(), declared_for, scratch))
 		return answer(1, "the Pattern subsections do not match what it declares");
 	outcome = patch(code, stage.c_str(), NULL, { { 0, &group } }, ini_params, true, &patched, &error);
 	if (out_path && *out_path && !patched.before.empty()) {

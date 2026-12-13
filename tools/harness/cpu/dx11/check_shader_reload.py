@@ -274,8 +274,22 @@ def check_regex_cache(directory):
     cache = directory / "RegexCache"
     ini = directory / "d3dx.ini"
 
-    def render(enabled, background=0, model="ps_5_0", *, export=False, color="1.0, 0.0"):
+    def render(enabled, background=0, model="ps_5_0", *, export=False, color="1.0, 0.0", deep=False):
         instruction = f"mov o0.xyzw, l({color}, 0.0, 1.0)"
+        # Grow the intermediate text past the output buffer and exhaust the default JIT stack.
+        patterns = f"""[ShaderRegexA]
+shader_model = {model}
+[ShaderRegexA.Pattern]
+^ret$
+[ShaderRegexA.Pattern.Replace]
+{'x' * 256}ret
+[ShaderRegexB]
+shader_model = {model}
+[ShaderRegexB.Pattern]
+^(?<prefix>x+)ret$
+[ShaderRegexB.Pattern.Replace]
+{'${prefix}' * 24}ret
+""" if deep else ""
         ini.write_text(f"""[System]
 config_initialization_delay = -1
 [Rendering]
@@ -284,10 +298,10 @@ cache_directory = RegexCache
 cache_shaders = {int(enabled)}
 export_fixed = {int(export)}
 shader_regex_background = {background}
-[ShaderRegexProbe]
+{patterns}[ShaderRegexProbe]
 shader_model = {model}
 [ShaderRegexProbe.Pattern]
-^ret$
+{"^(?<part>x|y)+ret$" if deep else "^ret$"}
 [ShaderRegexProbe.Pattern.Replace]
 {instruction}\\nret
 """)
@@ -322,6 +336,7 @@ shader_model = {model}
     assert all(entry.stat().st_mtime == 1000000000 for entry in entries), "valid patches were rewritten"
     assert render(True, export=True, color="0.0, 1.0") != expected
     assert render(True, 2, export=True) == expected
+    assert render(False, deep=True) == expected, "deep regex lost the replacement"
 
 
 def check_command_list_redirect(directory):

@@ -196,9 +196,10 @@ bool ShaderRegexPattern::compile(std::string *pattern)
 		return false;
 	}
 
-	// TODO: Use callback to confirm that JIT does actually get used, as in
-	// some cases pcre2 can fall back to using the slower interpreter
-	pcre2_jit_compile(regex, 0);
+	{
+		ShaderStats::Timer timer(ShaderStats::jit);
+		pcre2_jit_compile(regex, PCRE2_JIT_COMPLETE);
+	}
 
 	pcre2_pattern_info(regex, PCRE2_INFO_NAMECOUNT, &name_table_count);
 	pcre2_pattern_info(regex, PCRE2_INFO_NAMEENTRYSIZE, &name_table_entry_size);
@@ -226,33 +227,27 @@ bool ShaderRegexPattern::named_group_overlaps(ShaderRegexTemps &other_set)
 	return intersection.size() != 0;
 }
 
-bool ShaderRegexPattern::matches(std::string *asm_text) const
+pcre2_match_data *ShaderRegexScratch::match_data(pcre2_code *pattern)
 {
-	pcre2_match_data *match_data = NULL;
-	bool match = false;
-	int rc;
+	uint32_t captures;
+	pcre2_pattern_info(pattern, PCRE2_INFO_CAPTURECOUNT, &captures);
+	if (!data || pcre2_get_ovector_count(data.get()) <= captures)
+		data.reset(pcre2_match_data_create(captures + 1, nullptr));
+	return data.get();
+}
 
-	// TODO: Assign per-thread JIT stack if the default 32K turns out to be
-	// insufficient. Can probably store this in the context, as that is
-	// supposed to be per-thread, or use thread local storage.
-
-	match_data = pcre2_match_data_create_from_pattern(regex, NULL);
-
-	// TODO: Consider using pcre2_jit_match - doco claims 10% faster, but
-	// has less sanity checks. TODO: Use callback to confirm JIT was used
-	rc = pcre2_match(regex, (PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0, 0, match_data, NULL);
-	if (rc == PCRE2_ERROR_NOMATCH)
-		goto out_free;
-	if (rc < 0) {
+bool ShaderRegexPattern::matches(const std::string &text, ShaderRegexScratch &scratch) const
+{
+	auto data = scratch.match_data(regex);
+	if (!data)
+		return false;
+	auto input = reinterpret_cast<PCRE2_SPTR>(text.data());
+	int rc = pcre2_match(regex, input, text.size(), 0, 0, data, nullptr);
+	if (rc == PCRE2_ERROR_JIT_STACKLIMIT)
+		rc = pcre2_match(regex, input, text.size(), 0, PCRE2_NO_JIT, data, nullptr);
+	if (rc < 0 && rc != PCRE2_ERROR_NOMATCH)
 		log_pcre2_error_nonl(rc, "  WARNING: regex match error");
-		goto out_free;
-	}
-
-	match = true;
-
-out_free:
-	pcre2_match_data_free(match_data);
-	return match;
+	return rc >= 0;
 }
 
 static void replacement_search_and_replace(std::string &str, const std::string *search, const std::string *replace)
@@ -287,81 +282,45 @@ static void substitute_temp_regs(std::string &replacement, ShaderRegexTemps *tem
 		substitute_shader_regex_temp(replacement, *i, std::string("r") + std::to_string(tmp_reg));
 }
 
-bool ShaderRegexPattern::patch(std::string *asm_text, ShaderRegexTemps *temp_regs, unsigned dcl_temps)
+bool ShaderRegexPattern::patch(std::string *asm_text, ShaderRegexTemps *temp_regs, unsigned dcl_temps, ShaderRegexScratch &scratch)
 {
-	std::string replace_copy;
-
-	// We operate on a copy of the replace string so that future shaders
-	// don't get our temporary register numbers:
-	replace_copy = replace;
+	if (temp_regs->empty())
+		return patch_with(asm_text, replace, scratch);
+	auto replace_copy = replace;
 	substitute_temp_regs(replace_copy, temp_regs, dcl_temps);
-	return patch_with(asm_text, replace_copy);
+	return patch_with(asm_text, replace_copy, scratch);
 }
 
-bool ShaderRegexPattern::patch_with(std::string *asm_text, const std::string &replace_copy) const
+bool ShaderRegexPattern::patch_with(std::string *asm_text, const std::string &replacement, ShaderRegexScratch &scratch) const
 {
-	pcre2_match_data *match_data = NULL;
-	PCRE2_SIZE est_size, output_size;
-	PCRE2_UCHAR *buf = NULL;
-	bool patch = false;
-	uint32_t options;
-	int rc;
-
-	static_assert(PCRE2_CODE_UNIT_WIDTH == 8, "Need to fix output buffer allocation for non-8bit pcre2");
-
-	// TODO: Allow named capture groups from other patterns in the same
-	// regex group to be substituted in, and provide some simple arithmetic
-	// operators to e.g. allow a constant buffer byte offset to be divided
-	// by 16 to get the constant buffer index and vice versa
-
-	// At a minimum we want \n to be translated in the replace string,
-	// which needs extended substitution processing to be enabled:
-	options = PCRE2_SUBSTITUTE_EXTENDED;
-
-	match_data = pcre2_match_data_create_from_pattern(regex, NULL);
-
-	output_size = est_size = asm_text->length() + replace_copy.length() + 1024;
-	buf = new PCRE2_UCHAR[output_size];
-	rc = pcre2_substitute(regex,
-			(PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0,
-			options | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH,
-			match_data, NULL,
-			(PCRE2_SPTR)replace_copy.c_str(), replace_copy.length(),
-			buf, &output_size);
-
-	if (rc == PCRE2_ERROR_NOMEMORY) {
-		LogInfo("  NOTICE: regex replace requires a %u byte buffer\n", (unsigned)output_size);
-		LogInfo("  NOTICE: We underestimated by %u bytes and have to start over\n", (unsigned)(output_size - est_size));
-		LogInfo("  NOTICE: What kind of crazy are you doing to get down this code path?\n");
-		LogInfo("  NOTICE: You didn't inject a matrix inverse or two in assembly did you?\n");
-		LogInfo("  NOTICE: Once more, with passion!\n");
-
-		delete [] buf;
-		buf = new PCRE2_UCHAR[output_size];
-
-		rc = pcre2_substitute(regex,
-				(PCRE2_SPTR)asm_text->c_str(), asm_text->length(), 0,
-				options, // No PCRE2_SUBSTITUTE_OVERFLOW_LENGTH this time
-				match_data, NULL,
-				(PCRE2_SPTR)replace_copy.c_str(), replace_copy.length(),
-				buf, &output_size);
+	auto data = scratch.match_data(regex);
+	if (!data)
+		return false;
+	auto &output = scratch.output;
+	size_t capacity = asm_text->size() + replacement.size() + 1024;
+	uint32_t options = PCRE2_SUBSTITUTE_EXTENDED | PCRE2_SUBSTITUTE_OVERFLOW_LENGTH;
+	for (;;) {
+		if (output.size() < capacity)
+			output.resize(capacity);
+		PCRE2_SIZE size = output.size();
+		int rc = pcre2_substitute(regex, reinterpret_cast<PCRE2_SPTR>(asm_text->data()), asm_text->size(), 0,
+			options, data, nullptr, reinterpret_cast<PCRE2_SPTR>(replacement.data()), replacement.size(), output.data(), &size);
+		if (rc == PCRE2_ERROR_JIT_STACKLIMIT && !(options & PCRE2_NO_JIT)) {
+			options |= PCRE2_NO_JIT;
+			continue;
+		}
+		if (rc == PCRE2_ERROR_NOMEMORY && (options & PCRE2_SUBSTITUTE_OVERFLOW_LENGTH)
+				&& size != PCRE2_UNSET && size > output.size()) {
+			options &= ~PCRE2_SUBSTITUTE_OVERFLOW_LENGTH;
+			capacity = size;
+			continue;
+		}
+		if (rc < 0)
+			log_pcre2_error_nonl(rc, "  WARNING: regex replace error");
+		if (rc > 0)
+			asm_text->assign(reinterpret_cast<const char*>(output.data()), size);
+		return rc > 0;
 	}
-
-	if (rc == 0)
-		goto out_free;
-	if (rc < 0) {
-		log_pcre2_error_nonl(rc, "  WARNING: regex replace error");
-		goto out_free;
-	}
-
-	*asm_text = (char*)buf;
-	patch = true;
-
-out_free:
-	pcre2_match_data_free(match_data);
-	delete [] buf;
-
-	return patch;
 }
 
 bool parse_spirv_declaration(const std::string &line, int ini_params_reg, SpirvDeclaration *declaration)
@@ -461,7 +420,7 @@ bool parse_dxil_declaration(const std::string &line, DxilDeclaration *declaratio
 	return true;
 }
 
-void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, bool *patch)
+void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, bool *patch, ShaderRegexScratch &scratch)
 {
 	ShaderRegexPatterns::iterator i;
 	ShaderRegexPattern *pattern;
@@ -480,9 +439,9 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 		pattern = &i->second;
 
 		if (pattern->do_replace)
-			*match = *patch = pattern->patch(asm_text, &temp_regs, dcl_temps);
+			*match = *patch = pattern->patch(asm_text, &temp_regs, dcl_temps, scratch);
 		else
-			*match = pattern->matches(asm_text);
+			*match = pattern->matches(*asm_text, scratch);
 
 		if (!*match) {
 			*patch = false;
@@ -630,13 +589,14 @@ bool link_shader_regex_groups_dx12(const Dx12ShaderInfo *shader)
 			break;
 		}
 	}
-	DxilGameShader(shader, true);
+	DxilGameShader(shader, DxilPatchUse::Link);
 
 	return linked;
 }
 
 bool link_shader_regex_groups_declared(const char *shader_type, UINT64 hash, std::string *declarations)
 {
+	ShaderRegexScratch scratch;
 	std::string_view stage(shader_type);
 	size_t length = stage.size();
 	bool linked = false;
@@ -656,7 +616,7 @@ bool link_shader_regex_groups_declared(const char *shader_type, UINT64 hash, std
 
 		for (auto &pattern : group->patterns) {
 			// One that rewrites the shader is after its instructions
-			if (pattern.second.do_replace || !pattern.second.matches(declarations)) {
+			if (pattern.second.do_replace || !pattern.second.matches(*declarations, scratch)) {
 				match = false;
 				break;
 			}
@@ -845,6 +805,7 @@ bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type
 {
 	ShaderRegexGroups::iterator i;
 	ShaderRegexGroup *group;
+	ShaderRegexScratch scratch;
 	bool patched = false;
 	bool match, patch;
 	vector<uint32_t> match_ids;
@@ -861,7 +822,7 @@ bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type
 		// Match/patch only ShaderRegEx with Pattern.
 		if (!group->patterns.empty()) {
 			// Run patch.
-			group->apply_regex_patterns(asm_text, &match, &patch);
+			group->apply_regex_patterns(asm_text, &match, &patch, scratch);
 			if (!match)
 				continue;
 

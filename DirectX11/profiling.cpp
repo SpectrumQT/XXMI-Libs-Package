@@ -40,6 +40,14 @@ void ShaderStats::report(unsigned frame)
 	log("SPIR-V probe", spirv_probe);
 	log("signature fit compile", signature_fit);
 	log("compiler lock wait", compiler_wait);
+	log("signature fit lock wait", fit_wait);
+	log("regex JIT", jit);
+	log("DXIL first use at link", dxil_link);
+	log("DXIL first use at draw", dxil_draw);
+	log("DXIL first use on worker", dxil_prepare);
+	log("DXIL concurrent wait", dxil_wait);
+	LogInfo("  Shader pipeline prepared hits %llu, queue full %llu, worker submission failures %llu\n",
+		pipeline_hits.count.load(), queue_full.count.load(), submit_failed.count.load());
 	log("first use", first_use);
 	log("preparation", prepare);
 	log("pipeline preparation", pipeline_prepare);

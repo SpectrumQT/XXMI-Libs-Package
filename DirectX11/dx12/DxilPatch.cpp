@@ -543,6 +543,7 @@ static bool group_matches_stage(const ShaderRegexGroup *group, const Dx12ShaderI
 
 struct CacheEntry {
 	std::once_flag ready;
+	std::atomic<bool> complete{};
 	std::optional<ShaderCache::File> loaded_from;
 	std::unique_ptr<CacheEntry> retry;
 	DxilPatchOutcome outcome = DxilPatchOutcome::NO_MATCH;
@@ -589,6 +590,7 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std:
 	text = original;
 
 	std::string declaration_failure, pattern_failure;
+	ShaderRegexScratch scratch;
 	bool atlas_patched = false;
 	for (const ShaderRegexGroup *group : groups) {
 		std::string saved = text;
@@ -610,7 +612,7 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std:
 
 		for (const auto &entry : group->dxil_patterns) {
 			const ShaderRegexPattern &pattern = entry.second;
-			match = pattern.do_replace ? pattern.patch_with(&text, pattern.replace) : pattern.matches(&text);
+			match = pattern.do_replace ? pattern.patch_with(&text, pattern.replace, scratch) : pattern.matches(text, scratch);
 			if (!match) {
 				if (pattern_failure.empty())
 					pattern_failure = "unmatched " + std::string(entry.first.begin(), entry.first.end());
@@ -742,14 +744,14 @@ bool DxilRetryCachedShader(const Dx12ShaderInfo *original, const Dx12ShaderInfo 
 		cached->retry = std::make_unique<CacheEntry>();
 	}
 	// The PSO can fail for reasons unrelated to the shader, such as an incompatible layout.
-	if (DxilGameShader(original, false) && cached->bytecode == cached->retry->bytecode)
+	if (DxilGameShader(original, DxilPatchUse::Draw) && cached->bytecode == cached->retry->bytecode)
 		return false;
 	if (G->dx12_cache_patched_shaders)
 		file->discard();
 	return true;
 }
 
-const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_groups, const UINT64 **added_srv)
+const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, DxilPatchUse use, const UINT64 **added_srv)
 {
 	if (!shader_regex_dxil_groups || !shader || !shader->dxil)
 		return NULL;
@@ -762,6 +764,7 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 		entry = retry ? first.retry.get() : &first;
 	}
 	bool reused = true;
+	const auto start = entry->complete.load(std::memory_order_relaxed) ? 0 : ShaderStats::now();
 	std::call_once(entry->ready, [&] {
 		reused = false;
 		std::vector<const ShaderRegexGroup*> candidates;
@@ -776,6 +779,8 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 		}
 		if (candidates.empty() || !shader->bytecode || !shader->size)
 			return;
+		ShaderStats::Timer first_use(use == DxilPatchUse::Prepare ? ShaderStats::dxil_prepare :
+			use == DxilPatchUse::Link ? ShaderStats::dxil_link : ShaderStats::dxil_draw);
 		Dx12ShaderTimer processing(dx12_shader_stats.processing);
 		DxilPatched patched;
 		std::string why;
@@ -841,9 +846,13 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 		}
 	});
 
+	if (!reused)
+		entry->complete.store(true, std::memory_order_relaxed);
+	else if (start)
+		ShaderStats::dxil_wait.elapsed(start);
 	if (reused && entry->outcome != DxilPatchOutcome::FAILED)
 		ShaderStats::memory_hits.add();
-	if (link_groups) {
+	if (use == DxilPatchUse::Link) {
 		for (const std::wstring &name : entry->groups) {
 			auto group = shader_regex_groups.find(name);
 			if (group != shader_regex_groups.end())

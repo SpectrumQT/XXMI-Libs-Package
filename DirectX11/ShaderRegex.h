@@ -3,6 +3,7 @@
 #include "CommandList.h"
 
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -136,6 +137,13 @@ void drop_stale_shader_regex_results();
 typedef std::set<std::string> ShaderRegexTemps;
 typedef std::set<std::string> ShaderRegexModels;
 
+struct ShaderRegexScratch {
+	std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)> data{nullptr, pcre2_match_data_free};
+	std::vector<PCRE2_UCHAR> output;
+
+	pcre2_match_data *match_data(pcre2_code *pattern);
+};
+
 class ShaderRegexPattern {
 public:
 	pcre2_code *regex;
@@ -154,10 +162,10 @@ public:
 
 	bool compile(std::string *pattern);
 	bool named_group_overlaps(ShaderRegexTemps &other_set);
-	bool matches(std::string *asm_text) const;
-	bool patch(std::string *asm_text, ShaderRegexTemps *temp_regs, unsigned dcl_temps);
+	bool matches(const std::string &text, ShaderRegexScratch &scratch) const;
+	bool patch(std::string *asm_text, ShaderRegexTemps *temp_regs, unsigned dcl_temps, ShaderRegexScratch &scratch);
 	// With the temps already substituted in that
-	bool patch_with(std::string *asm_text, const std::string &replace) const;
+	bool patch_with(std::string *asm_text, const std::string &replace, ShaderRegexScratch &scratch) const;
 };
 
 // $temp and ${temp} in a replacement
@@ -241,7 +249,7 @@ public:
 
 	bool spirv() const { return !spirv_patterns.empty(); }
 	bool dxil() const { return dxil_atlas || !dxil_patterns.empty(); }
-	void apply_regex_patterns(std::string *asm_text, bool *match, bool *patch);
+	void apply_regex_patterns(std::string *asm_text, bool *match, bool *patch, ShaderRegexScratch &scratch);
 	void link_command_lists_and_filter_index(UINT64 shader_hash);
 	bool dx12_matches(const Dx12ShaderInfo *shader) const;
 

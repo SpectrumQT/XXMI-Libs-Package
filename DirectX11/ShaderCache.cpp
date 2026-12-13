@@ -5,6 +5,7 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <unordered_set>
 
 #include "crc32c.h"
 
@@ -20,17 +21,157 @@ struct Header {
 };
 static_assert(sizeof(Header) == 64);
 
+static const wchar_t *const folders[] = {
+	L"Patched\\DX11", L"Patched\\DX12", L"Patched\\Vulkan",
+	L"Compiled\\DXBC", L"Compiled\\DXIL", L"Compiled\\SPIRV"
+};
+
+std::wstring filename_for(const Key &key)
+{
+	wchar_t name[80];
+	swprintf_s(name, L"%016llx-%08x-%08x.bin", key.source, key.stage,
+		crc32c_append(0, reinterpret_cast<const BYTE*>(&key), sizeof(key)));
+	return name;
+}
+
+namespace fs = std::filesystem;
+
+bool redirected(const fs::path &path)
+{
+	DWORD attributes = GetFileAttributesW(path.c_str());
+	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+struct Victim {
+	fs::path path;
+	FILETIME modified;
+	uint64_t bytes;
+	Kind kind;
+
+	bool remove() const
+	{
+		HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr,
+			OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+			return false;
+		BY_HANDLE_FILE_INFORMATION info;
+		Header header{};
+		DWORD read;
+		FILE_DISPOSITION_INFO erase{TRUE};
+		bool removed = GetFileInformationByHandle(file, &info)
+			&& !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+			&& CompareFileTime(&modified, &info.ftLastWriteTime) == 0
+			&& ReadFile(file, &header, sizeof(header), &read, nullptr) && read == sizeof(header)
+			&& header.magic == 'CHSX' && header.version == 2 && header.kind == kind
+			&& path.filename() == filename_for(header.key)
+			&& SetFileInformationByHandle(file, FileDispositionInfo, &erase, sizeof(erase));
+		CloseHandle(file);
+		return removed;
+	}
+};
+
+// The exclusive handle serializes publication and cleanup across processes.
+// A reservation may overestimate usage after replacements or interrupted writes.
+struct DiskReservation {
+	HANDLE handle = INVALID_HANDLE_VALUE;
+
+	~DiskReservation()
+	{
+		if (handle != INVALID_HANDLE_VALUE)
+			CloseHandle(handle);
+	}
+
+	bool reserve(const fs::path &destination, uint64_t incoming)
+	{
+		const auto root = destination.parent_path().parent_path().parent_path();
+		const uint64_t budget = disk_budget.load();
+		if (incoming > budget)
+			return false;
+		handle = CreateFileW((root / L"xxmi-usage").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+			OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (handle == INVALID_HANDLE_VALUE)
+			return false;
+		BY_HANDLE_FILE_INFORMATION info;
+		uint64_t record[2]{};
+		DWORD read;
+		if (!GetFileInformationByHandle(handle, &info) || info.nNumberOfLinks != 1
+			|| (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+			|| !ReadFile(handle, record, sizeof(record), &read, nullptr))
+			return false;
+		uint64_t used = record[0], replaced = 0;
+		if (read != sizeof(record) || record[1] != ~used || used > budget - incoming) {
+			std::vector<Victim> victims;
+			used = 0;
+			for (size_t i = 0; i < std::size(folders); ++i) {
+				auto dir = root / folders[i];
+				if (redirected(dir.parent_path()) || redirected(dir))
+					continue;
+				WIN32_FIND_DATAW data;
+				HANDLE search = FindFirstFileExW((dir / L"*.bin").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, 0);
+				if (search == INVALID_HANDLE_VALUE) {
+					if (GetLastError() == ERROR_PATH_NOT_FOUND || GetLastError() == ERROR_FILE_NOT_FOUND)
+						continue;
+					return false;
+				}
+				do {
+					std::wstring_view name(data.cFileName);
+					if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+						|| name.size() != 38 || name[16] != '-' || name[25] != '-' || !name.ends_with(L".bin"))
+						continue;
+					uint64_t size = uint64_t(data.nFileSizeHigh) << 32 | data.nFileSizeLow;
+					auto path = dir / data.cFileName;
+					if (path == destination) {
+						replaced = size;
+					} else {
+						used += size;
+						victims.push_back({std::move(path), data.ftLastWriteTime, size, Kind(i)});
+					}
+				} while (FindNextFileW(search, &data));
+				bool completed = GetLastError() == ERROR_NO_MORE_FILES;
+				FindClose(search);
+				if (!completed)
+					return false;
+			}
+			if (used > budget - incoming) {
+				std::ranges::sort(victims, [](const Victim &a, const Victim &b) {
+					return CompareFileTime(&a.modified, &b.modified) < 0;
+				});
+				uint64_t target = budget - incoming;
+				target -= target / 10;
+				unsigned removed = 0;
+				for (const auto &victim : victims) {
+					if (victim.remove()) {
+						used -= victim.bytes;
+						++evicted;
+						++removed;
+						if (used <= target || (removed >= 128 && used <= budget - incoming))
+							break;
+					}
+				}
+				if (used > budget - incoming)
+					return false;
+			}
+		}
+		record[0] = used + (std::max)(incoming, replaced);
+		record[1] = ~record[0];
+		DWORD written;
+		return SetFilePointerEx(handle, {}, nullptr, FILE_BEGIN)
+			&& WriteFile(handle, record, sizeof(record), &written, nullptr) && written == sizeof(record);
+	}
+};
+
 struct PendingWrite {
 	File file;
 	std::vector<BYTE> code;
 	std::vector<uint32_t> groups;
 	WriteStats *stats;
 
-	size_t bytes() const { return sizeof(Header) + code.size() + groups.size() * sizeof(uint32_t); }
+	size_t bytes() const { return sizeof(Header) + code.capacity() + groups.capacity() * sizeof(uint32_t); }
 };
 
-std::mutex writer_mutex;
+std::mutex writer_mutex, publication_mutex;
 std::deque<PendingWrite> queue;
+std::unordered_set<std::wstring> pending_paths;
 size_t queued_bytes;
 bool writing;
 
@@ -50,6 +191,7 @@ void CALLBACK write_patches(PTP_CALLBACK_INSTANCE instance, void *module)
 		(saved ? next.stats->writes : next.stats->failures).fetch_add(1, std::memory_order_relaxed);
 		guard.lock();
 		queued_bytes -= next.bytes();
+		pending_paths.erase(next.file.filename());
 	}
 	writing = false;
 }
@@ -76,18 +218,12 @@ bool submit_worker(PTP_SIMPLE_CALLBACK callback)
 
 File::File(const wchar_t *directory, Kind kind, Key key) : kind(kind), key(key)
 {
-	static const wchar_t *const folders[] = {
-		L"Patched\\DX11", L"Patched\\DX12", L"Patched\\Vulkan",
-		L"Compiled\\DXBC", L"Compiled\\DXIL", L"Compiled\\SPIRV"
-	};
-	wchar_t name[80];
-	swprintf_s(name, L"\\%016llx-%08x-%08x.bin", key.source, key.stage,
-		crc32c_append(0, reinterpret_cast<const BYTE*>(&key), sizeof(key)));
-	path = std::wstring(directory) + L"\\Shaders\\v2\\" + folders[size_t(kind)] + name;
+	path = std::wstring(directory) + L"\\Shaders\\v2\\" + folders[size_t(kind)] + L"\\" + filename_for(key);
 }
 
-bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t candidates) const
+bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t candidates)
 {
+	revision = 0;
 	ShaderStats::Timer timer(ShaderStats::reads);
 	HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
 		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -108,6 +244,11 @@ bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t c
 		valid = (!bytes || (ReadFile(file, groups.data(), bytes, &read, nullptr) && read == bytes))
 			&& (!header.bytes || (ReadFile(file, code.data(), header.bytes, &read, nullptr) && read == header.bytes));
 	}
+	if (valid && (kind == Kind::DX12 || kind == Kind::Vulkan)) {
+		BY_HANDLE_FILE_INFORMATION info;
+		if (GetFileInformationByHandle(file, &info))
+			revision = uint64_t(info.nFileIndexHigh) << 32 | info.nFileIndexLow;
+	}
 	CloseHandle(file);
 	if (!valid || header.checksum != checksum(header, groups, code))
 		return false;
@@ -115,25 +256,47 @@ bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t c
 		std::adjacent_find(groups.begin(), groups.end(), std::greater_equal<>()) == groups.end());
 }
 
+void File::discard() const
+{
+	if (!revision)
+		return;
+	HANDLE file = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
+		OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+	if (file == INVALID_HANDLE_VALUE)
+		return;
+	BY_HANDLE_FILE_INFORMATION info;
+	if (GetFileInformationByHandle(file, &info) && (uint64_t(info.nFileIndexHigh) << 32 | info.nFileIndexLow) == revision) {
+		FILE_DISPOSITION_INFO remove{TRUE};
+		SetFileInformationByHandle(file, FileDispositionInfo, &remove, sizeof(remove));
+	}
+	CloseHandle(file);
+}
+
 void File::save_async(std::vector<BYTE> code, std::vector<uint32_t> groups) const
 {
 	PendingWrite pending{*this, std::move(code), std::move(groups), &background[size_t(kind)]};
 	std::lock_guard guard(writer_mutex);
-	if (pending.bytes() > max_bytes - queued_bytes || queue.size() >= 4096)
+	if (pending_paths.contains(path)) {
+		++merged;
 		return;
-	if (!writing) {
-		if (!submit_worker(write_patches))
-			return;
-		writing = true;
 	}
+	if (pending.bytes() > max_bytes - queued_bytes || pending_paths.size() >= 4096
+			|| (!writing && !submit_worker(write_patches))) {
+		++dropped;
+		return;
+	}
+	writing = true;
+	pending_paths.insert(path);
 	queued_bytes += pending.bytes();
+	if (queued_bytes > peak_queued)
+		peak_queued = queued_bytes;
 	queue.push_back(std::move(pending));
 }
 
 bool File::save(std::span<const BYTE> code, std::span<const uint32_t> groups) const
 {
 	if (code.size() > max_bytes || groups.size() > max_bytes / sizeof(uint32_t)
-			|| sizeof(Header) + groups.size_bytes() + code.size() > max_bytes)
+			|| sizeof(Header) + groups.size_bytes() + code.size() > (std::min<uint64_t>)(max_bytes, disk_budget.load()))
 		return false;
 	ShaderStats::Timer timer(ShaderStats::writes);
 	Header header{key, 'CHSX', 2, kind, uint32_t(groups.size()), uint32_t(code.size())};
@@ -143,19 +306,32 @@ bool File::save(std::span<const BYTE> code, std::span<const uint32_t> groups) co
 		+ std::to_wstring(GetCurrentThreadId()) + L".tmp";
 	if (kind == Kind::Vulkan && temporary.size() >= MAX_PATH)
 		return false;
-	std::error_code ec;
-	HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	fs::path destination(path);
+	auto folder = destination.parent_path();
+	auto root = folder.parent_path().parent_path();
+	if (redirected(root.parent_path()) || redirected(root) || redirected(folder.parent_path()) || redirected(folder))
+		return false;
+	HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+		FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
-		std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+		std::error_code ec;
+		fs::create_directories(folder, ec);
 		if (!ec)
-			file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+			file = CreateFileW(temporary.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
 	}
 	if (file == INVALID_HANDLE_VALUE)
 		return false;
 	DWORD written;
-	bool complete = WriteFile(file, &header, sizeof(header), &written, nullptr) && written == sizeof(header)
+	FILE_DISPOSITION_INFO discard{TRUE};
+	bool complete = SetFileInformationByHandle(file, FileDispositionInfo, &discard, sizeof(discard))
+		&& WriteFile(file, &header, sizeof(header), &written, nullptr) && written == sizeof(header)
 		&& (groups.empty() || (WriteFile(file, groups.data(), DWORD(groups.size_bytes()), &written, nullptr) && written == groups.size_bytes()))
 		&& (code.empty() || (WriteFile(file, code.data(), DWORD(code.size()), &written, nullptr) && written == code.size()));
+	std::lock_guard guard(publication_mutex);
+	DiskReservation reservation;
+	FILE_DISPOSITION_INFO keep{FALSE};
+	complete = complete && reservation.reserve(destination, sizeof(header) + groups.size_bytes() + code.size())
+		&& SetFileInformationByHandle(file, FileDispositionInfo, &keep, sizeof(keep));
 	CloseHandle(file);
 	if (complete && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
 		return true;

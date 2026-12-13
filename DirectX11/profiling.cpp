@@ -1,4 +1,5 @@
 #include "profiling.h"
+#include "ShaderCache.h"
 #include "ShaderStats.h"
 #include "globals.h"
 #include "dx12/Bridge.h"
@@ -16,6 +17,9 @@ void ShaderStats::report(unsigned frame)
 	QueryPerformanceFrequency(&frequency);
 	LogInfo("Shader cache at frame %u: memory hits %llu, disk hits %llu, pending draws %llu\n",
 		frame, memory_hits.count.load(), disk_hits.count.load(), pending_draws.count.load());
+	LogInfo("  Shader cache bytes: retained %llu, peak %llu, queued peak %llu, merged %llu, dropped %llu, evicted %llu\n",
+		ShaderCache::retained_bytes.load(), ShaderCache::peak_retained.load(), ShaderCache::peak_queued.load(),
+		ShaderCache::merged.load(), ShaderCache::dropped.load(), ShaderCache::evicted.load());
 	auto log = [&](const char *name, const Metric &metric) {
 		if (auto count = metric.count.load())
 			LogInfo("  Shader %s: %llu (%.3f ms)\n", name, count, metric.ticks.load() * 1000.0 / frequency.QuadPart);

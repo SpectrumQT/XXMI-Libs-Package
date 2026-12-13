@@ -3369,7 +3369,7 @@ static ShaderCache::File compiled_shader_file(const wstring &directory, ShaderCa
 		fnv_64_buf(path.data(), path.size()), uint32_t(model[0]), uint32_t(size)}};
 }
 
-static bool load_cached_shader(const ShaderCache::File &file, ID3DBlob **bytecode)
+static bool load_cached_shader(ShaderCache::File &file, ID3DBlob **bytecode)
 {
 	vector<BYTE> data;
 	vector<uint32_t> groups;
@@ -3400,12 +3400,21 @@ struct CustomShaderCompileResult {
 	wstring directory;
 	std::optional<ShaderCache::File> pending;
 	Microsoft::WRL::ComPtr<ID3DBlob> bytecode, messages;
+
+	uint64_t bytes() const
+	{
+		uint64_t total = source.capacity() + bytecode->GetBufferSize()
+			+ (messages ? messages->GetBufferSize() : 0) + includes.capacity() * sizeof(ShaderIncludeFile);
+		for (const auto &file : includes)
+			total += file.path.capacity() * sizeof(wchar_t) + (file.contents ? file.contents->capacity() : 0);
+		return total;
+	}
 };
 
-static std::map<std::tuple<string, string, UINT>, CustomShaderCompileResult> custom_shader_compile_cache;
+static std::map<std::tuple<string, string, UINT>, std::shared_ptr<CustomShaderCompileResult>> custom_shader_compile_cache;
 using DxcKey = std::tuple<wstring, wstring, UINT, vector<wstring>>;
 static std::map<DxcKey, std::shared_ptr<CustomShaderCompileResult>> dxc_cache;
-static std::mutex dxc_cache_lock;
+static std::mutex compile_cache_lock;
 
 static std::unordered_map<wstring, ShaderIncludeRead> reload_include_reads;
 
@@ -3417,14 +3426,39 @@ static bool include_unchanged(const ShaderIncludeFile &file, const ShaderInclude
 		&& !memcmp(read.data.get(), file.contents->data(), read.size);
 }
 
+static void retain_compilation(auto &cache, auto key, std::shared_ptr<CustomShaderCompileResult> result)
+{
+	std::lock_guard guard(compile_cache_lock);
+	if (result->generation != custom_shaders_generation.load())
+		return;
+	auto old = cache.find(key);
+	if (old != cache.end()) {
+		ShaderCache::retained_bytes -= old->second->bytes();
+		cache.erase(old);
+	}
+	auto used = ShaderCache::retained_bytes.load() + result->bytes();
+	if (used > ShaderCache::memory_budget)
+		return;
+	cache.emplace(std::move(key), std::move(result));
+	ShaderCache::retained_bytes = used;
+	if (used > ShaderCache::peak_retained)
+		ShaderCache::peak_retained = used;
+}
+
 void CustomShader::prune_compile_cache()
 {
 	LogDebug("    Validated %zu distinct custom shader include paths\n", reload_include_reads.size());
 	reload_include_reads.clear();
 	unsigned generation = custom_shaders_generation.load();
-	std::erase_if(custom_shader_compile_cache, [generation](const auto &entry) { return entry.second.generation != generation; });
-	std::lock_guard guard(dxc_cache_lock);
-	std::erase_if(dxc_cache, [generation](const auto &entry) { return entry.second->generation != generation; });
+	std::lock_guard guard(compile_cache_lock);
+	auto expired = [generation](const auto &entry) {
+		if (entry.second->generation == generation && ShaderCache::retained_bytes <= ShaderCache::memory_budget)
+			return false;
+		ShaderCache::retained_bytes -= entry.second->bytes();
+		return true;
+	};
+	std::erase_if(custom_shader_compile_cache, expired);
+	std::erase_if(dxc_cache, expired);
 }
 
 static HRESULT compile_custom_shader(vector<char> &source, const string &path,
@@ -3433,10 +3467,10 @@ static HRESULT compile_custom_shader(vector<char> &source, const string &path,
 {
 	auto key = std::make_tuple(path, string(model), flags);
 	wstring directory = compiled_shader_directory();
-	if (!standard_include) {
+	if (!standard_include && ShaderCache::memory_budget) {
 		auto it = custom_shader_compile_cache.find(key);
 		if (it != custom_shader_compile_cache.end()) {
-			auto &cached = it->second;
+			auto &cached = *it->second;
 			if (cached.recursive_include == G->recursive_include && cached.source == source && cached.directory == directory
 					&& std::ranges::all_of(cached.includes, [](const ShaderIncludeFile &file) {
 						wstring resolved = ShaderIncludeRead::resolve_path(file.path);
@@ -3497,9 +3531,10 @@ static HRESULT compile_custom_shader(vector<char> &source, const string &path,
 		if (pending && store_cached_shader(*pending, *bytecode))
 			pending.reset();
 	}
-	if (!standard_include) {
-		custom_shader_compile_cache[std::move(key)] = { std::move(source), std::move(includes),
-			G->recursive_include, custom_shaders_generation.load(), std::move(directory), std::move(pending), *bytecode, *messages };
+	if (!standard_include && ShaderCache::memory_budget) {
+		retain_compilation(custom_shader_compile_cache, std::move(key), std::make_shared<CustomShaderCompileResult>(
+			std::move(source), std::move(includes), G->recursive_include, custom_shaders_generation.load(),
+			std::move(directory), std::move(pending), *bytecode, *messages));
 	}
 	return S_OK;
 }
@@ -3657,8 +3692,8 @@ static void compile_dxc(const wstring &source, D3DCompileFlags compile_flags, ID
 	DxcKey key{source, target, UINT(compile_flags), args};
 	const unsigned generation = custom_shaders_generation.load();
 	std::shared_ptr<CustomShaderCompileResult> cached;
-	if (!directory.empty()) {
-		std::lock_guard guard(dxc_cache_lock);
+	if (!directory.empty() && ShaderCache::memory_budget) {
+		std::lock_guard guard(compile_cache_lock);
 		auto found = dxc_cache.find(key);
 		if (found != dxc_cache.end())
 			cached = found->second;
@@ -3671,12 +3706,12 @@ static void compile_dxc(const wstring &source, D3DCompileFlags compile_flags, ID
 		ShaderStats::memory_hits.add();
 		std::optional<ShaderCache::File> retry;
 		{
-			std::lock_guard guard(dxc_cache_lock);
+			std::lock_guard guard(compile_cache_lock);
 			cached->generation = generation;
 			retry.swap(cached->pending);
 		}
 		if (retry && !store_cached_shader(*retry, bytecode.Get())) {
-			std::lock_guard guard(dxc_cache_lock);
+			std::lock_guard guard(compile_cache_lock);
 			cached->pending = std::move(retry);
 		}
 	} else {
@@ -3704,12 +3739,10 @@ static void compile_dxc(const wstring &source, D3DCompileFlags compile_flags, ID
 			}
 		}
 		// Non-recursive DXC lookup may switch from the working directory to a newly created local header.
-		if (file && bytecode && errors.empty() && (G->recursive_include > 0 || includes.empty())) {
+		if (file && bytecode && ShaderCache::memory_budget && errors.empty() && (G->recursive_include > 0 || includes.empty())) {
 			auto result = std::make_shared<CustomShaderCompileResult>(std::move(src), std::move(includes),
 				G->recursive_include, generation, std::move(directory), retry ? std::move(file) : std::nullopt, bytecode, nullptr);
-			std::lock_guard guard(dxc_cache_lock);
-			if (generation == custom_shaders_generation.load())
-				dxc_cache[std::move(key)] = std::move(result);
+			retain_compilation(dxc_cache, std::move(key), std::move(result));
 		}
 	}
 	if (!errors.empty()) {

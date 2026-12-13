@@ -84,10 +84,11 @@ static void require_long_paths(const SpirvPatchCacheKey &key, const SpirvPatched
 	SpirvPatchOutcome outcome;
 	SpirvPatched patched;
 	std::string groups;
-	require(SpirvPatchCache(key).load(&outcome, &patched, &groups), "long cache path must remain readable");
+	SpirvPatchCache readable(key);
+	require(readable.load(&outcome, &patched, &groups), "long cache path must remain readable");
 	require(outcome == SpirvPatchOutcome::PATCHED && patched.code == expected.code && groups == "fixture-group",
 		"skipping an oversized temporary path must preserve the existing cache");
-	SpirvPatchCache(key).drop();
+	readable.drop();
 	require(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES, "long cache path must remain deletable");
 	remove_folders(path.c_str(), directory);
 	require(RemoveDirectoryW(directory.c_str()) != 0, "skipped save must leave no temporary files");
@@ -132,6 +133,17 @@ int wmain(int argc, wchar_t **argv)
 	require_rejected(key, "changing the IniParams register must invalidate the patch");
 	settings.IniParamsReg--;
 	std::puts("PASS: cache Save/Load round-trip and register invalidation");
+	auto prior = SpirvPatchCache(key);
+	SpirvPatchOutcome prior_outcome;
+	SpirvPatched old_patch;
+	std::string old_groups;
+	require(prior.load(&prior_outcome, &old_patch, &old_groups), "load prior revision");
+	require_round_trip(key, expected);
+	prior.drop();
+	require(std::filesystem::is_regular_file(prior.file.filename()), "rejecting an older revision must preserve a concurrent replacement");
+	require(DeleteFileW(prior.file.filename().c_str()) != 0, "remove concurrent replacement");
+	key.shader++;
+	require_round_trip(key, expected);
 
 	auto filename = SpirvPatchCache(key).file.filename();
 	auto path = filename.c_str();
@@ -171,9 +183,10 @@ int wmain(int argc, wchar_t **argv)
 	SpirvPatchOutcome outcome;
 	SpirvPatched patched;
 	std::string groups;
-	require(SpirvPatchCache(key).load(&outcome, &patched, &groups), "deletion blocker must still allow cache reads");
+	SpirvPatchCache readable(key);
+	require(readable.load(&outcome, &patched, &groups), "deletion blocker must still allow cache reads");
 	std::puts("PASS: real deletion is denied while cache reads remain usable");
-	SpirvPatchCache(key).drop();
+	readable.drop();
 	require(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "Drop must leave the blocked file present");
 	require_rejected(key, "Drop must reject a cache entry when DeleteFileW is denied");
 	require(CloseHandle(blocker) != 0, "release deletion blocker");
@@ -191,8 +204,26 @@ int wmain(int argc, wchar_t **argv)
 	require_round_trip(other, expected);
 	std::puts("PASS: rejecting one path leaves another cache entry usable");
 	require(DeleteFileW(path) != 0, "remove blocked fixture after verification");
-	SpirvPatchCache(other).drop();
+	SpirvPatchCache last(other);
+	require(last.load(&outcome, &patched, &groups), "load final entry");
+	last.drop();
 	require(!SpirvPatchCache(other).load(&outcome, &patched, &groups), "successful Drop must remove the other entry");
+	auto user_file = std::filesystem::path(path).parent_path() / L"notes.bin";
+	require(CloseHandle(CreateFileW(user_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)),
+		"create an unmanaged file");
+	ShaderCache::disk_budget = 1024;
+	other.shader++;
+	auto large = expected;
+	large.code.resize(160);
+	require_round_trip(other, large);
+	auto another = other;
+	another.shader++;
+	require_round_trip(another, large);
+	require(!std::filesystem::exists(SpirvPatchCache(other).file.filename()), "an over-budget write must evict the previous entry");
+	require(DeleteFileW(user_file.c_str()), "eviction must preserve unmanaged files");
+	require(DeleteFileW(SpirvPatchCache(another).file.filename().c_str()), "remove budget fixture");
+	std::puts("PASS: bounded shader storage preserves unrelated files");
+	require(DeleteFileW((std::filesystem::path(argv[1]) / L"Shaders/v2/xxmi-usage").c_str()) != 0, "remove cache ledger");
 	remove_folders(path, argv[1]);
 	require(RemoveDirectoryW(argv[1]) != 0, "isolated cache directory must be empty");
 	std::puts("PASS: SPIR-V patch cache deletion-denied regression");

@@ -22,6 +22,21 @@ Pending draws include D3D11 dispatches. Keep `vk_dump_hashes = 0` when measuring
 reuse since a dump needs the assembly text and bypasses SPIR-V cache reads.
 Use a fresh process for each disk-cache measurement.
 
+The six managed subdirectories of `cache_directory\Shaders\v2` share
+`[Rendering] shader_cache_size_mb` (512 MiB by default). A writer reserves
+space in `xxmi-usage` before replacing a file. Reservations can overestimate
+space until the next capacity check, which recounts the files and removes
+the oldest managed entries if necessary. A contended or unwritable directory
+can skip a write. Previous formats are ignored and left in place.
+
+`shader_cache_memory_mb` (128 MiB by default) limits retained CustomShader
+sources, includes, diagnostics and bytecode across reloads. Set it to zero
+to measure disk reuse without this layer. Reported byte counts exclude
+allocator overhead, live shader and pipeline objects, and file system cache.
+The queue peak counts buffered payloads including the active write, with a
+64 MiB limit and at most 4096 paths. Merged and dropped counts are requests.
+Evictions count files.
+
 The `cpu/dx11`, `dx12` and `vk` harnesses run their frame thread on logical
 processor 4 at high priority and keep their other threads, including the
 driver's and the DLL's, off the logical processors of that core. When Windows

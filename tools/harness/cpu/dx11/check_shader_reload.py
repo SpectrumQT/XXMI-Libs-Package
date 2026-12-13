@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 
 
-def configure(directory, shader, *, recursive=True, disk=False):
+def configure(directory, shader, *, recursive=True, disk=False, memory=128):
     (directory / "d3dx.ini").write_text(f"""[Logging]
 log_level = info
 [System]
@@ -26,6 +26,7 @@ reload_config = no_modifiers VK_F10
 [Rendering]
 cache_directory = ShaderCache
 cache_shaders = {int(disk)}
+shader_cache_memory_mb = {memory}
 recursive_include = {int(recursive)}
 [CustomShaderReload]
 ps = {shader}
@@ -222,6 +223,12 @@ def check_disk_cache(directory):
         assert binary.is_file(), "F10 did not retry saving the disk cache"
     retry, _ = reload_logs(directory)
     assert "Reused compiled custom shader:" in retry, "a failed disk write caused repeated shader compilation"
+    configure(directory, "disk.hlsl", disk=True, memory=0)
+    with harness(directory) as reload:
+        reload()
+    uncached, = reload_logs(directory)
+    assert "Loaded cached shader:" in uncached, "zero memory budget must preserve disk reuse on F10"
+    configure(directory, "disk.hlsl", disk=True)
     os.utime(binary, (1000000000, 1000000000))
     with harness(directory) as reload:
         reload()
@@ -290,6 +297,7 @@ mov o0.xyzw, l(1.0, 0.0, 0.0, 1.0)\\nret
     for entry in entries:
         entry.write_bytes(b"")
     assert render(True, 2) == expected, "background recovery changed the draw trace"
+    assert all(entry.read_bytes() == data for entry, data in originals.items()), "background writes lost a patch"
     for entry in entries:
         os.utime(entry, (1000000000, 1000000000))
     assert render(True, 2) == expected, "cached background patch changed the draw trace"

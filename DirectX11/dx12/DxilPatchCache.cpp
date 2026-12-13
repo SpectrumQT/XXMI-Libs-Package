@@ -21,7 +21,7 @@ DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<c
 		shader.hash, environment, configuration, uint32_t(G->IniParamsReg), uint32_t(shader.stage), shader.size});
 }
 
-bool DxilPatchCache::load(DxilPatchOutcome &outcome, DxilPatched &patched) const
+bool DxilPatchCache::load(DxilPatchOutcome &outcome, DxilPatched &patched)
 {
 	std::vector<uint32_t> matches;
 	if (!file->load(patched.bytecode, matches, candidates.size()) || (matches.empty() && !patched.bytecode.empty()))

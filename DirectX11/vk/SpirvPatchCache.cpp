@@ -78,7 +78,7 @@ SpirvPatchCache::SpirvPatchCache(SpirvPatchCacheKey input)
 		uint32_t(key.stage), key.source_size})
 {}
 
-bool SpirvPatchCache::load(SpirvPatchOutcome *outcome, SpirvPatched *patched, std::string *groups) const
+bool SpirvPatchCache::load(SpirvPatchOutcome *outcome, SpirvPatched *patched, std::string *groups)
 {
 	std::vector<BYTE> data;
 	std::vector<uint32_t> indices;
@@ -160,5 +160,5 @@ std::vector<BYTE> SpirvPatchCache::encode(SpirvPatchOutcome outcome, const Spirv
 void SpirvPatchCache::drop() const
 {
 	rejected_paths.insert(file.filename());
-	DeleteFileW(file.filename().c_str());
+	file.discard();
 }

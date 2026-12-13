@@ -543,7 +543,7 @@ static bool group_matches_stage(const ShaderRegexGroup *group, const Dx12ShaderI
 
 struct CacheEntry {
 	std::once_flag ready;
-	std::wstring loaded_from;
+	std::optional<ShaderCache::File> loaded_from;
 	std::unique_ptr<CacheEntry> retry;
 	DxilPatchOutcome outcome = DxilPatchOutcome::NO_MATCH;
 	Dx12ShaderInfo shader = {};
@@ -729,15 +729,15 @@ void DxilForgetOldPatches()
 
 bool DxilRetryCachedShader(const Dx12ShaderInfo *original, const Dx12ShaderInfo *patched)
 {
-	std::wstring path;
+	std::optional<ShaderCache::File> file;
 	CacheEntry *cached;
 	{
 		std::lock_guard guard(cache_mutex);
 		auto found = cache.find({ original->hash, shader_regex_hash, G->IniParamsReg });
-		if (found == cache.end() || &found->second.shader != patched || found->second.loaded_from.empty())
+		if (found == cache.end() || &found->second.shader != patched || !found->second.loaded_from)
 			return false;
 		cached = &found->second;
-		path.swap(cached->loaded_from);
+		file.swap(cached->loaded_from);
 		// A draw scope may still refer to the original bytecode.
 		cached->retry = std::make_unique<CacheEntry>();
 	}
@@ -745,7 +745,7 @@ bool DxilRetryCachedShader(const Dx12ShaderInfo *original, const Dx12ShaderInfo 
 	if (DxilGameShader(original, false) && cached->bytecode == cached->retry->bytecode)
 		return false;
 	if (G->dx12_cache_patched_shaders)
-		DeleteFileW(path.c_str());
+		file->discard();
 	return true;
 }
 
@@ -790,7 +790,7 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 					&& Dx12DxcValidate(patched.bytecode)
 					&& inspect_patch(&patched, &why) == DxilPatchOutcome::PATCHED;
 				if (hit)
-					entry->loaded_from = disk.file->filename();
+					entry->loaded_from = std::move(disk.file);
 			}
 			if (hit)
 				ShaderStats::disk_hits.add();

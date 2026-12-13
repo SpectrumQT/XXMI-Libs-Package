@@ -5434,17 +5434,17 @@ static void ParseCustomShaderSections()
 		get_namespaced_section_path(i->first.c_str(), &namespace_path);
 
 		if (GetIniString(shader_id->c_str(), L"vs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('v', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('v', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"hs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('h', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('h', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"ds", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('d', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('d', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"gs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('g', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('g', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"ps", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('p', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('p', setting, namespace_path);
 		if (GetIniString(shader_id->c_str(), L"cs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('c', setting, shader_id, &namespace_path);
+			failed |= custom_shader->compile('c', setting, namespace_path);
 
 		if (failed) {
 			// Don't want to allow a shader to be run if it had an
@@ -5479,7 +5479,6 @@ static void ParseCustomShaderSections()
 		custom_shader->find_sampler_slots();
 	}
 	CustomShader::prune_compile_cache();
-	custom_shaders_generation++;
 }
 
 // "Explicit" means that this parses command lists sections that are
@@ -5951,6 +5950,7 @@ void LoadConfigFile()
 	G->assemble_signature_comments = GetIniBool(L"Rendering", L"assemble_signature_comments", false, NULL);
 	G->disassemble_undecipherable_custom_data = GetIniBool(L"Rendering", L"disassemble_undecipherable_custom_data", false, NULL);
 	G->patch_cb_offsets = GetIniBool(L"Rendering", L"patch_assembly_cb_offsets", false, NULL);
+	G->shader_precompile_limit = std::clamp(GetIniInt(L"Rendering", L"shader_precompile_limit", 32, NULL), 0, 256);
 	G->recursive_include = GetIniBoolOrInt(L"Rendering", L"recursive_include", false, NULL);
 
 	G->EXPORT_FIXED = GetIniBool(L"Rendering", L"export_fixed", false, NULL);
@@ -6161,6 +6161,7 @@ void LoadConfigFile()
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
 
+	dx12_patch_queue_limit = shader_regex_dxil_groups ? G->shader_precompile_limit : 0;
 	DesktopChannelEndConfigLoad(loaded_ini_files_count);
 	emit_ini_warning_tone();
 }
@@ -6499,7 +6500,7 @@ static bool WipeUserConfig()
 	return true;
 }
 
-static void MarkAllShadersDeferredUnprocessed()
+static void MarkAllShadersDeferredUnprocessed(HackerDevice *device)
 {
 	ShaderReloadMap::iterator i;
 
@@ -6513,7 +6514,10 @@ static void MarkAllShadersDeferredUnprocessed()
 		// which will be set in the shader reload routine for any
 		// shaders that have been removed from disk, and removed from
 		// any that are loaded from disk:
-		i->second.deferred_replacement_processed = false;
+		auto &shader = i->second;
+		if (shader.deferred_replacement_processed && shader.deferred_replacement_candidate && !G->EXPORT_FIXED)
+			prewarm_shader_regex(device->GetPassThroughOrigDevice1(), shader.hash, shader.shaderType.c_str(), shader.byteCode, shader.linkage);
+		shader.deferred_replacement_processed = false;
 	}
 
 	// Contexts only look for unprocessed shaders when they are bound, so
@@ -6598,7 +6602,7 @@ bool ReloadConfig(HackerDevice *device)
 
 		optimise_command_lists(device);
 
-		MarkAllShadersDeferredUnprocessed();
+		MarkAllShadersDeferredUnprocessed(device);
 	}
 
 	// Execute the [Constants] command list in the immediate context to

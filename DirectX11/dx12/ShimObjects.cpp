@@ -312,7 +312,6 @@ void ShimDestroyShader(ShimShader *shader)
 		VkShimDestroyShader(shader);
 	else
 		Dx12ShimForgetPipelines(shader->id);
-	delete shader->dxil_form;
 }
 
 ShimSamplerState::~ShimSamplerState()

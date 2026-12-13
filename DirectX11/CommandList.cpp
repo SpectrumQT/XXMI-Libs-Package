@@ -1,7 +1,6 @@
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
 #include "lock.h"
-#include "ShaderCache.h"
 #include "ShaderStats.h"
 
 #include "CommandList.h"
@@ -18,10 +17,8 @@
 #include <cstdio>
 #include <immintrin.h>
 #include <optional>
-#include <mutex>
 #include <ranges>
 #include <sstream>
-#include <tuple>
 #include <utility>
 #include <wrl/client.h>
 #include <string_view>
@@ -34,27 +31,21 @@
 #include "profiling.h"
 #include "GpuWatch.h"
 #include "ByteCodeReader.h"
-#include "Hunting.h"
 #include "cursor.h"
 #include "dx12/Bridge.h"
 #include "dx12/DrawPath.h"
-#include "dx12/Dxc.h"
-#include "dx12/HashDump.h"
 #include "dx12/PipelineRegistry.h"
 #include "dx12/PresentPass.h"
 #include "dx12/ShimContext.h"
 #include "dx12/ShimDevice.h"
 #include "vk/VkScope.h"
-#include "vk/shim/VkShimShader.h"
 #include "vk/shim/VkShimBridge.h"
 
-#include <D3DCompiler.h>
 
 CustomResources customResources;
 CustomResourcePools customResourcePools;
 std::unordered_map<std::wstring, CustomResourcePool*> custom_resource_pool_path_keys;
 CustomShaders customShaders;
-std::atomic<unsigned> custom_shaders_generation;
 ResourceFilters resourceFilters;
 ExplicitCommandListSections explicitCommandListSections;
 CommandListVariables command_list_globals;
@@ -3327,461 +3318,6 @@ CustomShader::~CustomShader()
 		sampler_state->Release();
 }
 
-static wstring compiled_shader_directory()
-{
-	if (!G->CACHE_SHADERS)
-		return {};
-	if (G->SHADER_CACHE_PATH[0])
-		return G->SHADER_CACHE_PATH;
-	wstring directory;
-	ResolveConfigFilePath({}, L"ShaderCache", &directory);
-	return directory;
-}
-
-static UINT64 fxc_identity()
-{
-	static const UINT64 identity = []() -> UINT64 {
-		HMODULE module;
-		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				reinterpret_cast<LPCWSTR>(&D3DCompile), &module))
-			return 0;
-		auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
-		auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(module) + dos->e_lfanew);
-		return (UINT64(nt->FileHeader.TimeDateStamp) << 32) | nt->OptionalHeader.SizeOfImage;
-	}();
-	return identity;
-}
-
-static ShaderCache::File compiled_shader_file(const wstring &directory, ShaderCache::Kind kind,
-		const void *data, size_t size, const string &path, const string &model, UINT flags,
-		const D3D_SHADER_MACRO *macros, const vector<wstring> &args = {})
-{
-	uint32_t options = crc32c_hw(0, model.c_str(), model.size() + 1);
-	for (; macros && macros->Name; ++macros) {
-		options = crc32c_hw(options, macros->Name, strlen(macros->Name) + 1);
-		if (macros->Definition)
-			options = crc32c_hw(options, macros->Definition, strlen(macros->Definition) + 1);
-	}
-	for (const auto &arg : args)
-		options = crc32c_hw(options, arg.c_str(), (arg.size() + 1) * sizeof(wchar_t));
-	UINT64 environment = kind == ShaderCache::Kind::DXBC ? fxc_identity() : Dx12DxcCacheIdentity();
-	return {directory.c_str(), kind, {fnv_64_buf(data, size), environment, UINT64(flags) << 32 | options,
-		fnv_64_buf(path.data(), path.size()), uint32_t(model[0]), uint32_t(size)}};
-}
-
-static bool load_cached_shader(ShaderCache::File &file, ID3DBlob **bytecode)
-{
-	vector<BYTE> data;
-	vector<uint32_t> groups;
-	if (!file.load(data, groups, 0) || data.empty() || FAILED(D3DCreateBlob(data.size(), bytecode)))
-		return false;
-	memcpy((*bytecode)->GetBufferPointer(), data.data(), data.size());
-	ShaderStats::disk_hits.add();
-	return true;
-}
-
-static bool store_cached_shader(const ShaderCache::File &file, ID3DBlob *bytecode)
-{
-	return file.save({static_cast<const BYTE*>(bytecode->GetBufferPointer()), bytecode->GetBufferSize()}, {});
-}
-
-static const D3D_SHADER_MACRO vs_macros[] = { "VERTEX_SHADER", "", NULL, NULL };
-static const D3D_SHADER_MACRO hs_macros[] = { "HULL_SHADER", "", NULL, NULL };
-static const D3D_SHADER_MACRO ds_macros[] = { "DOMAIN_SHADER", "", NULL, NULL };
-static const D3D_SHADER_MACRO gs_macros[] = { "GEOMETRY_SHADER", "", NULL, NULL };
-static const D3D_SHADER_MACRO ps_macros[] = { "PIXEL_SHADER", "", NULL, NULL };
-static const D3D_SHADER_MACRO cs_macros[] = { "COMPUTE_SHADER", "", NULL, NULL };
-
-struct CustomShaderCompileResult {
-	vector<char> source;
-	vector<ShaderIncludeFile> includes;
-	int recursive_include;
-	unsigned generation;
-	wstring directory;
-	std::optional<ShaderCache::File> pending;
-	Microsoft::WRL::ComPtr<ID3DBlob> bytecode, messages;
-
-	uint64_t bytes() const
-	{
-		uint64_t total = source.capacity() + bytecode->GetBufferSize()
-			+ (messages ? messages->GetBufferSize() : 0) + includes.capacity() * sizeof(ShaderIncludeFile);
-		for (const auto &file : includes)
-			total += file.path.capacity() * sizeof(wchar_t) + (file.contents ? file.contents->capacity() : 0);
-		return total;
-	}
-};
-
-static std::map<std::tuple<string, string, UINT>, std::shared_ptr<CustomShaderCompileResult>> custom_shader_compile_cache;
-using DxcKey = std::tuple<wstring, wstring, UINT, vector<wstring>>;
-static std::map<DxcKey, std::shared_ptr<CustomShaderCompileResult>> dxc_cache;
-static std::mutex compile_cache_lock;
-
-static std::unordered_map<wstring, ShaderIncludeRead> reload_include_reads;
-
-static bool include_unchanged(const ShaderIncludeFile &file, const ShaderIncludeRead &read)
-{
-	if (!file.contents)
-		return !read.opened;
-	return read.data && read.size == file.contents->size()
-		&& !memcmp(read.data.get(), file.contents->data(), read.size);
-}
-
-static void retain_compilation(auto &cache, auto key, std::shared_ptr<CustomShaderCompileResult> result)
-{
-	std::lock_guard guard(compile_cache_lock);
-	if (result->generation != custom_shaders_generation.load())
-		return;
-	auto old = cache.find(key);
-	if (old != cache.end()) {
-		ShaderCache::retained_bytes -= old->second->bytes();
-		cache.erase(old);
-	}
-	auto used = ShaderCache::retained_bytes.load() + result->bytes();
-	if (used > ShaderCache::memory_budget)
-		return;
-	cache.emplace(std::move(key), std::move(result));
-	ShaderCache::retained_bytes = used;
-	if (used > ShaderCache::peak_retained)
-		ShaderCache::peak_retained = used;
-}
-
-void CustomShader::prune_compile_cache()
-{
-	LogDebug("    Validated %zu distinct custom shader include paths\n", reload_include_reads.size());
-	reload_include_reads.clear();
-	unsigned generation = custom_shaders_generation.load();
-	std::lock_guard guard(compile_cache_lock);
-	auto expired = [generation](const auto &entry) {
-		if (entry.second->generation == generation && ShaderCache::retained_bytes <= ShaderCache::memory_budget)
-			return false;
-		ShaderCache::retained_bytes -= entry.second->bytes();
-		return true;
-	};
-	std::erase_if(custom_shader_compile_cache, expired);
-	std::erase_if(dxc_cache, expired);
-}
-
-static HRESULT compile_custom_shader(vector<char> &source, const string &path,
-	const D3D_SHADER_MACRO *macros, const char *model, UINT flags, bool standard_include,
-	ID3DBlob **bytecode, ID3DBlob **messages)
-{
-	auto key = std::make_tuple(path, string(model), flags);
-	wstring directory = compiled_shader_directory();
-	if (!standard_include && ShaderCache::memory_budget) {
-		auto it = custom_shader_compile_cache.find(key);
-		if (it != custom_shader_compile_cache.end()) {
-			auto &cached = *it->second;
-			if (cached.recursive_include == G->recursive_include && cached.source == source && cached.directory == directory
-					&& std::ranges::all_of(cached.includes, [](const ShaderIncludeFile &file) {
-						wstring resolved = ShaderIncludeRead::resolve_path(file.path);
-						return include_unchanged(file, reload_include_reads.try_emplace(resolved, resolved).first->second);
-					})) {
-				cached.generation = custom_shaders_generation.load();
-				cached.bytecode.CopyTo(bytecode);
-				cached.messages.CopyTo(messages);
-				ShaderStats::memory_hits.add();
-				LogInfo("    Reused compiled custom shader: %s (%s)\n", path.c_str(), model);
-				if (cached.pending && store_cached_shader(*cached.pending, *bytecode))
-					cached.pending.reset();
-				return S_OK;
-			}
-		}
-	}
-
-	vector<ShaderIncludeFile> includes;
-	MigotoIncludeHandler handler(path.c_str(), &includes);
-	ID3DInclude *include = standard_include ? D3D_COMPILE_STANDARD_FILE_INCLUDE : &handler;
-	const void *input = source.data();
-	size_t size = source.size();
-	Microsoft::WRL::ComPtr<ID3DBlob> preprocessed;
-	std::optional<ShaderCache::File> pending;
-	bool loaded = false;
-	if (!directory.empty() && fxc_identity()) {
-		Microsoft::WRL::ComPtr<ID3DBlob> diagnostics;
-		auto start = ShaderStats::now();
-		HRESULT hr = D3DPreprocess(input, size, path.c_str(), macros, include, &preprocessed, &diagnostics);
-		ShaderStats::preprocess.elapsed(start);
-		if (FAILED(hr)) {
-			*messages = diagnostics.Detach();
-			return hr;
-		}
-		if (!diagnostics || diagnostics->GetBufferSize() <= 1) {
-			input = preprocessed->GetBufferPointer();
-			size = preprocessed->GetBufferSize();
-			pending = compiled_shader_file(directory, ShaderCache::Kind::DXBC, input, size, path, model, flags, macros);
-			loaded = load_cached_shader(*pending, bytecode);
-			if (loaded) {
-				LogInfo("    Loaded cached shader: %s (%s)\n", path.c_str(), model);
-				pending.reset();
-			}
-			macros = nullptr;
-			include = nullptr;
-		} else {
-			// D3DCompile applies the caller's warning policy to preprocessing too.
-			includes.clear();
-		}
-	}
-
-	if (!loaded) {
-		auto start = ShaderStats::now();
-		HRESULT hr = D3DCompile(input, size, path.c_str(), macros, include, "main", model, flags, 0, bytecode, messages);
-		ShaderStats::compile.elapsed(start);
-		if (FAILED(hr))
-			return hr;
-		if (pending && store_cached_shader(*pending, *bytecode))
-			pending.reset();
-	}
-	if (!standard_include && ShaderCache::memory_budget) {
-		retain_compilation(custom_shader_compile_cache, std::move(key), std::make_shared<CustomShaderCompileResult>(
-			std::move(source), std::move(includes), G->recursive_include, custom_shaders_generation.load(),
-			std::move(directory), std::move(pending), *bytecode, *messages));
-	}
-	return S_OK;
-}
-
-bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, const wstring *namespace_path)
-{
-	wstring wpath;
-	string apath;
-	HANDLE f;
-	DWORD srcDataSize, readSize;
-	vector<char> srcData;
-	HRESULT hr;
-	char shaderModel[7];
-	ID3DBlob **ppBytecode = NULL;
-	ID3DBlob *pErrorMsgs = NULL;
-	const D3D_SHADER_MACRO *macros = NULL;
-	wstring *source = NULL;
-
-	LogInfo("  %cs=%S\n", type, filename);
-
-	switch(type) {
-		case 'v':
-			ppBytecode = &vs_bytecode;
-			macros = vs_macros;
-			source = &vs_source;
-			vs_override = true;
-			break;
-		case 'h':
-			ppBytecode = &hs_bytecode;
-			macros = hs_macros;
-			source = &hs_source;
-			hs_override = true;
-			break;
-		case 'd':
-			ppBytecode = &ds_bytecode;
-			macros = ds_macros;
-			source = &ds_source;
-			ds_override = true;
-			break;
-		case 'g':
-			ppBytecode = &gs_bytecode;
-			macros = gs_macros;
-			source = &gs_source;
-			gs_override = true;
-			break;
-		case 'p':
-			ppBytecode = &ps_bytecode;
-			macros = ps_macros;
-			source = &ps_source;
-			ps_override = true;
-			break;
-		case 'c':
-			ppBytecode = &cs_bytecode;
-			macros = cs_macros;
-			source = &cs_source;
-			cs_override = true;
-			break;
-		default:
-			// Should not happen
-			LogOverlay(LOG_DIRE, "CustomShader::compile: invalid shader type\n");
-			goto err;
-	}
-
-	// Special value to unbind the shader instead:
-	if (!_wcsicmp(filename, L"null"))
-		return false;
-
-	// If this section was not in the main d3dx.ini, look
-	// for a file relative to the config it came from
-	// first, then try relative to the 3DMigoto directory:
-	if (!ResolveConfigFilePath(*namespace_path, filename, &wpath)) {
-		LogOverlay(LOG_DIRE, "CustomShader::compile: cannot find the 3DMigoto directory\n");
-		goto err;
-	}
-
-	f = CreateFile(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (f == INVALID_HANDLE_VALUE) {
-		LogOverlayW(LOG_WARNING, L"Shader not found: %ls\n", strip_long_path_prefix(wpath).c_str());
-		goto err;
-	}
-	*source = wpath;
-
-	// Currently always using shader model 5, could allow this to be
-	// overridden in the future:
-	_snprintf_s(shaderModel, 7, 7, "%cs_5_0", type);
-
-	srcDataSize = GetFileSize(f, 0);
-	srcData.resize(srcDataSize);
-
-	if (!ReadFile(f, srcData.data(), srcDataSize, &readSize, 0)
-			|| srcDataSize != readSize) {
-		LogInfo("    Error reading HLSL file\n");
-		goto err_close;
-	}
-	CloseHandle(f);
-
-	// TODO: Add #defines for IniParams. Define a macro
-	// for the type of shader, and maybe allow more defines to be specified
-	// in the ini
-
-	apath = to_utf8(strip_long_path_prefix(wpath));
-	hr = compile_custom_shader(srcData, apath, macros, shaderModel, (UINT)compile_flags,
-		G->recursive_include == -1 && wpath.size() < MAX_PATH, ppBytecode, &pErrorMsgs);
-
-	if (pErrorMsgs) {
-		LPVOID errMsg = pErrorMsgs->GetBufferPointer();
-		SIZE_T errSize = pErrorMsgs->GetBufferSize();
-		LogInfo("--------------------------------------------- BEGIN ---------------------------------------------\n");
-		LogOverlay(LOG_NOTICE, "%*s\n", errSize, errMsg);
-		LogInfo("---------------------------------------------- END ----------------------------------------------\n");
-		pErrorMsgs->Release();
-	}
-
-	if (FAILED(hr)) {
-		LogOverlayW(LOG_WARNING, L"Error compiling custom shader %ls\n", strip_long_path_prefix(wpath).c_str());
-		goto err;
-	}
-
-	return false;
-err_close:
-	CloseHandle(f);
-err:
-	return true;
-}
-
-static void compile_dxc(const wstring &source, D3DCompileFlags compile_flags, ID3D11DeviceChild *shader)
-{
-	if (!shader || source.empty())
-		return;
-
-	const auto stage = ShimShaderOf(shader)->stage;
-	static const struct {
-		const wchar_t *target;
-		const D3D_SHADER_MACRO *macros;
-	} stages[DX12_STAGE_COUNT] = {
-		{ L"vs_6_0", vs_macros }, { L"ps_6_0", ps_macros }, { L"gs_6_0", gs_macros },
-		{ L"hs_6_0", hs_macros }, { L"ds_6_0", ds_macros }, { L"cs_6_0", cs_macros },
-	};
-	const auto &[target, macros] = stages[stage];
-	const bool native = ShimNative();
-	auto args = native ? VkShimSpirvArgs(stage) : vector<wstring>{};
-	Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
-	string errors;
-	HANDLE f = CreateFile(source.c_str(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (f == INVALID_HANDLE_VALUE)
-		return;
-	DWORD read, size = GetFileSize(f, nullptr);
-	vector<char> src(size == INVALID_FILE_SIZE ? 0 : size);
-	bool loaded = size != INVALID_FILE_SIZE && ReadFile(f, src.data(), size, &read, nullptr) && size == read;
-	CloseHandle(f);
-	if (!loaded)
-		return;
-
-	wstring directory = compiled_shader_directory();
-	DxcKey key{source, target, UINT(compile_flags), args};
-	const unsigned generation = custom_shaders_generation.load();
-	std::shared_ptr<CustomShaderCompileResult> cached;
-	if (!directory.empty() && ShaderCache::memory_budget) {
-		std::lock_guard guard(compile_cache_lock);
-		auto found = dxc_cache.find(key);
-		if (found != dxc_cache.end())
-			cached = found->second;
-	}
-	if (cached && cached->recursive_include == G->recursive_include && cached->source == src && cached->directory == directory
-			&& std::ranges::all_of(cached->includes, [](const ShaderIncludeFile &file) {
-				return include_unchanged(file, ShaderIncludeRead(ShaderIncludeRead::resolve_path(file.path)));
-			})) {
-		bytecode = cached->bytecode;
-		ShaderStats::memory_hits.add();
-		std::optional<ShaderCache::File> retry;
-		{
-			std::lock_guard guard(compile_cache_lock);
-			cached->generation = generation;
-			retry.swap(cached->pending);
-		}
-		if (retry && !store_cached_shader(*retry, bytecode.Get())) {
-			std::lock_guard guard(compile_cache_lock);
-			cached->pending = std::move(retry);
-		}
-	} else {
-		string preprocessed, diagnostics;
-		vector<ShaderIncludeFile> includes;
-		std::optional<ShaderCache::File> file;
-		bool retry = false;
-		// Compiling preprocessed text would lose warnings from preprocessing.
-		if (!directory.empty() && Dx12DxcCacheIdentity() && Dx12DxcPreprocess(src.data(), size, source.c_str(), target, macros,
-				UINT(compile_flags), &preprocessed, &diagnostics, args, &includes) && diagnostics.empty()) {
-			file = compiled_shader_file(directory, native ? ShaderCache::Kind::SPIRV : ShaderCache::Kind::DXIL,
-				preprocessed.data(), preprocessed.size(), to_utf8(source), to_utf8(target), UINT(compile_flags), macros, args);
-			load_cached_shader(*file, &bytecode);
-		}
-		if (!bytecode) {
-			if (file)
-				Dx12DxcCompile(preprocessed.data(), preprocessed.size(), source.c_str(), target, nullptr,
-					UINT(compile_flags), true, &bytecode, &errors, args);
-			else
-				Dx12DxcCompile(src.data(), size, source.c_str(), target, macros, UINT(compile_flags), false, &bytecode, &errors, args);
-			if (bytecode) {
-				Dx12DumpNote("Compiled %S as %S\n", source.c_str(), target);
-				if (file)
-					retry = !store_cached_shader(*file, bytecode.Get());
-			}
-		}
-		// Non-recursive DXC lookup may switch from the working directory to a newly created local header.
-		if (file && bytecode && ShaderCache::memory_budget && errors.empty() && (G->recursive_include > 0 || includes.empty())) {
-			auto result = std::make_shared<CustomShaderCompileResult>(std::move(src), std::move(includes),
-				G->recursive_include, generation, std::move(directory), retry ? std::move(file) : std::nullopt, bytecode, nullptr);
-			retain_compilation(dxc_cache, std::move(key), std::move(result));
-		}
-	}
-	if (!errors.empty()) {
-		LogWarning("DXC [%ls] %s\n", target, to_utf8(strip_long_path_prefix(source)).c_str());
-		LogOverlay(bytecode ? LOG_NOTICE : LOG_WARNING, "%s\n", errors.c_str());
-	}
-	if (!bytecode) {
-		LogOverlayW(LOG_WARNING, L"Error compiling custom shader %ls as %ls\n", strip_long_path_prefix(source).c_str(), target);
-		return;
-	}
-	if (native) {
-		if (!ShimSetShaderSpirv(shader, bytecode.Get(), &errors))
-			LogOverlayW(LOG_WARNING, L"Could not attach Vulkan shader %ls: %S\n", strip_long_path_prefix(source).c_str(), errors.c_str());
-		return;
-	}
-	Dx12DxcRemember(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), source.c_str(), target, macros, (UINT)compile_flags);
-	ShimSetShaderDxil(shader, bytecode->GetBufferPointer(), bytecode->GetBufferSize());
-}
-
-// A D3D12 game may create its first DXIL pipeline after a mod shader has already run.
-void CustomShader::add_dxc_shaders(ID3D11Device *device)
-{
-	if (dxc_added || !dx12_shim || device != static_cast<ID3D11Device*>(dx12_shim->shim_device)
-	    || (!ShimNative() && !Dx12GameHasDxilShaders()))
-		return;
-	dxc_added = true;
-	if (!Dx12DxcAvailable())
-		return;
-	compile_dxc(vs_source, compile_flags, vs);
-	compile_dxc(gs_source, compile_flags, gs);
-	compile_dxc(ps_source, compile_flags, ps);
-	if (ShimNative()) {
-		compile_dxc(cs_source, compile_flags, cs);
-	} else {
-		compile_dxc(hs_source, compile_flags, hs);
-		compile_dxc(ds_source, compile_flags, ds);
-	}
-}
-
 static void note_buffer_srv_slots(ID3DBlob *bytecode, UINT64 slots[2])
 {
 	ShaderBindings bindings{};
@@ -3874,48 +3410,34 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 		add_dxc_shaders(mOrigDevice1);
 		return;
 	}
+	ShaderStats::Timer timer(ShaderStats::first_use);
 	Profiling::Spike::Scope spike(Profiling::Spike::MOD_SHADER_ON_USE, command_list.ini_section.c_str());
 	substantiated = true;
 
-	if (vs_bytecode) {
-		note_buffer_srv_slots(vs_bytecode, buffer_srv_slots[0]);
-		mOrigDevice1->CreateVertexShader(vs_bytecode->GetBufferPointer(), vs_bytecode->GetBufferSize(), NULL, &vs);
-		CleanupShaderMaps(vs);
-		vs_bytecode->Release();
-		vs_bytecode = NULL;
-	}
-	if (hs_bytecode) {
-		note_buffer_srv_slots(hs_bytecode, buffer_srv_slots[1]);
-		mOrigDevice1->CreateHullShader(hs_bytecode->GetBufferPointer(), hs_bytecode->GetBufferSize(), NULL, &hs);
-		CleanupShaderMaps(hs);
-		hs_bytecode->Release();
-		hs_bytecode = NULL;
-	}
-	if (ds_bytecode) {
-		note_buffer_srv_slots(ds_bytecode, buffer_srv_slots[2]);
-		mOrigDevice1->CreateDomainShader(ds_bytecode->GetBufferPointer(), ds_bytecode->GetBufferSize(), NULL, &ds);
-		CleanupShaderMaps(ds);
-		ds_bytecode->Release();
-		ds_bytecode = NULL;
-	}
-	if (gs_bytecode) {
-		note_buffer_srv_slots(gs_bytecode, buffer_srv_slots[3]);
-		mOrigDevice1->CreateGeometryShader(gs_bytecode->GetBufferPointer(), gs_bytecode->GetBufferSize(), NULL, &gs);
-		CleanupShaderMaps(gs);
-		gs_bytecode->Release();
-		gs_bytecode = NULL;
-	}
-	if (ps_bytecode) {
-		note_buffer_srv_slots(ps_bytecode, buffer_srv_slots[4]);
-		mOrigDevice1->CreatePixelShader(ps_bytecode->GetBufferPointer(), ps_bytecode->GetBufferSize(), NULL, &ps);
-		CleanupShaderMaps(ps);
-		ps_bytecode->Release();
-		ps_bytecode = NULL;
-	}
+	const bool shim = dx12_shim && mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device);
+	auto create = [&](size_t stage, auto method, ID3DBlob *&bytecode, auto **shader) {
+		note_buffer_srv_slots(bytecode, buffer_srv_slots[stage]);
+		auto start = shim ? 0 : ShaderStats::now();
+		(mOrigDevice1->*method)(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), nullptr, shader);
+		ShaderStats::driver.elapsed(start);
+		CleanupShaderMaps(*shader);
+		bytecode->Release();
+		bytecode = nullptr;
+	};
+
+	if (vs_bytecode)
+		create(0, &ID3D11Device::CreateVertexShader, vs_bytecode, &vs);
+	if (hs_bytecode)
+		create(1, &ID3D11Device::CreateHullShader, hs_bytecode, &hs);
+	if (ds_bytecode)
+		create(2, &ID3D11Device::CreateDomainShader, ds_bytecode, &ds);
+	if (gs_bytecode)
+		create(3, &ID3D11Device::CreateGeometryShader, gs_bytecode, &gs);
+	if (ps_bytecode)
+		create(4, &ID3D11Device::CreatePixelShader, ps_bytecode, &ps);
 	if (cs_bytecode) {
-		note_buffer_srv_slots(cs_bytecode, buffer_srv_slots[5]);
-		mOrigDevice1->CreateComputeShader(cs_bytecode->GetBufferPointer(), cs_bytecode->GetBufferSize(), NULL, &cs);
-		if (cs && dx12_shim && mOrigDevice1 == static_cast<ID3D11Device*>(dx12_shim->shim_device) && direct_shim_commands()) {
+		create(5, &ID3D11Device::CreateComputeShader, cs_bytecode, &cs);
+		if (cs && shim && direct_shim_commands()) {
 			compute_only = cs_override && !vs_override && !hs_override && !ds_override && !gs_override && !ps_override
 				&& !blend_override && !depth_stencil_override && !rs_override && !sampler_override
 				&& topology == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED
@@ -3923,9 +3445,6 @@ void CustomShader::substantiate(ID3D11Device *mOrigDevice1)
 			if (!ShimNative())
 				compute_cache = Dx12ComputeCache::Match(command_list, *ShimShaderOf(cs));
 		}
-		CleanupShaderMaps(cs);
-		cs_bytecode->Release();
-		cs_bytecode = NULL;
 	}
 
 	if (blend_override == 1) // 2 will merge the blend state at draw time
@@ -18070,32 +17589,32 @@ bool CommandListIsFrameStateOnly(CommandList *list, const CommandListCommand **f
 	return is_frame_state_list(list, 0, checked, first_other);
 }
 
-static void collect_local_variables(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen, std::vector<float*> &locals)
+template<class Visitor>
+static void visit_command_lists(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen, const Visitor &visit)
 {
 	if (!list || depth > MAX_COMMAND_LIST_RECURSION)
 		return;
 	list = list->ResolveCommandList();
 	if (!seen.insert(list).second)
 		return;
-	for (CommandListVariable &variable : list->static_vars)
-		locals.push_back(&variable.fval);
+	visit(list);
 	for (const auto &command : list->commands) {
 		if (auto branch = dynamic_cast<IfCommand *>(command.get())) {
-			collect_local_variables(branch->true_commands_pre.get(), depth + 1, seen, locals);
-			collect_local_variables(branch->true_commands_post.get(), depth + 1, seen, locals);
-			collect_local_variables(branch->false_commands_pre.get(), depth + 1, seen, locals);
-			collect_local_variables(branch->false_commands_post.get(), depth + 1, seen, locals);
+			visit_command_lists(branch->true_commands_pre.get(), depth + 1, seen, visit);
+			visit_command_lists(branch->true_commands_post.get(), depth + 1, seen, visit);
+			visit_command_lists(branch->false_commands_pre.get(), depth + 1, seen, visit);
+			visit_command_lists(branch->false_commands_post.get(), depth + 1, seen, visit);
 		} else if (auto run = dynamic_cast<RunExplicitCommandList *>(command.get())) {
 			if (run->command_list_section) {
-				collect_local_variables(&run->command_list_section->command_list, depth + 1, seen, locals);
-				collect_local_variables(&run->command_list_section->post_command_list, depth + 1, seen, locals);
+				visit_command_lists(&run->command_list_section->command_list, depth + 1, seen, visit);
+				visit_command_lists(&run->command_list_section->post_command_list, depth + 1, seen, visit);
 			}
 		} else if (auto linked = dynamic_cast<RunLinkedCommandList *>(command.get())) {
-			collect_local_variables(linked->link, depth + 1, seen, locals);
+			visit_command_lists(linked->link, depth + 1, seen, visit);
 		} else if (auto shader = dynamic_cast<RunCustomShaderCommand *>(command.get())) {
 			if (shader->custom_shader) {
-				collect_local_variables(&shader->custom_shader->command_list, depth + 1, seen, locals);
-				collect_local_variables(&shader->custom_shader->post_command_list, depth + 1, seen, locals);
+				visit_command_lists(&shader->custom_shader->command_list, depth + 1, seen, visit);
+				visit_command_lists(&shader->custom_shader->post_command_list, depth + 1, seen, visit);
 			}
 		}
 	}
@@ -18104,7 +17623,24 @@ static void collect_local_variables(CommandList *list, unsigned depth, std::unor
 void CommandListCollectLocalVariables(CommandList *list, std::vector<float*> &locals)
 {
 	std::unordered_set<CommandList*> seen;
-	collect_local_variables(list, 0, seen, locals);
+	visit_command_lists(list, 0, seen, [&](CommandList *child) {
+		for (CommandListVariable &variable : child->static_vars)
+			locals.push_back(&variable.fval);
+	});
+}
+
+void CommandListCollectPresentShaders(std::vector<CustomShader*> &shaders)
+{
+	std::unordered_set<CommandList*> seen;
+	auto collect = [&](CommandList *list) {
+		for (const auto &command : list->commands) {
+			auto run = dynamic_cast<RunCustomShaderCommand*>(command.get());
+			if (run && run->custom_shader && !run->custom_shader->dxc_added)
+				shaders.push_back(run->custom_shader);
+		}
+	};
+	visit_command_lists(&G->present_command_list, 0, seen, collect);
+	visit_command_lists(&G->post_present_command_list, 0, seen, collect);
 }
 
 // An if/elif/else chain is registered in both of its section's lists,

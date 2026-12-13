@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Timer
+from time import monotonic, sleep
 
 
 HERE = Path(__file__).resolve().parent
@@ -199,28 +200,38 @@ def check_volume_guid_include(directory):
 
 
 def check_disk_cache(directory):
+    folder = directory / "ShaderCache" / "Shaders" / "v2" / "Compiled" / "DXBC"
+
+    def wait_for_publication(expected=None):
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            for path in folder.glob("*.bin"):
+                if path.is_file() and (expected is None or path.read_bytes() == expected):
+                    return path
+            sleep(0.01)
+        raise AssertionError("the compiled shader was not published with the expected contents")
+
     configure(directory, "disk.hlsl", disk=True)
     (directory / "disk.hlsl").write_text('#include "disk-leaf.hlsl"\nfloat4 main(): SV_Target { return COLOR; }')
     leaf = directory / "disk-leaf.hlsl"
     leaf.write_text("#define COLOR 1".ljust(len("#error disk_include_changed")) + "\n")
     with harness(directory) as reload:
         reload()
+        binary = wait_for_publication()
     first, = reload_logs(directory)
     assert "Reused compiled custom shader:" in first, "a disk write discarded the in-memory result"
-
-    folder = directory / "ShaderCache" / "Shaders" / "v2" / "Compiled" / "DXBC"
-    binary, = folder.glob("*.bin")
+    assert list(folder.glob("*.bin")) == [binary]
     cached_bytes = binary.read_bytes()
     binary.write_bytes(cached_bytes[:-1] + bytes([cached_bytes[-1] ^ 1]))
     with harness(directory) as reload:
-        assert binary.read_bytes() == cached_bytes, "a damaged shader was not rebuilt"
+        assert wait_for_publication(cached_bytes) == binary, "a damaged shader was not rebuilt"
         binary.unlink()
     binary.mkdir()
     with harness(directory) as reload:
         reload()
         binary.rmdir()
         reload()
-        assert binary.is_file(), "F10 did not retry saving the disk cache"
+        assert wait_for_publication(cached_bytes) == binary, "F10 did not retry saving the disk cache"
     retry, _ = reload_logs(directory)
     assert "Reused compiled custom shader:" in retry, "a failed disk write caused repeated shader compilation"
     configure(directory, "disk.hlsl", disk=True, memory=0)

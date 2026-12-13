@@ -107,7 +107,7 @@ static bool attach_spirv(ID3D11DeviceChild *shader, bool vertex, const char *sou
 {
 	const Dx12ShaderStage stage = vertex ? DX12_STAGE_VS : DX12_STAGE_PS;
 	Microsoft::WRL::ComPtr<ID3DBlob> code;
-	return Dx12DxcCompile(source, size, L"Overlay", vertex ? L"vs_6_0" : L"ps_6_0", nullptr, 0, false,
+	return Dx12DxcCompile(source, size, L"Overlay", vertex ? L"vs_6_0" : L"ps_6_0", nullptr, 0, Dx12HlslInput::Original,
 			&code, errors, VkShimSpirvArgs(stage)) && ShimSetShaderSpirv(shader, code.Get(), errors);
 }
 

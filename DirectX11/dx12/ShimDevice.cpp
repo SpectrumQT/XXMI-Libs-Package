@@ -1652,19 +1652,6 @@ bool ShimSetShaderSpirv(ID3D11DeviceChild *shader, ID3DBlob *bytecode, std::stri
 		&& VkShimAttachShader(object, code, info);
 }
 
-void ShimSetShaderDxil(ID3D11DeviceChild *shader, const void *bytecode, size_t length)
-{
-	ShimShader *dxbc = ShimShaderOf(shader), *dxil = new ShimShader();
-
-	dxil->stage = dxbc->stage;
-	dxil->hash = fnv_64_buf(bytecode, length);
-	dxil->bytecode.assign((const BYTE*)bytecode, (const BYTE*)bytecode + length);
-	reflect_shader(dxil);
-
-	delete dxbc->dxil_form;
-	dxbc->dxil_form = dxil;
-}
-
 template <class Interface>
 static HRESULT create_shader(Dx12ShaderStage stage, const void *bytecode, SIZE_T length, Interface **out)
 {

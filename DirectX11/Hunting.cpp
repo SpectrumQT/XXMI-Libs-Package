@@ -1,4 +1,5 @@
 #include "Hunting.h"
+#include "ShaderStats.h"
 
 #include <filesystem>
 #include <string>
@@ -369,7 +370,8 @@ static string Decompile(const void *bytecode, string *asmText)
 //   https://docs.microsoft.com/en-us/windows/desktop/direct3d11/d3d11-graphics-programming-guide-effects-compile#searching-for-include-files
 //   https://docs.microsoft.com/en-us/windows/desktop/api/d3dcompiler/nf-d3dcompiler-d3dcompile
 
-MigotoIncludeHandler::MigotoIncludeHandler(const char *path, std::vector<ShaderIncludeFile> *files) : files(files)
+MigotoIncludeHandler::MigotoIncludeHandler(const char *path, std::vector<ShaderIncludeFile> *files, ShaderIncludeReads *reads)
+	: files(files), reads(reads)
 {
 	LogDebug("      MigotoIncludeHandler %p for \"%s\"\n", this, path);
 	push_dir(path);
@@ -409,6 +411,7 @@ std::wstring ShaderIncludeRead::resolve_path(const std::wstring &path)
 
 ShaderIncludeRead::ShaderIncludeRead(const std::wstring &resolved_path)
 {
+	ShaderStats::Timer timer(ShaderStats::includes);
 	HANDLE file = CreateFileW(resolved_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
 		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	opened = file != INVALID_HANDLE_VALUE;
@@ -458,8 +461,13 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 	}
 	wpath = utf8_to_wstring(apath);
 
-	ShaderIncludeRead read(ShaderIncludeRead::resolve_path(wpath));
-	if (!read.opened && !G->recursive_include && apath != pFileName) {
+	std::optional<ShaderIncludeRead> local;
+	auto open = [&]() -> ShaderIncludeRead * {
+		auto path = ShaderIncludeRead::resolve_path(wpath);
+		return reads ? &reads->try_emplace(path, path).first->second : &local.emplace(path);
+	};
+	auto read = open();
+	if (!read->opened && !G->recursive_include && apath != pFileName) {
 		// If the included file cannot be opened relative to the includer
 		// D3D_COMPILE_STANDARD_FILE_INCLUDE falls back to trying to
 		// open the file from the current working directory, so we do
@@ -474,9 +482,9 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 			files->push_back({wpath, std::nullopt});
 		apath = pFileName;
 		wpath = utf8_to_wstring(apath);
-		read = ShaderIncludeRead(ShaderIncludeRead::resolve_path(wpath));
+		read = open();
 	}
-	if (!read.opened) {
+	if (!read->opened) {
 		LogInfo("      Error opening included file: %s\n", apath.c_str());
 		return E_FAIL;
 	}
@@ -495,16 +503,27 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 			break;
 	}
 
-	if (!read.data) {
+	if (!read->data) {
 		LogInfo("      Error reading included file.\n");
 		return E_FAIL;
 	}
 
 	if (files)
-		files->push_back({wpath, string(read.data.get(), read.size)});
+		files->push_back({wpath, string(read->data.get(), read->size)});
 	push_dir(apath.c_str());
-	*pBytes = read.size;
-	*ppData = read.data.release();
+	*pBytes = read->size;
+	if (reads) {
+		// FXC identifies the including file by this pointer, even for nested opens of the same file.
+		auto copy = new (std::nothrow) char[read->size];
+		if (!copy) {
+			dir_stack.pop_back();
+			return E_OUTOFMEMORY;
+		}
+		memcpy(copy, read->data.get(), read->size);
+		*ppData = copy;
+	} else {
+		*ppData = read->data.release();
+	}
 	LogDebug("       -> %p\n", *ppData);
 
 	return S_OK;

@@ -30,6 +30,18 @@ or pipeline results. Driver time includes D3D11 shader creation and D3D12
 and Vulkan pipeline creation. These are cumulative CPU intervals across
 threads and should not be summed to estimate frame times.
 
+Compare the default `[Rendering] shader_precompile_limit = 32` with zero
+in separate processes. The limit applies to distinct CustomShader stages
+per configuration load and to queued D3D12 ShaderRegex pipelines. CustomShader
+preparation requires `cache_shaders = 1`, `recursive_include = 1` and a
+nonzero memory budget. The worker prioritises previously used DXC stages,
+then follows references from both halves of `[Present]`. A conditional
+reference can go unused. Preparation measures background requests. Prepared
+hits count completed results reused by a consumer before eviction. Pipeline
+preparation measures successful D3D12 variant creation on the worker.
+Zero also defers Vulkan variant scheduling until the stage patches are ready.
+For D3D11, compare `shader_regex_background = 0` and `2` separately.
+
 The six managed subdirectories of `cache_directory\Shaders\v2` share
 `[Rendering] shader_cache_size_mb` (512 MiB by default). A writer reserves
 space in `xxmi-usage` before replacing a file. Reservations can overestimate

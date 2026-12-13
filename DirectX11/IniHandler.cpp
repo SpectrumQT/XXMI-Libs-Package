@@ -6161,6 +6161,7 @@ void LoadConfigFile()
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
 
+	dx12_patch_queue_limit = shader_regex_dxil_groups ? G->shader_precompile_limit : 0;
 	DesktopChannelEndConfigLoad(loaded_ini_files_count);
 	emit_ini_warning_tone();
 }
@@ -6499,7 +6500,7 @@ static bool WipeUserConfig()
 	return true;
 }
 
-static void MarkAllShadersDeferredUnprocessed()
+static void MarkAllShadersDeferredUnprocessed(HackerDevice *device)
 {
 	ShaderReloadMap::iterator i;
 
@@ -6513,7 +6514,10 @@ static void MarkAllShadersDeferredUnprocessed()
 		// which will be set in the shader reload routine for any
 		// shaders that have been removed from disk, and removed from
 		// any that are loaded from disk:
-		i->second.deferred_replacement_processed = false;
+		auto &shader = i->second;
+		if (shader.deferred_replacement_processed && shader.deferred_replacement_candidate && !G->EXPORT_FIXED)
+			prewarm_shader_regex(device->GetPassThroughOrigDevice1(), shader.hash, shader.shaderType.c_str(), shader.byteCode, shader.linkage);
+		shader.deferred_replacement_processed = false;
 	}
 
 	// Contexts only look for unprocessed shaders when they are bound, so
@@ -6598,7 +6602,7 @@ bool ReloadConfig(HackerDevice *device)
 
 		optimise_command_lists(device);
 
-		MarkAllShadersDeferredUnprocessed();
+		MarkAllShadersDeferredUnprocessed(device);
 	}
 
 	// Execute the [Constants] command list in the immediate context to

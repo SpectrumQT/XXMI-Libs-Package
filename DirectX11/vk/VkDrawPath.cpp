@@ -8143,7 +8143,12 @@ static void patch_pipeline_job(PatchJob &job)
 	AcquireSRWLockShared(&registry_lock);
 	alive = vk_mods_active && job.pipeline->recipe == job.recipe && job.generation == patch_generation;
 	ReleaseSRWLockShared(&registry_lock);
-	for (i = 0; alive && ready && i < ARRAYSIZE(shaders); i++) {
+	// The shader jobs precede their variant on the same FIFO. A non-match
+	// leaves the actual stage combination for the next draw to select.
+	for (auto shader : shaders)
+		if (*shader && (*shader)->state != PATCH_READY)
+			retry = true;
+	for (i = 0; alive && !retry && ready && i < ARRAYSIZE(shaders); i++) {
 		VkShaderModuleCreateInfo info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
 		std::vector<uint32_t> code;
 
@@ -8156,7 +8161,7 @@ static void patch_pipeline_job(PatchJob &job)
 		if (!ready)
 			modules[i] = VK_NULL_HANDLE;
 	}
-	if (alive && ready) {
+	if (alive && !retry && ready) {
 		made = make_variant(job.recipe.get(), job.has_elements ? &job.elements : NULL, job.vertex_input ? job.strides : NULL,
 			modules[0], modules[1], job.layout);
 	}
@@ -8169,14 +8174,15 @@ static void patch_pipeline_job(PatchJob &job)
 		return;
 	}
 	InterlockedAdd64(&patch_ticks, ticks() - start);
-	InterlockedIncrement(made ? &patch_pipelines_made : &patch_pipelines_failed);
-	if (!made)
+	if (!retry)
+		InterlockedIncrement(made ? &patch_pipelines_made : &patch_pipelines_failed);
+	if (!made && !retry)
 		VkDumpNote("*** ShaderRegex: no pipeline could be made with the patched %s shader %016llx\n",
 			job.vertex ? "vertex" : "pixel", job.hash);
 
 	// What was kept may not be what patching makes now: the shaders are
 	// patched again, and the next draw that wants them makes this again
-	if (!made) {
+	if (!made && !retry) {
 		for (const std::shared_ptr<PatchedShader> *shader : shaders) {
 			const SpirvPatchCache *cached = *shader ? (*shader)->cached.get() : NULL;
 
@@ -8843,7 +8849,7 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 		patched[stage] = patched_shader(pipeline->shaders[stage], stage, pipeline->entries[stage], pipeline->layouts[stage]);
 		ready = patched[stage]->state;
 		shader_pending |= ready == PATCH_PENDING;
-		if (ready == PATCH_READY)
+		if (ready == PATCH_READY || ready == PATCH_PENDING)
 			stages |= 1u << stage;
 		// Every draw wants a stage a section declares no texture for: of
 		// those only the draws with a shader it patches count
@@ -8853,6 +8859,8 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 		return;
 	stats.patch_wanted += draw->draw_count;
 	if (shader_pending) {
+		if (G->shader_precompile_limit && patch_set_layout() && extended_layout(pipeline->pipeline_layout, &layout, &set))
+			patched_variant(pipeline, draw, patched, stages, layout, set, &pending);
 		ShaderStats::pending_draws.add(draw->draw_count);
 		stats.patch_shader_pending += draw->draw_count;
 		return;

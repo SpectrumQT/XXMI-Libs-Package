@@ -194,10 +194,15 @@ static BOOL CALLBACK init_shim_lock(PINIT_ONCE once, PVOID parameter, PVOID *con
 // Threads blocked on the lock, see wait_for_value
 static volatile LONG shim_lock_waiters;
 
-void Dx12ShimLock()
+bool Dx12TryShimLock()
 {
 	InitOnceExecuteOnce(&shim_lock_once, init_shim_lock, NULL, NULL);
-	if (TryEnterCriticalSection(&shim_lock))
+	return TryEnterCriticalSection(&shim_lock);
+}
+
+void Dx12ShimLock()
+{
+	if (Dx12TryShimLock())
 		return;
 	InterlockedIncrement(&shim_lock_waiters);
 	// Only a contended lock is worth the cost of timing it

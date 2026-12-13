@@ -5556,10 +5556,11 @@ static bool extra_sampler(Dx12ShaderStage stage, UINT reg, D3D12_STATIC_SAMPLER_
 // The game's root signature extended for the registers of the mod's shaders of
 // the stages that it has nothing for, made once for each set of shaders. NULL
 // if it has something for all of them, or it cannot be extended for them.
-static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc *variant, UINT stages)
+static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc *variant, UINT stages,
+		const Dx12RootSignatureInfo *signature, ID3D12Device *device, bool preparing)
 {
 	static bool too_many;
-	std::vector<Dx12ExtendedSignature> *extended = &scope->signature->extended;
+	std::vector<Dx12ExtendedSignature> *extended = &signature->extended;
 	Dx12ExtendedSignature entry = {};
 	Dx12RegisterLocation location;
 	bool missing = false;
@@ -5572,25 +5573,34 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 			for (reg = 0; reg < SHIM_SAMPLER_SLOTS; reg++) {
 				D3D12_STATIC_SAMPLER_DESC sampler;
 				if (!(variant->shaders[stage]->samplers & 1u << reg)
-				    || Dx12LocateRegister(scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, &location))
+				    || Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, &location))
 					continue;
-				if (!extra_sampler(stage, reg, &sampler))
+				if (preparing || !extra_sampler(stage, reg, &sampler))
 					return NULL;
 				entry.samplers.push_back(sampler);
 				key = (key * 0x9e3779b97f4a7c15ull) ^ fnv_64_buf(&sampler, sizeof(sampler));
 			}
 		}
 	}
-	for (const Dx12ExtendedSignature &existing : *extended) {
-		if (existing.key == key)
+	size_t used = 0;
+	for (Dx12ExtendedSignature &existing : *extended) {
+		if (existing.key == key) {
+			if (!preparing)
+				existing.prepared = false;
 			return existing.signature ? &existing : NULL;
+		}
+		used += !existing.prepared;
 	}
-	if (extended->size() >= 64) {
+	// An unused prediction must not take a slot away from a later draw.
+	if (preparing && extended->size() >= 64)
+		return NULL;
+	if (used >= 64) {
 		log_once(&too_many, "Too many sets of shaders of mods to extend a root signature of the game for. Not extended for more.");
 		return NULL;
 	}
 
 	entry.key = key;
+	entry.prepared = preparing;
 	for (Dx12ShaderStage stage : graphics_stages) {
 		const Dx12ShaderInfo *shader = stages & 1u << stage ? variant->shaders[stage] : NULL;
 
@@ -5599,26 +5609,72 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 		if (!shader->reflected)
 			goto unextended;
 		for (reg = 0; reg < 64; reg++) {
-			if (shader->uav & 1ull << reg && !Dx12LocateRegister(scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, reg, &location)) {
+			if (shader->uav & 1ull << reg && !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, reg, &location)) {
 				// A patched game shader has no UAV dimension information yet.
 				if (!shader->uav_dimension[reg])
 					goto unextended;
 				entry.extra.uav[stage] |= 1ull << reg;
 			}
-			if (shader->cbv & 1ull << reg && !Dx12LocateRegister(scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, reg, &location))
+			if (shader->cbv & 1ull << reg && !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, reg, &location))
 				entry.extra.cbv[stage] |= 1ull << reg;
 		}
 		for (reg = 0; reg < 128; reg++) {
-			if (shader->srv[reg / 64] & 1ull << reg % 64 && !Dx12LocateRegister(scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, &location))
+			if (shader->srv[reg / 64] & 1ull << reg % 64 && !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, &location))
 				entry.extra.srv[stage][reg / 64] |= 1ull << reg % 64;
 		}
 		missing |= entry.extra.cbv[stage] || entry.extra.srv[stage][0] || entry.extra.srv[stage][1] || entry.extra.uav[stage];
 	}
 	if (missing || !entry.samplers.empty())
-		Dx12ExtendRootSignature(scope->signature, dx12_shim->device, &entry);
+		Dx12ExtendRootSignature(signature, device, &entry);
 unextended:
+	if (preparing && !entry.signature)
+		return NULL;
 	extended->push_back(entry);
 	return extended->back().signature ? &extended->back() : NULL;
+}
+
+void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12PipelineState *pipeline)
+{
+	Dx12PipelineVariantDesc variant{};
+	UINT stages = 0;
+	bool compatible = true, needs_extension = false;
+	auto signature = Dx12FindRootSignature(info->root_signature);
+	for (auto stage : graphics_stages) {
+		const auto *shader = info->shaders[stage];
+		const UINT64 *added;
+		const auto *replacement = DxilGameShader(shader, false, &added);
+		if (!replacement)
+			continue;
+		UINT64 textures[2];
+		if (patch_added_textures(added, textures) || replacement->samplers != shader->samplers || replacement->uav != shader->uav)
+			compatible = false;
+		else if (added[0] || added[1]) {
+			Dx12RegisterLocation location;
+			needs_extension |= !signature || !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+				G->IniParamsReg, &location);
+		}
+		variant.shaders[stage] = replacement;
+		stages |= 1u << stage;
+	}
+	if (!stages || !compatible)
+		return;
+
+	Microsoft::WRL::ComPtr<ID3D12Device> device;
+	if (FAILED(pipeline->GetDevice(IID_PPV_ARGS(&device))))
+		return;
+	if (needs_extension) {
+		// Reload takes the shim lock before the configuration lock held by this worker.
+		if (!signature || !Dx12TryShimLock())
+			return;
+		if (auto extension = extension_for(&variant, stages, signature, device.Get(), true))
+			variant.root_signature = extension->signature;
+		Dx12ShimUnlock();
+		if (!variant.root_signature)
+			return;
+	}
+	bool retry = false;
+	variant.quiet = true;
+	Dx12PipelineVariant(info, device.Get(), &variant, nullptr, retry, true);
 }
 
 // An input layout of a mod is what the engine set that is not the game's, and
@@ -5730,7 +5786,7 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 
 	variant_stages = stages | patched_stages;
 	if (variant_stages && extend && scope->signature)
-		extension = extension_for(&wanted, variant_stages);
+		extension = extension_for(&wanted, variant_stages, scope->signature, dx12_shim->device, false);
 	if (extension)
 		wanted.root_signature = extension->signature;
 

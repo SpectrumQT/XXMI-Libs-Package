@@ -42,6 +42,7 @@ void ShaderStats::report(unsigned frame)
 	log("compiler lock wait", compiler_wait);
 	log("first use", first_use);
 	log("preparation", prepare);
+	log("pipeline preparation", pipeline_prepare);
 	if (auto count = prepared_hits.count.load())
 		LogInfo("  Shader prepared hits: %llu\n", count);
 	log("assemble", assembly);

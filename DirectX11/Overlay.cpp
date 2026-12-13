@@ -703,6 +703,7 @@ static void AppendShaderText(wchar_t *fullLine, const wchar_t *type, int pos, si
 
 static void CreateShaderCountString(wchar_t *counts)
 {
+	CriticalSectionGuard(&G->mCriticalSection);
 	wcscpy_s(counts, maxstring, L"");
 	// The order here more or less follows how important these are for
 	// shaderhacking. VS and PS are the absolute most important, CS is

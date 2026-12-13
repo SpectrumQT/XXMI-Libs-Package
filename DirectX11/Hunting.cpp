@@ -22,7 +22,10 @@
 #include "ShaderRegex.h"
 #include "dx12/Bridge.h"
 #include "dx12/DrawPath.h"
+#include "dx12/Dxc.h"
 #include "dx12/FrameDump.h"
+#include "dx12/PipelineRegistry.h"
+#include "vk/SpirvTools.h"
 #include "vk/VkScope.h"
 
 // bo3b: For this routine, we have a lot of warnings in x64, from converting a size_t result into the needed
@@ -987,28 +990,25 @@ static bool WriteHLSL(string *asmText, string *hlslText, string *errText,
 	return ret;
 }
 
-static bool check_shader_file_already_exists(wchar_t *path, bool bin)
+enum class ShaderFile { Replacement, Cache, Reference };
+
+static bool check_shader_file_already_exists(wchar_t *path, ShaderFile kind)
 {
 	DWORD attrib;
 
 	attrib = GetFileAttributes(path);
-	if (attrib == INVALID_FILE_ATTRIBUTES)
+	if (attrib == INVALID_FILE_ATTRIBUTES || (attrib & FILE_ATTRIBUTE_DIRECTORY))
 		return false;
 
-	WarnIfConflictingShaderExists(path);
+	if (kind != ShaderFile::Reference)
+		WarnIfConflictingShaderExists(path);
 
-	if (bin) {
+	if (kind == ShaderFile::Cache) {
 		LogOverlayW(LOG_NOTICE, L"cached shader found, but lacks a matching .txt file: %ls\n", path);
 	} else {
 		LogOverlayW(LOG_INFO, L"marked shader file already exists: %ls\n", path);
-		// Touch the file to make it easy to spot in explorer. We only
-		// do this for .txt files so as not to risk making a stale .bin
-		// file appear valid. This no longer requires modifying the
-		// file (avoiding the annoying extra space added at the end of
-		// the file) but rather modifies the timestamp directly:
+		// Re-sort in Explorer without making a stale .bin cache appear valid.
 		touch_file(path);
-		// To force explorer to immediately re-sort, touch the
-		// modification timestamp on the ShaderFixes directory as well:
 		touch_dir(G->SHADER_PATH);
 	}
 	return true;
@@ -1020,9 +1020,9 @@ static bool shader_already_dumped(UINT64 hash, const char *type)
 	int ret = 0;
 
 	swprintf_s(path, MAX_PATH, L"%s\\%016llx-%S_replace.txt", G->SHADER_PATH, hash, type);
-	ret += check_shader_file_already_exists(path, false);
+	ret += check_shader_file_already_exists(path, ShaderFile::Replacement);
 	swprintf_s(path, MAX_PATH, L"%s\\%016llx-%S.txt", G->SHADER_PATH, hash, type);
-	ret += check_shader_file_already_exists(path, false);
+	ret += check_shader_file_already_exists(path, ShaderFile::Replacement);
 
 	if (!ret) {
 		// We also check for existing .bin files, but only warn about
@@ -1038,9 +1038,9 @@ static bool shader_already_dumped(UINT64 hash, const char *type)
 		// anyway... but for now erring on the side of warning and
 		// leaving it to the shaderhacker rather than assuming.
 		swprintf_s(path, MAX_PATH, L"%s\\%016llx-%S_replace.bin", G->SHADER_PATH, hash, type);
-		ret += check_shader_file_already_exists(path, true);
+		ret += check_shader_file_already_exists(path, ShaderFile::Cache);
 		swprintf_s(path, MAX_PATH, L"%s\\%016llx-%S.bin", G->SHADER_PATH, hash, type);
-		ret += check_shader_file_already_exists(path, true);
+		ret += check_shader_file_already_exists(path, ShaderFile::Cache);
 	}
 
 	return !!ret;
@@ -1135,18 +1135,13 @@ static void CopyToFixes(UINT64 hash, HackerDevice *device)
 	}
 }
 
-void CopyBytecodeToFixes(UINT64 hash, const char *type, const void *bytecode, size_t size)
+static void CopyBytecodeToFixes(UINT64 hash, const char *type, const void *bytecode, size_t size)
 {
 	bool asm_enabled = !!(G->marking_actions & MarkingAction::ASM);
 	wstring shaderType(type, type + strlen(type));
 	wchar_t fileName[MAX_PATH], fullName[MAX_PATH];
 	string asmText, hlslText;
 	bool success = false;
-
-	// ShaderRegex patches no shaders that are not D3D11 shader objects,
-	// so there is nothing for marking_actions=regex to show
-	if (!(G->marking_actions & MarkingAction::HLSL) && !asm_enabled)
-		return;
 
 	if (G->marking_actions & MarkingAction::HLSL) {
 		asmText = BinaryToAsmText(bytecode, size, false);
@@ -1165,9 +1160,72 @@ void CopyBytecodeToFixes(UINT64 hash, const char *type, const void *bytecode, si
 	if (success) {
 		LogOverlayW(LOG_INFO, L"> copied Marked shader to ShaderFixes for reference: %ls\n", fileName);
 	} else {
-		LogOverlay(LOG_WARNING, "> FAILED to copy Marked shader to ShaderFixes\n");
-		BeepFailure();
+		LogOverlay(LOG_INFO, "> Could not convert the saved DXBC shader to text\n");
 	}
+}
+
+static bool WriteMarkedFile(const wstring &path, const void *data, size_t size)
+{
+	FILE *file = nullptr;
+	_wfopen_s(&file, path.c_str(), L"wbx");
+	if (file) {
+		bool complete = fwrite(data, 1, size, file) == size;
+		if (fclose(file) == 0 && complete) {
+			LogOverlayW(LOG_INFO, L"> Saved marked shader: %ls\n", path.c_str());
+			return true;
+		}
+		DeleteFileW(path.c_str());
+	}
+	LogOverlayW(LOG_INFO, L"> Unable to write %ls\n", path.c_str());
+	return false;
+}
+
+static void DumpMarkedShader(UINT64 hash, const char *type)
+{
+	if (!G->SHADER_PATH[0]) {
+		LogOverlay(LOG_INFO, "> No override_directory configured for shader dumps\n");
+		return;
+	}
+
+	const bool vulkan = VkModsHaveDevice();
+	const Dx12ShaderInfo *shader = vulkan ? nullptr : Dx12FindShader(hash);
+	auto spirv = vulkan ? VkShaderCode(hash) : nullptr;
+	if (!spirv && (!shader || !shader->bytecode)) {
+		LogOverlay(LOG_INFO, "> Original %s bytecode unavailable for %016llx-%s\n",
+			vulkan ? "Vulkan" : "D3D12", hash, type);
+		return;
+	}
+
+	wchar_t stem[32];
+	swprintf_s(stem, L"%016llx-%S", hash, type);
+	wstring base = wstring(G->SHADER_PATH) + L"\\" + stem;
+	wstring binary = base + (spirv ? L".spv" : shader->dxil ? L".dxil" : L".dxbc");
+	CreateDirectoryEnsuringAccess(G->SHADER_PATH);
+	if (!check_shader_file_already_exists(binary.data(), ShaderFile::Reference)) {
+		const void *data = spirv ? static_cast<const void *>(spirv->data()) : shader->bytecode;
+		size_t size = spirv ? spirv->size() * sizeof(uint32_t) : shader->size;
+		if (!WriteMarkedFile(binary, data, size))
+			return;
+	}
+	if (!(G->marking_actions & MarkingAction::HLSL) && !(G->marking_actions & MarkingAction::ASM))
+		return;
+	if (shader && !shader->dxil) {
+		if (!shader_already_dumped(hash, type))
+			CopyBytecodeToFixes(hash, type, shader->bytecode, shader->size);
+		return;
+	}
+
+	// F10 treats hash-stage*.txt as D3D11 replacement shaders.
+	wstring path = base + (spirv ? L".spvasm" : L".dxil.asm");
+	if (check_shader_file_already_exists(path.data(), ShaderFile::Reference))
+		return;
+	string assembly, error;
+	bool success = spirv ? SpirvDisassemble(spirv->data(), spirv->size(), false, &assembly, &error)
+		: Dx12DxcDisassemble(shader->bytecode, shader->size, &assembly, &error);
+	if (success)
+		WriteMarkedFile(path, assembly.data(), assembly.size());
+	else
+		LogOverlay(LOG_INFO, "> Could not disassemble %016llx-%s: %s\n", hash, type, error.c_str());
 }
 
 // If a shader no longer exists in ShaderFixes, point it back to the original
@@ -1726,6 +1784,9 @@ template <typename HashType>
 static void HashToClipboard(const char *type, HashType hash)
 {
 	HGLOBAL hMem;
+	char *text;
+	HWND owner = GetForegroundWindow();
+	DWORD process = 0;
 	int hash_len = sizeof(HashType) * 2;
 	size_t nt_len = hash_len + 1;
 
@@ -1736,16 +1797,20 @@ static void HashToClipboard(const char *type, HashType hash)
 	if (!hMem)
 		goto err;
 
-	_snprintf_s((char*)GlobalLock(hMem), nt_len, nt_len, "%0*llx", hash_len, (UINT64)hash);
+	text = (char*)GlobalLock(hMem);
+	if (!text)
+		goto err_free;
+	_snprintf_s(text, nt_len, nt_len, "%0*llx", hash_len, (UINT64)hash);
 	GlobalUnlock(hMem);
 
-	if (!OpenClipboard(NULL))
+	GetWindowThreadProcessId(owner, &process);
+	if (!OpenClipboard(process == GetCurrentProcessId() ? owner : G->hWnd))
 		goto err_free;
 
-	EmptyClipboard();
-
-	if (!SetClipboardData(CF_TEXT, hMem))
+	if (!EmptyClipboard() || !SetClipboardData(CF_TEXT, hMem)) {
+		CloseClipboard();
 		goto err_free;
+	}
 
 	// The system now owns hMem - we must not free it
 	CloseClipboard();
@@ -1756,7 +1821,7 @@ static void HashToClipboard(const char *type, HashType hash)
 err_free:
 	GlobalFree(hMem);
 err:
-	LogOverlay(LOG_WARNING, "> error copying %s hash %0*llx to clipboard\n", type, hash_len, (UINT64)hash);
+	LogOverlay(LOG_INFO, "> error copying %s hash %0*llx to clipboard\n", type, hash_len, (UINT64)hash);
 }
 
 static void MarkVertexBuffer(HackerDevice *device, void *private_data)
@@ -1811,6 +1876,10 @@ static bool MarkShaderBegin(const char *type, UINT64 selected)
 {
 	if (G->hunting != HUNTING_MODE_ENABLED)
 		return false;
+	if (!selected || selected == UINT64_MAX) {
+		LogOverlay(LOG_INFO, "> No %s selected\n", type);
+		return false;
+	}
 
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
@@ -1829,11 +1898,9 @@ static void MarkShaderEnd(HackerDevice *device, const char *long_type, const cha
 	if (G->marking_actions & MarkingAction::CLIPBOARD)
 		HashToClipboard(long_type, selected);
 
-	// No screenshots for D3D12 yet, and its shaders are not in
-	// mReloadedShaders for CopyToFixes to find
 	if (dx12_shim) {
-		if (!shader_already_dumped(selected, short_type) && (G->marking_actions & MarkingAction::DUMP_MASK))
-			Dx12DumpMarkedShader(selected, short_type);
+		if (G->marking_actions & MarkingAction::DUMP_MASK)
+			DumpMarkedShader(selected, short_type);
 		LeaveCriticalSection(&G->mCriticalSection);
 		return;
 	}
@@ -1890,7 +1957,7 @@ static void MarkComputeShader(HackerDevice *device, void *private_data)
 {
 	if (!MarkShaderBegin("compute shader", G->mSelectedComputeShader))
 		return;
-	MarkShaderEnd(device, "computer shader", "cs", G->mSelectedComputeShader);
+	MarkShaderEnd(device, "compute shader", "cs", G->mSelectedComputeShader);
 }
 
 static void MarkGeometryShader(HackerDevice *device, void *private_data)

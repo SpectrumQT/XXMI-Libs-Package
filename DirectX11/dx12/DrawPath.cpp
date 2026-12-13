@@ -7566,40 +7566,6 @@ void Dx12ModsFaulted(HRESULT hr)
 		"Details are in the log.\n", hr);
 }
 
-void Dx12DumpMarkedShader(UINT64 hash, const char *type)
-{
-	const Dx12ShaderInfo *shader = Dx12FindShader(hash);
-	wchar_t path[MAX_PATH];
-	FILE *file = NULL;
-
-	if (!shader || !shader->bytecode) {
-		LogOverlay(LOG_WARNING, "> Shader %016llx was created with hunting off and has not been kept\n", hash);
-		return;
-	}
-
-	if (!G->SHADER_PATH[0]) {
-		LogOverlay(LOG_WARNING, "> No override_directory to write the marked shader to\n");
-		return;
-	}
-
-	CreateDirectoryEnsuringAccess(G->SHADER_PATH);
-	swprintf_s(path, MAX_PATH, L"%ls\\%016llx-%S.%ls", G->SHADER_PATH, hash, type, shader->dxil ? L"dxil" : L"dxbc");
-	_wfopen_s(&file, path, L"wb");
-	if (!file) {
-		LogOverlay(LOG_WARNING, "> Unable to create %S\n", path);
-		return;
-	}
-	fwrite(shader->bytecode, 1, shader->size, file);
-	fclose(file);
-	Dx12LogInfo("Marked shader written to %S\n", path);
-
-	// The disassembler and the decompiler only read DXBC
-	if (shader->dxil)
-		LogOverlay(LOG_INFO, "> DXIL shader written as the game gave it: %S\n", path);
-	else
-		CopyBytecodeToFixes(hash, type, shader->bytecode, shader->size);
-}
-
 // The hashes in a form to copy from, which the overlay is not
 static void log_selected_shaders()
 {

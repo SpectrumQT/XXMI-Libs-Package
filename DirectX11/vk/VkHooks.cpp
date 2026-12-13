@@ -106,6 +106,8 @@
 	X(CmdDrawIndirectCount) \
 	X(CmdDrawIndexedIndirectCount) \
 	X(CmdDispatch) \
+	X(CmdDispatchBase) \
+	X(CmdDispatchIndirect) \
 	X(CreateSwapchainKHR) \
 	X(GetSwapchainImagesKHR) \
 	X(DestroySwapchainKHR) \
@@ -324,8 +326,12 @@ static VkResult VKAPI_CALL Hooked_vkCreateComputePipelines(VkDevice device, VkPi
 	uint32_t i;
 
 	for (i = 0; pipelines && i < count; i++) {
-		if (pipelines[i] && vk_dump_active)
+		if (!pipelines[i])
+			continue;
+		if (vk_dump_active)
 			VkDumpComputePipeline(pipelines[i], &infos[i]);
+		if (draw_path(device))
+			VkModsComputePipeline(pipelines[i], &infos[i]);
 	}
 	return result;
 }
@@ -1235,7 +1241,21 @@ static void VKAPI_CALL Hooked_vkCmdDispatch(VkCommandBuffer cmd, uint32_t x, uin
 {
 	if (vk_dump_active)
 		VkDumpDraw(cmd, "dispatch", x, y, z, 0);
-	next_CmdDispatch(cmd)(cmd, x, y, z);
+	if (!draw_path(cmd) || !VkSkipDispatch(cmd))
+		next_CmdDispatch(cmd)(cmd, x, y, z);
+}
+
+static void VKAPI_CALL Hooked_vkCmdDispatchBase(VkCommandBuffer cmd, uint32_t bx, uint32_t by, uint32_t bz,
+		uint32_t x, uint32_t y, uint32_t z)
+{
+	if (!draw_path(cmd) || !VkSkipDispatch(cmd))
+		next_CmdDispatchBase(cmd)(cmd, bx, by, bz, x, y, z);
+}
+
+static void VKAPI_CALL Hooked_vkCmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset)
+{
+	if (!draw_path(cmd) || !VkSkipDispatch(cmd))
+		next_CmdDispatchIndirect(cmd)(cmd, buffer, offset);
 }
 
 // Whether a submission can be given a fence of the D3D12 device to wait for:
@@ -1697,6 +1717,8 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 	if (!next.CmdPushDescriptorSetWithTemplate2KHR)
 		next.CmdPushDescriptorSetWithTemplate2KHR = (PFN_vkCmdPushDescriptorSetWithTemplate2KHR)by_core_name(get, device, vulkan,
 			"vkCmdPushDescriptorSetWithTemplate2", (void*)exports.CmdPushDescriptorSetWithTemplate2KHR);
+	if (!next.CmdDispatchBase)
+		next.CmdDispatchBase = (PFN_vkCmdDispatchBase)get(device, "vkCmdDispatchBaseKHR");
 	// Before Vulkan 1.2
 	if (!next.CmdDrawIndirectCount)
 		next.CmdDrawIndirectCount = (PFN_vkCmdDrawIndirectCount)get(device, "vkCmdDrawIndirectCountKHR");
@@ -2577,6 +2599,7 @@ static PFN_vkVoidFunction instance_alias(PFN_vkVoidFunction real, Ret (VKAPI_PTR
 	X(DestroyDescriptorUpdateTemplateKHR, DestroyDescriptorUpdateTemplate) \
 	X(UpdateDescriptorSetWithTemplateKHR, UpdateDescriptorSetWithTemplate) \
 	X(QueueSubmit2KHR, QueueSubmit2) \
+	X(CmdDispatchBaseKHR, CmdDispatchBase) \
 	X(CmdDrawIndirectCountKHR, CmdDrawIndirectCount) \
 	X(CmdDrawIndirectCountAMD, CmdDrawIndirectCount) \
 	X(CmdDrawIndexedIndirectCountKHR, CmdDrawIndexedIndirectCount) \

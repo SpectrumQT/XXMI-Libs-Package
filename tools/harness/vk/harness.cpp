@@ -5,10 +5,10 @@
 // d3d11.dll without a game.
 //
 //   harness.exe [seconds] [--instance] [--pool] [--nodll] [--noext] [--draws N]
-//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled]
+//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
-//               [--markers] [--reload 1|2|3] [--profile] [--reset-sets N]
+//               [--markers] [--reload 1|2|3] [--switch-ini] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail]
 //               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
@@ -67,6 +67,7 @@
 	X(AcquireNextImageKHR) X(QueuePresentKHR) X(CreateImageView) X(DestroyImageView) X(CreateRenderPass) \
 	X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateShaderModule) X(DestroyShaderModule) \
 	X(CreatePipelineLayout) X(DestroyPipelineLayout) X(CreateGraphicsPipelines) X(DestroyPipeline) \
+	X(CreateComputePipelines) X(CmdDispatch) \
 	X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(AllocateMemory) X(FreeMemory) \
 	X(BindBufferMemory) X(MapMemory) X(UnmapMemory) X(CreateCommandPool) X(DestroyCommandPool) \
 	X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdCopyBuffer) X(CmdBeginRenderPass) \
@@ -246,6 +247,8 @@ int main(int argc, char **argv)
 	double seconds = 8;
 	Lockstep lockstep;
 	const char *times_path = NULL;
+	bool compute = false;
+	bool switch_ini = false;
 	unsigned warmup = 30;
 	unsigned frame_limit = 0, resize_frame = 0;
 	double min_seconds = 0;
@@ -261,6 +264,10 @@ int main(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--instance"))
 			instance_path = true;
+		else if (!strcmp(argv[i], "--compute"))
+			compute = true;
+		else if (!strcmp(argv[i], "--switch-ini"))
+			switch_ini = true;
 		else if (!strcmp(argv[i], "--pool"))
 			pool_path = true;
 		else if (!strcmp(argv[i], "--nodll"))
@@ -551,7 +558,8 @@ int main(int argc, char **argv)
 	for (family = 0; family < family_count; family++) {
 		VkBool32 presents = VK_FALSE;
 		vk.GetPhysicalDeviceSurfaceSupportKHR(physical, family, surface, &presents);
-		if (presents && (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+		if (presents && (families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)
+		    && (!compute || (families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)))
 			break;
 	}
 	if (family == family_count) {
@@ -911,6 +919,21 @@ int main(int argc, char **argv)
 	// As engines do once the pipeline has them
 	vk.DestroyShaderModule(device, vs, NULL);
 	vk.DestroyShaderModule(device, ps, NULL);
+
+	VkPipeline compute_pipeline = VK_NULL_HANDLE;
+	if (compute) {
+		auto code = load("cs.spv");
+		module_info.codeSize = code.size() * sizeof(uint32_t);
+		module_info.pCode = code.data();
+		VkComputePipelineCreateInfo info = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+		info.layout = layout;
+		info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+		info.stage.pName = "main";
+		CHECK(vk.CreateShaderModule(device, &module_info, NULL, &info.stage.module));
+		CHECK(vk.CreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, NULL, &compute_pipeline));
+		vk.DestroyShaderModule(device, info.stage.module, NULL);
+	}
 
 	// One staging buffer for both, as an allocator would hand out
 	VkDeviceMemory staging_memory, vb_memory, ib_memory;
@@ -1518,6 +1541,10 @@ int main(int argc, char **argv)
 	LARGE_INTEGER frame_start;
 	QueryPerformanceCounter(&frame_start);
 	for (bool last = false; !last;) {
+		if (switch_ini && frames == 2 && !MoveFileExW(L"next.ini", L"d3dx.ini", MOVEFILE_REPLACE_EXISTING)) {
+			printf("Failed to switch d3dx.ini: %lu\n", GetLastError());
+			return 1;
+		}
 		if (resize_frame && frames == resize_frame) {
 			CHECK(vk.DeviceWaitIdle(device));
 			if (held != no_image) {
@@ -1684,6 +1711,10 @@ int main(int argc, char **argv)
 			VkCommandBuffer part_cmd = frame_cmds[submission];
 			bool first_part = submission == 0, last_part = submission == submits - 1;
 			CHECK(vk.BeginCommandBuffer(part_cmd, &begin));
+			if (compute) {
+				vk.CmdBindPipeline(part_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline);
+				vk.CmdDispatch(part_cmd, 1, 1, 1);
+			}
 			if (inline_refresh && first_part && frames >= 20)
 				refresh_texture(part_cmd);
 			if (first_part && last && !strcmp(upload, "lastfill")) {
@@ -1979,6 +2010,8 @@ int main(int argc, char **argv)
 	vk.FreeMemory(device, vb_memory, NULL);
 	vk.FreeMemory(device, ib_memory, NULL);
 	vk.DestroyPipeline(device, pipeline, NULL);
+	if (compute_pipeline)
+		vk.DestroyPipeline(device, compute_pipeline, NULL);
 	vk.DestroyPipelineLayout(device, layout, NULL);
 	vk.DestroyDescriptorPool(device, descriptor_pool, NULL);
 	vk.DestroyDescriptorSetLayout(device, set_layout, NULL);

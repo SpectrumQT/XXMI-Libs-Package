@@ -80,3 +80,19 @@ resize.
 ```bat
 python tools\harness\shader-scope\check_shim.py --exe C:\temp\scope-build\harness.exe --dll x64\Release\d3d11.dll --dxc "%WindowsSdkVerBinPath%x64\dxc.exe" --output C:\temp\shim-results
 ```
+
+## Shader hunting
+
+With the x64 Release DLL built, run the D3D12 and Vulkan harnesses on a GPU
+that supports both APIs. The Vulkan build uses the Vulkan SDK. The check
+selects and marks shaders in temporary directories without sending key events
+or writing to the clipboard. It verifies the bytecode and readable text,
+preserves edits on a second mark and checks that a missing binary is restored
+alongside an edited replacement. On Vulkan it enables hunting by reloading
+the configuration after the game has destroyed the compute shader module.
+
+```bat
+tools\harness\dx12\build.bat
+tools\harness\vk\build.bat
+python tools\harness\shader-scope\check_mark.py
+```

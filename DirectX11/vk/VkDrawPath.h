@@ -163,6 +163,7 @@ void VkModsForgetShaderModule(VkShaderModule module);
 // of ShaderRegex sections see it
 std::string VkShaderDeclarations(const uint32_t *code, size_t bytes);
 void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateInfo *info);
+void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInfo *info);
 void VkModsForgetPipeline(VkPipeline pipeline);
 // What a pipeline layout is made of, for one with a set of ours after the
 // game's for the shaders the ShaderRegex sections patch
@@ -195,6 +196,7 @@ SRWLOCK* VkModsMapLock(VkDeviceMemory memory);
 void VkModsBeginCommands(VkCommandBuffer cmd);
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds);
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline);
+bool VkSkipDispatch(VkCommandBuffer cmd);
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets);
 void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);
 void VkModsSetLayout(VkDescriptorSetLayout layout, const VkDescriptorSetLayoutCreateInfo *info);

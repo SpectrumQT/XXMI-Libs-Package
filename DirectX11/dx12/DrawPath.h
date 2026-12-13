@@ -139,10 +139,6 @@ void Dx12ToggleMods();
 // what failed would fail again
 void Dx12ModsFaulted(HRESULT hr);
 
-// What marking a shader does while hunting: writes the shader as the game
-// gave it to ShaderFixes, for dxc or a disassembler to take from there
-void Dx12DumpMarkedShader(UINT64 hash, const char *type);
-
 // The engine's half of a scope, for a draw that is not on a D3D12 list: of a
 // Vulkan game (vk/VkDrawPath), which answers what the functions below are
 // asked while it has one open. With the lock of Bridge.h held.

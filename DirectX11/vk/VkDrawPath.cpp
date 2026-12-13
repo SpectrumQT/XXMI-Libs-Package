@@ -188,6 +188,7 @@ const UINT SCOPE_SRVS = 32;
 // buffers it only reads for its t0, t1 and so on likewise. That is where the
 // mods of the game this was written for expect what they look for.
 struct ShaderLayout {
+	std::shared_ptr<const std::vector<uint32_t>> code;
 	std::vector<SpirvBinding> cbs, views;
 	UINT textures_by_set[MAX_SETS]{};
 	UINT texture_sets{};
@@ -267,9 +268,7 @@ static SRWLOCK registry_lock = SRWLOCK_INIT;
 static std::unordered_map<VkShaderModule, UINT64> shader_modules;
 // By hash, and kept: pipelines point at them
 static std::unordered_map<UINT64, ShaderLayout*> shader_layouts;
-// The SPIR-V of the vertex and pixel shaders of shader modules, by hash, for
-// the ShaderRegex sections that patch them
-static std::unordered_map<UINT64, std::shared_ptr<const std::vector<uint32_t>>> patchable_code;
+static std::unordered_map<VkPipeline, UINT64> compute_pipelines;
 static std::unordered_map<VkPipeline, Pipeline*> pipelines;
 static std::unordered_map<VkPipelineLayout, UINT64> retired_layout_epochs;
 static std::atomic<bool> has_retired_layouts;
@@ -292,7 +291,7 @@ static std::unordered_set<UINT64> wanted_hashes;
 static SRWLOCK wanted_lock = SRWLOCK_INIT;
 static unsigned seen_override_generation;
 // With hunting enabled every draw is the engine's business
-static volatile bool want_all;
+static std::atomic<bool> want_all;
 // How many of seen_shaders the ShaderRegex sections have been linked to
 static size_t linked_shaders;
 // and how many of them a section took for what they declare
@@ -423,6 +422,24 @@ std::string VkShaderDeclarations(const uint32_t *code, size_t bytes)
 	return declarations;
 }
 
+static ShaderLayout *module_layout(const VkShaderModuleCreateInfo *info)
+{
+	ShaderLayout *layout = reflect_shader(info->pCode, info->codeSize);
+	// A module can be destroyed before a reload enables hunting.
+	if (layout->stage >= 0)
+		layout->code = std::make_shared<const std::vector<uint32_t>>(info->pCode, info->pCode + info->codeSize / sizeof(uint32_t));
+	return layout;
+}
+
+std::shared_ptr<const std::vector<uint32_t>> VkShaderCode(UINT64 hash)
+{
+	AcquireSRWLockShared(&registry_lock);
+	auto found = shader_layouts.find(hash);
+	auto code = found == shader_layouts.end() ? nullptr : found->second->code;
+	ReleaseSRWLockShared(&registry_lock);
+	return code;
+}
+
 void VkModsShaderModule(VkShaderModule module, const VkShaderModuleCreateInfo *info)
 {
 	ShaderLayout *layout;
@@ -440,15 +457,10 @@ void VkModsShaderModule(VkShaderModule module, const VkShaderModuleCreateInfo *i
 	if (known)
 		return;
 
-	layout = reflect_shader(info->pCode, info->codeSize);
-	std::shared_ptr<const std::vector<uint32_t>> code;
-	if (layout->stage == DX12_STAGE_VS || layout->stage == DX12_STAGE_PS)
-		code = std::make_shared<const std::vector<uint32_t>>(info->pCode, info->pCode + info->codeSize / sizeof(uint32_t));
+	layout = module_layout(info);
 	AcquireSRWLockExclusive(&registry_lock);
 	if (!shader_layouts.emplace(hash, layout).second)
 		delete layout;
-	if (code)
-		patchable_code.emplace(hash, code);
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
@@ -664,6 +676,29 @@ static bool keep_recipe(PipelineRecipe *recipe, const VkGraphicsPipelineCreateIn
 	}
 }
 
+// With registry_lock held. A stage can supply SPIR-V inline without a module.
+static UINT64 stage_hash(const VkPipelineShaderStageCreateInfo *stage)
+{
+	if (stage->module) {
+		auto module = shader_modules.find(stage->module);
+		return module == shader_modules.end() ? 0 : module->second;
+	}
+	auto code = (const VkShaderModuleCreateInfo*)find_in_chain(stage->pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+	if (!code || !code->pCode || !code->codeSize)
+		return 0;
+	UINT64 hash = fnv_64_buf(code->pCode, code->codeSize);
+	if (!shader_layouts.count(hash))
+		shader_layouts.emplace(hash, module_layout(code));
+	return hash;
+}
+
+void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInfo *info)
+{
+	AcquireSRWLockExclusive(&registry_lock);
+	compute_pipelines[pipeline] = stage_hash(&info->stage);
+	ReleaseSRWLockExclusive(&registry_lock);
+}
+
 void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateInfo *info)
 {
 	const VkGraphicsPipelineLibraryCreateInfoEXT *library = (const VkGraphicsPipelineLibraryCreateInfoEXT*)
@@ -708,24 +743,13 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 
 	for (i = 0; has_shaders && info->pStages && i < info->stageCount; i++) {
 		const VkPipelineShaderStageCreateInfo *created = &info->pStages[i];
-		// Without a module the SPIR-V may come with the stage instead
-		const VkShaderModuleCreateInfo *code = (const VkShaderModuleCreateInfo*)
-			find_in_chain(created->pNext, VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
 
 		stage = stage_of(created->stage);
 		if (stage < 0)
 			continue;
 		entries[stage] = created->pName;
 
-		if (created->module) {
-			auto module = shader_modules.find(created->module);
-			if (module != shader_modules.end())
-				shaders[stage] = module->second;
-		} else if (code && code->pCode && code->codeSize) {
-			shaders[stage] = fnv_64_buf(code->pCode, code->codeSize);
-			if (!shader_layouts.count(shaders[stage]))
-				shader_layouts[shaders[stage]] = reflect_shader(code->pCode, code->codeSize);
-		}
+		shaders[stage] = stage_hash(created);
 
 		if (shaders[stage]) {
 			UINT *stages = &seen_stages[shaders[stage]];
@@ -824,7 +848,8 @@ void VkModsForgetPipeline(VkPipeline pipeline)
 		found->second->recipe.reset();
 		spare_pipelines.push_back(found->second);
 		pipelines.erase(found);
-	}
+	} else
+		compute_pipelines.erase(pipeline);
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
@@ -4995,6 +5020,7 @@ void VkModsCopyImage(VkImage src, VkImage dst, uint32_t count, const VkImageCopy
 
 struct CmdState {
 	Pipeline *pipeline;
+	VkPipeline compute_pipeline;
 	VkBuffer ib;
 	VkDeviceSize ib_offset;
 	VkIndexType index_type;
@@ -5448,6 +5474,10 @@ void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkP
 {
 	Pipeline *entry = NULL;
 
+	if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+		cmd_state(cmd)->compute_pipeline = pipeline;
+		return;
+	}
 	if (bind_point != VK_PIPELINE_BIND_POINT_GRAPHICS)
 		return;
 
@@ -5458,6 +5488,24 @@ void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkP
 	ReleaseSRWLockShared(&registry_lock);
 
 	cmd_state(cmd)->pipeline = entry;
+}
+
+bool VkSkipDispatch(VkCommandBuffer cmd)
+{
+	if (!want_all)
+		return false;
+	VkPipeline pipeline = cmd_state(cmd)->compute_pipeline;
+	AcquireSRWLockShared(&registry_lock);
+	auto found = compute_pipelines.find(pipeline);
+	UINT64 hash = found == compute_pipelines.end() ? 0 : found->second;
+	ReleaseSRWLockShared(&registry_lock);
+	if (!hash)
+		return false;
+	CriticalSectionGuard(&G->mCriticalSection);
+	if (G->hunting != HUNTING_MODE_ENABLED)
+		return false;
+	G->mVisitedComputeShaders.insert(hash);
+	return hash == G->mSelectedComputeShader && G->marking_mode == MarkingMode::SKIP;
 }
 
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets)
@@ -5578,10 +5626,10 @@ void VkModsBindShaders(VkCommandBuffer cmd, uint32_t count, const VkShaderStageF
 	uint32_t i;
 
 	for (i = 0; stages && i < count; i++) {
-		if (stages[i] & VK_MODS_GRAPHICS_STAGES) {
+		if (stages[i] & VK_SHADER_STAGE_COMPUTE_BIT)
+			cmd_state(cmd)->compute_pipeline = VK_NULL_HANDLE;
+		if (stages[i] & VK_MODS_GRAPHICS_STAGES)
 			cmd_state(cmd)->pipeline = NULL;
-			return;
-		}
 	}
 }
 
@@ -8209,7 +8257,6 @@ static void queue_patch_job(PatchJob &&job)
 static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, const std::string &entry, const ShaderLayout *layout)
 {
 	PatchedShaderKey key = { hash, stage, entry };
-	std::shared_ptr<const std::vector<uint32_t>> code;
 	std::shared_ptr<PatchedShader> shader;
 
 	AcquireSRWLockShared(&patch_lock);
@@ -8220,25 +8267,18 @@ static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, con
 	if (shader)
 		return shader;
 
-	AcquireSRWLockShared(&registry_lock);
-	auto kept = patchable_code.find(hash);
-	if (kept != patchable_code.end())
-		code = kept->second;
-	ReleaseSRWLockShared(&registry_lock);
-
 	shader = std::make_shared<PatchedShader>();
-	// One whose code came with the pipeline, not in a module
-	shader->state = code ? PATCH_PENDING : PATCH_FAILED;
+	shader->state = layout->code ? PATCH_PENDING : PATCH_FAILED;
 	AcquireSRWLockExclusive(&patch_lock);
 	auto placed = patched_shaders.emplace(key, shader);
-	if (placed.second && code) {
+	if (placed.second && layout->code) {
 		PatchJob job = {};
 
 		job.generation = patch_generation;
 		job.hash = hash;
 		job.stage = stage;
 		job.shader = shader;
-		job.code = code;
+		job.code = layout->code;
 		job.entry = entry;
 		job.declarations = layout->declarations;
 		job.ini_params = patching.ini_param_count;

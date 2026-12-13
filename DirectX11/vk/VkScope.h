@@ -81,6 +81,7 @@ bool VkModsCountsFrames();
 // With the lock of dx12/Bridge.h held: true while the game has a Vulkan
 // device, whose draws D3D12 frame analysis does not see
 bool VkModsHaveDevice();
+std::shared_ptr<const std::vector<uint32_t>> VkShaderCode(UINT64 hash);
 
 // For GetRegionHash. False if the buffer is not one of the above, and the
 // hash is the engine's to work out.

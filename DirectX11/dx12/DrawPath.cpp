@@ -8,6 +8,7 @@
 #include <bit>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <span>
 #include <string_view>
 #include <set>
@@ -5560,7 +5561,7 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 		const Dx12RootSignatureInfo *signature, ID3D12Device *device, bool preparing)
 {
 	static bool too_many;
-	std::vector<Dx12ExtendedSignature> *extended = &signature->extended;
+	auto *extended = &signature->extended;
 	Dx12ExtendedSignature entry = {};
 	Dx12RegisterLocation location;
 	bool missing = false;
@@ -5582,6 +5583,10 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 			}
 		}
 	}
+	// Reload takes the shim lock before the worker's configuration lock.
+	// The worker may only use immutable signature data and this cache.
+	static std::mutex extension_lock;
+	std::lock_guard guard(extension_lock);
 	size_t used = 0;
 	for (Dx12ExtendedSignature &existing : *extended) {
 		if (existing.key == key) {
@@ -5633,7 +5638,7 @@ unextended:
 	return extended->back().signature ? &extended->back() : NULL;
 }
 
-void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12PipelineState *pipeline)
+void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12DeviceChild *owner)
 {
 	Dx12PipelineVariantDesc variant{};
 	UINT stages = 0;
@@ -5660,15 +5665,13 @@ void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12PipelineStat
 		return;
 
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
-	if (FAILED(pipeline->GetDevice(IID_PPV_ARGS(&device))))
+	if (FAILED(owner->GetDevice(IID_PPV_ARGS(&device))))
 		return;
 	if (needs_extension) {
-		// Reload takes the shim lock before the configuration lock held by this worker.
-		if (!signature || !Dx12TryShimLock())
+		if (!signature)
 			return;
 		if (auto extension = extension_for(&variant, stages, signature, device.Get(), true))
 			variant.root_signature = extension->signature;
-		Dx12ShimUnlock();
 		if (!variant.root_signature)
 			return;
 	}
@@ -7652,12 +7655,15 @@ static void log_selected_shaders()
 // here, so the ones it has made pipelines of since the last frame are linked
 // up now.
 static size_t regex_linked_shaders;
+static LONGLONG regex_config_ready;
 
 void Dx12DrawPathConfigReloaded()
 {
 	refresh_skin_state();
 	regex_linked_shaders = 0;
 	DxilForgetOldPatches();
+	regex_config_ready = shader_regex_dxil_groups ? ShaderStats::now() : 0;
+	Dx12PrepareExistingPipelines();
 	forget_unpacked_buffers();
 	forget_rigid_weights_copies();
 	// What the mods wrote before is not what the ones there now would
@@ -7762,6 +7768,12 @@ void Dx12DrawPathFrameEnded()
 		log_selected_shaders();
 
 	link_shader_regex();
+	if (regex_config_ready) {
+		QueryPerformanceFrequency(&frequency);
+		Dx12LogInfo("Frame %u: %.3f ms from configuration load to linking %zu shaders\n",
+			dx12_frame, (ticks() - regex_config_ready) * 1000.0 / frequency.QuadPart, regex_linked_shaders);
+		regex_config_ready = 0;
+	}
 	ShaderStats::report(dx12_frame);
 	update_reaches();
 	if (!skin_dumps.empty())

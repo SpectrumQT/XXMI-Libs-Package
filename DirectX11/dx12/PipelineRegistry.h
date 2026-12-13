@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -151,9 +152,8 @@ struct Dx12RootSignatureInfo {
 	mutable volatile LONG ini_params = 0;
 	mutable bool static_samplers_read = false;
 	mutable UINT static_samplers[DX12_STAGE_COUNT] = {};
-	// For DrawPath, with its lock held: what Dx12ExtendRootSignature made
-	// of it, by the key DrawPath makes of the shaders of the mod
-	mutable std::vector<Dx12ExtendedSignature> extended;
+	// A draw keeps a pointer while the preparation worker can append another entry.
+	mutable std::deque<Dx12ExtendedSignature> extended;
 
 	~Dx12RootSignatureInfo();
 };
@@ -233,6 +233,7 @@ struct Dx12PipelineInfo {
 	mutable SRWLOCK variants_lock = SRWLOCK_INIT;
 	mutable CONDITION_VARIABLE variant_ready = CONDITION_VARIABLE_INIT;
 	mutable std::vector<Variant> variants;
+	unsigned queued_generation = UINT_MAX;
 
 	~Dx12PipelineInfo();
 };
@@ -242,6 +243,7 @@ struct Dx12PipelineInfo {
 // also kept until the mods have first been loaded, dx12_config_loaded.
 extern volatile bool dx12_keep_shader_bytecode;
 extern std::atomic<unsigned> dx12_patch_queue_limit;
+void Dx12PrepareExistingPipelines();
 extern volatile bool dx12_config_loaded;
 
 // For the methods creating these objects, on success. ppv is what the game
@@ -286,7 +288,7 @@ const Dx12ShaderInfo* Dx12FindShader(UINT64 hash);
 bool Dx12BytecodeIsDxil(const void *bytecode, size_t size);
 // Reads resource metadata from a shader container without registering it.
 // Returns false when neither PSV0 nor RDEF can be read completely.
-bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info);
+bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info, bool *no_heap_handles = nullptr);
 
 // An element of the input or output signature of a shader
 struct Dx12SignatureElement {

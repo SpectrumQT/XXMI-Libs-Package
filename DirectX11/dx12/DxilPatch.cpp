@@ -663,17 +663,28 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std:
 
 static DxilPatchOutcome inspect_patch(DxilPatched *patched, std::string *why)
 {
-	std::string assembled, errors;
-	if (!Dx12DxcDisassemble(patched->bytecode.data(), patched->bytecode.size(), &assembled, &errors)) {
+	// DxilPattern.Replace can alter resources without InsertDeclarations.
+	// Inspect the validated container even when it came from disk.
+	Dx12ShaderInfo final_info = {};
+	bool no_heap_handles = false;
+	if (!Dx12ReflectShaderResources(patched->bytecode.data(), patched->bytecode.size(), &final_info, &no_heap_handles)
+	    || final_info.has_uav) {
 		patched->bytecode.clear();
-		*why = "the patched shader could not be inspected: " + errors;
+		*why = "the patched shader has a writable UAV or could not be reflected";
 		return DxilPatchOutcome::FAILED;
 	}
-	if (assembled.find("dx.op.createHandleFromHeap") != std::string::npos
-	    || assembled.find("dx.op.createHandleForLib") != std::string::npos) {
-		patched->bytecode.clear();
-		*why = "the patched shader directly indexes a descriptor heap";
-		return DxilPatchOutcome::FAILED;
+	if (!no_heap_handles) {
+		std::string assembled, errors;
+		if (!Dx12DxcDisassemble(patched->bytecode.data(), patched->bytecode.size(), &assembled, &errors)) {
+			patched->bytecode.clear();
+			*why = "the patched shader could not be inspected: " + errors;
+			return DxilPatchOutcome::FAILED;
+		}
+		if (assembled.contains("dx.op.createHandleFromHeap") || assembled.contains("dx.op.createHandleForLib")) {
+			patched->bytecode.clear();
+			*why = "the patched shader directly indexes a descriptor heap";
+			return DxilPatchOutcome::FAILED;
+		}
 	}
 	ID3D12ShaderReflection *reflection = NULL;
 	if (!Dx12DxcReflect(patched->bytecode.data(), patched->bytecode.size(), &reflection)) {
@@ -702,16 +713,6 @@ static DxilPatchOutcome inspect_patch(DxilPatched *patched, std::string *why)
 	    | D3D_SHADER_REQUIRES_SAMPLER_DESCRIPTOR_HEAP_INDEXING)) {
 		patched->bytecode.clear();
 		*why = "the patched shader directly indexes a descriptor heap";
-		return DxilPatchOutcome::FAILED;
-	}
-	// DxilPattern.Replace is intentionally general and can alter resource
-	// metadata without going through InsertDeclarations. Reflect the assembled
-	// container, not just the original shader and parsed declarations.
-	Dx12ShaderInfo final_info = {};
-	if (!Dx12ReflectShaderResources(patched->bytecode.data(), patched->bytecode.size(), &final_info)
-	    || final_info.has_uav) {
-		patched->bytecode.clear();
-		*why = "the patched shader has a writable UAV or could not be reflected";
 		return DxilPatchOutcome::FAILED;
 	}
 	return DxilPatchOutcome::PATCHED;

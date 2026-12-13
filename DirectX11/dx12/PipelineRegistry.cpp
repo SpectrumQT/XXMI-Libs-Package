@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <wrl/client.h>
 #include <unordered_map>
@@ -28,7 +29,7 @@ static std::unordered_map<UINT64, Dx12ShaderInfo*> shaders;
 static std::vector<const Dx12ShaderInfo*> shader_list;
 
 static SRWLOCK pipeline_lock = SRWLOCK_INIT;
-static std::unordered_map<ID3D12PipelineState*, Dx12PipelineInfo*> pipelines;
+static std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Dx12PipelineInfo>> pipelines;
 
 volatile bool dx12_keep_shader_bytecode;
 volatile bool dx12_config_loaded;
@@ -385,7 +386,7 @@ static bool reflect_rdef(Blob rdef, Dx12ShaderInfo *info)
 	return true;
 }
 
-bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info)
+bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info, bool *no_heap_handles)
 {
 	Blob container = { (const BYTE*)bytecode, size }, part;
 
@@ -394,7 +395,7 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 	if (find_part(container, "PSV0", &part)) {
 		info->reflected = reflect_psv0(part, info);
 		Dx12DxilResources resources;
-		if (find_part(container, "DXIL", &part) && Dx12ReadDxilResources({ part.data, part.size }, &resources)) {
+		if (find_part(container, "DXIL", &part) && Dx12ReadDxilResources({ part.data, part.size }, &resources, no_heap_handles)) {
 			for (const auto &cbuffer : resources.cbuffers) {
 				if (!cbuffer.space && cbuffer.reg < DX12_CB_SIZES)
 					info->cb_bytes[cbuffer.reg] = cbuffer.bytes;
@@ -963,17 +964,9 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 
 static void pipeline_destroyed(void *object)
 {
-	Dx12PipelineInfo *info = NULL;
-
 	AcquireSRWLockExclusive(&pipeline_lock);
-	auto i = pipelines.find((ID3D12PipelineState*)object);
-	if (i != pipelines.end()) {
-		info = i->second;
-		pipelines.erase(i);
-	}
+	auto removed = pipelines.extract(static_cast<ID3D12PipelineState*>(object));
 	ReleaseSRWLockExclusive(&pipeline_lock);
-
-	delete info;
 }
 
 std::atomic<unsigned> dx12_patch_queue_limit;
@@ -981,7 +974,8 @@ std::atomic<unsigned> dx12_patch_queue_limit;
 namespace {
 using Microsoft::WRL::ComPtr;
 struct PipelineJob {
-	ComPtr<ID3D12PipelineState> pipeline;
+	std::weak_ptr<Dx12PipelineInfo> info;
+	ComPtr<ID3D12DeviceChild> owner;
 	unsigned generation;
 	LONGLONG queued;
 };
@@ -1005,26 +999,79 @@ void CALLBACK prepare_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 			prepare_queue.pop_front();
 		}
 		ShaderStats::queue_wait.elapsed(job.queued);
+		auto info = job.info.lock();
+		if (!info)
+			continue;
 		ShaderRegexConfigRead config;
 		if (job.generation != custom_shaders_generation.load() || !shader_regex_dxil_groups)
 			continue;
-		if (auto info = Dx12FindPipeline(job.pipeline.Get()))
-			Dx12PreparePatchedPipeline(info, job.pipeline.Get());
+		Dx12PreparePatchedPipeline(info.get(), job.owner.Get());
 	}
+}
+
+bool patch_candidate(const Dx12PipelineInfo &info)
+{
+	return info.shaders_known && !info.creation.empty() && info.shaders[DX12_STAGE_VS]
+		&& info.shaders[DX12_STAGE_VS]->dxil;
+}
+
+bool queue_pipeline(const std::shared_ptr<Dx12PipelineInfo> &info, ID3D12DeviceChild *owner, unsigned limit)
+{
+	const auto generation = custom_shaders_generation.load();
+	if (info->queued_generation == generation)
+		return true;
+	if (prepare_queue.size() >= limit) {
+		ShaderStats::queue_full.add();
+		return false;
+	}
+	if (!preparing_pipelines && !ShaderCache::submit_worker(prepare_worker)) {
+		ShaderStats::submit_failed.add();
+		return false;
+	}
+	preparing_pipelines = true;
+	info->queued_generation = generation;
+	prepare_queue.push_back({info, owner, generation, ShaderStats::now()});
+	return true;
 }
 }
 
-// Takes ownership of info
-static void register_pipeline(void **ppPipelineState, Dx12PipelineInfo *info)
+void Dx12PrepareExistingPipelines()
+{
+	const auto limit = dx12_patch_queue_limit.load();
+	if (!limit)
+		return;
+	std::vector<std::shared_ptr<Dx12PipelineInfo>> candidates;
+	candidates.reserve(limit);
+	// A registry key can already be in its destruction callback. Only the
+	// retained description and its root signature are safe to use here.
+	AcquireSRWLockShared(&pipeline_lock);
+	for (auto &[pipeline, info] : pipelines) {
+		if (info->root_signature && patch_candidate(*info)) {
+			candidates.push_back(info);
+			if (candidates.size() == limit)
+				break;
+		}
+	}
+	ReleaseSRWLockShared(&pipeline_lock);
+	std::deque<PipelineJob> stale;
+	std::lock_guard lock(prepare_lock);
+	while (!prepare_queue.empty() && prepare_queue.front().generation != custom_shaders_generation.load()) {
+		stale.push_back(std::move(prepare_queue.front()));
+		prepare_queue.pop_front();
+	}
+	for (const auto &info : candidates)
+		if (!queue_pipeline(info, info->root_signature, limit))
+			break;
+}
+
+static void register_pipeline(void **ppPipelineState, const std::shared_ptr<Dx12PipelineInfo> &info)
 {
 	ID3D12PipelineState *pipeline = NULL;
 	bool inserted;
 
 	if (!ppPipelineState || !*ppPipelineState
-	    || FAILED(((IUnknown*)*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&pipeline)))) {
-		delete info;
+	    || FAILED(((IUnknown*)*ppPipelineState)->QueryInterface(IID_PPV_ARGS(&pipeline))))
 		return;
-	}
 
 	// Like root signatures, identical pipelines are one object
 	AcquireSRWLockExclusive(&pipeline_lock);
@@ -1034,20 +1081,10 @@ static void register_pipeline(void **ppPipelineState, Dx12PipelineInfo *info)
 	if (inserted) {
 		Dx12NotifyDestruction(pipeline, pipeline_destroyed);
 		auto limit = dx12_patch_queue_limit.load();
-		if (limit && info->shaders_known && !info->creation.empty() && info->shaders[DX12_STAGE_VS]
-				&& info->shaders[DX12_STAGE_VS]->dxil) {
+		if (limit && patch_candidate(*info)) {
 			std::lock_guard lock(prepare_lock);
-			if (prepare_queue.size() >= limit)
-				ShaderStats::queue_full.add();
-			else if (!preparing_pipelines && !ShaderCache::submit_worker(prepare_worker))
-				ShaderStats::submit_failed.add();
-			else {
-				preparing_pipelines = true;
-				prepare_queue.push_back({pipeline, custom_shaders_generation.load(), ShaderStats::now()});
-			}
+			queue_pipeline(info, pipeline, limit);
 		}
-	} else {
-		delete info;
 	}
 
 	pipeline->Release();
@@ -1118,32 +1155,28 @@ static void keep_creation(Dx12PipelineInfo *info, const void *creation, size_t s
 
 void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc)
 {
-	Dx12PipelineInfo *info;
-
 	if (!desc)
 		return;
 
-	info = new Dx12PipelineInfo();
+	auto info = std::make_shared<Dx12PipelineInfo>();
 	info->shaders[DX12_STAGE_VS] = shader_info(DX12_STAGE_VS, &desc->VS);
 	info->shaders[DX12_STAGE_PS] = shader_info(DX12_STAGE_PS, &desc->PS);
 	info->shaders[DX12_STAGE_GS] = shader_info(DX12_STAGE_GS, &desc->GS);
 	info->shaders[DX12_STAGE_HS] = shader_info(DX12_STAGE_HS, &desc->HS);
 	info->shaders[DX12_STAGE_DS] = shader_info(DX12_STAGE_DS, &desc->DS);
-	set_input_layout(info, &desc->InputLayout);
-	set_input_slots_read(info, &desc->VS);
-	keep_creation(info, desc, sizeof(*desc), false, desc->pRootSignature);
+	set_input_layout(info.get(), &desc->InputLayout);
+	set_input_slots_read(info.get(), &desc->VS);
+	keep_creation(info.get(), desc, sizeof(*desc), false, desc->pRootSignature);
 
 	register_pipeline(ppPipelineState, info);
 }
 
 void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc)
 {
-	Dx12PipelineInfo *info;
-
 	if (!desc)
 		return;
 
-	info = new Dx12PipelineInfo();
+	auto info = std::make_shared<Dx12PipelineInfo>();
 	info->shaders[DX12_STAGE_CS] = shader_info(DX12_STAGE_CS, &desc->CS);
 
 	register_pipeline(ppPipelineState, info);
@@ -1266,7 +1299,6 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 	D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
 	ID3D12RootSignature *signature = NULL;
 	D3D12_SHADER_BYTECODE vs = {};
-	Dx12PipelineInfo *info;
 	Dx12ShaderStage stage;
 	const BYTE *stream, *value;
 	size_t pos = 0, size;
@@ -1274,7 +1306,7 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 	if (!desc || !desc->pPipelineStateSubobjectStream)
 		return;
 
-	info = new Dx12PipelineInfo();
+	auto info = std::make_shared<Dx12PipelineInfo>();
 	stream = (const BYTE*)desc->pPipelineStateSubobjectStream;
 
 	while (desc->SizeInBytes - pos >= sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE)) {
@@ -1296,19 +1328,19 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 			// A stream may have the subobject and no shader in it
 			info->shaders_known &= !((const D3D12_SHADER_BYTECODE*)value)->pShaderBytecode;
 		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT)
-			set_input_layout(info, (const D3D12_INPUT_LAYOUT_DESC*)value);
+			set_input_layout(info.get(), (const D3D12_INPUT_LAYOUT_DESC*)value);
 		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)
 			signature = *(ID3D12RootSignature *const*)value;
 		pos += size;
 	}
 	info->stream_bytes = (UINT)desc->SizeInBytes;
 	info->stream_read = (UINT)pos;
-	set_input_slots_read(info, &vs);
+	set_input_slots_read(info.get(), &vs);
 	if (desc->SizeInBytes - pos >= sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE)) {
 		info->stream_stopped_at = *(const UINT*)(stream + pos);
 		info->shaders_known = false;
 	} else if (!info->shaders[DX12_STAGE_CS]) {
-		keep_creation(info, stream, pos, true, signature);
+		keep_creation(info.get(), stream, pos, true, signature);
 	}
 
 	register_pipeline(ppPipelineState, info);
@@ -1630,7 +1662,7 @@ const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline)
 	AcquireSRWLockShared(&pipeline_lock);
 	auto i = pipelines.find(pipeline);
 	if (i != pipelines.end())
-		info = i->second;
+		info = i->second.get();
 	ReleaseSRWLockShared(&pipeline_lock);
 
 	return info;

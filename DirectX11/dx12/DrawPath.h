@@ -125,7 +125,7 @@ void Dx12DrawPathFrameEnded();
 // After the configuration was read again, which threw away what was worked
 // out for the game's shaders
 void Dx12DrawPathConfigReloaded();
-void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12PipelineState *pipeline);
+void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12DeviceChild *owner);
 // After command lists were run outside of a draw and of the above, with the
 // lock still held: they may have assigned to what the draws not stopped for
 // go by

@@ -24,4 +24,4 @@ struct Dx12DxilResources {
 };
 
 // Reads sizes and strides from the DXIL part of the container. PSV0 omits them.
-bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result);
+bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles);

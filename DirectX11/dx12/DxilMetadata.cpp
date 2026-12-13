@@ -1,8 +1,11 @@
 #include "DxilMetadata.h"
 
+#include <algorithm>
 #include <map>
 #include <ranges>
+#include <set>
 #include <string>
+#include <string_view>
 
 // DXIL is LLVM 3.7 bitcode. This reads as much of the bitstream as it takes
 // to follow the named metadata node dx.resources to constant buffer sizes
@@ -14,7 +17,8 @@
 //
 // An i32 in metadata refers to a constant of the module by its number among
 // the module's values, so the global values and constants have to be counted
-// as well. Everything else is skipped over.
+// as well. For patch inspection the module symbol table also supplies the
+// names of the functions, including the DXIL intrinsics.
 //
 // The shader comes from the game: every read is bounds checked and anything
 // unexpected makes the whole thing fail.
@@ -22,7 +26,8 @@
 namespace {
 
 const unsigned END_BLOCK = 0, ENTER_SUBBLOCK = 1, DEFINE_ABBREV = 2, UNABBREV_RECORD = 3;
-const unsigned BLOCKINFO_BLOCK = 0, MODULE_BLOCK = 8, CONSTANTS_BLOCK = 11, METADATA_BLOCK = 15;
+const unsigned BLOCKINFO_BLOCK = 0, MODULE_BLOCK = 8, CONSTANTS_BLOCK = 11, VALUE_SYMTAB_BLOCK = 14, METADATA_BLOCK = 15;
+const unsigned VST_CODE_ENTRY = 1;
 const unsigned BLOCKINFO_SETBID = 1;
 const unsigned MODULE_GLOBALVAR = 7, MODULE_FUNCTION = 8, MODULE_ALIAS = 9;
 const unsigned CST_SETTYPE = 1, CST_NULL = 2, CST_INTEGER = 4;
@@ -61,6 +66,8 @@ struct Reader {
 	std::vector<INT64> values;
 	std::vector<MetadataEntry> metadata;
 	std::map<std::string, std::vector<UINT64>> named;
+	bool inspect_symbols, saw_function;
+	std::set<UINT64> unnamed_functions;
 
 	UINT64 fixed(unsigned width)
 	{
@@ -198,10 +205,28 @@ struct Reader {
 
 	void module_record(const std::vector<UINT64> &ops)
 	{
+		if (inspect_symbols && ops[0] == MODULE_FUNCTION) {
+			saw_function = true;
+			unnamed_functions.insert(values.size());
+		}
 		if (ops[0] == MODULE_GLOBALVAR || ops[0] == MODULE_FUNCTION || ops[0] == MODULE_ALIAS) {
 			value_known.push_back(false);
 			values.push_back(0);
 		}
+	}
+
+	void symbol_record(const std::vector<UINT64> &ops)
+	{
+		if (ops[0] != VST_CODE_ENTRY || ops.size() < 3) {
+			inspect_symbols = false;
+			return;
+		}
+		// DXC writes [record code, module value ID, name bytes...].
+		auto name = std::span(ops).subspan(2);
+		if (std::ranges::contains_subrange(name, std::string_view("dx.op.createHandleFromHeap"))
+		    || std::ranges::contains_subrange(name, std::string_view("dx.op.createHandleForLib")))
+			inspect_symbols = false;
+		unnamed_functions.erase(ops[1]);
 	}
 
 	void constants_record(const std::vector<UINT64> &ops)
@@ -295,7 +320,8 @@ struct Reader {
 				}
 				if (depth < MAX_DEPTH && (child == BLOCKINFO_BLOCK
 				    || (block_id == ~0u && child == MODULE_BLOCK)
-				    || (block_id == MODULE_BLOCK && (child == CONSTANTS_BLOCK || child == METADATA_BLOCK)))) {
+				    || (block_id == MODULE_BLOCK && (child == CONSTANTS_BLOCK || child == METADATA_BLOCK
+				        || (inspect_symbols && child == VALUE_SYMTAB_BLOCK))))) {
 					if (!block(child, child_width, depth + 1))
 						failed = true;
 				} else {
@@ -325,6 +351,7 @@ struct Reader {
 						info_target = (unsigned)ops[1];
 					break;
 				case MODULE_BLOCK: module_record(ops); break;
+				case VALUE_SYMTAB_BLOCK: symbol_record(ops); break;
 				case CONSTANTS_BLOCK: constants_record(ops); break;
 				case METADATA_BLOCK: metadata_record(ops); break;
 				}
@@ -367,13 +394,14 @@ static UINT32 load32(const BYTE *data)
 
 }
 
-bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result)
+bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles)
 {
 	Dx12DxilResources found;
 	const MetadataEntry *resources, *list, *buffer;
 	Dx12DxilCBuffer cbuffer;
 	UINT64 offset, length;
 	Reader reader = {};
+	reader.inspect_symbols = no_heap_handles != nullptr;
 
 	// Program header: version, size in words, "DXIL", version of DXIL,
 	// then offset and size of the bitcode, the offset counting from "DXIL"
@@ -390,6 +418,8 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 		return false;
 	if (!reader.block(~0u, 2, 0))
 		return false;
+	if (no_heap_handles)
+		*no_heap_handles = reader.inspect_symbols && reader.saw_function && reader.unnamed_functions.empty();
 
 	auto named = reader.named.find("dx.resources");
 	if (named == reader.named.end()) {

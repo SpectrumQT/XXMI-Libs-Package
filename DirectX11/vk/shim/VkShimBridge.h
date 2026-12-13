@@ -113,7 +113,6 @@ void VkShimLatencyMarker(uint64_t present_id);
 bool VkShimDeviceActive();
 // Of the device the shim runs on; false if the driver does not give one
 bool VkShimAdapterLuid(LUID *luid);
-VkCommandBuffer VkShimCmd();
 UINT64 VkShimPendingValue();
 bool VkShimValueReached(UINT64 value);
 void VkShimSubmit();
@@ -130,7 +129,7 @@ struct VkShimShaderInfo;
 struct ShimState;
 bool VkShimAttachShader(ShimShader *shader, const std::vector<uint32_t> &code, const VkShimShaderInfo &info);
 bool VkShimDraw(const ShimState &state, bool indexed, UINT count, UINT instances, UINT first, INT base, UINT first_instance);
-bool VkShimDispatch(const ShimState &state, UINT x, UINT y, UINT z);
+bool VkShimDispatch(const ShimState &state, ShimShader *shader, UINT x, UINT y, UINT z);
 void VkShimDestroyShader(ShimShader *s);
 void VkShimForgetInputLayout(UINT64 id);
 HRESULT VkShimFormatSupport(DXGI_FORMAT format, UINT *support);
@@ -140,6 +139,7 @@ bool VkShimWriteBuffer(ShimResource *r, UINT64 offset, const void *data, UINT64 
 bool VkShimWriteImage(ShimResource *r, UINT index, const void *data, UINT pitch, UINT slice, const D3D11_BOX *box = nullptr);
 bool VkShimCopyBuffer(ShimResource *dst, UINT64 offset, ShimResource *src, UINT64 first, UINT64 bytes);
 bool VkShimRetainBuffer(ShimResource *dst, VkBuffer src, VkDeviceSize offset);
+void VkShimCopyTexture(ShimResource *dst, ShimResource *src);
 void VkShimCopyImage(ShimResource *dst, UINT index, UINT x, UINT y, UINT z, ShimResource *src, UINT first, const D3D11_BOX *box);
 HRESULT VkShimFetchReadback(ShimResource *r, UINT bytes, bool wait);
 // Into a buffer or image of the game's device that is not the shim's, in

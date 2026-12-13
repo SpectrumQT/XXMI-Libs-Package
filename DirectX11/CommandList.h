@@ -86,7 +86,7 @@ public:
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
 	ID3D11DeviceContext1 *mOrigContext1;
-	class ShimContext *dx12 = nullptr;
+	class ShimContext *shim = nullptr;
 	// The context's t and cb slots, as the run sees them:
 	SlotCache *slot_cache;
 
@@ -278,6 +278,7 @@ public:
 	// destruction of each object:
 	typedef std::vector<std::shared_ptr<CommandListCommand>> Commands;
 	Commands commands;
+	std::shared_ptr<const struct CommandProgram> program;
 
 	// For local/static variables. These are only used in the main pre
 	// command list as the post command list and any sub command lists (if
@@ -297,9 +298,12 @@ public:
 	unsigned executions;
 	unsigned profiling_generation = 0;
 
+	bool branch_body = false;
 	bool runtime_populated = false;
 
 	void clear();
+	void Compile();
+	void AppendLink(const std::shared_ptr<class RunLinkedCommandList> &entry);
 
 	bool SetSourceCommandList(CommandList* source);
 	CommandList* ResolveCommandList();
@@ -471,7 +475,7 @@ static EnumName_t<const wchar_t *, D3DCompileFlags> D3DCompileFlagNames[] = {
 	{NULL, D3DCompileFlags::INVALID} // End of list marker
 };
 
-enum class Dx12ShaderRestore : uint8_t {
+enum class ShimShaderRestore : uint8_t {
 	NONE,
 	COMPUTE_UAV,
 	OUTPUTS,
@@ -532,8 +536,8 @@ public:
 
 	bool substantiated;
 	bool dxc_added;
-	Dx12ShaderRestore dx12_restore = Dx12ShaderRestore::OUTPUTS_AND_VIEWPORTS;
-	bool dx12_compute_only = false;
+	ShimShaderRestore shim_restore = ShimShaderRestore::OUTPUTS_AND_VIEWPORTS;
+	bool compute_only = false;
 	std::unique_ptr<struct Dx12ComputeCache> compute_cache;
 
 	int max_executions_per_frame;
@@ -1842,6 +1846,7 @@ public:
 	ResourceCopyTarget dst;
 	ResourceCopyOptions options;
 
+	const CustomResource *fixed_source = nullptr;
 	ID3D11Resource *cached_resource;
 	ResourcePool resource_pool;
 	ID3D11View *cached_view;
@@ -1869,6 +1874,7 @@ public:
 	void CopyResolvedSource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
 
 	void run(CommandListState*) override;
+	bool optimise(HackerDevice *device) override;
 	virtual void RunWithBinding(CommandListState *state, DeferredBinding *deferred);
 	// Used by ShaderResourceFetchBatch, which fetched the source itself:
 	virtual void RunWithSource(CommandListState* state, ID3D11Resource* src_resource, ID3D11View* src_view);
@@ -1890,7 +1896,7 @@ private:
 	void ReferenceSource(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo* src_info, const ResourceCopyCache& cache, ResourceCopyInfo* dst_info);
 	void BindCopyResult(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& src_info, ResourceCopyCache& cache, ResourceCopyInfo* dst_info, DeferredBinding *deferred);
 	void SetOrDeferResource(CommandListState* state, ResourceCopyTarget& dst_target, const ResourceCopyInfo& binding, DeferredBinding *deferred);
-	bool TryBindDx12Reference(CommandListState *state, DeferredBinding *deferred);
+	bool TryBindReference(CommandListState *state, DeferredBinding *deferred);
 	ResourceCopyTargetType ViewTargetType(CommandListState *state, const ResourceCopyTarget &target) const;
 	bool RepeatsFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size) const;
 	void NoteFailedView(CommandListState *state, const ResourceCopyTarget &target, ID3D11Resource *resource, UINT stride, UINT offset, DXGI_FORMAT format, UINT size);
@@ -1919,7 +1925,11 @@ public:
 class ShaderResourceBindBatch : public ShaderResourceBatch {
 public:
 	bool null_only = false;
+	bool fixed_references = false;
 	void run(CommandListState*) override;
+
+private:
+	bool TryBindReferences(CommandListState *state);
 };
 
 // "ResourceFoo = ref <stage>-tN" lines: one XXGetShaderResources
@@ -2576,6 +2586,8 @@ public:
 	// For processing command lists in TextureOverride sections:
 	ResourceCopyTarget target;
 	bool run_pre_and_post_together;
+	bool static_slot = false;
+	int8_t srv_stage_index = -1;
 
 	CheckTextureOverrideCommand() :
 		run_pre_and_post_together(false)
@@ -2584,6 +2596,7 @@ public:
 	}
 
 	void run(CommandListState*) override;
+	bool optimise(HackerDevice *device) override;
 	bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) override;
 
 	// Runs the command lists of the TextureOverride sections that matched.
@@ -2607,6 +2620,7 @@ public:
 	struct Fetch {
 		ResourceCopyTargetType type;
 		wchar_t shader_type;
+		int8_t srv_stage_index;
 		unsigned first_slot;
 		unsigned count;
 		unsigned first_binding;
@@ -2921,8 +2935,6 @@ bool ParseCommandListResourceFilterTargetDirective(const wchar_t* section,
 bool ParseCommandListFlowControl(const wchar_t *section, const wstring *line,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);
-std::shared_ptr<RunLinkedCommandList>
-		LinkCommandLists(CommandList *dst, CommandList *link, const wstring *ini_line);
 void optimise_command_lists(HackerDevice *device);
 bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespace, CommandListVariable **target);
 bool valid_variable_name(const wstring &name);

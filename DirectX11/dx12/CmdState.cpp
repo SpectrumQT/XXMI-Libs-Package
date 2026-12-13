@@ -16,7 +16,7 @@ static const D3D12_SHADER_VISIBILITY stage_visibility[DX12_STAGE_COUNT] = {
 	D3D12_SHADER_VISIBILITY_ALL,
 };
 
-bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type,
+static bool find_register(const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type,
 		UINT reg, Dx12RegisterLocation *location)
 {
 	D3D12_ROOT_PARAMETER_TYPE descriptor_type;
@@ -61,6 +61,32 @@ bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage 
 	}
 
 	return false;
+}
+
+bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type,
+		UINT reg, Dx12RegisterLocation *location)
+{
+	if (reg > UINT8_MAX || (UINT)type > D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
+		return find_register(signature, stage, type, reg, location);
+
+	// Recording threads may populate the same slot concurrently. A collision
+	// only evicts the previous key; the key and offset are published together.
+	static_assert(std::atomic<Dx12RootSignatureInfo::RegisterEntry>::is_always_lock_free);
+	auto &slot = signature->registers[(reg ^ (stage << 3) ^ (type << 4)) % std::size(signature->registers)];
+	const auto entry = slot.load(std::memory_order_relaxed);
+	if (entry.stage == stage && entry.type == type && entry.reg == reg) {
+		if (entry.parameter == DX12_MAX_ROOT_ARGUMENTS)
+			return false;
+		location->parameter = entry.parameter;
+		location->table = signature->parameters[entry.parameter].type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		location->offset = entry.offset;
+		return true;
+	}
+
+	const bool found = find_register(signature, stage, type, reg, location);
+	slot.store({found ? location->offset : 0, (BYTE)stage, (BYTE)type, (BYTE)reg,
+		(BYTE)(found ? location->parameter : DX12_MAX_ROOT_ARGUMENTS)}, std::memory_order_relaxed);
+	return found;
 }
 
 bool Dx12ResolveRegister(const Dx12CmdState *state, const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage,

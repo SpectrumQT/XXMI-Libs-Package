@@ -1,6 +1,8 @@
 #include "SlotCache.h"
+#include "CommandSimd.h"
 
 #include <algorithm>
+#include <bit>
 
 #include "log.h"
 #include "profiling.h"
@@ -236,15 +238,33 @@ struct SlotCache::Helpers {
 		release(context);
 	}
 
+	template <size_t N>
+	static unsigned next_slot(const std::bitset<N> &slots, unsigned first)
+	{
+		static_assert(N <= 128);
+		if (first < 64) {
+			const auto low = (slots & std::bitset<N>(UINT64_MAX)).to_ullong();
+			const auto pending = low & (UINT64_MAX << first);
+			if (pending)
+				return std::countr_zero(pending);
+			first = 64;
+		}
+		if constexpr (N > 64) {
+			if (first < N) {
+				const auto high = (slots >> 64).to_ullong();
+				return 64 + std::countr_zero(high & (UINT64_MAX << (first - 64)));
+			}
+		}
+		return N;
+	}
+
 	template <typename Slot, unsigned N>
 	static void drop_all(SlotCache::Table<Slot, N> &table)
 	{
-		if (!table.has.any() && !table.known.any())
-			return;
-
-		for (unsigned i = 0; i < N; i++) {
-			if (table.has[i] || table.known[i])
-				drop(table, i);
+		// Release can re-enter the cache. Read the live masks after each drop.
+		for (unsigned i = next_slot(table.has | table.known, 0); i < N;) {
+			drop(table, i);
+			i = next_slot(table.has | table.known, i + 1);
 		}
 	}
 
@@ -389,6 +409,14 @@ void SlotCache::SetShaderResources(ID3D11DeviceContext1 *context, wchar_t shader
 		return;
 
 	Stage &stage = stages[index];
+	if (count >= 8 && count <= 32) {
+		const auto range = std::bitset<SRV_SLOT_COUNT>((1ull << count) - 1) << first;
+		if ((stage.srv.has & range) == range &&
+				!CommandSimd::differences(stage.srv.current + first, views, count) &&
+				std::all_of(stage.srv_generation + first, stage.srv_generation + first + count,
+					[this](uint32_t generation) { return generation == output_generation; }))
+			return;
+	}
 
 	for (UINT i = 0; i < count; i++) {
 		UINT slot = first + i;
@@ -398,6 +426,8 @@ void SlotCache::SetShaderResources(ID3D11DeviceContext1 *context, wchar_t shader
 			// so a match with what was known says nothing about what it holds now.
 			// It is bound by the next flush, together with the slots around it.
 			Helpers::forget_context(stage.srv, slot);
+		} else if (stage.srv.has[slot] && stage.srv.current[slot] == views[i]) {
+			continue;
 		}
 
 		Helpers::set_current(stage.srv, slot, views[i]);
@@ -485,10 +515,7 @@ void SlotCache::FlushShaderResources(ID3D11DeviceContext1 *context, int index)
 	Table<ID3D11ShaderResourceView*, SRV_SLOT_COUNT> &table = stages[index].srv;
 	uint32_t *generation = stages[index].srv_generation;
 
-	for (unsigned first = 0; first < SRV_SLOT_COUNT; first++) {
-		if (!table.dirty[first])
-			continue;
-
+	for (unsigned first = Helpers::next_slot(table.dirty, 0); first < SRV_SLOT_COUNT;) {
 		unsigned end = Helpers::dirty_run_end(table, first);
 
 		context_set_shader_resources(context, index, first, end - first, &table.current[first]);
@@ -498,7 +525,7 @@ void SlotCache::FlushShaderResources(ID3D11DeviceContext1 *context, int index)
 			generation[i] = output_generation;
 		}
 
-		first = end - 1;
+		first = Helpers::next_slot(table.dirty, end);
 	}
 }
 
@@ -506,10 +533,7 @@ void SlotCache::FlushConstantBuffers(ID3D11DeviceContext1 *context, int index, D
 {
 	Table<ConstantBuffer, CB_SLOT_COUNT> &table = stages[index].cb;
 
-	for (unsigned first = 0; first < CB_SLOT_COUNT; first++) {
-		if (!table.dirty[first])
-			continue;
-
+	for (unsigned first = Helpers::next_slot(table.dirty, 0); first < CB_SLOT_COUNT;) {
 		bool shareable = table.current[first].shareable;
 		unsigned end = Helpers::constant_buffer_run_end(table, first);
 
@@ -535,7 +559,7 @@ void SlotCache::FlushConstantBuffers(ID3D11DeviceContext1 *context, int index, D
 			listener.OnSlotDropped(STAGE_LETTERS[index], i);
 		}
 
-		first = end - 1;
+		first = Helpers::next_slot(table.dirty, end);
 	}
 }
 

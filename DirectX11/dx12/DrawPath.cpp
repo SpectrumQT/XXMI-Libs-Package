@@ -1772,7 +1772,7 @@ struct SkinDispatch {
 const UINT SKIN_BLEND_SLOT = 2;
 static const UINT skin_input_slots[] = { 0, SKIN_BLEND_SLOT };
 
-static constexpr UINT SCOPE_PIXEL_SRVS = 32;
+static constexpr UINT SCOPE_PIXEL_SRVS = std::extent_v<decltype(Dx12RootSignatureInfo::pixel_srvs)>;
 
 struct SkinIndexDraw {
 	const TextureOverride *index_override;
@@ -2290,10 +2290,9 @@ static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12Descri
 	const UINT bit = 1u << slot;
 	if (!(scope->pixel_srvs_located & bit)) {
 		const Dx12CmdState &game = scope->list->mState;
-		Dx12RegisterLocation location;
+		const auto &location = scope->signature->pixel_srvs[slot];
 		const Dx12DescriptorSlot *descriptor = NULL;
-		if (Dx12LocateRegister(scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, &location)
-		    && location.table && (game.graphics.set & (1ull << location.parameter)))
+		if (location.parameter != UINT_MAX && (game.graphics.set & (1ull << location.parameter)))
 			descriptor = Dx12SlotFromGpuHandle(game.view_heap, game.graphics.values[location.parameter], location.offset);
 		scope->pixel_srvs[slot] = descriptor;
 		scope->pixel_srvs_located |= bit;
@@ -6197,7 +6196,8 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 	ID3D12GraphicsCommandList *list;
 
 	if (!scope) {
-		VkScopeDraw(indexed, count, instances, start, base_vertex, start_instance);
+		const VkModDraw draw{count, instances, start, base_vertex, start_instance};
+		VkScopeDraw(indexed, {&draw, 1});
 		return;
 	}
 	list = scope->list->mOrig;

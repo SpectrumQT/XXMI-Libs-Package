@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -128,6 +129,19 @@ struct Dx12RootSignatureInfo {
 	std::vector<Dx12RootParameter> parameters;
 	D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 	UINT cbv_registers[DX12_STAGE_COUNT] = {};
+	// Only the location is immutable. Command lists can bind different heaps,
+	// table bases and root descriptors through the same signature.
+	struct RegisterEntry {
+		UINT offset{};
+		BYTE stage = DX12_STAGE_COUNT;
+		BYTE type{}, reg{}, parameter{};
+	};
+	mutable std::atomic<RegisterEntry> registers[64]{};
+	struct PixelTable {
+		UINT offset{};
+		UINT parameter = UINT_MAX;
+	};
+	PixelTable pixel_srvs[32];
 	// What it was created from, for Dx12ExtendRootSignature
 	std::vector<BYTE> blob;
 	// For DrawPath: whether a register is one its shaders can be given

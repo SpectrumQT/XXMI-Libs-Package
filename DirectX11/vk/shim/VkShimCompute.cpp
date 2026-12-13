@@ -2,6 +2,9 @@
 #include "../../dx12/ShimDevice.h"
 #include "../../dx12/ShimPipeline.h"
 #include "../VkDrawPath.h"
+#include "../VkScope.h"
+#include <algorithm>
+#include <utility>
 
 bool ShimSupportsShaderSpirv(const std::vector<uint32_t> &code)
 {
@@ -163,6 +166,15 @@ bool VkShimAttachShader(ShimShader *shader, const std::vector<uint32_t> &code, c
 	module.pCode = code.data();
 	bool ready = r.api.CreateShaderModule(r.device, &module, nullptr, &s->module) == VK_SUCCESS;
 	if (ready && shader->stage == DX12_STAGE_CS) {
+		// Vulkan consumes dynamic offsets in binding order, independent of reflection order.
+		std::sort(s->bindings.begin(), s->bindings.end(), [](const auto &a, const auto &b) { return a.binding < b.binding; });
+		uint32_t remaining = min(SHIM_CBV_SLOTS, r.props.limits.maxDescriptorSetUniformBuffersDynamic);
+		for (auto &b : s->bindings) {
+			if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && remaining) {
+				b.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+				--remaining;
+			}
+		}
 		VkComputePipelineCreateInfo pipeline = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
 		pipeline.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
 		pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
@@ -209,7 +221,7 @@ static VkDescriptorSet allocate_set(const VkShimPipelineLayout &s)
 		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024},
 		{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
 		{VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1024},
-		{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024}
+		{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1024}
 	};
 	for (size_t i = 0; i <= r.descriptor_pools.size(); ++i) {
 		bool fresh = i == r.descriptor_pools.size();
@@ -258,9 +270,23 @@ static VkDescriptorSet allocate_set(const VkShimPipelineLayout &s)
 	return VK_NULL_HANDLE;
 }
 
-static VkShimResourceState *constant_buffer(const ShimStageState &cs, UINT slot, VkDescriptorBufferInfo &info, bool &game)
+static ShimResource *bound_constant(const ShimState &state, const VkShimDescriptorBinding &binding)
 {
-	auto *res = slot < SHIM_CBV_SLOTS ? ShimResourceOf(cs.cbs[slot]) : nullptr;
+	if (binding.reg >= SHIM_CBV_SLOTS)
+		return nullptr;
+	auto *buffer = state.stages[binding.stage].cbs[binding.reg];
+	if (!buffer && binding.stage == DX12_STAGE_CS && VkInDrawScope())
+		buffer = VkScopeConstantBuffer(binding.stage, binding.reg);
+	return ShimResourceOf(buffer);
+}
+
+static VkShimResourceState *constant_buffer(const ShimState &state, const VkShimDescriptorBinding &binding,
+		VkShimPipelineLayout::Descriptor &d)
+{
+	auto &info = d.buffer;
+	const auto &cs = state.stages[binding.stage];
+	UINT slot = binding.reg;
+	auto *res = bound_constant(state, binding);
 	if (!res || !ShimPrepareAccess(res, false, false))
 		return nullptr;
 	VkDeviceSize offset = (VkDeviceSize)cs.cb_first[slot] * 16;
@@ -273,10 +299,10 @@ static VkShimResourceState *constant_buffer(const ShimStageState &cs, UINT slot,
 	const auto alignment = vkshim->props.limits.minUniformBufferOffsetAlignment;
 	VkBuffer game_buffer;
 	VkDeviceSize game_offset, game_bytes;
-	if (VkModsGameBuffer(res, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &game_buffer, &game_offset, &game_bytes)
-			&& offset < game_bytes && (game_offset + offset) % alignment == 0) {
+	const UINT64 serial = VkModsGameBuffer(res, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &game_buffer, &game_offset, &game_bytes);
+	if (serial && offset < game_bytes && (game_offset + offset) % alignment == 0) {
 		info = {game_buffer, game_offset + offset, min(bytes, game_bytes - offset)};
-		game = true;
+		d.game_serial = serial;
 		return nullptr;
 	}
 	if (res->cpu_only) {
@@ -299,20 +325,21 @@ static VkShimResourceState *constant_buffer(const ShimStageState &cs, UINT slot,
 }
 
 static VkShimResourceState *view_descriptor(ShimView *view, VkDescriptorType type, bool write,
-		VkShimPipelineLayout::Descriptor &d, VkWriteDescriptorSet &w, bool &game)
+		VkShimPipelineLayout::Descriptor &d, VkWriteDescriptorSet &w)
 {
 	auto *v = view ? view->vk : nullptr;
 	if (v && v->owner != vkshim)
 		v = nullptr;
-	VkBuffer game_buffer;
-	VkDeviceSize game_offset, game_bytes;
-	if (v && type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !write && !v->image && v->bytes
-			&& VkModsGameBuffer(view->resource, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &game_buffer, &game_offset, &game_bytes)
-			&& v->offset < game_bytes && (game_offset + v->offset) % vkshim->props.limits.minStorageBufferOffsetAlignment == 0) {
-		w.pBufferInfo = &d.buffer;
-		d.buffer = {game_buffer, game_offset + v->offset, min(v->bytes, game_bytes - v->offset)};
-		game = true;
-		return nullptr;
+	if (v && type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !write && !v->image && v->bytes) {
+		VkBuffer game_buffer;
+		VkDeviceSize offset, bytes;
+		const UINT64 serial = VkModsGameBuffer(view->resource, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &game_buffer, &offset, &bytes);
+		if (serial && v->offset < bytes && (offset + v->offset) % vkshim->props.limits.minStorageBufferOffsetAlignment == 0) {
+			w.pBufferInfo = &d.buffer;
+			d.buffer = {game_buffer, offset + v->offset, min(v->bytes, bytes - v->offset)};
+			d.game_serial = serial;
+			return nullptr;
+		}
 	}
 	// A buffer of the game shown to the engine gets its contents when a shader reads it
 	if (v && !v->image && view->resource->upload_pending
@@ -354,19 +381,17 @@ static VkShimResourceState *view_descriptor(ShimView *view, VkDescriptorType typ
 }
 
 VkDescriptorSet VkShimPrepareDescriptors(const ShimState &state, VkShimPipelineLayout &layout,
-		std::vector<VkShimDispatchAccess> &accesses)
+		std::vector<VkShimUse> &accesses, std::span<uint32_t> offsets)
 {
 	// A readback wait can submit the current batch. Resolve it before reserving its descriptors or uploads.
 	for (const auto &b : layout.bindings) {
-		if (b.cls == VK_SHIM_CB && b.reg < SHIM_CBV_SLOTS) {
-			auto *res = ShimResourceOf(state.stages[b.stage].cbs[b.reg]);
+		if (b.cls == VK_SHIM_CB) {
+			auto *res = bound_constant(state, b);
 			if (res && res->cpu_only && res->readback_pending)
 				VkShimFetchReadback(res, res->byte_width, true);
 		}
 	}
-	VkDescriptorSet set = allocate_set(layout);
-	if (!set)
-		return VK_NULL_HANDLE;
+	size_t dynamic = 0;
 	accesses.reserve(accesses.size() + layout.bindings.size());
 	for (size_t i = 0; i < layout.bindings.size(); ++i) {
 		auto &b = layout.bindings[i];
@@ -374,13 +399,16 @@ VkDescriptorSet VkShimPrepareDescriptors(const ShimState &state, VkShimPipelineL
 		d = {};
 		const auto &stage = state.stages[b.stage];
 		auto &w = layout.writes[i];
-		w.dstSet = set;
 		VkShimResourceState *res = nullptr;
 		bool write = b.cls == VK_SHIM_UAV;
-		bool game = false;
 		if (b.cls == VK_SHIM_CB) {
 			w.pBufferInfo = &d.buffer;
-			res = constant_buffer(stage, b.reg, d.buffer, game);
+			res = constant_buffer(state, b, d);
+			if (b.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+				// Keep large offsets in the 64-bit descriptor. Null descriptors use zero.
+				auto &offset = d.buffer.offset;
+				offsets[dynamic++] = offset <= UINT32_MAX ? (uint32_t)std::exchange(offset, 0) : 0;
+			}
 		} else if (b.cls == VK_SHIM_SAMPLER) {
 			auto *sampler = static_cast<ShimSamplerState*>(stage.samplers[b.reg]);
 			d.image.sampler = sampler && sampler->vk && sampler->vk->owner == vkshim ? sampler->vk->sampler : default_sampler();
@@ -389,7 +417,7 @@ VkDescriptorSet VkShimPrepareDescriptors(const ShimState &state, VkShimPipelineL
 			w.pImageInfo = &d.image;
 		} else {
 			auto *view = write ? ShimViewOf((b.stage == DX12_STAGE_CS ? state.cs_uavs[b.reg] : state.om_uavs[b.reg])) : ShimViewOf(stage.srvs[b.reg]);
-			res = view_descriptor(view, b.type, write, d, w, game);
+			res = view_descriptor(view, b.type, write, d, w);
 			if (res && res->image) {
 				for (const auto &a : accesses) {
 					if (a.resource != res || a.layout == d.image.imageLayout)
@@ -404,17 +432,27 @@ VkDescriptorSet VkShimPrepareDescriptors(const ShimState &state, VkShimPipelineL
 				}
 			}
 		}
-		if (res || game)
+		if (res || d.game_serial)
 			accesses.push_back({res, write, d.image.imageLayout});
 	}
+	// The pool and all shim views stay live for this submission. Resolve
+	// accesses even on a hit: writes and image transitions still take effect.
+	if (layout.descriptor_value == VkShimPendingValue() && layout.descriptors == layout.previous)
+		return layout.last_set;
+	VkDescriptorSet set = allocate_set(layout);
+	if (!set)
+		return VK_NULL_HANDLE;
+	for (auto &w : layout.writes)
+		w.dstSet = set;
+	layout.last_set = set;
+	layout.descriptor_value = VkShimPendingValue();
+	layout.previous = layout.descriptors;
 	vkshim->api.UpdateDescriptorSets(vkshim->device, (uint32_t)layout.writes.size(), layout.writes.data(), 0, nullptr);
 	return set;
 }
 
-bool VkShimDispatch(const ShimState &state, UINT x, UINT y, UINT z)
+bool VkShimDispatch(const ShimState &state, ShimShader *shader, UINT x, UINT y, UINT z)
 {
-	const auto &cs = state.stages[DX12_STAGE_CS];
-	auto *shader = ShimShaderOf(cs.shader);
 	auto *s = shader ? shader->vk : nullptr;
 	if (!vkshim || !s || s->owner != vkshim) {
 		static bool reported;
@@ -434,18 +472,10 @@ bool VkShimDispatch(const ShimState &state, UINT x, UINT y, UINT z)
 		return false;
 	}
 
-	std::vector<VkShimDispatchAccess> accesses;
-	VkDescriptorSet set = VkShimPrepareDescriptors(state, *s, accesses);
-	if (!set)
+	s->accesses.clear();
+	VkShimCompute dispatch{s->pipeline, s->layout, VK_NULL_HANDLE, x, y, z, s->counts[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC]};
+	dispatch.set = VkShimPrepareDescriptors(state, *s, s->accesses, dispatch.offsets);
+	if (!dispatch.set)
 		return false;
-	return VkShimRecord([s, set, x, y, z, accesses = std::move(accesses)](VkCommandBuffer cmd) {
-		VkShimAccess(cmd, accesses);
-		auto &api = s->owner->api;
-		if (s->owner->compute_pipeline != s->pipeline) {
-			api.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipeline);
-			s->owner->compute_pipeline = s->pipeline;
-		}
-		api.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s->layout, 0, 1, &set, 0, nullptr);
-		api.CmdDispatch(cmd, x, y, z);
-	});
+	return VkShimEnqueue(s->accesses, dispatch);
 }

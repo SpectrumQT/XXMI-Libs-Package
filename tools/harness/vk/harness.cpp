@@ -5,7 +5,7 @@
 // d3d11.dll without a game.
 //
 //   harness.exe [seconds] [--instance] [--pool] [--nodll] [--noext] [--draws N]
-//               [--rewrite] [--bonetick] [--pool-transfer] [--unmapped | --map2 | --gpufilled]
+//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
 //               [--markers] [--reload 1|2|3] [--profile] [--reset-sets N]
@@ -40,6 +40,7 @@
 #include <string>
 #include <algorithm>
 #include <cmath>
+#include <xmmintrin.h>
 #include <limits.h>
 #include <thread>
 #include <functional>
@@ -198,6 +199,7 @@ int main(int argc, char **argv)
 	// --tail: after the draws of the mesh, its first 3 indices are drawn
 	// with the vertex and index buffers still bound
 	bool tail = false;
+	bool round_up_last = false;
 	// --gpufilled: the GPU fills that buffer with vkCmdCopyBuffer just before
 	// the copy to the texture; the CPU never maps it
 	bool gpufilled = false;
@@ -299,6 +301,8 @@ int main(int argc, char **argv)
 			vb2 = true;
 		else if (!strcmp(argv[i], "--tail"))
 			tail = true;
+		else if (!strcmp(argv[i], "--round-up-last"))
+			round_up_last = true;
 		else if (!strcmp(argv[i], "--gpufilled"))
 			gpufilled = true;
 		else if (!strcmp(argv[i], "--bc5-khr-instance"))
@@ -1732,8 +1736,15 @@ int main(int argc, char **argv)
 				bind_index_buffer2(part_cmd, mesh_ib, mesh_ib_offset, sizeof(indices), VK_INDEX_TYPE_UINT16);
 			else
 				vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset, VK_INDEX_TYPE_UINT16);
+			unsigned saved_control;
+			if (round_up_last) {
+				saved_control = _mm_getcsr();
+				_mm_setcsr((saved_control & ~_MM_ROUND_MASK) | (last ? _MM_ROUND_UP : _MM_ROUND_NEAREST));
+			}
 			for (int n = 0; n < draws; n++)
 				vk.CmdDrawIndexed(part_cmd, 6, 1, 0, 0, 0);
+			if (round_up_last)
+				_mm_setcsr(saved_control);
 			if (tail)
 				vk.CmdDrawIndexed(part_cmd, 3, 1, 0, 0, 0);
 			vk.CmdEndRenderPass(part_cmd);

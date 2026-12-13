@@ -74,7 +74,7 @@ struct Targets {
 	bool present_only{};
 	PassKey pass;
 	FrameKey frame;
-	std::vector<VkShimDispatchAccess> accesses;
+	std::vector<VkShimUse> accesses;
 };
 }
 
@@ -675,7 +675,7 @@ struct VertexBuffers {
 // vertex_end and instance_end are where the draw stops reading, 0 when the
 // indices decide that
 bool vertex_buffers(const ShimState &state, const VertexInput &input, UINT vertex_end, UINT instance_end,
-		VertexBuffers &out, std::vector<VkShimDispatchAccess> &accesses)
+		VertexBuffers &out, std::vector<VkShimUse> &accesses)
 {
 	for (size_t i = 0; i < input.bindings.size(); ++i) {
 		auto &b = input.bindings[i];
@@ -832,12 +832,11 @@ bool VkShimDraw(const ShimState &state, bool indexed, UINT count, UINT instances
 	begin.renderPass = key.pass;
 	begin.framebuffer = fb;
 	begin.renderArea.extent = extent;
-	return VkShimRecord([=, dynamic = std::move(dynamic), vbs = std::move(vbs), accesses = std::move(targets.accesses)](VkCommandBuffer cmd) {
-		auto &api = vkshim->api;
-		VkShimAccess(cmd, accesses);
+	return VkShimEnqueue(targets.accesses, [=, dynamic = std::move(dynamic), vbs = std::move(vbs), pipeline_layout = layout->layout]
+			(const VkShimApi &api, VkCommandBuffer cmd) {
 		api.CmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
 		api.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-		api.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout->layout, 0, 1, &set, 0, nullptr);
+		api.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &set, 0, nullptr);
 		api.CmdSetViewport(cmd, 0, (UINT)dynamic.viewports.size(), dynamic.viewports.data());
 		api.CmdSetScissor(cmd, 0, (UINT)dynamic.scissors.size(), dynamic.scissors.data());
 		api.CmdSetBlendConstants(cmd, dynamic.blend.data());

@@ -268,12 +268,10 @@ void VkModsDiagnostics(VkDevice device, PFN_vkGetDeviceFaultInfoEXT fault_info, 
 void VkModsCommandsBegun(VkCommandBuffer cmd);
 // The game enabled VK_EXT_memory_budget, which shared buffers are kept within
 void VkModsMemoryBudget(VkDevice device);
-// The buffer of the game with the bytes of a constant or storage buffer
-// published to the engine this frame, if the game made it with all of usage:
-// a shader of a mod on the native backend can bind that range in place of
-// the published resource. With the lock of dx12/Bridge.h held.
 struct ShimResource;
-bool VkModsGameBuffer(ShimResource *resource, VkBufferUsageFlags usage, VkBuffer *buffer, VkDeviceSize *offset, VkDeviceSize *bytes);
+// With the shim lock held, returns the creation serial of the game buffer
+// published this frame, or zero if its range cannot be bound for this usage.
+UINT64 VkModsGameBuffer(ShimResource *resource, VkBufferUsageFlags usage, VkBuffer *buffer, VkDeviceSize *offset, VkDeviceSize *bytes);
 // With VK_EXT_device_address_binding_report, which the instance is given
 // VK_EXT_debug_utils for: GPU addresses bound to an object or let go of, for
 // VkModsDeviceLost to say what was at the address of a fault. From any thread.

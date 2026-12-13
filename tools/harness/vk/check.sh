@@ -1,9 +1,11 @@
 #!/bin/bash
-# check.sh [tests] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
+# check.sh [tests] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
+#   rounding the conditional triangle must match test_plain only when the
+#          final frame switches to upward rounding with unchanged draw inputs.
 #   postdraw replaces a skipped draw from a post command list. The picture,
 #          including a following game draw (--tail), must match test_plain.
 #          If a post draw fails after a valid pre draw, the picture must match
@@ -106,6 +108,9 @@ run_tests() {
 		elif [[ "$name" = test_texwrite ]]; then
 			# The compute shader must keep writing the texture as its descriptor heap recycles.
 			args+=(--draws 64)
+		elif [[ "$name" = test_cb_copy ]]; then
+			# Switch UAVs across recording batches while earlier draws retain their copied constants.
+			args+=(--draws 64)
 		fi
 		cp "$ini" Mods/test.ini
 		cp ../ref/d3d11.dll d3d11.dll || { echo "tests: FAILED, cannot put the DLL of ref in place"; ok=0; break; }
@@ -115,6 +120,14 @@ run_tests() {
 			ok=0
 		fi
 		cp d3d11.dll.new d3d11.dll || { echo "tests: FAILED, cannot put the DLL of run back"; ok=0; break; }
+		if [[ "$name" = test_cb_copy ]]; then
+			# Keep both writes in one batch without later draws covering a stale read.
+			got=$(picture --pool --draws 1)
+			if [ "$got" != "$want" ]; then
+				echo "DIFF  $name single draw: ref [$want] new [$got]"
+				ok=0
+			fi
+		fi
 		got=$(picture "${args[@]}")
 		if [ "$want" = "$got" ] && echo "$got" | grep -q "^middle.*checksum.*exit 0$" &&! echo "$got" | grep -q FAILED; then
 			echo "same  $name: $got"
@@ -125,6 +138,25 @@ run_tests() {
 	done
 	restore_dll || { echo "tests: FAILED, cannot put d3d11.dll.new back as d3d11.dll"; ok=0; }
 	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+run_rounding() {
+	local want nearest upward
+	local args=(--pool --frames 15 --min-seconds 0)
+	cp ../case/tests/test_plain.ini Mods/test.ini || return 1
+	want=$(picture "${args[@]}")
+	cp ../case/tests/rounding.ini Mods/test.ini || return 1
+	nearest=$(picture "${args[@]}")
+	upward=$(picture "${args[@]}" --round-up-last)
+	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
+	if [ "$upward" = "$want" ] && [ "$nearest" != "$want" ] &&
+		echo "$upward" | grep -q "^middle.*checksum.*exit 0$" &&
+		echo "$nearest" | grep -q "^middle.*checksum.*exit 0$"; then
+		echo "same  rounding: $upward"
+	else
+		echo "DIFF  rounding: want [$want] nearest [$nearest] upward [$upward]"
+		return 1
+	fi
 }
 
 run_postdraw() {
@@ -411,7 +443,8 @@ import struct
 import sys
 
 mods = Path(sys.argv[1])
-rgba = (mods / "tex_rgba.dds").read_bytes()
+texture = mods / "tex_rgba.dds"
+rgba = texture.read_bytes()
 header = list(struct.unpack_from("<31I", rgba, 4))
 height, pitch = header[2], header[4]
 header[1] = (header[1] & ~0x20000) | 0x800000  # DDSD_DEPTH, one mip
@@ -419,6 +452,8 @@ header[5], header[6] = 4, 1
 header[26], header[27] = 0x1008, 0x200000  # DDSCAPS_COMPLEX | TEXTURE, DDSCAPS2_VOLUME
 pixels = rgba[128:128 + height * pitch]
 (mods / "native_volume.dds").write_bytes(b"DDS " + struct.pack("<31I", *header) + pixels * header[5])
+# The fixture has identical colours at every level. Distinguish mip 0 from the sampled mip 1.
+texture.write_bytes(rgba[:128] + bytes(len(pixels)) + rgba[128 + len(pixels):])
 PY
 		fi
 		: > "$dir/d3d11_log.txt" || return 1
@@ -577,9 +612,10 @@ PY
 	done
 }
 
-for what in ${@:-tests postdraw fg upload lowmip filter bind2 resetsets submits native native-draw native-present native-overlay native-fg}; do
+for what in ${@:-tests rounding postdraw fg upload lowmip filter bind2 resetsets submits native native-draw native-present native-overlay native-fg}; do
 	case $what in
 	tests) run_tests ;;
+	rounding) run_rounding || ok=0 ;;
 	postdraw) run_postdraw ;;
 	fg) run_fg ;;
 	upload) run_upload ;;

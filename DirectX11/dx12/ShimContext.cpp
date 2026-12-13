@@ -1,5 +1,6 @@
 #include "../vk/shim/VkShimBridge.h"
 #include "ShimContext.h"
+#include "../CommandSimd.h"
 
 #include <bit>
 
@@ -207,15 +208,21 @@ void ShimContext::SetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT cou
 	UINT i;
 
 	for (i = 0; i < count && start + i < SHIM_CBV_SLOTS; i++) {
-		assign(state->cbs[start + i], buffers ? buffers[i] : NULL);
-		state->cb_first[start + i] = first ? first[i] : 0;
-		state->cb_count[start + i] = constants ? constants[i] : 0;
+		auto *buffer = buffers ? buffers[i] : nullptr;
+		const UINT offset = first ? first[i] : 0;
+		const UINT count_in_constants = constants ? constants[i] : 0;
+		if (state->cbs[start + i] == buffer && state->cb_first[start + i] == offset &&
+				state->cb_count[start + i] == count_in_constants)
+			continue;
+		mChanged = true;
+		assign(state->cbs[start + i], buffer);
+		state->cb_first[start + i] = offset;
+		state->cb_count[start + i] = count_in_constants;
 		if (state->cbs[start + i])
 			state->cb_mask |= 1u << (start + i);
 		else
 			state->cb_mask &= ~(1u << (start + i));
 	}
-	mChanged = true;
 }
 
 void ShimContext::GetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT count, ID3D11Buffer **buffers,
@@ -291,6 +298,15 @@ void ShimContext::SetShaderResources(Dx12ShaderStage stage, UINT start, UINT cou
 {
 	ShimStageState &state = mState->stages[stage];
 
+	// Output binds remove overlapping inputs in UnbindInput. A null slot
+	// still inherits the game descriptor until explicitly cleared.
+	if (views && count >= 8 && start < SHIM_SRV_SLOTS && count <= 32 - start % 32) {
+		const UINT word = start / 32;
+		const UINT known = (state.srv_mask[word] | state.srv_unbound[word]) >> (start % 32);
+		const UINT range = UINT_MAX >> (32 - count);
+		if ((known & range) == range && !CommandSimd::differences(state.srvs + start, views, count))
+			return;
+	}
 	for (UINT i = 0, slot = start; i < count && slot < SHIM_SRV_SLOTS; i++, slot++) {
 		ID3D11ShaderResourceView *view = views ? views[i] : NULL;
 		if (view && IsOutput(ShimViewOf(view)))
@@ -321,11 +337,8 @@ void ShimContext::GetShaderResources(Dx12ShaderStage stage, UINT start, UINT cou
 	UINT i, slot;
 
 	if (stage == DX12_STAGE_PS && count > 1 && start < 32 && VkInDrawScope()) {
-		UINT slots = 0;
-		for (i = start; i < 32 && i - start < count; i++) {
-			if (!state.srvs[i] && !(state.srv_unbound[i / 32] & (1u << (i & 31))))
-				slots |= 1u << i;
-		}
+		const UINT range = (UINT_MAX >> (32 - min(count, 32 - start))) << start;
+		const UINT slots = range & ~(state.srv_mask[0] | state.srv_unbound[0]);
 		if (slots)
 			VkScopePrefetchShaderResources(stage, slots);
 	}
@@ -932,8 +945,6 @@ static Dx12GraphicsCommandList* post_skin_dispatch_list(const ShimState *state, 
 
 static bool dispatch_mod(const ShimState *state, Dx12GraphicsCommandList *game_list, UINT x, UINT y, UINT z)
 {
-	if (ShimNative())
-		return VkShimDispatch(*state, x, y, z);
 	if (!game_list) {
 		if (!Dx12ShimPrepareDispatch(state))
 			return false;
@@ -963,6 +974,10 @@ void STDMETHODCALLTYPE ShimContext::Dispatch(UINT ThreadGroupCountX, UINT Thread
 
 void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 {
+	if (ShimNative()) {
+		VkShimDispatch(*mState, ShimShaderOf(mState->stages[DX12_STAGE_CS].shader), x, y, z);
+		return;
+	}
 	bool prepared;
 	if (Dx12InDrawScope()) {
 		if (!mState->stages[DX12_STAGE_CS].shader) {
@@ -990,7 +1005,7 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 				uavs |= 1ull << slot;
 			}
 		}
-		auto *game_list = ShimNative() ? nullptr : post_skin_dispatch_list(mState, shader);
+		auto *game_list = post_skin_dispatch_list(mState, shader);
 		prepared = dispatch_mod(mState, game_list, x, y, z);
 		for (UINT mask = cbs; mask; mask &= mask - 1)
 			stage->cbs[std::countr_zero(mask)] = NULL;
@@ -1581,12 +1596,8 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		return;
 	}
 
-	if (ShimNative()) {
-		if (dst != src && dst->dimension == src->dimension && subresource_count(src) == subresource_count(dst))
-			for (UINT i = 0; i < subresource_count(src); ++i)
-				VkShimCopyImage(dst, i, 0, 0, 0, src, i, nullptr);
-		return;
-	}
+	if (ShimNative())
+		return VkShimCopyTexture(dst, src);
 	if (dst == src || !Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)
 	    || !Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, true))
 		return;

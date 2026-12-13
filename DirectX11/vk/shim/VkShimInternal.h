@@ -4,10 +4,13 @@
 #include "VkShimShader.h"
 #include "../VkBlockSpace.h"
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <list>
 #include <set>
+#include <span>
+#include <variant>
 
 struct VkShimRuntime;
 extern VkShimRuntime *vkshim;
@@ -31,6 +34,12 @@ struct VkShimObject {
 
 struct VkShimResourceState final : VkShimObject {
 	UINT64 access_epoch{}, write_epoch{};
+	UINT64 last_write{};
+	struct BufferCopy {
+		VkShimResourceState *source{};
+		VkBufferCopy region{};
+		bool read{};
+	} copied;
 	VkBuffer buffer{};
 	VkImage image{};
 	VkFormat format{};
@@ -70,33 +79,43 @@ struct VkShimDescriptorPool {
 	VkDescriptorPool pool{};
 	UINT64 value{};
 	uint32_t sets{};
-	uint32_t used[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER + 1]{};
+	uint32_t used[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC + 1]{};
 };
-struct VkShimDispatchAccess {
-	// NULL for a buffer of the game, which VkShimAccess has read after what
-	// earlier submissions of the queue wrote
+struct VkShimUse {
+	// A null resource denotes a read of a game buffer from a previous submission.
 	VkShimResourceState *resource;
 	bool write;
-	VkImageLayout layout;
+	VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 struct VkShimPipelineLayout {
 	struct Descriptor {
 		VkDescriptorBufferInfo buffer{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
 		VkDescriptorImageInfo image{};
 		VkBufferView texel{};
+		UINT64 game_serial{};
+		bool operator==(const Descriptor &other) const
+		{
+			return buffer.buffer == other.buffer.buffer && buffer.offset == other.buffer.offset &&
+				buffer.range == other.buffer.range && image.sampler == other.image.sampler &&
+				image.imageView == other.image.imageView && image.imageLayout == other.image.imageLayout &&
+				texel == other.texel && game_serial == other.game_serial;
+		}
 	};
 	VkDescriptorSetLayout set_layout{};
 	VkPipelineLayout layout{};
 	std::vector<VkShimDescriptorBinding> bindings;
-	std::vector<Descriptor> descriptors;
+	std::vector<Descriptor> descriptors, previous;
+	UINT64 descriptor_value{};
+	VkDescriptorSet last_set{};
 	std::vector<VkWriteDescriptorSet> writes;
-	uint32_t counts[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER + 1]{};
+	uint32_t counts[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC + 1]{};
 	bool create();
 	void destroy_layout(VkShimRuntime &r);
 };
 struct VkShimShaderState final : VkShimObject, VkShimPipelineLayout {
 	UINT64 id{};
 	VkShimShaderInfo info{};
+	std::vector<VkShimUse> accesses;
 	std::vector<uint32_t> code;
 	VkShaderModule module{};
 	VkPipeline pipeline{};
@@ -121,6 +140,57 @@ struct VkShimSubmission {
 	uint32_t family;
 	VkQueue queue;
 };
+struct VkShimBufferCopy {
+	VkBuffer src, dst;
+	VkBufferCopy region;
+	bool discarded{};
+};
+struct VkShimImageUpload {
+	VkBuffer src;
+	VkImage dst;
+	VkBufferImageCopy region;
+};
+struct VkShimCompute {
+	VkPipeline pipeline;
+	VkPipelineLayout layout;
+	VkDescriptorSet set;
+	UINT x, y, z;
+	uint32_t offset_count, offsets[SHIM_CBV_SLOTS];
+};
+using VkShimDrawOrTransfer = std::function<void(const VkShimApi &, VkCommandBuffer)>;
+using VkShimCommand = std::variant<std::monostate, VkShimBufferCopy, VkShimImageUpload, VkShimCompute, VkShimDrawOrTransfer>;
+
+struct VkShimBatch {
+	static constexpr size_t min_passes = 32;
+	struct Pass {
+		VkShimCommand command;
+		size_t end;
+	};
+	std::vector<Pass> passes;
+	std::vector<VkShimUse> uses;
+};
+
+// Only the command buffer writer accesses this state and the resource epochs.
+// Batch handoff does not end a submission or discard dependencies.
+struct VkShimRecorder {
+	UINT64 epoch = 1, completed_epoch{};
+	bool ordered{};
+	VkPipeline pipeline{};
+	VkDescriptorSet set{};
+	std::vector<VkShimResourceState*> images;
+	std::vector<VkImageMemoryBarrier> transitions;
+
+	void record(const VkShimApi &api, VkCommandBuffer cmd, VkShimBatch &batch);
+	void finish(const VkShimApi &api, VkCommandBuffer cmd);
+
+private:
+	UINT64 pass_number{}, submitted_pass{};
+	uint32_t bound_offsets[SHIM_CBV_SLOTS]{};
+	void plan(VkShimBatch &batch);
+	void transition(VkShimResourceState &image, VkImageLayout layout);
+	void synchronize(const VkShimApi &api, VkCommandBuffer cmd, bool memory);
+};
+
 struct VkShimRuntime {
 	VkDevice device{};
 	VkPhysicalDevice physical{};
@@ -138,32 +208,30 @@ struct VkShimRuntime {
 	struct VkShimGraphicsCache *graphics{};
 	std::deque<VkShimSubmission> submissions;
 	VkCommandBuffer cmd{};
-	VkPipeline compute_pipeline{};
 	UINT64 submitted{}, completed{};
 	bool lost{};
 	VkResult failure = VK_SUCCESS;
-	std::vector<std::function<void(VkCommandBuffer)>> pending;
-	std::set<VkShimResourceState*> touched;
-	UINT64 access_epoch = 1;
-	// The swap chain image of the present phase, and whether a command used
-	// it since the phase began: touched forgets it at each submission
+	VkShimBatch pending, recording[2];
+	VkShimRecorder recorder;
+	PTP_WORK worker{};
+	std::atomic<unsigned> queued{};
+	unsigned producer{}, consumer{};
+	size_t pass_count{}, batch_size = VkShimBatch::min_passes;
 	VkShimResourceState *present_image{};
 	bool present_image_used{};
-	// The command buffer recorded since its last full barrier, which orders
-	// it after earlier submissions of the queue
-	VkCommandBuffer ordered{};
 	std::set<VkShimObject*> live;
 	std::deque<std::pair<UINT64, VkShimObject*>> retired;
 	std::list<VkShimBlock> blocks;
 	std::list<VkShimPage> pages;
 };
 
-bool VkShimRecord(std::function<void(VkCommandBuffer)> command);
+bool VkShimEnqueue(std::span<const VkShimUse> uses, VkShimCommand command);
+inline bool VkShimEnqueue(std::initializer_list<VkShimUse> uses, VkShimCommand command)
+{
+	return VkShimEnqueue(std::span(uses), std::move(command));
+}
 void VkShimRetire(VkShimObject *object);
-void VkShimAccess(VkCommandBuffer cmd, VkShimResourceState *resource, bool write, VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED);
 bool VkShimAccessible(ShimResource *r, bool write, bool overwrite = false);
-void VkShimAccess(VkCommandBuffer cmd, const std::vector<VkShimDispatchAccess> &resources);
-void VkShimCopyAccess(VkCommandBuffer cmd, VkShimResourceState *from, VkShimResourceState *to);
 uint32_t VkShimMemoryType(uint32_t bits, VkMemoryPropertyFlags require, VkMemoryPropertyFlags prefer);
 bool VkShimHostBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags require, VkMemoryPropertyFlags prefer,
 		VkBuffer *buffer, VkDeviceMemory *memory, void **mapped, bool *coherent);
@@ -175,7 +243,7 @@ UINT VkShimTexelBytes(DXGI_FORMAT format);
 struct ShimState;
 VkShaderStageFlagBits VkShimStage(Dx12ShaderStage stage);
 VkDescriptorSet VkShimPrepareDescriptors(const ShimState &state, VkShimPipelineLayout &layout,
-		std::vector<VkShimDispatchAccess> &accesses);
+		std::vector<VkShimUse> &accesses, std::span<uint32_t> offsets = {});
 void VkShimForgetGraphics(VkShimRuntime &r);
 void VkShimForgetFramebuffers(VkShimViewState *view);
 void VkShimForgetGraphicsShader(VkShimShaderState *shader);

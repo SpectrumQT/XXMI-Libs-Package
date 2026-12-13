@@ -107,6 +107,7 @@
     <ClCompile Include="vk\SpirvTools.cpp" />
     <ClCompile Include="vk\shim\VkShimShader.cpp" />
     <ClCompile Include="vk\shim\VkShimBridge.cpp" />
+    <ClCompile Include="vk\shim\VkShimRecorder.cpp" />
     <ClCompile Include="vk\shim\VkShimResources.cpp" />
     <ClCompile Include="vk\shim\VkShimCommands.cpp" />
     <ClCompile Include="vk\shim\VkShimCompute.cpp" />
@@ -228,6 +229,7 @@
     <ClInclude Include="lock.h" />
     <ClInclude Include="Overlay.h" />
     <ClInclude Include="CommandList.h" />
+    <ClInclude Include="CommandSimd.h" />
     <ClInclude Include="Override.h" />
     <ClInclude Include="GpuWatch.h" />
     <ClInclude Include="profiling.h" />

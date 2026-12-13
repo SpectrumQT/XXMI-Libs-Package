@@ -233,6 +233,180 @@ def check_disk_cache_preprocessor_warning(directory):
         "F10 recompiled a shader whose preprocessing warned while cache_shaders was enabled"
 
 
+def check_command_list_redirect(directory):
+    ini = directory / "d3dx.ini"
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+
+    def configure_redirect(digit):
+        ini.write_text(f"""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+[CommandListDefault]
+$result = $result * 10 + 1
+post $result = $result * 10 + 2
+[CommandListOther]
+$result = $result * 10 + {digit}
+post $result = $result * 10 + 4
+[Present]
+$result = 0
+pre CommandListDefault = ref CommandListOther
+pre run = CommandListDefault
+pre CommandListDefault = null
+pre run = CommandListDefault
+""")
+
+    configure_redirect(3)
+    with harness(directory) as reload:
+        configure_redirect(5)
+        reload()
+        assert "$result = 3412" in settings.read_text().splitlines(), "run lost the redirected or restored pre/post commands"
+        reload()
+        assert "$result = 5412" in settings.read_text().splitlines(), "F10 kept the previous command list"
+
+
+def check_command_dependencies(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+    (directory / "d3dx.ini").write_text("""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+global $mode = 0
+global $digit = 0
+[CommandListAppend]
+if $mode == 0
+    if x0 === -0.0
+        $digit = 2
+    else
+        $digit = 1
+    endif
+else if $mode == 1
+    $digit = 3
+else
+    $digit = 4
+endif
+y0 = ($digit + 1) * 2
+$result = $result * 10 + y0 / 2
+[Present]
+$result = 0
+$mode = 0
+x0 = 0
+run = CommandListAppend
+y0 = 0
+run = CommandListAppend
+x0 = -0.0
+run = CommandListAppend
+$mode = 1
+run = CommandListAppend
+$mode = 2
+run = CommandListAppend
+""")
+    with harness(directory) as reload:
+        reload()
+        assert "$result = 22345" in settings.read_text().splitlines(), "a repeated run lost a write or used stale inputs"
+
+
+def check_command_paths(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+    tests = "".join(f"if x{i} == 1\n    $sum = $sum + {i + 1}\nendif\n" for i in range(19))
+    (directory / "d3dx.ini").write_text(f"""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+global $sum = 0
+[CommandListPick]
+$sum = 0
+if (y0 + 1) * 2 == 4
+    $sum = time
+endif
+{tests}if $sum == 35
+    $sum = 8
+endif
+$result = $result * 100 + $sum
+[Present]
+$result = 0
+y0 = 0
+x0 = 0
+x18 = 0
+x15 = 1
+run = CommandListPick
+x18 = 1
+run = CommandListPick
+x18 = 0
+run = CommandListPick
+x0 = 1
+run = CommandListPick
+""")
+    with harness(directory) as reload:
+        reload()
+        assert "$result = 16081617" in settings.read_text().splitlines(), "a cached path missed a changed input or a dependent write"
+
+
+def check_reference_bindings(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+
+    def configure_buffers(data):
+        (directory / "d3dx.ini").write_text(f"""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Constants]
+global persist $result = 0
+global $sizes = 0
+[ResourceA]
+type = Buffer
+bind_flags = shader_resource
+format = R32_UINT
+data = 7
+[ResourceB]
+type = Buffer
+bind_flags = shader_resource
+format = R32_UINT
+data = {data}
+[ResourceAlias]
+[CommandListBind]
+ps-t63 = ref ResourceAlias
+ps-t64 = ref ResourceA
+vs-t127 = ref ResourceAlias
+$sizes = $sizes * 10 + ps-t63->size / 4
+$sizes = $sizes * 10 + vs-t127->size / 4
+[Present]
+$sizes = 0
+pre ResourceAlias = ref ResourceA
+pre run = CommandListBind
+pre ResourceAlias = ref ResourceB
+pre run = CommandListBind
+post $result = $sizes * 10 + ps-t64->size / 4
+post $result = $result * 10 + vs-t127->size / 4
+""")
+
+    configure_buffers("8 9")
+    with harness(directory) as reload:
+        configure_buffers("8 9 10")
+        reload()
+        assert "$result = 112212" in settings.read_text().splitlines(), "a batch or single bind lost a view across Present"
+        reload()
+        assert "$result = 113313" in settings.read_text().splitlines(), "F10 kept the old resource binding"
+
+
 def check_locked_user_config(directory):
     ini = directory / "d3dx.ini"
     settings = directory / "d3dx_user.ini"
@@ -288,5 +462,9 @@ if __name__ == "__main__":
         check_volume_guid_include(directory)
         check_disk_cache(directory)
         check_disk_cache_preprocessor_warning(directory)
+        check_command_list_redirect(directory)
+        check_command_dependencies(directory)
+        check_command_paths(directory)
+        check_reference_bindings(directory)
         check_locked_user_config(directory)
     print("F10 cursor, window position, custom shader and persistent settings checks passed")

@@ -640,6 +640,7 @@ struct Globals
 	bool gForceDetectColorSpace;
 	bool share_duplicate_resources;
 	bool prefetch_resource_files;
+	bool cache_wic_textures = false;
 
 	CRITICAL_SECTION mCriticalSection;
 

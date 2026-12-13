@@ -1,4 +1,5 @@
 #include "ShimDevice.h"
+#include "../ResourceLoading.h"
 #include "../vk/shim/VkShimBridge.h"
 #include "../vk/shim/VkShimShader.h"
 
@@ -161,10 +162,6 @@ bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UI
 	upload = Dx12ShimUpload(size, 16, &upload_buffer, &upload_offset, NULL);
 	if (!upload)
 		return false;
-	{
-		Profiling::Spike::Scope spike(Profiling::Spike::DX12_UPLOAD_COPY, L"buffer bytes", size);
-		memcpy(upload, data, size);
-	}
 
 	if (!Dx12ShimTransition(resource, D3D12_RESOURCE_STATE_COPY_DEST, whole)) {
 		if (!allow_defer)
@@ -173,6 +170,10 @@ bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UI
 		defer_write(resource, 0, offset, 0, std::vector<BYTE>(bytes, bytes + size));
 		resource->version++;
 		return true;
+	}
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::DX12_UPLOAD_COPY, L"buffer bytes", size);
+		memcpy(upload, data, size);
 	}
 	Dx12ShimList()->CopyBufferRegion(resource->resource, offset, upload_buffer, upload_offset, size);
 	return true;
@@ -198,9 +199,48 @@ void ShimFootprint(ShimResource *resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *l
 		*total = resource->footprint_total;
 }
 
-static void copy_texture_rows(BYTE *dst, SIZE_T dst_pitch, const BYTE *src, SIZE_T src_pitch, SIZE_T src_slice_pitch,
+// Initial contents only. A failed read must not publish a copy command.
+bool ShimUploadFile(ShimResource *resource, const FileContents &file, size_t offset, size_t bytes)
+{
+	if (ShimNative())
+		return VkShimUploadFile(resource, file, offset, bytes);
+
+	const bool buffer = resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER;
+	D3D12_TEXTURE_COPY_LOCATION src = {};
+	if (!buffer) {
+		UINT64 pitch, total;
+		ShimFootprint(resource, &src.PlacedFootprint, nullptr, &pitch, &total);
+		if (total != bytes || src.PlacedFootprint.Footprint.RowPitch != pitch)
+			return false;
+	}
+	UINT64 start;
+	BYTE *dst = Dx12ShimUpload(bytes, buffer ? 16 : D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &src.pResource, &start, nullptr);
+	if (!dst || !file.read_into(dst, offset, bytes))
+		return false;
+	if (buffer) {
+		if (!Dx12ShimTransition(resource, D3D12_RESOURCE_STATE_COPY_DEST, true))
+			return false;
+		Dx12ShimList()->CopyBufferRegion(resource->resource, 0, src.pResource, start, bytes);
+	} else {
+		if (!Dx12ShimTransitionSubresource(resource, 0, D3D12_RESOURCE_STATE_COPY_DEST, true))
+			return false;
+		src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+		src.PlacedFootprint.Offset = start;
+		D3D12_TEXTURE_COPY_LOCATION target = {};
+		target.pResource = resource->resource;
+		target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+		Dx12ShimList()->CopyTextureRegion(&target, 0, 0, 0, &src, nullptr);
+	}
+	return true;
+}
+
+void ShimCopyTextureRows(BYTE *dst, SIZE_T dst_pitch, const BYTE *src, SIZE_T src_pitch, SIZE_T src_slice_pitch,
 		SIZE_T row_size, UINT rows, UINT depth)
 {
+	if (dst_pitch == row_size && src_pitch == row_size && (depth == 1 || src_slice_pitch == row_size * rows)) {
+		memcpy(dst, src, row_size * rows * depth);
+		return;
+	}
 	for (UINT z = 0; z < depth; z++) {
 		for (UINT y = 0; y < rows; y++)
 			memcpy(dst + ((SIZE_T)z * rows + y) * dst_pitch, src + z * src_slice_pitch + y * src_pitch, row_size);
@@ -240,7 +280,7 @@ bool ShimWriteSubresource(ShimResource *resource, UINT subresource, const void *
 		if (!allow_defer)
 			return false;
 		std::vector<BYTE> packed((size_t)row_size * rows * layout.Footprint.Depth);
-		copy_texture_rows(packed.data(), (SIZE_T)row_size, bytes, src_pitch, src_slice_pitch,
+		ShimCopyTextureRows(packed.data(), (SIZE_T)row_size, bytes, src_pitch, src_slice_pitch,
 			(SIZE_T)row_size, rows, layout.Footprint.Depth);
 		defer_write(resource, subresource, 0, (UINT)row_size, std::move(packed));
 		resource->version++;
@@ -248,7 +288,7 @@ bool ShimWriteSubresource(ShimResource *resource, UINT subresource, const void *
 	}
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_UPLOAD_COPY, L"texture bytes", total);
-		copy_texture_rows(upload, layout.Footprint.RowPitch, bytes, src_pitch, src_slice_pitch,
+		ShimCopyTextureRows(upload, layout.Footprint.RowPitch, bytes, src_pitch, src_slice_pitch,
 			(SIZE_T)row_size, rows, layout.Footprint.Depth);
 	}
 

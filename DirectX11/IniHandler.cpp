@@ -4331,19 +4331,34 @@ static SkinBindingSize skin_binding_size(const SkinBinding &binding)
 	if (resource.written_by_command_list || resource.override_byte_width > 0
 	    || copy.src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
 		return {};
-	if (!binding.index) {
-		FileContents file;
-		if (resource.override_stride > 0 && file.open(resource.filename.c_str()) && file.identity.size % resource.override_stride == 0)
-			return { 0, file.identity.size / resource.override_stride };
+	int stride = resource.override_stride;
+	if (binding.index) {
+		if (!binding.index_count)
+			return {};
+		stride = resource.override_format == DXGI_FORMAT_R16_UINT ? 2 :
+			resource.override_format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+	}
+	if (stride <= 0)
 		return {};
+
+	const uint64_t expected = (uint64_t)binding.index_count * stride;
+	// A link's attributes describe the link, but the binding uses its target.
+	WIN32_FILE_ATTRIBUTE_DATA attrs;
+	if (GetFileAttributesExW(resource.filename.c_str(), GetFileExInfoStandard, &attrs)
+			&& !(attrs.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))) {
+		const uint64_t bytes = (uint64_t)attrs.nFileSizeHigh << 32 | attrs.nFileSizeLow;
+		if (!binding.index)
+			return { 0, bytes % stride ? 0 : bytes / stride };
+		if (bytes != expected)
+			return {};
 	}
 
-	const unsigned stride = resource.override_format == DXGI_FORMAT_R16_UINT ? 2 :
-		resource.override_format == DXGI_FORMAT_R32_UINT ? 4 : 0;
-	if (!stride || !binding.index_count)
-		return {};
 	FileContents file;
-	if (!file.open(resource.filename.c_str()) || file.identity.size != (uint64_t)binding.index_count * stride || !file.read())
+	if (!file.open(resource.filename.c_str()))
+		return {};
+	if (!binding.index)
+		return { 0, file.identity.size % stride ? 0 : file.identity.size / stride };
+	if (file.identity.size != expected || !file.read())
 		return {};
 	uint32_t last_vertex = 0;
 	for (size_t offset = 0; offset < file.size; offset += stride) {
@@ -5761,7 +5776,8 @@ void LoadConfigFile()
 
 	// Reuse exact file names from this load's directory enumeration only.
 	std::unordered_set<wstring> included_files;
-	if (G->gConfigInitialized || !G->gSkipEarlyIncludesLoad) {
+	const bool load_includes = G->gConfigInitialized || !G->gSkipEarlyIncludesLoad;
+	if (load_includes) {
 		ParseIncludedIniFiles(included_files);
 		// User config is loaded very last to allow it to override all other ini files.
 		ParsePersistentSettings();
@@ -5897,6 +5913,12 @@ void LoadConfigFile()
 	set_shader_regex_background(GetIniInt(L"Rendering", L"shader_regex_background", 0, NULL));
 	G->share_duplicate_resources = GetIniBool(L"Rendering", L"share_duplicate_resources", true, NULL);
 	G->prefetch_resource_files = GetIniBool(L"Rendering", L"prefetch_resource_files", true, NULL);
+	if (load_includes) {
+		const int budget = GetIniBool(L"Rendering", L"cache_wic_textures", true, NULL)
+			? std::clamp(GetIniInt(L"Rendering", L"wic_cache_size_mb", 768, NULL), 0, 16384) : 0;
+		G->cache_wic_textures = budget > 0;
+		ConfigureWicCache(G->SHADER_CACHE_PATH, budget);
+	}
 	G->SCISSOR_DISABLE = GetIniBool(L"Rendering", L"rasterizer_disable_scissor", false, NULL);
 	G->track_texture_updates = GetIniBoolOrInt(L"Rendering", L"track_texture_updates", 0, NULL);
 	G->match_lower_mip_textures = GetIniBool(L"Rendering", L"match_lower_mip_textures", false, NULL);
@@ -6129,7 +6151,7 @@ void LoadConfigFile()
 		InstallMouseHooks(G->hide_cursor);
 
 	SnapshotShaderFixes();
-	StartResourceFilePrefetch();
+	StartResourceFilePrefetch(migoto_directory(), GetIniBool(L"Rendering", L"prefetch_resource_opens", true, NULL));
 
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
 

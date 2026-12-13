@@ -634,7 +634,7 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain)
 		G->gTime.store((ticks - G->ticks_at_launch) / 1'000'000.0f, std::memory_order_relaxed);
 		G->gSystemTickCount = ticks;
 		G->gFPSCounter.Update(ticks);
-		ReleaseIdleReadBuffers();
+		MaintainResourceFiles();
 
 		if (resolution_known)
 			dx12_shim->shim_context->RSSetViewports(1, &viewport);

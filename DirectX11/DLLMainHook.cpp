@@ -365,6 +365,10 @@ BOOL WINAPI DllMain(
 			break;
 
 		case DLL_PROCESS_DETACH:
+			// At process exit wait hooks remain installed while other DLLs
+			// detach, even after the profiler's static storage is destroyed.
+			if (lpvReserved)
+				Profiling::Spike::threshold = 0;
 			dx12_unloading = true;
 			DesktopChannelDetach(lpvReserved != NULL);
 			RemoveHooks(lpvReserved != NULL);

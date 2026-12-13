@@ -6,7 +6,6 @@
 #include "CommandSimd.h"
 #include "desktop/Channel.h"
 
-#include <DDSTextureLoader.h>
 #include "ResourceLoading.h"
 #include <algorithm>
 #include <array>
@@ -9114,8 +9113,6 @@ ResourceHandleInfo* CustomResource::GetHandleInfo()
 void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 		D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags)
 {
-	bool restore_create_mode = false;
-
 	// We only allow a custom resource to be substantiated once. Otherwise
 	// we could end up reloading it again if it is later set to null. Also
 	// prevents us from endlessly retrying to load a custom resource from a
@@ -9153,401 +9150,85 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 	// parameters while probing the hardware before it settles on the one
 	// it will actually use.
 
-	LockResourceCreationMode();
-
-	if (!filename.empty()) {
-		CustomResourceFileLoad load;
-
-		LoadFile(mOrigDevice1, this->bind_flags, this->misc_flags, &load);
-		ApplyFileLoad(&load);
-	} else {
-		switch (override_type) {
-			case CustomResourceType::BUFFER:
-			case CustomResourceType::STRUCTURED_BUFFER:
-			case CustomResourceType::RAW_BUFFER:
-				SubstantiateBuffer(mOrigDevice1);
-				break;
-			case CustomResourceType::TEXTURE1D:
-				SubstantiateTexture1D(mOrigDevice1);
-				break;
-			case CustomResourceType::TEXTURE2D:
-			case CustomResourceType::CUBE:
-				SubstantiateTexture2D(mOrigDevice1);
-				break;
-			case CustomResourceType::TEXTURE3D:
-				SubstantiateTexture3D(mOrigDevice1);
-				break;
+	const bool buffer = override_type == CustomResourceType::BUFFER
+		|| override_type == CustomResourceType::STRUCTURED_BUFFER
+		|| override_type == CustomResourceType::RAW_BUFFER;
+	if (!filename.empty() || buffer) {
+		resource = filename.empty() ? SubstantiateBuffer(mOrigDevice1) : LoadFile(mOrigDevice1, buffer);
+		if (resource) {
+			device = mOrigDevice1;
+			is_null = false;
+			if (buffer)
+				OverrideOutOfBandInfo(&format, &stride);
 		}
-	}
-
-	UnlockResourceCreationMode();
-}
-
-bool CustomResource::ShareableFromFile(D3D11_BIND_FLAG effective_bind_flags)
-{
-	// Pool elements are reassigned by their pool, and a resource some
-	// command list or the GPU writes into must stay private to its section:
-	if (!G->share_duplicate_resources || written_by_command_list || pool || pool_index != -2)
-		return false;
-
-	return !(effective_bind_flags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL
-				| D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT));
-}
-
-CustomResourceFileLoad::~CustomResourceFileLoad()
-{
-	if (resource)
-		resource->Release();
-}
-
-void CustomResource::ApplyFileLoad(CustomResourceFileLoad *load)
-{
-	bind_flags = load->bind_flags;
-	misc_flags = load->misc_flags;
-	if (load->set_buf_size)
-		buf_size = load->buf_size;
-	if (!load->resource)
-		return;
-
-	if (load->share)
-		ShareFileResource(load->share_key, filename, load->identity, load->resource);
-	resource = load->resource;
-	load->resource = nullptr;
-	device = load->device;
-	is_null = false;
-	if (load->buffer)
-		OverrideOutOfBandInfo(&format, &stride);
-}
-
-void CustomResource::BufferDesc(D3D11_BIND_FLAG bind_flags, D3D11_RESOURCE_MISC_FLAG misc_flags, DWORD size, D3D11_BUFFER_DESC *desc)
-{
-	memset(desc, 0, sizeof(*desc));
-	desc->Usage = D3D11_USAGE_DEFAULT;
-	desc->BindFlags = bind_flags;
-	desc->MiscFlags = misc_flags;
-
-	// Allow the buffer size to be set from the file / initial data size,
-	// but it can be overridden if specified explicitly. If it's a
-	// structured buffer, we assume just a single structure by default, but
-	// again this can be overridden. The reason for doing this here, and
-	// not in OverrideBufferDesc, is that this only applies if we are
-	// substantiating the resource from scratch, not when copying a resource.
-	if (size) {
-		desc->ByteWidth = size;
-		if (override_type == CustomResourceType::STRUCTURED_BUFFER)
-			desc->StructureByteStride = size;
-	}
-
-	OverrideBufferDesc(desc);
-}
-
-void CustomResource::LoadBufferFile(ID3D11Device *mOrigDevice1, D3D11_BIND_FLAG bind_flags,
-		D3D11_RESOURCE_MISC_FLAG misc_flags, CustomResourceFileLoad *load)
-{
-	SharedResourceKey share_key;
-	D3D11_BUFFER_DESC desc;
-	FileContents file;
-	bool share;
-
-	load->bind_flags = bind_flags;
-	load->misc_flags = misc_flags;
-
-	if (!file.open(filename.c_str())) {
-		LogOverlayW(LOG_WARNING, L"Failed to load custom buffer resource %ls: %d\n", strip_long_path_prefix(filename).c_str(), file.error);
-		return;
-	}
-	if (file.identity.size > UINT_MAX) {
-		LogOverlayW(LOG_WARNING, L"Custom buffer resource %ls is too large\n", strip_long_path_prefix(filename).c_str());
 		return;
 	}
 
-	BufferDesc(bind_flags, misc_flags, (DWORD)file.identity.size, &desc);
-
-	// Sharing is decided on the flags the buffer is created with, since an
-	// ini bind_flags override can make it writable through a UAV even
-	// when every direct use is a shader resource:
-	share = ShareableFromFile((D3D11_BIND_FLAG)desc.BindFlags);
-	if (share) {
-		share_key.device = mOrigDevice1;
-		share_key.loader = SharedResourceLoader::BUFFER;
-		share_key.bind_flags = desc.BindFlags;
-		share_key.misc_flags = desc.MiscFlags;
-		share_key.byte_width = desc.ByteWidth;
-		share_key.structure_stride = desc.StructureByteStride;
-		load->resource = FindSharedFileResourceByIdentity(share_key, file.identity);
-		if (load->resource) {
-			LogInfo("Sharing the buffer already loaded from %S [%S]\n", filename.c_str(), name.c_str());
-			RecordResourceFileUse(filename);
-			InterlockedIncrement((volatile LONG*)&Profiling::resources_shared);
-			load->reused = true;
-			load->device = mOrigDevice1;
-			load->buffer = true;
-			load->set_buf_size = true;
-			load->buf_size = (UINT)file.identity.size;
-			return;
-		}
-	}
-
-	if (!file.read()) {
-		LogOverlayW(LOG_WARNING, L"Failed to load custom buffer resource %ls: %d\n", strip_long_path_prefix(filename).c_str(), file.error);
-		return;
-	}
-	RecordResourceFileUse(filename);
-
-	CreateBuffer(mOrigDevice1, desc, file.data, (DWORD)file.size, share ? &share_key : nullptr, &file, load);
-
-	load->set_buf_size = true;
-	load->buf_size = (UINT)file.size;
-}
-
-bool CustomResource::HasPNGsRGBChunk(const uint8_t *data, size_t size)
-{
-	size_t pos = 8;
-
-	if (size < pos || memcmp(data, "\x89PNG\r\n\x1a\n", 8))
-		return false;
-
-	// Each chunk is a big endian length, a type, the data and a CRC. The
-	// sRGB chunk must precede the first IDAT chunk:
-	while (pos + 8 <= size) {
-		uint32_t chunk_size = ((uint32_t)data[pos] << 24) |
-				      ((uint32_t)data[pos + 1] << 16) |
-				      ((uint32_t)data[pos + 2] << 8) |
-				      data[pos + 3];
-		const uint8_t *chunk_type = data + pos + 4;
-		if (!memcmp(chunk_type, "sRGB", 4))
-			return true;
-		if (!memcmp(chunk_type, "IDAT", 4))
-			return false;
-		pos += 8 + (size_t)chunk_size + 4;
-	}
-	return false;
-}
-
-DirectX::WIC_LOADER_FLAGS CustomResource::GetWICFlags(const uint8_t *data, size_t size)
-{
-	switch (override_color_space) {
-		case CustomColorSpace::LINEAR:
-		case CustomColorSpace::SRGB:
-			return (DirectX::WIC_LOADER_FLAGS) override_color_space;
-		default:
-			if (G->gForceDetectColorSpace && HasPNGsRGBChunk(data, size))
-				return DirectX::WIC_LOADER_FLAGS::WIC_LOADER_FORCE_SRGB;
-	}
-	return DirectX::WIC_LOADER_FLAGS::WIC_LOADER_DEFAULT;
-}
-
-DirectX::DDS_LOADER_FLAGS CustomResource::GetDDSFlags()
-{
-	switch (override_color_space) {
-	case CustomColorSpace::LINEAR:
-	case CustomColorSpace::SRGB:
-		return (DirectX::DDS_LOADER_FLAGS)override_color_space;
-	default:
-		return DirectX::DDS_LOADER_FLAGS::DDS_LOADER_DEFAULT;
-	}
-}
-
-void CustomResource::LoadFile(ID3D11Device *mOrigDevice1, D3D11_BIND_FLAG bind_flags,
-		D3D11_RESOURCE_MISC_FLAG misc_flags, CustomResourceFileLoad *load)
-{
-	SharedResourceKey share_key;
-	DirectX::WIC_LOADER_FLAGS wic_flags = DirectX::WIC_LOADER_DEFAULT;
-	DirectX::DDS_LOADER_FLAGS dds_flags;
-	FileContents file;
-	bool dds, share;
-	size_t dot;
-	HRESULT hr;
-
+	CriticalSectionGuard(&resource_creation_mode_lock);
 	switch (override_type) {
-		case CustomResourceType::BUFFER:
-		case CustomResourceType::STRUCTURED_BUFFER:
-		case CustomResourceType::RAW_BUFFER:
-			return LoadBufferFile(mOrigDevice1, bind_flags, misc_flags, load);
-	}
-
-	// This code path doesn't get a chance to override the resource
-	// description, since DirectXTK takes care of that, but we can pass in
-	// bind flags at least, which is sometimes necessary in complex
-	// situations where 3DMigoto cannot automatically determine these or
-	// when manipulating driver heuristics:
-	if (override_bind_flags != CustomResourceBindFlags::INVALID)
-		bind_flags = (D3D11_BIND_FLAG)override_bind_flags;
-	if (override_misc_flags != ResourceMiscFlags::INVALID)
-		misc_flags = (D3D11_RESOURCE_MISC_FLAG)override_misc_flags;
-	load->bind_flags = bind_flags;
-	load->misc_flags = misc_flags;
-
-	// XXX: We are not creating a view with DirecXTK because
-	// 1) it assumes we want a shader resource view, which is an
-	//    assumption that doesn't fit with the goal of this code to
-	//    allow for arbitrary resource copying, and
-	// 2) we currently won't use the view in a source custom
-	//    resource, even if we are referencing it into a compatible
-	//    slot. We might improve this, and if we do, I don't want
-	//    any surprises caused by a view of the wrong type we
-	//    happen to have created here and forgotten about.
-	// If we do start using the source custom resource's view, we
-	// could do something smart here, like only using it if the
-	// bind_flags indicate it will be used as a shader resource.
-
-	// Needs to be called at some point before CreateXXXTextureFromMemory:
-	EnsureCOM();
-
-	if (!file.open(filename.c_str())) {
-		LogOverlayW(LOG_WARNING, L"Failed to load custom texture resource %ls: %d\n", strip_long_path_prefix(filename).c_str(), file.error);
-		return;
-	}
-
-	dot = filename.rfind(L'.');
-	dds = dot != wstring::npos && !_wcsicmp(filename.c_str() + dot, L".dds");
-	dds_flags = GetDDSFlags();
-
-	share = ShareableFromFile(bind_flags);
-	if (share) {
-		share_key.device = mOrigDevice1;
-		share_key.loader = dds ? SharedResourceLoader::DDS : SharedResourceLoader::WIC;
-		share_key.bind_flags = bind_flags;
-		share_key.misc_flags = misc_flags;
-		// The WIC flags may depend on the contents, so only a DDS file
-		// can be matched before it is read:
-		if (dds) {
-			share_key.load_flags = dds_flags;
-			load->resource = FindSharedFileResourceByIdentity(share_key, file.identity);
-			if (load->resource) {
-				LogInfoW(L"Sharing the texture already loaded from %s\n", filename.c_str());
-				RecordResourceFileUse(filename);
-				InterlockedIncrement((volatile LONG*)&Profiling::resources_shared);
-				load->reused = true;
-				load->device = mOrigDevice1;
-				return;
-			}
-		}
-	}
-
-	if (!file.read()) {
-		LogOverlayW(LOG_WARNING, L"Failed to load custom texture resource %ls: %d\n", strip_long_path_prefix(filename).c_str(), file.error);
-		return;
-	}
-	RecordResourceFileUse(filename);
-
-	if (!dds)
-		wic_flags = GetWICFlags(file.data, file.size);
-
-	if (share) {
-		share_key.load_flags = dds ? dds_flags : wic_flags;
-		load->resource = FindSharedFileResource(share_key, file.data, file.size);
-		if (load->resource) {
-			LogInfoW(L"Sharing the texture already loaded from identical %s\n", filename.c_str());
-			InterlockedIncrement((volatile LONG*)&Profiling::resources_shared);
-			load->reused = true;
-			load->device = mOrigDevice1;
-			return;
-		}
-	}
-
-	if (dds) {
-		LogInfoW(L"Loading custom resource %s as DDS, bind_flags=0x%03x\n", filename.c_str(), bind_flags);
-		hr = DirectX::CreateDDSTextureFromMemoryEx(mOrigDevice1,
-				file.data, file.size, 0,
-				D3D11_USAGE_DEFAULT, bind_flags, 0, misc_flags,
-				dds_flags, &load->resource, NULL, NULL);
-	} else {
-		LogInfoW(L"Loading custom resource %s as WIC, bind_flags=0x%03x\n", filename.c_str(), bind_flags);
-		hr = DirectX::CreateWICTextureFromMemoryEx(mOrigDevice1,
-				file.data, file.size, 0,
-				D3D11_USAGE_DEFAULT, bind_flags, 0, misc_flags,
-				wic_flags, &load->resource, NULL);
-	}
-	if (SUCCEEDED(hr)) {
-		load->device = mOrigDevice1;
-		if (share) {
-			load->share = true;
-			load->share_key = share_key;
-			load->identity = file.identity;
-		}
-		// TODO:
-		// format = ...
-	} else {
-		load->resource = nullptr;
-		LogOverlayW(LOG_WARNING, L"Failed to load custom texture resource %ls: 0x%x\n", strip_long_path_prefix(filename).c_str(), hr);
+		case CustomResourceType::TEXTURE1D:
+			SubstantiateTexture1D(mOrigDevice1);
+			break;
+		case CustomResourceType::TEXTURE2D:
+		case CustomResourceType::CUBE:
+			SubstantiateTexture2D(mOrigDevice1);
+			break;
+		case CustomResourceType::TEXTURE3D:
+			SubstantiateTexture3D(mOrigDevice1);
+			break;
 	}
 }
 
-void CustomResource::CreateBuffer(ID3D11Device *mOrigDevice1, const D3D11_BUFFER_DESC &desc, const void *data, DWORD size,
-		SharedResourceKey *share_key, const FileContents *share_file, CustomResourceFileLoad *load)
+D3D11_BUFFER_DESC CustomResource::BufferDesc(UINT size)
 {
-	D3D11_SUBRESOURCE_DATA init_data = {0}, *pInitialData = NULL;
-	void *enlarged = NULL;
-	ID3D11Buffer *buffer;
+	D3D11_BUFFER_DESC desc = {};
+	desc.Usage = D3D11_USAGE_DEFAULT;
+	desc.BindFlags = bind_flags;
+	desc.MiscFlags = misc_flags;
+	desc.ByteWidth = size;
+	if (override_type == CustomResourceType::STRUCTURED_BUFFER)
+		desc.StructureByteStride = size;
+	OverrideBufferDesc(&desc);
+	return desc;
+}
+
+ID3D11Buffer *CustomResource::CreateBuffer(ID3D11Device *device, const D3D11_BUFFER_DESC &desc, const void *data)
+{
+	D3D11_SUBRESOURCE_DATA initial = { data };
+	ID3D11Buffer *buffer = nullptr;
 	HRESULT hr;
-
-	load->buffer = true;
-
-	if (share_key) {
-		load->resource = FindSharedFileResource(*share_key, share_file->data, share_file->size);
-		if (load->resource) {
-			LogInfo("Sharing the buffer already loaded from identical %S [%S]\n", filename.c_str(), name.c_str());
-			InterlockedIncrement((volatile LONG*)&Profiling::resources_shared);
-			load->reused = true;
-			load->device = mOrigDevice1;
-			return;
-		}
+	{
+		Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_FILE_BUFFER, filename.c_str());
+		spike.add_bytes(desc.ByteWidth);
+		hr = device->CreateBuffer(&desc, desc.ByteWidth ? &initial : nullptr, &buffer);
 	}
-
-	if (desc.ByteWidth > 0) {
-		// An override may make the buffer larger than the data; the
-		// remainder is zero filled:
-		if (desc.ByteWidth > size) {
-			enlarged = calloc(desc.ByteWidth, 1);
-			if (!enlarged) {
-				LogInfo("Out of memory enlarging buffer: [%S]\n", name.c_str());
-				return;
-			}
-			if (size)
-				memcpy(enlarged, data, size);
-			data = enlarged;
-		}
-
-		init_data.pSysMem = data;
-		pInitialData = &init_data;
-	}
-
-	hr = mOrigDevice1->CreateBuffer(&desc, pInitialData, &buffer);
-	if (SUCCEEDED(hr)) {
-		LogInfo("Substantiated custom %S [%S], bind_flags=0x%03x\n",
-				lookup_enum_name(CustomResourceTypeNames, override_type), name.c_str(), desc.BindFlags);
-		LogDebugResourceDesc(&desc);
-		load->resource = (ID3D11Resource*)buffer;
-		load->device = mOrigDevice1;
-		if (share_key) {
-			load->share = true;
-			load->share_key = *share_key;
-			load->identity = share_file->identity;
-		}
-	} else {
+	if (FAILED(hr)) {
 		LogOverlayW(LOG_NOTICE, L"Failed to substantiate custom %ls [%ls]: 0x%x\n",
 				lookup_enum_name(CustomResourceTypeNames, override_type), name.c_str(), hr);
 		LogResourceDesc(&desc);
+		return nullptr;
 	}
-
-	free(enlarged);
+	LogInfo("Substantiated custom %S [%S], bind_flags=0x%03x\n",
+			lookup_enum_name(CustomResourceTypeNames, override_type), name.c_str(), desc.BindFlags);
+	LogDebugResourceDesc(&desc);
+	return buffer;
 }
 
-void CustomResource::SubstantiateBuffer(ID3D11Device *mOrigDevice1)
+ID3D11Buffer *CustomResource::SubstantiateBuffer(ID3D11Device *device)
 {
-	CustomResourceFileLoad load;
-	D3D11_BUFFER_DESC desc;
-
-	// If no file is passed in, we use the optional initial data to
-	// initialise the buffer. We do this even if no initial data has been
-	// specified, so that the buffer will be initialised with zeroes for
-	// safety.
-	BufferDesc(bind_flags, misc_flags, (DWORD)initial_data_size, &desc);
-	load.bind_flags = bind_flags;
-	load.misc_flags = misc_flags;
-	CreateBuffer(mOrigDevice1, desc, initial_data, (DWORD)initial_data_size, nullptr, nullptr, &load);
-	ApplyFileLoad(&load);
+	auto desc = BufferDesc((UINT)initial_data_size);
+	std::unique_ptr<uint8_t[]> padded;
+	if (desc.ByteWidth > initial_data_size) {
+		padded.reset(new (std::nothrow) uint8_t[desc.ByteWidth]());
+		if (!padded) {
+			LogInfo("Out of memory enlarging buffer: [%S]\n", name.c_str());
+			return nullptr;
+		}
+		if (initial_data_size)
+			memcpy(padded.get(), initial_data, initial_data_size);
+	}
+	CriticalSectionGuard(&resource_creation_mode_lock);
+	return CreateBuffer(device, desc, padded ? padded.get() : initial_data);
 }
 
 void CustomResource::SubstantiateTexture1D(ID3D11Device *mOrigDevice1)

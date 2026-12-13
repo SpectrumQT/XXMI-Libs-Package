@@ -17,7 +17,7 @@ DEPENDENCIES = COMMON.parents[2] / "Dependencies"
 FRAMES = 12
 
 
-def prepare(directory, dll, level, hunting, options=""):
+def prepare(directory, dll, level, hunting, options="", *, spike_threshold=0):
     directory.mkdir()
     shutil.copy2(dll, directory / "d3d11.dll")
     for library in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
@@ -26,7 +26,8 @@ def prepare(directory, dll, level, hunting, options=""):
     subprocess.run([sys.executable, COMMON / "make_ini.py", directory / "d3dx.ini",
                     "Loader.target=harness.exe", "Loader.require_admin=false",
                     "System.config_initialization_delay=-1", "System.check_foreground_window=0",
-                    f"Logging.log_level={level}", f"Hunting.hunting={hunting}",
+                    f"Logging.log_level={level}", f"Logging.spike_log_threshold={spike_threshold}",
+                    f"Hunting.hunting={hunting}",
                     f"Hunting.analyse_options={options}", "Hunting.verbose_overlay=0"], check=True)
 
 
@@ -127,6 +128,10 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="fa-", dir=HERE / "bin"))
     print(root, flush=True)
     dlls = (args.reference.resolve(), args.candidate.resolve())
+    # A wait during DLL teardown can outlive the spike profiler's caller table.
+    shutdown = root / "spike-shutdown"
+    prepare(shutdown, dlls[1], "disabled", 2, spike_threshold=1)
+    run(shutdown, ["warp", "frames=12", "warmup=2", "scenery=3", "materials=3"], "run.txt")
     for case in ("single", "hold", "debug", "disabled"):
         runs = []
         for variant, dll in zip(("ref", "new"), dlls):

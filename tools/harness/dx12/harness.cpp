@@ -26,6 +26,7 @@
 //                  a few draws a frame
 //   capture=N,...  report pictures at these zero-based frames without BMP files
 //   pause=N,MS  pause before recording frame N and report when drawing resumes
+//   sync=N      signal the test runner before frame N and wait for input
 //   min-ms=MS   keep drawing for at least MS milliseconds
 //   key=VK         a key press the shim sees at frame keyframe
 //   preload=file.dll  loads that DLL from the harness's folder before
@@ -1571,6 +1572,7 @@ int main(int argc, char **argv)
 {
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
+	UINT sync_frame = UINT_MAX;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL, *preload = NULL;
 	std::vector<UINT> capture_frames;
@@ -1618,6 +1620,7 @@ int main(int argc, char **argv)
 		else if (!strncmp(argv[a], "passes=", 7)) passes = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
 		else if (!strncmp(argv[a], "preload=", 8)) preload = argv[a] + 8;
+		else if (!strncmp(argv[a], "sync=", 5)) sync_frame = atoi(argv[a] + 5);
 		else if (!strncmp(argv[a], "pause=", 6)) {
 			char extra;
 			if (sscanf(argv[a] + 6, "%u,%u%c", &pause_frame, &pause_ms, &extra) != 2 || !pause_ms) {
@@ -2018,6 +2021,12 @@ int main(int argc, char **argv)
 			// The wait for the turn is not part of the frame
 			if ((f - warmup) % lockstep.block == 0)
 				QueryPerformanceCounter(&previous_end);
+		}
+		if (f == sync_frame) {
+			puts("sync");
+			fflush(stdout);
+			if (getchar() == EOF)
+				return 1;
 		}
 		if (pause_ms && f == pause_frame) {
 			Sleep(pause_ms);

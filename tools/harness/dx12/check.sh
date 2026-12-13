@@ -1,7 +1,7 @@
 #!/bin/bash
-# check.sh [test] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [rename] [rename-uav] [ref]
+# check.sh [test] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
 # Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch draw-batch fold
-# move lowmip srv-type filter present shape-keys rename rename-uav).
+# move lowmip srv-type filter present shape-keys wic-cache rename rename-uav).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
 #   reshade  test with ReShade injected before the DLL, hooking the same exports
@@ -22,6 +22,7 @@
 #          a ps-t[Filter] line, is taken back by RestoreInitialTextures: the
 #          picture has to be the one without them
 #   shape-keys  reuse independent buffer transforms and preserve dynamic parameter reads
+#   wic-cache   texture replacement, pixel recovery and shared disk budget
 #   present  with 1 and 5 presents frame generation would add (harness.cpp
 #          generated=N), [Present] is left out of them, or with bb run again
 #          leaving the variables and ini params as the frame did, also a
@@ -1352,7 +1353,7 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter present shape-keys rename rename-uav}; do
+for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter present shape-keys wic-cache rename rename-uav}; do
 	case $what in
 	test) run_test; run_null_ib ;;
 	reshade)
@@ -1373,6 +1374,7 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	filter) run_filter ;;
 	present) run_present ;;
 	shape-keys) python check_shape_keys.py run || ok=0 ;;
+	wic-cache) python check_wic_cache.py run || ok=0 ;;
 	present-gbv) run_present_gbv ;;
 	present-fg) run_present_fg $what sum ;;
 	present-fg-bb) run_present_fg $what bb ;;

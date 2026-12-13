@@ -135,6 +135,8 @@ void VkShimForgetInputLayout(UINT64 id);
 HRESULT VkShimFormatSupport(DXGI_FORMAT format, UINT *support);
 void VkShimFootprint(ShimResource *r, UINT subresource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layout,
 		UINT *rows, UINT64 *row_bytes, UINT64 *bytes);
+class FileContents;
+bool VkShimUploadFile(ShimResource *resource, const FileContents &file, size_t offset, size_t bytes);
 bool VkShimWriteBuffer(ShimResource *r, UINT64 offset, const void *data, UINT64 bytes);
 bool VkShimWriteImage(ShimResource *r, UINT index, const void *data, UINT pitch, UINT slice, const D3D11_BOX *box = nullptr);
 bool VkShimCopyBuffer(ShimResource *dst, UINT64 offset, ShimResource *src, UINT64 first, UINT64 bytes);

@@ -1,6 +1,8 @@
 #include "VkShimInternal.h"
+#include "../../ResourceLoading.h"
 #include "../VkDrawPath.h"
 #include "../../dx12/PresentPass.h"
+#include "../../dx12/ShimDevice.h"
 #include <algorithm>
 #include <cmath>
 
@@ -35,6 +37,25 @@ static VkExtent3D mip_extent(const ShimResource *r, UINT mip)
 {
 	return {max(1u, (UINT)r->desc.Width >> mip), max(1u, r->desc.Height >> mip),
 		r->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D ? max(1u, (UINT)r->desc.DepthOrArraySize >> mip) : 1};
+}
+
+bool VkShimUploadFile(ShimResource *r, const FileContents &file, size_t offset, size_t bytes)
+{
+	VkBuffer upload;
+	VkDeviceSize start;
+	BYTE *dst = VkShimUpload(bytes, 16, &upload, &start);
+	if (!dst || !file.read_into(dst, offset, bytes) || !VkShimAccessible(r, true, true))
+		return false;
+
+	auto *s = r->vk;
+	if (r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+		return VkShimEnqueue({{s, true}}, VkShimBufferCopy{upload, s->buffer, {start, 0, bytes}});
+
+	VkBufferImageCopy copy{};
+	copy.bufferOffset = start;
+	copy.imageSubresource = layers(r, 0);
+	copy.imageExtent = mip_extent(r, 0);
+	return VkShimEnqueue({{s, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}}, VkShimImageUpload{upload, s->image, copy});
 }
 
 static bool region(VkExtent3D full, const D3D11_BOX *box, VkOffset3D &offset, VkExtent3D &size)
@@ -77,17 +98,17 @@ bool VkShimWriteImage(ShimResource *r, UINT index, const void *data, UINT pitch,
 			max(4u, stride), &upload, &copy.bufferOffset);
 		if (!dst)
 			return false;
-		for (UINT z = 0; z < copy.imageExtent.depth; ++z) {
-			for (UINT y = 0; y < rows; ++y) {
-				const BYTE *src = (const BYTE*)data + (size_t)z * slice + (size_t)y * pitch;
-				if (r->plane_count == 1) {
-					memcpy(dst, src, row);
-				} else {
-					const UINT first = plane ? (s->format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : 4) : 0;
+		if (r->plane_count == 1) {
+			ShimCopyTextureRows(dst, row, (const BYTE*)data, pitch, slice, row, rows, copy.imageExtent.depth);
+		} else {
+			const UINT first = plane ? (s->format == VK_FORMAT_D24_UNORM_S8_UINT ? 3 : 4) : 0;
+			for (UINT z = 0; z < copy.imageExtent.depth; ++z) {
+				for (UINT y = 0; y < rows; ++y) {
+					const BYTE *src = (const BYTE*)data + (size_t)z * slice + (size_t)y * pitch;
 					for (UINT x = 0; x < width; ++x)
 						memcpy(dst + x * stride, src + x * element + first, stride);
+					dst += width * stride;
 				}
-				dst += width * stride;
 			}
 		}
 		if (!VkShimEnqueue({{s, true, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}}, VkShimImageUpload{upload, s->image, copy}))

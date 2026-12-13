@@ -25,10 +25,14 @@ public:
 // write that covers byte_width has a rename for it skip copying the old
 // contents.
 bool ShimWriteBuffer(ShimResource *resource, UINT64 offset, const void *data, UINT64 size, bool allow_defer = true);
+class FileContents;
+bool ShimUploadFile(ShimResource *resource, const FileContents &file, size_t offset, size_t bytes);
 // Gives a buffer that only had its contents in CPU memory a resource with
 // those contents, for the GPU to write to
 bool ShimBufferToGpu(ShimResource *resource);
 bool ShimUploadShadow(ShimResource *resource, UINT64 offset, UINT64 size);
+void ShimCopyTextureRows(BYTE *dst, SIZE_T dst_pitch, const BYTE *src, SIZE_T src_pitch, SIZE_T src_slice_pitch,
+		SIZE_T row_size, UINT rows, UINT depth);
 bool ShimWriteSubresource(ShimResource *resource, UINT subresource, const void *data, UINT row_pitch, UINT slice_pitch,
 		bool allow_defer = true);
 // How subresource 0 lies in an upload, as GetCopyableFootprints says. Any of

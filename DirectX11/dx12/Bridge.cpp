@@ -355,13 +355,9 @@ struct UploadPage {
 };
 static std::vector<UploadPage> upload_active;
 static std::vector<UploadPage> upload_idle;
-// An upload larger than a quarter of a page has a buffer to itself. Those
-// are kept a while for the next ones, up to UPLOAD_BIG_KEPT bytes: a mod that
-// appears uploads up to hundreds of MB in a frame or two, and making an
-// upload buffer waits on the CPU until it is resident, which takes up to
-// 100 ms for one of 128 MB while the game is loading too. Kept long enough
-// for the next characters loaded in the same burst, e.g. looked at one after
-// another in a menu.
+// Large uploads share page tails within a submission. Keep completed pages
+// for bursts of characters switched in a menu: creating an upload buffer
+// can block on residency for tens of milliseconds.
 const UINT64 UPLOAD_BIG_KEPT = 512 << 20;
 const ULONGLONG UPLOAD_BIG_IDLE_MS = 15000;
 // Big ones are this much apart in size: rounding up to powers of two made
@@ -391,7 +387,8 @@ static bool create_upload_buffer(UINT64 size, UploadPage *page, bool not_zeroed 
 	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
 	*page = {};
-	Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_RESOURCE, L"upload page");
+	Profiling::Spike::Scope spike(Profiling::Spike::DX12_UPLOAD_PAGE, L"upload page", size);
+	spike.add_bytes(size);
 
 	// Saves the clearing of the memory. Windows before 10 2004 refuses the
 	// flag.
@@ -416,76 +413,64 @@ static bool create_upload_buffer(UINT64 size, UploadPage *page, bool not_zeroed 
 
 BYTE* Dx12ShimUpload(UINT64 size, UINT64 alignment, ID3D12Resource **buffer, UINT64 *offset, UINT64 *va)
 {
-	UINT64 completed, start;
-	UploadPage page;
-	size_t i;
+	const bool big = size > UPLOAD_PAGE_SIZE / 4;
+	auto &active = big ? upload_big_active : upload_active;
+	auto &idle = big ? upload_big_idle : upload_idle;
+	UploadPage *page = nullptr;
+	UINT64 start = 0;
 
-	if (size > UPLOAD_PAGE_SIZE / 4) {
-		auto best = upload_big_idle.end();
-
-		completed = fence->GetCompletedValue();
-		for (auto it = upload_big_idle.begin(); it != upload_big_idle.end(); it++) {
-			if (it->fence <= completed && it->capacity >= size
-					&& (best == upload_big_idle.end() || it->capacity < best->capacity))
-				best = it;
+	for (auto it = active.rbegin(); it != active.rend(); ++it) {
+		const UINT64 aligned = (it->used + alignment - 1) & ~(alignment - 1);
+		if (aligned <= it->capacity && size <= it->capacity - aligned) {
+			page = &*it;
+			start = aligned;
+			break;
 		}
-		if (best != upload_big_idle.end()) {
-			page = *best;
-			upload_big_idle.erase(best);
-			upload_big_idle_bytes -= page.capacity;
+		if (!big)
+			break;
+	}
+
+	if (!page) {
+		const UINT64 completed = fence->GetCompletedValue();
+		auto best = idle.end();
+		for (auto it = idle.begin(); it != idle.end(); ++it) {
+			if (it->fence <= completed && it->capacity >= size
+					&& (best == idle.end() || it->capacity < best->capacity)) {
+				best = it;
+				if (!big || it->capacity == size)
+					break;
+			}
+		}
+		if (best != idle.end()) {
+			if (big)
+				upload_big_idle_bytes -= best->capacity;
+			active.push_back(*best);
+			idle.erase(best);
 		} else {
-			// Rounded up so that it fits more of the next ones
 			UINT64 capacity = UPLOAD_PAGE_SIZE;
 			while (capacity < size && capacity < UPLOAD_BIG_STEP)
 				capacity *= 2;
 			if (capacity < size)
 				capacity = (size + UPLOAD_BIG_STEP - 1) / UPLOAD_BIG_STEP * UPLOAD_BIG_STEP;
-			if (!create_upload_buffer(capacity, &page, true))
+			UploadPage fresh;
+			if (!create_upload_buffer(capacity, &fresh, big))
 				return NULL;
-			page.capacity = capacity;
+			fresh.capacity = capacity;
+			active.push_back(fresh);
+			if (!big)
+				InterlockedIncrement64(&dx12_stats.upload_pages_created);
 		}
-		upload_big_active.push_back(page);
-		if (buffer)
-			*buffer = page.buffer;
-		if (offset)
-			*offset = 0;
-		if (va)
-			*va = page.va;
-		return page.cpu;
+		page = &active.back();
 	}
 
-	start = UPLOAD_PAGE_SIZE;
-	if (!upload_active.empty())
-		start = (upload_active.back().used + alignment - 1) / alignment * alignment;
-
-	if (start + size > UPLOAD_PAGE_SIZE) {
-		completed = fence->GetCompletedValue();
-		for (i = 0; i < upload_idle.size(); i++) {
-			if (upload_idle[i].fence <= completed)
-				break;
-		}
-		if (i < upload_idle.size()) {
-			page = upload_idle[i];
-			upload_idle.erase(upload_idle.begin() + i);
-		} else if (!create_upload_buffer(UPLOAD_PAGE_SIZE, &page)) {
-			return NULL;
-		} else {
-			InterlockedIncrement64(&dx12_stats.upload_pages_created);
-		}
-		page.used = 0;
-		upload_active.push_back(page);
-		start = 0;
-	}
-
-	UploadPage &active = upload_active.back();
-	active.used = start + size;
+	page->used = start + size;
 	if (buffer)
-		*buffer = active.buffer;
+		*buffer = page->buffer;
 	if (offset)
 		*offset = start;
 	if (va)
-		*va = active.va + start;
-	return active.cpu + start;
+		*va = page->va + start;
+	return page->cpu + start;
 }
 
 // Also called at every present, as nothing may be submitted for a while

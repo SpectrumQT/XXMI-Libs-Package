@@ -41,6 +41,9 @@ void ShaderStats::report(unsigned frame)
 	log("signature fit compile", signature_fit);
 	log("compiler lock wait", compiler_wait);
 	log("first use", first_use);
+	log("preparation", prepare);
+	if (auto count = prepared_hits.count.load())
+		LogInfo("  Shader prepared hits: %llu\n", count);
 	log("assemble", assembly);
 	log("patch", patch);
 	log("validate", validate);

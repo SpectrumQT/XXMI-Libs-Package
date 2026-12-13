@@ -3406,7 +3406,7 @@ static const ShimShader* mod_shader_form(const ShimState *mod, Dx12ShaderStage s
 		return shader;
 	for (Dx12ShaderStage game_stage : graphics_stages) {
 		if (scope->pipeline->shaders[game_stage])
-			return scope->pipeline->shaders[game_stage]->dxil ? shader->dxil_form : shader;
+			return scope->pipeline->shaders[game_stage]->dxil ? shader->dxil_form.get() : shader;
 	}
 	return shader;
 }

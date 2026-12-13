@@ -547,6 +547,7 @@ public:
 
 	bool compile(char type, const wchar_t *filename, const wstring &namespace_path);
 	static void prune_compile_cache();
+	static void prepare_dxc_shaders();
 	void substantiate(ID3D11Device *mOrigDevice);
 	void add_dxc_shaders(ID3D11Device *mOrigDevice);
 	// Fills sampler_slots in, once the section's command lists are parsed
@@ -559,6 +560,7 @@ public:
 
 typedef std::unordered_map<std::wstring, class CustomShader> CustomShaders;
 extern CustomShaders customShaders;
+void CommandListCollectPresentShaders(std::vector<CustomShader*> &shaders);
 // Changes each time a config load has compiled the shaders of customShaders
 extern std::atomic<unsigned> custom_shaders_generation;
 

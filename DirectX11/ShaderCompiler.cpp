@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <d3dcompiler.h>
+#include <deque>
 #include <map>
+#include <set>
 #include <mutex>
 
 std::atomic<unsigned> custom_shaders_generation;
@@ -120,6 +122,7 @@ struct Compilation {
 	ComPtr<ID3DBlob> bytecode, messages;
 	string errors;
 	std::shared_ptr<ShaderCache::Write> pending;
+	std::weak_ptr<ShimShader> dxil_form;
 	bool reusable = false;
 
 	uint64_t bytes() const
@@ -133,12 +136,14 @@ struct Compilation {
 	}
 };
 
+ShaderIncludeReads reload_include_reads;
+
 static void compile_fxc(const Request &request, Compilation &out)
 {
 	const Stage &stage = stages[request.stage];
 	const auto path = to_utf8(strip_long_path_prefix(request.path));
 	const D3D_SHADER_MACRO *macros = stage.macros;
-	MigotoIncludeHandler handler(path.c_str(), &out.includes);
+	MigotoIncludeHandler handler(path.c_str(), &out.includes, &reload_include_reads);
 	ID3DInclude *include = request.standard_include() ? D3D_COMPILE_STANDARD_FILE_INCLUDE : &handler;
 	const void *input = out.source.data();
 	size_t size = out.source.size();
@@ -189,7 +194,7 @@ static void compile_dxc(const Request &request, Compilation &out)
 	std::optional<ShaderCache::File> file;
 	// Compiling preprocessed text would lose warnings from preprocessing.
 	if (!request.directory.empty() && Dx12DxcCacheIdentity() && Dx12DxcPreprocess(out.source.data(), out.source.size(), path,
-			stage.target, stage.macros, request.flags, &preprocessed, &diagnostics, args, &out.includes) && diagnostics.empty()) {
+			stage.target, stage.macros, request.flags, request.recursive_include > 0, &preprocessed, &diagnostics, args, &out.includes) && diagnostics.empty()) {
 		file = compiled_shader_file(request.directory, request.kind, preprocessed.data(), preprocessed.size(),
 			to_utf8(request.path), to_utf8(stage.target), request.flags, stage.macros, args);
 		load_cached_shader(*file, &out.bytecode, out.pending);
@@ -197,15 +202,13 @@ static void compile_dxc(const Request &request, Compilation &out)
 	if (!out.bytecode) {
 		if (file)
 			Dx12DxcCompile(preprocessed.data(), preprocessed.size(), path, stage.target, nullptr,
-				request.flags, true, &out.bytecode, &out.errors, args);
+				request.flags, Dx12HlslInput::Preprocessed, &out.bytecode, &out.errors, args);
 		else
 			Dx12DxcCompile(out.source.data(), out.source.size(), path, stage.target, stage.macros,
-				request.flags, false, &out.bytecode, &out.errors, args);
-		if (out.bytecode) {
-			Dx12DumpNote("Compiled %S as %S\n", path, stage.target);
-			if (file)
-				out.pending = store_cached_shader(*file, out.bytecode.Get());
-		}
+				request.flags, request.recursive_include > 0 ? Dx12HlslInput::Recursive : Dx12HlslInput::Original,
+				&out.bytecode, &out.errors, args);
+		if (out.bytecode && file)
+			out.pending = store_cached_shader(*file, out.bytecode.Get());
 	}
 	// Non-recursive DXC lookup may switch from the working directory to a newly created local header.
 	out.reusable = file && out.errors.empty() && (request.recursive_include > 0 || out.includes.empty());
@@ -221,11 +224,13 @@ struct Entry {
 	std::shared_ptr<Job> running;
 	std::shared_ptr<Compilation> retained;
 	unsigned generation = 0;
+	bool prepared = false;
 };
 
 std::mutex cache_lock;
 std::map<Request, Entry> entries;
-std::unordered_map<wstring, ShaderIncludeRead> reload_include_reads;
+std::deque<Request> queue;
+bool worker_running;
 
 static bool unchanged(const Request &request, const Compilation &result)
 {
@@ -250,7 +255,7 @@ static void release(Entry &entry)
 	}
 }
 
-static std::shared_ptr<Compilation> compile_shader(const Request &request)
+static std::shared_ptr<Compilation> compile_shader(const Request &request, unsigned generation, bool background = false)
 {
 	HANDLE file = CreateFileW(request.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (file == INVALID_HANDLE_VALUE)
@@ -262,10 +267,11 @@ static std::shared_ptr<Compilation> compile_shader(const Request &request)
 	if (!loaded)
 		return {};
 
-	const unsigned generation = custom_shaders_generation.load();
 	std::shared_ptr<Job> job;
 	for (;;) {
 		std::unique_lock lock(cache_lock);
+		if (background && generation != custom_shaders_generation.load())
+			return {};
 		auto cached = entries[request].retained;
 		if (cached && ShaderCache::memory_budget && cached->source == source) {
 			lock.unlock();
@@ -274,8 +280,15 @@ static std::shared_ptr<Compilation> compile_shader(const Request &request)
 			auto found = entries.find(request);
 			if (found == entries.end() || found->second.retained != cached)
 				continue;
+			if (background && generation != custom_shaders_generation.load())
+				return {};
 			if (valid) {
-				found->second.generation = generation;
+				auto &entry = found->second;
+				if (!background && entry.prepared)
+					ShaderStats::prepared_hits.add();
+				if (!background || entry.generation != generation)
+					entry.prepared = background;
+				entry.generation = generation;
 				if (cached->pending && cached->pending->failed)
 					cached->pending = store_cached_shader(cached->pending->file, cached->bytecode.Get());
 				lock.unlock();
@@ -287,6 +300,8 @@ static std::shared_ptr<Compilation> compile_shader(const Request &request)
 			}
 		}
 		auto &entry = entries[request];
+		if (background && (entry.running || entry.generation == generation))
+			return {};
 		if (!entry.running || entry.running->generation != generation || entry.running->result->source != source) {
 			auto next = std::make_shared<Job>();
 			next->generation = generation;
@@ -317,6 +332,7 @@ static std::shared_ptr<Compilation> compile_shader(const Request &request)
 			const auto used = ShaderCache::retained_bytes.load() + result.bytes();
 			if (used <= ShaderCache::memory_budget) {
 				entry.retained = job->result;
+				entry.prepared = background;
 				entry.generation = generation;
 				ShaderCache::retained_bytes = used;
 				if (used > ShaderCache::peak_retained)
@@ -326,9 +342,37 @@ static std::shared_ptr<Compilation> compile_shader(const Request &request)
 		}
 		entries.erase(found);
 	});
-	if (joined)
+	if (joined && !background) {
 		ShaderStats::draw_wait.elapsed(start);
+		// A header may have changed while a speculative compile was running.
+		if (!job->result->bytecode || !job->result->reusable || !unchanged(request, *job->result))
+			return compile_shader(request, generation);
+		std::lock_guard guard(cache_lock);
+		auto found = entries.find(request);
+		if (found != entries.end() && found->second.retained == job->result)
+			found->second.prepared = false;
+	}
 	return job->result;
+}
+
+static void CALLBACK prepare_shaders(PTP_CALLBACK_INSTANCE instance, void *module)
+{
+	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
+	std::unique_lock lock(cache_lock);
+	while (!queue.empty()) {
+		auto request = std::move(queue.front());
+		queue.pop_front();
+		auto generation = custom_shaders_generation.load();
+		auto found = entries.find(request);
+		if (found != entries.end() && (found->second.running || found->second.generation == generation))
+			continue;
+		lock.unlock();
+		auto start = ShaderStats::now();
+		compile_shader(request, generation, true);
+		ShaderStats::prepare.elapsed(start);
+		lock.lock();
+	}
+	worker_running = false;
 }
 
 static void attach_dxc(const wstring &source, D3DCompileFlags flags, ID3D11DeviceChild *shader)
@@ -339,7 +383,7 @@ static void attach_dxc(const wstring &source, D3DCompileFlags flags, ID3D11Devic
 	const auto &profile = stages[stage];
 	const bool native = ShimNative();
 	auto result = compile_shader({source, stage, native ? Kind::SPIRV : Kind::DXIL, UINT(flags),
-		G->recursive_include, compiled_shader_directory()});
+		G->recursive_include, compiled_shader_directory()}, custom_shaders_generation.load());
 	if (!result)
 		return;
 	auto &bytecode = result->bytecode;
@@ -358,8 +402,69 @@ static void attach_dxc(const wstring &source, D3DCompileFlags flags, ID3D11Devic
 		return;
 	}
 	Dx12DxcRemember(bytecode->GetBufferPointer(), bytecode->GetBufferSize(), source.c_str(), profile.target, profile.macros, UINT(flags));
-	ShimSetShaderDxil(shader, bytecode->GetBufferPointer(), bytecode->GetBufferSize());
+	auto dxil = result->dxil_form.lock();
+	if (!dxil) {
+		dxil = std::make_shared<ShimShader>();
+		dxil->stage = stage;
+		auto data = static_cast<const BYTE*>(bytecode->GetBufferPointer());
+		dxil->hash = fnv_64_buf(data, bytecode->GetBufferSize());
+		dxil->bytecode.assign(data, data + bytecode->GetBufferSize());
+		ShimReflectShader(dxil.get());
+		result->dxil_form = dxil;
+	}
+	ShimShaderOf(shader)->dxil_form = std::move(dxil);
 }
+}
+
+void CustomShader::prepare_dxc_shaders()
+{
+	static unsigned scheduled;
+	const auto generation = custom_shaders_generation.load();
+	if (generation == scheduled || !dx12_shim || !G->shader_precompile_limit || !G->CACHE_SHADERS
+			|| !ShaderCache::memory_budget || G->recursive_include <= 0 || customShaders.empty())
+		return;
+	const bool native = ShimNative();
+	if (!native && !Dx12GameHasDxilShaders())
+		return;
+	scheduled = generation;
+	const auto directory = compiled_shader_directory();
+	if (directory.empty() || !Dx12DxcCacheIdentity())
+		return;
+
+	vector<CustomShader*> present;
+	CommandListCollectPresentShaders(present);
+	const auto kind = native ? Kind::SPIRV : Kind::DXIL;
+	std::set<Request> seen;
+	std::lock_guard lock(cache_lock);
+	auto schedule = [&](const Request &request) {
+		if (queue.size() < G->shader_precompile_limit && seen.insert(request).second)
+			queue.push_back(request);
+	};
+	for (const auto &[request, entry] : entries) {
+		if (queue.size() >= G->shader_precompile_limit)
+			break;
+		if (request.kind != kind || entry.prepared || entry.generation == generation)
+			continue;
+		auto fxc = request;
+		fxc.kind = Kind::DXBC;
+		if (entries.contains(fxc))
+			schedule(request);
+	}
+	for (const auto *shader : present) {
+		if (queue.size() >= G->shader_precompile_limit)
+			break;
+		for (auto &stage : stages) {
+			auto index = Dx12ShaderStage(&stage - stages);
+			if (!(shader->*stage.bytecode) || (native ? index == DX12_STAGE_HS || index == DX12_STAGE_DS : index == DX12_STAGE_CS))
+				continue;
+			schedule({shader->*stage.source, index, kind, UINT(shader->compile_flags), G->recursive_include, directory});
+		}
+	}
+	if (!queue.empty() && !worker_running) {
+		worker_running = ShaderCache::submit_worker(prepare_shaders);
+		if (!worker_running)
+			queue.clear();
+	}
 }
 
 void CustomShader::prune_compile_cache()
@@ -367,10 +472,12 @@ void CustomShader::prune_compile_cache()
 	LogDebug("    Validated %zu distinct custom shader include paths\n", reload_include_reads.size());
 	reload_include_reads.clear();
 	std::lock_guard guard(cache_lock);
+	queue.clear();
 	unsigned generation = custom_shaders_generation++;
 	std::erase_if(entries, [generation](auto &pair) {
 		auto &entry = pair.second;
-		if (entry.retained && entry.generation == generation && ShaderCache::retained_bytes <= ShaderCache::memory_budget)
+		entry.running.reset();
+		if (!entry.prepared && entry.retained && entry.generation == generation && ShaderCache::retained_bytes <= ShaderCache::memory_budget)
 			return false;
 		release(entry);
 		return true;
@@ -394,7 +501,7 @@ bool CustomShader::compile(char type, const wchar_t *filename, const wstring &na
 		return true;
 	}
 	auto result = compile_shader({source, Dx12ShaderStage(stage - stages), Kind::DXBC, UINT(compile_flags),
-		G->recursive_include, compiled_shader_directory()});
+		G->recursive_include, compiled_shader_directory()}, custom_shaders_generation.load());
 	if (!result) {
 		LogOverlayW(LOG_WARNING, L"Shader not found: %ls\n", strip_long_path_prefix(source).c_str());
 		return true;

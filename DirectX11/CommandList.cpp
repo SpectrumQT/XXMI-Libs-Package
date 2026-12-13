@@ -17589,32 +17589,32 @@ bool CommandListIsFrameStateOnly(CommandList *list, const CommandListCommand **f
 	return is_frame_state_list(list, 0, checked, first_other);
 }
 
-static void collect_local_variables(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen, std::vector<float*> &locals)
+template<class Visitor>
+static void visit_command_lists(CommandList *list, unsigned depth, std::unordered_set<CommandList*> &seen, const Visitor &visit)
 {
 	if (!list || depth > MAX_COMMAND_LIST_RECURSION)
 		return;
 	list = list->ResolveCommandList();
 	if (!seen.insert(list).second)
 		return;
-	for (CommandListVariable &variable : list->static_vars)
-		locals.push_back(&variable.fval);
+	visit(list);
 	for (const auto &command : list->commands) {
 		if (auto branch = dynamic_cast<IfCommand *>(command.get())) {
-			collect_local_variables(branch->true_commands_pre.get(), depth + 1, seen, locals);
-			collect_local_variables(branch->true_commands_post.get(), depth + 1, seen, locals);
-			collect_local_variables(branch->false_commands_pre.get(), depth + 1, seen, locals);
-			collect_local_variables(branch->false_commands_post.get(), depth + 1, seen, locals);
+			visit_command_lists(branch->true_commands_pre.get(), depth + 1, seen, visit);
+			visit_command_lists(branch->true_commands_post.get(), depth + 1, seen, visit);
+			visit_command_lists(branch->false_commands_pre.get(), depth + 1, seen, visit);
+			visit_command_lists(branch->false_commands_post.get(), depth + 1, seen, visit);
 		} else if (auto run = dynamic_cast<RunExplicitCommandList *>(command.get())) {
 			if (run->command_list_section) {
-				collect_local_variables(&run->command_list_section->command_list, depth + 1, seen, locals);
-				collect_local_variables(&run->command_list_section->post_command_list, depth + 1, seen, locals);
+				visit_command_lists(&run->command_list_section->command_list, depth + 1, seen, visit);
+				visit_command_lists(&run->command_list_section->post_command_list, depth + 1, seen, visit);
 			}
 		} else if (auto linked = dynamic_cast<RunLinkedCommandList *>(command.get())) {
-			collect_local_variables(linked->link, depth + 1, seen, locals);
+			visit_command_lists(linked->link, depth + 1, seen, visit);
 		} else if (auto shader = dynamic_cast<RunCustomShaderCommand *>(command.get())) {
 			if (shader->custom_shader) {
-				collect_local_variables(&shader->custom_shader->command_list, depth + 1, seen, locals);
-				collect_local_variables(&shader->custom_shader->post_command_list, depth + 1, seen, locals);
+				visit_command_lists(&shader->custom_shader->command_list, depth + 1, seen, visit);
+				visit_command_lists(&shader->custom_shader->post_command_list, depth + 1, seen, visit);
 			}
 		}
 	}
@@ -17623,7 +17623,24 @@ static void collect_local_variables(CommandList *list, unsigned depth, std::unor
 void CommandListCollectLocalVariables(CommandList *list, std::vector<float*> &locals)
 {
 	std::unordered_set<CommandList*> seen;
-	collect_local_variables(list, 0, seen, locals);
+	visit_command_lists(list, 0, seen, [&](CommandList *child) {
+		for (CommandListVariable &variable : child->static_vars)
+			locals.push_back(&variable.fval);
+	});
+}
+
+void CommandListCollectPresentShaders(std::vector<CustomShader*> &shaders)
+{
+	std::unordered_set<CommandList*> seen;
+	auto collect = [&](CommandList *list) {
+		for (const auto &command : list->commands) {
+			auto run = dynamic_cast<RunCustomShaderCommand*>(command.get());
+			if (run && run->custom_shader && !run->custom_shader->dxc_added)
+				shaders.push_back(run->custom_shader);
+		}
+	};
+	visit_command_lists(&G->present_command_list, 0, seen, collect);
+	visit_command_lists(&G->post_present_command_list, 0, seen, collect);
 }
 
 // An if/elif/else chain is registered in both of its section's lists,

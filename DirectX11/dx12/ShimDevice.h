@@ -59,10 +59,6 @@ void ShimCountResource(ShimResource *resource, int sign);
 
 bool Dx12ShimBufferDesc(const D3D11_BUFFER_DESC &buffer, D3D12_RESOURCE_DESC *desc);
 
-// Gives a shader of ours the DXIL it was compiled to as well, see
-// ShimShader::dxil_form
-void ShimSetShaderDxil(ID3D11DeviceChild *shader, const void *bytecode, size_t length);
-
 bool ShimSupportsShaderSpirv(const std::vector<uint32_t> &code);
 bool ShimSetShaderSpirv(ID3D11DeviceChild *shader, ID3DBlob *bytecode, std::string *errors);
 

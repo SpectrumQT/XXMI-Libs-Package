@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import ctypes
 import msvcrt
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -233,6 +234,51 @@ def check_disk_cache_preprocessor_warning(directory):
         "F10 recompiled a shader whose preprocessing warned while cache_shaders was enabled"
 
 
+def check_regex_cache(directory):
+    cache = directory / "RegexCache"
+    ini = directory / "d3dx.ini"
+
+    def render(enabled, background=0, model="ps_5_0"):
+        ini.write_text(f"""[System]
+config_initialization_delay = -1
+[Rendering]
+override_directory = ShaderFixes
+cache_directory = RegexCache
+cache_shaders = {int(enabled)}
+shader_regex_background = {background}
+[ShaderRegexProbe]
+shader_model = {model}
+[ShaderRegexProbe.Pattern]
+^ret$
+[ShaderRegexProbe.Pattern.Replace]
+mov o0.xyzw, l(1.0, 0.0, 0.0, 1.0)\\nret
+""")
+        subprocess.run([directory / "harness.exe", "warp", "check", "chars=0", "frames=8",
+                        "warmup=2", "scenery=5", "ui=1", "materials=2"], cwd=directory,
+                       check=True, stdout=subprocess.DEVNULL, timeout=60)
+        return (directory / "frames.txt").read_bytes()
+
+    baseline = render(False, model="ps_4_0")
+    expected = render(True)
+    assert expected != baseline, "probe did not change the pixel shaders"
+    entries = list(cache.rglob("*.bin"))
+    assert entries, "missing ShaderRegex patch"
+    originals = {entry: entry.read_bytes() for entry in entries}
+    for entry, data in originals.items():
+        entry.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    assert render(False) == expected, "disabled cache read a damaged patch"
+    assert all(entry.read_bytes() != data for entry, data in originals.items()), "disabled cache wrote files"
+    assert render(True) == expected, "corrupt patch changed the draw trace"
+    assert all(entry.read_bytes() == data for entry, data in originals.items()), "damaged entries not repaired"
+    for entry in entries:
+        entry.write_bytes(b"")
+    assert render(True, 2) == expected, "background recovery changed the draw trace"
+    for entry in entries:
+        os.utime(entry, (1000000000, 1000000000))
+    assert render(True, 2) == expected, "cached background patch changed the draw trace"
+    assert all(entry.stat().st_mtime == 1000000000 for entry in entries), "valid patches were rewritten"
+
+
 def check_command_list_redirect(directory):
     ini = directory / "d3dx.ini"
     settings = directory / "d3dx_user.ini"
@@ -462,6 +508,7 @@ if __name__ == "__main__":
         check_volume_guid_include(directory)
         check_disk_cache(directory)
         check_disk_cache_preprocessor_warning(directory)
+        check_regex_cache(directory)
         check_command_list_redirect(directory)
         check_command_dependencies(directory)
         check_command_paths(directory)

@@ -141,6 +141,7 @@
     <ClCompile Include="BindHazards.cpp" />
     <ClCompile Include="ResourceHash.cpp" />
     <ClCompile Include="ResourceLoading.cpp" />
+    <ClCompile Include="ShaderCache.cpp" />
     <ClCompile Include="ShaderRegex.cpp" />
   </ItemGroup>
   <ItemGroup>
@@ -240,6 +241,7 @@
     <ClInclude Include="ResourceHash.h" />
     <ClInclude Include="ResourceLoading.h" />
     <ClInclude Include="ShaderStats.h" />
+    <ClInclude Include="ShaderCache.h" />
     <ClInclude Include="ShaderRegex.h" />
     <ClInclude Include="..\vkeys.h" />
   </ItemGroup>

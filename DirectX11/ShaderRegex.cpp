@@ -1,4 +1,5 @@
 #include "ShaderRegex.h"
+#include "ShaderCache.h"
 #include "ShaderStats.h"
 #include "CommandList.h"
 #include "globals.h" // For ShaderOverride FIXME: This should be in a separate header
@@ -714,195 +715,54 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 	return ret;
 }
 
-#define SHADER_REGEX_CACHE_VERSION 1
-struct ShaderRegexCacheHeader {
-	uint32_t version;
-	uint32_t shader_regex_hash;
-	uint32_t patched;
-	uint32_t num_matches;
-};
-
-static ShaderRegexCache load_shader_regex_cache(UINT64 hash, const wchar_t *shader_type, ShaderRegexResult *result, bool link)
+static ShaderCache::File shader_regex_file(UINT64 hash, const wchar_t *type, const void *data, size_t size)
 {
-	ShaderStats::Timer timer(ShaderStats::reads);
-	ShaderRegexCache ret = ShaderRegexCache::NO_CACHE;
-	HANDLE meta_f = INVALID_HANDLE_VALUE;
-	HANDLE bin_f = INVALID_HANDLE_VALUE;
-	ShaderRegexCacheHeader *header;
-	ShaderRegexGroup *group;
-	wchar_t path[MAX_PATH];
-	uint32_t *match_ids;
-	DWORD size, size2;
-	BYTE *buf = NULL;
-	size_t suffix;
-	uint32_t i;
+	UINT64 source = G->shader_hash_type == ShaderHashType::FNV ? hash : fnv_64_buf(data, size);
+	return {G->SHADER_CACHE_PATH, ShaderCache::Kind::DX11,
+		{source, 0, shader_regex_hash, hash, uint32_t(*type), uint32_t(size)}};
+}
 
-	*result = ShaderRegexResult();
+static bool load_shader_regex_cache(UINT64 hash, const wchar_t *type, ID3DBlob *original, ShaderRegexResult *result)
+{
+	if (!G->CACHE_SHADERS || !G->SHADER_CACHE_PATH[0] || !original)
+		return false;
+	auto file = shader_regex_file(hash, type, original->GetBufferPointer(), original->GetBufferSize());
+	if (!file.load(result->patched_bytecode, result->match_ids, shader_regex_group_index.size()))
+		return false;
+	result->patched = !result->patched_bytecode.empty();
 	result->regex_hash = shader_regex_hash;
-	result->shader_type = shader_type;
+	result->shader_type = type;
 	result->tagline = L"//";
-
-	suffix = swprintf_s(path, MAX_PATH, L"%ls\\%016llx-%ls_regex.", G->SHADER_CACHE_PATH, hash, shader_type);
-	wcscpy_s(path+suffix, MAX_PATH-suffix, L"dat");
-	meta_f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (meta_f == INVALID_HANDLE_VALUE)
-		return ret;
-
-	size = GetFileSize(meta_f, 0);
-	if (size < sizeof(ShaderRegexCacheHeader))
-		goto out;
-
-	buf = new BYTE[size];
-
-	if (!ReadFile(meta_f, buf, size, &size2, NULL) || size != size2)
-		goto out;
-
-	header = (ShaderRegexCacheHeader*)buf;
-	match_ids = (uint32_t*)(buf + sizeof(ShaderRegexCacheHeader));
-
-	if (header->version != SHADER_REGEX_CACHE_VERSION
-	 || header->shader_regex_hash != shader_regex_hash)
-		goto out;
-
-	if (size != sizeof(ShaderRegexCacheHeader) + header->num_matches * sizeof(uint32_t))
-		goto out;
-
-	result->patched = !!header->patched;
-
-	// num_matches may be 0, which means the ShaderRegex didn't match the
-	// shader, but we cache it anyway to skip processing the shader again.
-	// We don't really need any special handling for this case, since
-	// returning MATCH will already skip that handling in the caller, but
-	// we return a special value so the caller can log it appropriately.
-	if (header->num_matches == 0) {
-		ret = ShaderRegexCache::NO_MATCH;
-		goto out;
+	if (result->patched) {
+		std::string model;
+		if (result->match_ids.empty() || !get_shader_model_from_bytecode(result->patched_bytecode.data(),
+				result->patched_bytecode.size(), &model) || model[0] != *type)
+			return false;
+		for (uint32_t id : result->match_ids)
+			result->tagline += L"[" + shader_regex_group_index[id]->ini_section + L"]";
 	}
-
-	for (i = 0; i < header->num_matches; i++) {
-		// The ShaderRegex groups are sorted and since the cached hash
-		// already matched the map should be identical to when the
-		// cache was made, so we can use that to find the matching
-		// groups without having to do an expensive lookup by name:
-		if (match_ids[i] >= shader_regex_group_index.size())
-			goto out;
-		group = shader_regex_group_index[match_ids[i]];
-		result->match_ids.push_back(match_ids[i]);
-
-		LogInfo("ShaderRegexCache: %S %016I64x matches [%S]\n", shader_type, hash, group->ini_section.c_str());
-
-		if (header->patched)
-			result->tagline.append(std::wstring(L"[") + group->ini_section + std::wstring(L"]"));
-
-		if (link)
-			group->link_command_lists_and_filter_index(hash);
-	}
-
-	if (header->patched) {
-		wcscpy_s(path+suffix, MAX_PATH-suffix, L"bin");
-		bin_f = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-		if (bin_f == INVALID_HANDLE_VALUE)
-			goto out;
-		size = GetFileSize(bin_f, 0);
-		result->patched_bytecode.resize(size);
-		if (!size || !ReadFile(bin_f, result->patched_bytecode.data(), size, &size2, NULL) || size != size2)
-			goto out;
-		ret = ShaderRegexCache::PATCH;
-	} else
-		ret = ShaderRegexCache::MATCH;
-
-out:
-	if (buf)
-		delete [] buf;
-	if (bin_f != INVALID_HANDLE_VALUE)
-		CloseHandle(bin_f);
-	if (meta_f != INVALID_HANDLE_VALUE)
-		CloseHandle(meta_f);
-	if (ret != ShaderRegexCache::NO_CACHE)
-		ShaderStats::disk_hits.add();
-	return ret;
+	ShaderStats::disk_hits.add();
+	return true;
 }
 
-static void save_shader_regex_cache_meta(UINT64 hash, const wchar_t *shader_type, vector<uint32_t> *match_ids,
-		bool patched, std::string *asm_text, std::wstring *tagline)
+static void export_shader_regex(UINT64 hash, const wchar_t *type, const std::string *text, const std::wstring *tagline)
 {
-	ShaderRegexCacheHeader header;
-	wchar_t path[MAX_PATH];
-	FILE *f = NULL;
-	size_t suffix;
-
-	if (!G->SHADER_CACHE_PATH[0] || (!G->CACHE_SHADERS && !G->EXPORT_FIXED))
+	if (!G->EXPORT_FIXED || !G->SHADER_CACHE_PATH[0])
 		return;
-
-	suffix = swprintf_s(path, MAX_PATH, L"%ls\\%016llx-%ls_regex.", G->SHADER_CACHE_PATH, hash, shader_type);
-
-	if (G->CACHE_SHADERS) {
-		ShaderStats::Timer timer(ShaderStats::writes);
-		// TODO: When we have a condition field in ShaderRegex: The evaluations
-		// of *all* valid conditions (not just those matched) must qualify the
-		// cache, either by encoding them in the filename or extending the
-		// metadata format.
-
-		// Make sure there isn't an old stale .bin file *before* writing the
-		// new metadata to make sure it can't be loaded by mistake. If we can't
-		// remove it (e.g. another thread is currently reading it or permission
-		// issues) it's better not to update the cache at all:
-		wcscpy_s(path+suffix, MAX_PATH-suffix, L"bin");
-		if (!DeleteFile(path) && GetLastError() != ERROR_FILE_NOT_FOUND)
-			return;
-
-		wcscpy_s(path+suffix, MAX_PATH-suffix, L"dat");
-		wfopen_ensuring_access(&f, path, L"wb");
-		if (!f)
-			return;
-
-		header.version = SHADER_REGEX_CACHE_VERSION;
-		header.shader_regex_hash = shader_regex_hash;
-		header.patched = patched;
-		header.num_matches = (uint32_t)match_ids->size();
-		fwrite(&header, 1, sizeof(ShaderRegexCacheHeader), f);
-		fwrite(match_ids->data(), sizeof(uint32_t), match_ids->size(), f);
-
-		fclose(f);
+	wchar_t name[48];
+	swprintf_s(name, L"\\%016llx-%ls_regex.txt", hash, type);
+	auto path = long_path_for_open(std::wstring(G->SHADER_CACHE_PATH) + name);
+	if (!text) {
+		DeleteFileW(path.c_str());
+		return;
 	}
-
-	if (G->EXPORT_FIXED) {
-		wcscpy_s(path+suffix, MAX_PATH-suffix, L"txt");
-		if (patched) {
-			wfopen_ensuring_access(&f, path, L"wb");
-			if (!f) {
-				LogInfo("  Error storing ShaderRegex assembly to %S\n", path);
-				return;
-			}
-
-			fprintf_s(f, "%S\n", tagline->c_str());
-			fwrite(asm_text->c_str(), 1, asm_text->size(), f);
-
-			fclose(f);
-			LogInfo("  Storing ShaderRegex assembly to %S\n", path);
-		} else {
-			if (DeleteFile(path))
-				LogInfo("  Removed stale ShaderRegex assembly file %S\n", path);
-		}
+	FILE *file;
+	wfopen_ensuring_access(&file, path.c_str(), L"wb");
+	if (file) {
+		fprintf_s(file, "%S\n", tagline->c_str());
+		fwrite(text->data(), 1, text->size(), file);
+		fclose(file);
 	}
-}
-
-void save_shader_regex_cache_bin(UINT64 hash, const wchar_t *shader_type, vector<BYTE> *bytecode)
-{
-	wchar_t path[MAX_PATH];
-	FILE *f = NULL;
-
-	if (!G->CACHE_SHADERS || !G->SHADER_CACHE_PATH[0])
-		return;
-
-	ShaderStats::Timer timer(ShaderStats::writes);
-	swprintf_s(path, MAX_PATH, L"%ls\\%016llx-%ls_regex.bin", G->SHADER_CACHE_PATH, hash, shader_type);
-
-	wfopen_ensuring_access(&f, path, L"wb");
-	if (!f)
-		return;
-	fwrite(bytecode->data(), 1, bytecode->size(), f);
-	fclose(f);
 }
 
 bool get_shader_model_from_bytecode(const void* data, size_t size, std::string* out_model)
@@ -979,53 +839,8 @@ bool get_shader_model_from_bytecode(const void* data, size_t size, std::string* 
 	return false;
 }
 
-// Process groups that do not have patches to apply. Those can be handled without disassembly.
-static void link_shader_regex_groups_without_patterns(const wchar_t* shader_type, std::string* shader_model, UINT64 hash, bool* decompilation_required, std::vector<uint32_t> *match_ids_out, bool link)
-{
-	ShaderRegexGroups::iterator i;
-	vector<uint32_t> match_ids;
-	vector<ShaderRegexGroup*> match_groups;
-	uint32_t j;
-
-	for (i = shader_regex_groups.begin(), j = 0; i != shader_regex_groups.end(); i++, j++) {
-		ShaderRegexGroup* group = &i->second;
-
-		// Skip group without matching shader model, and those for SPIR-V.
-		if (!group->shader_models.count(*shader_model) || group->spirv() || (group->dxil() && group->patterns.empty())) {
-			continue;
-		}
-
-		// Skip group with patterns. Those ones need txt to match.
-		if (!group->patterns.empty()) {
-			if (decompilation_required)
-				*decompilation_required = true;
-			continue;
-		}
-
-		match_ids.push_back(j);
-		match_groups.push_back(group);
-
-		LogInfo("ShaderRegex (no pattern): %S %016I64x matches [%S]\n", shader_type, hash, group->ini_section.c_str());
-	}
-
-	// If no ShaderRegEx requires decompilation, link CommandLists and update shader cache here instead of `apply_shader_regex_groups`. 
-	if (decompilation_required && !*decompilation_required) {
-		// Enable CommandList sections execution for this group.
-		for (ShaderRegexGroup* group : match_groups) {
-			if (link)
-				group->link_command_lists_and_filter_index(hash);
-		}
-		// We save the cache metadata even if we didn't match anything. That
-		// way we can skip checking for a match next time when we know there
-		// won't be any. This only saves the metadata - the caller will use
-		// save_shader_regex_cache_bin to save the assembled binary.
-		save_shader_regex_cache_meta(hash, shader_type, &match_ids, false, nullptr, nullptr);
-		if (match_ids_out)
-			*match_ids_out = match_ids;
-	}
-}
-
-bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, std::string *shader_model, UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out, bool link)
+bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, std::string *shader_model,
+		UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out)
 {
 	ShaderRegexGroups::iterator i;
 	ShaderRegexGroup *group;
@@ -1058,19 +873,11 @@ bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type
 		}
 
 		match_ids.push_back(j);
-
-		// Enable CommandList sections execution for this group.
-		if (link)
-			group->link_command_lists_and_filter_index(hash);
 	}
 
-	// We save the cache metadata even if we didn't match anything. That
-	// way we can skip checking for a match next time when we know there
-	// won't be any. This only saves the metadata - the caller will use
-	// save_shader_regex_cache_bin to save the assembled binary.
-	save_shader_regex_cache_meta(hash, shader_type, &match_ids, patched, asm_text, tagline);
+	export_shader_regex(hash, shader_type, patched ? asm_text : nullptr, tagline);
 	if (match_ids_out)
-		*match_ids_out = match_ids;
+		*match_ids_out = std::move(match_ids);
 
 	return patched;
 }
@@ -1082,15 +889,9 @@ static ShaderRegexResult* store_shader_regex_result(UINT64 hash, ShaderRegexResu
 	return stored;
 }
 
-// The analysis that used to live in HackerContext::DeferredShaderReplacement():
-// disassemble, run the ShaderRegex groups over the assembly, reassemble when
-// anything was patched. Only reads the ShaderRegex sections, and with link
-// false leaves the command lists alone, so that the background threads can
-// run it. Returns false when it failed:
-static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *shader_type, const void *bytecode, size_t bytecode_size,
-		std::string *shader_model, bool link, ShaderRegexResult *result)
+static bool build_shader_regex_result(UINT64 hash, const wchar_t *shader_type, const void *bytecode, size_t bytecode_size,
+		std::string *shader_model, ShaderRegexResult *result)
 {
-	bool decompilation_required = false;
 	bool patch_regex = false;
 	string asm_text;
 	vector<char> asm_vector;
@@ -1103,42 +904,26 @@ static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *shader_typ
 	ShaderStats::Timer timer(ShaderStats::patch);
 	Profiling::Spike::Scope spike(Profiling::Spike::SHADER_REGEX_ANALYSIS);
 
-	// Process ShaderRegex sections that don't require bytecode decompilation.
-	link_shader_regex_groups_without_patterns(shader_type, shader_model, hash, &decompilation_required, &result->match_ids, link);
+	bool needs_text = std::ranges::any_of(shader_regex_group_index, [&](const ShaderRegexGroup *group) {
+		return !group->patterns.empty() && !group->spirv() && group->shader_models.count(*shader_model);
+	});
 
-	// Skip disassemble entirely if there are no matching ShaderRegex with Patterns found.
-	if (!decompilation_required) {
-		LogInfo("%S %016I64x disassembly skipped: no matching ShaderRegex with Patterns found for %s.\n", shader_type, hash, shader_model->c_str());
-		return true;
+	if (needs_text) {
+		asm_text = BinaryToAsmText(bytecode, bytecode_size, G->patch_cb_offsets, G->disassemble_undecipherable_custom_data);
+		if (asm_text.empty())
+			return false;
 	}
-
-	// Disassemble shader bytecode.
-	asm_text = BinaryToAsmText(
-		bytecode,
-		bytecode_size,
-		G->patch_cb_offsets,
-		G->disassemble_undecipherable_custom_data);
-
-	if (asm_text.empty())
-		return false;
 
 	// Apply patches from ShaderRegex with Patterns (and Templates).
 	try {
-		patch_regex = apply_shader_regex_groups(&asm_text, shader_type, shader_model, hash, &result->tagline, &result->match_ids, link);
+		patch_regex = apply_shader_regex_groups(&asm_text, shader_type, shader_model, hash, &result->tagline, &result->match_ids);
 	} catch (...) {
 		LogInfo("    *** Exception while patching shader\n");
 		return false;
 	}
 
-	if (!patch_regex) {
-		LogInfo("Patch did not apply\n");
+	if (!patch_regex)
 		return true;
-	}
-
-	// No longer logging this since we can output to ShaderFixes
-	// via hunting if marking_actions = regex, or it could be
-	// disassembled from the regex cache with cmd_Decompiler
-	// LogInfo("Patched Shader:\n%s\n", asm_text.c_str());
 
 	asm_vector.assign(asm_text.begin(), asm_text.end());
 
@@ -1161,15 +946,23 @@ static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *shader_typ
 		return false;
 	}
 
-	save_shader_regex_cache_bin(hash, shader_type, &result->patched_bytecode);
 	result->patched = true;
+	return true;
+}
 
+static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *type, const void *data, size_t size,
+		std::string *model, ShaderRegexResult *result)
+{
+	if (!build_shader_regex_result(hash, type, data, size, model, result))
+		return false;
+	if (G->CACHE_SHADERS && G->SHADER_CACHE_PATH[0])
+		shader_regex_file(hash, type, data, size).save(result->patched_bytecode, result->match_ids);
 	return true;
 }
 
 // Returns NULL when the analysis failed, in which case nothing is remembered
 // and the shader will be analysed again after the next config reload:
-static ShaderRegexResult* analyse_shader_regex(UINT64 hash, const wchar_t *shader_type, OriginalShaderInfo *orig_info, bool link, ShaderRegexResult *result)
+static ShaderRegexResult* analyse_shader_regex(UINT64 hash, const wchar_t *shader_type, OriginalShaderInfo *orig_info, ShaderRegexResult *result)
 {
 	LogInfo("Performing deferred shader analysis on %S %016I64x...\n", shader_type, hash);
 
@@ -1193,7 +986,7 @@ static ShaderRegexResult* analyse_shader_regex(UINT64 hash, const wchar_t *shade
 	}
 
 	if (!analyse_shader_regex_bytecode(hash, shader_type, orig_info->byteCode->GetBufferPointer(),
-			orig_info->byteCode->GetBufferSize(), &orig_info->shaderModel, link, result))
+			orig_info->byteCode->GetBufferSize(), &orig_info->shaderModel, result))
 		return NULL;
 
 	return store_shader_regex_result(hash, result);
@@ -1356,7 +1149,7 @@ static bool prepare_shader_regex_result(UINT64 hash, const wchar_t *shader_type,
 
 	if (!cache_checked) {
 		Profiling::Spike::Scope spike(Profiling::Spike::SHADER_REGEX_CACHE);
-		if (load_shader_regex_cache(hash, shader_type, result, false) != ShaderRegexCache::NO_CACHE)
+		if (load_shader_regex_cache(hash, shader_type, bytecode, result))
 			return true;
 	}
 
@@ -1369,7 +1162,7 @@ static bool prepare_shader_regex_result(UINT64 hash, const wchar_t *shader_type,
 		return false;
 
 	return analyse_shader_regex_bytecode(hash, shader_type, bytecode->GetBufferPointer(),
-			bytecode->GetBufferSize(), &shader_model, false, result);
+			bytecode->GetBufferSize(), &shader_model, result);
 }
 
 static void release_shader_regex_job(ShaderRegexJob *job)
@@ -1693,11 +1486,6 @@ static void link_shader_regex_result(UINT64 hash, ShaderRegexResult *result)
 		shader_regex_group_index[id]->link_command_lists_and_filter_index(hash);
 }
 
-// The outcome for a shader: from memory, else from a background job, else from
-// the cache files, else by analysis. Without background the command lists of
-// the matched groups are linked to the shader's ShaderOverride on the way,
-// which a config reload clears. With it that is left to the caller, and NULL
-// with pending set means the analysis is still running in the background:
 static ShaderRegexResult* resolve_shader_regex(ID3D11Device *device, OriginalShaderInfo *orig_info, bool background, bool *pending)
 {
 	const wchar_t *shader_type = orig_info->shaderType.c_str();
@@ -1716,8 +1504,6 @@ static ShaderRegexResult* resolve_shader_regex(ID3D11Device *device, OriginalSha
 
 			if (valid) {
 				ShaderStats::memory_hits.add();
-				if (!background)
-					link_shader_regex_result(hash, r);
 				return r;
 			}
 
@@ -1739,24 +1525,10 @@ static ShaderRegexResult* resolve_shader_regex(ID3D11Device *device, OriginalSha
 			}
 		}
 
-		ShaderRegexCache cache;
 		{
 			Profiling::Spike::Scope spike(Profiling::Spike::SHADER_REGEX_CACHE);
-			cache = load_shader_regex_cache(hash, shader_type, &result, !background);
-		}
-
-		switch (cache) {
-		case ShaderRegexCache::NO_MATCH:
-			LogInfo("%S %016I64x has cached ShaderRegex miss\n", shader_type, hash);
-			return store_shader_regex_result(hash, &result);
-		case ShaderRegexCache::MATCH:
-			LogInfo("Loaded %S %016I64x command list from ShaderRegex cache\n", shader_type, hash);
-			return store_shader_regex_result(hash, &result);
-		case ShaderRegexCache::PATCH:
-			LogInfo("Loaded %S %016I64x bytecode from ShaderRegex cache\n", shader_type, hash);
-			return store_shader_regex_result(hash, &result);
-		case ShaderRegexCache::NO_CACHE:
-			break;
+			if (load_shader_regex_cache(hash, shader_type, orig_info->byteCode, &result))
+				return store_shader_regex_result(hash, &result);
 		}
 
 		if (!background)
@@ -1772,14 +1544,12 @@ static ShaderRegexResult* resolve_shader_regex(ID3D11Device *device, OriginalSha
 		// Comes back as pending, or as its outcome after waiting for it:
 	}
 
-	// A partial cache read may have linked some groups and filled some of
-	// the result already. Start the analysis from a clean result:
 	result = ShaderRegexResult();
 	result.regex_hash = shader_regex_hash;
 	result.shader_type = shader_type;
 	result.tagline = L"//";
 
-	return analyse_shader_regex(hash, shader_type, orig_info, !background, &result);
+	return analyse_shader_regex(hash, shader_type, orig_info, &result);
 }
 
 // Results taken from a background job come without the patched bytecode:
@@ -1860,7 +1630,7 @@ bool apply_shader_regex_to_shader(ID3D11Device *device, OriginalShaderInfo *orig
 
 	// The command lists were written for the patched shader, so they wait
 	// for it, and stay out if the driver refused it:
-	if (background && !*pending && (!result->patched || replaced))
+	if (!*pending && (!result->patched || replaced))
 		link_shader_regex_result(orig_info->hash, result);
 
 	return replaced;

@@ -47,6 +47,9 @@
     <ClCompile Include="..\D3D_Shaders\SignatureParser.cpp">
       <Filter>Third-Party Dependencies\D3D_Shaders</Filter>
     </ClCompile>
+    <ClCompile Include="ShaderCache.cpp">
+      <Filter>Shader Handling</Filter>
+    </ClCompile>
     <ClCompile Include="ShaderRegex.cpp">
       <Filter>Shader Handling</Filter>
     </ClCompile>
@@ -209,6 +212,9 @@
       <Filter>Shader Handling</Filter>
     </ClInclude>
     <ClInclude Include="ShaderStats.h">
+      <Filter>Shader Handling</Filter>
+    </ClInclude>
+    <ClInclude Include="ShaderCache.h">
       <Filter>Shader Handling</Filter>
     </ClInclude>
     <ClInclude Include="ShaderRegex.h">

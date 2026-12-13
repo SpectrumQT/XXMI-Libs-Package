@@ -219,7 +219,7 @@ struct PipelineRecipe {
 // could be made.
 //
 // Or one with the vertex or pixel shader or both as the ShaderRegex sections
-// of patch_generation patched them, which a thread of its own makes: none
+// of patch_generation patched them, which the patch worker makes: none
 // while pending.
 struct PipelineVariant {
 	UINT64 layout;
@@ -7938,12 +7938,12 @@ enum PatchState {
 };
 
 struct PatchedShader {
-	volatile LONG state;
+	std::atomic<LONG> state;
 	// Written before the state is
 	SpirvPatched patched;
 	// If it came from the cache, which is patched again when no pipeline can
 	// be made of it
-	std::unique_ptr<SpirvPatchCacheKey> cached;
+	std::unique_ptr<SpirvPatchCache> cached;
 };
 
 // Of the ShaderRegex sections as they are, which what is made for older ones
@@ -8023,8 +8023,7 @@ struct PatchJob {
 };
 
 static std::deque<PatchJob> patch_jobs;
-static HANDLE patch_wake;
-static bool patch_thread_started;
+static bool patch_worker_running;
 // For the report, from either thread
 static volatile LONG shaders_patched, shaders_unmatched, shaders_unpatched, shaders_cached, patch_pipelines_made, patch_pipelines_failed;
 static volatile LONG64 patch_ticks;
@@ -8060,8 +8059,8 @@ static void patch_shader_job(PatchJob &job)
 	SpirvPatchOutcome outcome;
 	SpirvPatched patched;
 	std::string why, groups;
-	SpirvPatchCacheKey key;
-	bool keep = SpirvPatchCacheEnabled(), cached = false;
+	std::unique_ptr<SpirvPatchCache> cache;
+	bool cached = false, dump;
 	UINT64 start = ticks();
 
 	{
@@ -8070,8 +8069,11 @@ static void patch_shader_job(PatchJob &job)
 		// The sections it was for are gone, and so is whoever waited
 		if (job.generation != patch_generation)
 			return;
-		if (keep) {
+		dump = G->vk_dump_hashes;
+		if (SpirvPatchCacheEnabled()) {
+			SpirvPatchCacheKey key;
 			key.shader = job.hash;
+			key.source_size = uint32_t(job.code->size() * sizeof(uint32_t));
 			key.code = SpirvPatchCacheHash(job.code->data(), job.code->size() * sizeof(uint32_t));
 			key.stage = job.stage;
 			key.entry = job.entry;
@@ -8079,35 +8081,31 @@ static void patch_shader_job(PatchJob &job)
 			key.declarations = SpirvPatchCacheHash(job.declarations.data(), job.declarations.size());
 			key.ini_params = job.ini_params;
 			// Cached shaders omit the text needed for vk_dump_hashes.
-			keep = key.groups != 0;
-			if (keep && !G->vk_dump_hashes) {
-				ShaderStats::Timer timer(ShaderStats::reads);
-				cached = SpirvPatchCacheLoad(key, &outcome, &patched, &groups);
+			if (key.groups) {
+				cache = std::make_unique<SpirvPatchCache>(std::move(key));
+				if (!dump)
+					cached = cache->load(&outcome, &patched, &groups);
 			}
 		}
 		if (!cached) {
 			ShaderStats::Timer timer(ShaderStats::patch);
 			outcome = SpirvPatchShader(job.code->data(), job.code->size(), dx12_stage_names[job.stage],
 				job.entry.empty() ? NULL : job.entry.c_str(), &job.declarations, job.ini_params,
-				G->vk_dump_hashes, &patched, &why);
+				dump, &patched, &why);
 			for (const ShaderRegexGroup *group : patched.groups)
 				groups += (groups.empty() ? "[" : ", [") + std::string(group->ini_section.begin(), group->ini_section.end()) + "]";
 			// Gone with the sections
 			patched.groups.clear();
 		}
 	}
-	if (G->vk_dump_hashes)
+	if (dump)
 		write_patched_text(job.hash, job.stage, patched);
-	patched.before.clear();
-	patched.after.clear();
-	if (keep && !cached && outcome != SpirvPatchOutcome::FAILED) {
-		ShaderStats::Timer timer(ShaderStats::writes);
-		SpirvPatchCacheSave(key, outcome, patched, groups);
-	}
+	patched.before = std::string();
+	patched.after = std::string();
 	if (cached) {
 		ShaderStats::disk_hits.add();
 		InterlockedIncrement(&shaders_cached);
-		job.shader->cached = std::make_unique<SpirvPatchCacheKey>(std::move(key));
+		job.shader->cached = std::move(cache);
 	}
 	InterlockedAdd64(&patch_ticks, ticks() - start);
 
@@ -8126,9 +8124,10 @@ static void patch_shader_job(PatchJob &job)
 			break;
 	}
 	job.shader->patched = std::move(patched);
-	MemoryBarrier();
 	job.shader->state = outcome == SpirvPatchOutcome::PATCHED ? PATCH_READY
 		: outcome == SpirvPatchOutcome::NO_MATCH ? PATCH_NO_MATCH : PATCH_FAILED;
+	if (cache && outcome != SpirvPatchOutcome::FAILED)
+		cache->file.save_async(cache->encode(outcome, job.shader->patched, groups));
 }
 
 static void patch_pipeline_job(PatchJob &job)
@@ -8179,15 +8178,15 @@ static void patch_pipeline_job(PatchJob &job)
 	// patched again, and the next draw that wants them makes this again
 	if (!made) {
 		for (const std::shared_ptr<PatchedShader> *shader : shaders) {
-			const SpirvPatchCacheKey *cached = *shader ? (*shader)->cached.get() : NULL;
+			const SpirvPatchCache *cached = *shader ? (*shader)->cached.get() : NULL;
 
 			if (!cached)
 				continue;
 			VkDumpNote("*** ShaderRegex: the %s shader %016llx is patched again for what is kept in the cache\n",
-				cached->stage == DX12_STAGE_VS ? "vertex" : "pixel", cached->shader);
-			SpirvPatchCacheDrop(*cached);
+				cached->key.stage == DX12_STAGE_VS ? "vertex" : "pixel", cached->key.shader);
+			cached->drop();
 			AcquireSRWLockExclusive(&patch_lock);
-			auto found = patched_shaders.find({ cached->shader, cached->stage, cached->entry });
+			auto found = patched_shaders.find({ cached->key.shader, cached->key.stage, cached->key.entry });
 			if (found != patched_shaders.end() && found->second == *shader)
 				patched_shaders.erase(found);
 			ReleaseSRWLockExclusive(&patch_lock);
@@ -8221,23 +8220,19 @@ static void patch_pipeline_job(PatchJob &job)
 	ReleaseSRWLockShared(&vk_variant_build_lock);
 }
 
-static DWORD WINAPI patch_thread(void *param)
+static void CALLBACK patch_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 {
+	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
 	for (;;) {
-		PatchJob job;
-		bool found;
-
 		AcquireSRWLockExclusive(&patch_lock);
-		found = !patch_jobs.empty();
-		if (found) {
-			job = std::move(patch_jobs.front());
-			patch_jobs.pop_front();
+		if (patch_jobs.empty()) {
+			patch_worker_running = false;
+			ReleaseSRWLockExclusive(&patch_lock);
+			return;
 		}
+		PatchJob job = std::move(patch_jobs.front());
+		patch_jobs.pop_front();
 		ReleaseSRWLockExclusive(&patch_lock);
-		if (!found) {
-			WaitForSingleObject(patch_wake, INFINITE);
-			continue;
-		}
 		ShaderStats::queue_wait.elapsed(job.queued);
 		if (job.pipeline)
 			patch_pipeline_job(job);
@@ -8247,21 +8242,18 @@ static DWORD WINAPI patch_thread(void *param)
 }
 
 // With patch_lock held
-static void queue_patch_job(PatchJob &&job)
+static bool queue_patch_job(PatchJob &&job)
 {
-	if (!patch_thread_started) {
-		patch_wake = CreateEvent(NULL, FALSE, FALSE, NULL);
-		HANDLE thread = patch_wake ? CreateThread(NULL, 0, patch_thread, NULL, 0, NULL) : NULL;
-		if (!thread) {
-			VkDumpNote("*** ShaderRegex: no thread could be started to patch shaders on\n");
-			return;
-		}
-		CloseHandle(thread);
-		patch_thread_started = true;
+	if (job.generation != patch_generation)
+		return false;
+	if (!patch_worker_running) {
+		if (!ShaderCache::submit_worker(patch_worker))
+			return false;
+		patch_worker_running = true;
 	}
 	job.queued = ShaderStats::now();
 	patch_jobs.push_back(std::move(job));
-	SetEvent(patch_wake);
+	return true;
 }
 
 // The game's shader as patched, and its state. Asked for the first time it is
@@ -8297,7 +8289,10 @@ static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, con
 		job.entry = entry;
 		job.declarations = layout->declarations;
 		job.ini_params = patching.ini_param_count;
-		queue_patch_job(std::move(job));
+		if (!queue_patch_job(std::move(job))) {
+			shader->state = PATCH_FAILED;
+			InterlockedIncrement(&shaders_unpatched);
+		}
 	}
 	shader = placed.first->second;
 	ReleaseSRWLockExclusive(&patch_lock);
@@ -8512,9 +8507,17 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 	job.layout = layout;
 	job.set = set;
 	AcquireSRWLockExclusive(&patch_lock);
-	queue_patch_job(std::move(job));
+	*pending = queue_patch_job(std::move(job));
 	ReleaseSRWLockExclusive(&patch_lock);
-	*pending = true;
+	if (!*pending) {
+		AcquireSRWLockExclusive(&registry_lock);
+		if (pipeline->recipe == recipe)
+			for (auto &variant : pipeline->variants)
+				if (matches(variant))
+					variant.pending = false;
+		ReleaseSRWLockExclusive(&registry_lock);
+		InterlockedIncrement(&patch_pipelines_failed);
+	}
 	return VK_NULL_HANDLE;
 }
 
@@ -8653,8 +8656,8 @@ static void retire_patching()
 	AcquireSRWLockExclusive(&patch_lock);
 	patched_shaders.clear();
 	patch_jobs.clear();
-	ReleaseSRWLockExclusive(&patch_lock);
 	patch_generation = patch_generation + 1 ? patch_generation + 1 : 1;
+	ReleaseSRWLockExclusive(&patch_lock);
 }
 
 static void destroy_retired_objects(bool all)
@@ -8858,7 +8861,6 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 		stats.patch_impossible += draw->draw_count;
 		return;
 	}
-	MemoryBarrier();
 
 	// What the patched shaders are given, for all the declarations of the
 	// set: a texture as the mod has it for the stage of the shader that

@@ -63,6 +63,17 @@ uint32_t checksum(const Header &header, std::span<const uint32_t> groups, std::s
 }
 }
 
+bool submit_worker(PTP_SIMPLE_CALLBACK callback)
+{
+	HMODULE module;
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(callback), &module))
+		return false;
+	if (TrySubmitThreadpoolCallback(callback, module, nullptr))
+		return true;
+	FreeLibrary(module);
+	return false;
+}
+
 File::File(const wchar_t *directory, Kind kind, Key key) : kind(kind), key(key)
 {
 	static const wchar_t *const folders[] = {
@@ -82,14 +93,14 @@ bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t c
 		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (file == INVALID_HANDLE_VALUE)
 		return false;
-	Header header;
+	Header header{};
 	LARGE_INTEGER size;
 	DWORD read;
 	bool valid = GetFileSizeEx(file, &size) && size.QuadPart <= max_bytes
 		&& ReadFile(file, &header, sizeof(header), &read, nullptr) && read == sizeof(header)
 		&& header.magic == 'CHSX' && header.version == 2 && header.kind == kind && header.key == key
 		&& header.groups <= candidates
-		&& size.QuadPart == sizeof(Header) + uint64_t(header.groups) * sizeof(uint32_t) + header.bytes;
+		&& uint64_t(size.QuadPart) == sizeof(Header) + uint64_t(header.groups) * sizeof(uint32_t) + header.bytes;
 	if (valid) {
 		groups.resize(header.groups);
 		code.resize(header.bytes);
@@ -111,13 +122,8 @@ void File::save_async(std::vector<BYTE> code, std::vector<uint32_t> groups) cons
 	if (pending.bytes() > max_bytes - queued_bytes || queue.size() >= 4096)
 		return;
 	if (!writing) {
-		HMODULE module;
-		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&write_patches), &module))
+		if (!submit_worker(write_patches))
 			return;
-		if (!TrySubmitThreadpoolCallback(write_patches, module, nullptr)) {
-			FreeLibrary(module);
-			return;
-		}
 		writing = true;
 	}
 	queued_bytes += pending.bytes();
@@ -135,6 +141,8 @@ bool File::save(std::span<const BYTE> code, std::span<const uint32_t> groups) co
 
 	auto temporary = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"."
 		+ std::to_wstring(GetCurrentThreadId()) + L".tmp";
+	if (kind == Kind::Vulkan && temporary.size() >= MAX_PATH)
+		return false;
 	std::error_code ec;
 	HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {

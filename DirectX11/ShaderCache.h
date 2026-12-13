@@ -10,6 +10,8 @@
 namespace ShaderCache {
 enum class Kind : uint32_t { DX11, DX12, Vulkan, DXBC, DXIL, SPIRV };
 
+bool submit_worker(PTP_SIMPLE_CALLBACK callback);
+
 struct WriteStats {
 	std::atomic<uint64_t> ticks{}, writes{}, failures{};
 };

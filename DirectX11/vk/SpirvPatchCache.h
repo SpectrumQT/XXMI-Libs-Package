@@ -5,6 +5,7 @@
 #include <string>
 
 #include "SpirvPatch.h"
+#include "../ShaderCache.h"
 
 // Shaders of a Vulkan game as the ShaderRegex sections with SpirvPattern
 // patched them, kept in cache_directory with vk_cache_patched_shaders, so that
@@ -16,6 +17,7 @@
 struct SpirvPatchCacheKey {
 	// The hash the game's shader goes by, and of all of its code
 	uint64_t shader, code;
+	uint32_t source_size;
 	int stage;
 	std::string entry;
 	// SpirvPatchGroupsKey
@@ -30,10 +32,12 @@ uint64_t SpirvPatchCacheHash(const void *data, size_t bytes, uint64_t seed = 0xc
 
 bool SpirvPatchCacheEnabled();
 
-// PATCHED or NO_MATCH. groups: the sections that patched it, for the log.
-bool SpirvPatchCacheLoad(const SpirvPatchCacheKey &key, SpirvPatchOutcome *outcome, SpirvPatched *patched, std::string *groups);
-// Not on the thread that draws: writes a file
-void SpirvPatchCacheSave(const SpirvPatchCacheKey &key, SpirvPatchOutcome outcome, const SpirvPatched &patched, const std::string &groups);
-// For one that loaded but gave no shader module or pipeline. The patch worker
-// rejects the path for this process even if deleting its file fails.
-void SpirvPatchCacheDrop(const SpirvPatchCacheKey &key);
+class SpirvPatchCache {
+public:
+	SpirvPatchCacheKey key;
+	ShaderCache::File file;
+	explicit SpirvPatchCache(SpirvPatchCacheKey key);
+	bool load(SpirvPatchOutcome *outcome, SpirvPatched *patched, std::string *groups) const;
+	std::vector<BYTE> encode(SpirvPatchOutcome outcome, const SpirvPatched &patched, const std::string &groups) const;
+	void drop() const;
+};

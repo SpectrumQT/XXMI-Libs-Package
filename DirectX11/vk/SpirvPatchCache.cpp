@@ -1,6 +1,6 @@
 #include "SpirvPatchCache.h"
 
-#include <windows.h>
+#include <d3d11.h>
 
 #include <set>
 #include <span>
@@ -8,14 +8,10 @@
 #include <vector>
 
 #include "SpirvTools.h"
-#include "VkDump.h"
-#include "../dx12/PipelineRegistry.h"
 #include "../globals.h"
 
 namespace {
 
-const uint32_t MAGIC = 'VPSZ';
-const uint32_t FORMAT = 1;
 const uint32_t SPIRV_MAGIC = 0x07230203;
 
 // Accessed by the patch worker only. A rejected file may still exist if
@@ -23,43 +19,24 @@ const uint32_t SPIRV_MAGIC = 0x07230203;
 std::set<std::wstring> rejected_paths;
 
 struct Header {
-	uint32_t magic, format;
-	// Of this DLL, SPIRV-Tools and the settings that change what the
-	// patterns are given
-	uint64_t environment;
-	uint64_t shader, code, groups, declarations;
-	uint32_t stage, ini_params;
+	uint64_t code, declarations;
+	uint32_t ini_params;
 	uint32_t outcome;
 	uint32_t entry_bytes, code_words, set_words, declaration_count, groups_bytes;
-	// Of everything after the header
-	uint64_t checksum;
 };
 
 uint64_t environment()
 {
-	static uint64_t made;
-	const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER*)migoto_handle;
-	const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS*)((const BYTE*)migoto_handle + dos->e_lfanew);
-	uint64_t hash, tools;
-
-	if (made)
-		return made;
-	// The version and commit stay the same over builds of uncommitted
-	// changes, the time the DLL was linked does not
-	hash = SpirvPatchCacheHash(VER_FILE_VERSION_STR, sizeof(VER_FILE_VERSION_STR));
-	hash = SpirvPatchCacheHash(VER_COMPANYNAME_STR, sizeof(VER_COMPANYNAME_STR), hash);
-	hash = SpirvPatchCacheHash(&nt->FileHeader.TimeDateStamp, sizeof(nt->FileHeader.TimeDateStamp), hash);
-	tools = SpirvToolsIdentity();
-	hash = SpirvPatchCacheHash(&tools, sizeof(tools), hash);
-	hash = SpirvPatchCacheHash(&G->IniParamsReg, sizeof(G->IniParamsReg), hash);
-	made = hash ? hash : 1;
-	return made;
-}
-
-bool path_of(const SpirvPatchCacheKey &key, wchar_t *path)
-{
-	return _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%ls\\%016llx-%S-%08x_spirv.bin", G->SHADER_CACHE_PATH, key.shader,
-		dx12_stage_names[key.stage], (uint32_t)SpirvPatchCacheHash(key.entry.data(), key.entry.size())) > 0;
+	static const uint64_t identity = [] {
+		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(migoto_handle);
+		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(migoto_handle) + dos->e_lfanew);
+		uint64_t hash = SpirvPatchCacheHash(VER_FILE_VERSION_STR, sizeof(VER_FILE_VERSION_STR));
+		hash = SpirvPatchCacheHash(VER_COMPANYNAME_STR, sizeof(VER_COMPANYNAME_STR), hash);
+		hash = SpirvPatchCacheHash(&nt->FileHeader.TimeDateStamp, sizeof(nt->FileHeader.TimeDateStamp), hash);
+		auto tools = SpirvToolsIdentity();
+		return SpirvPatchCacheHash(&tools, sizeof(tools), hash);
+	}();
+	return SpirvPatchCacheHash(&G->IniParamsReg, sizeof(G->IniParamsReg), identity);
 }
 
 template <typename T, size_t Extent>
@@ -94,108 +71,68 @@ bool SpirvPatchCacheEnabled()
 	return G->vk_cache_patched_shaders && G->SHADER_CACHE_PATH[0];
 }
 
-bool SpirvPatchCacheLoad(const SpirvPatchCacheKey &key, SpirvPatchOutcome *outcome, SpirvPatched *patched, std::string *groups)
+SpirvPatchCache::SpirvPatchCache(SpirvPatchCacheKey input)
+	: key(std::move(input)), file(G->SHADER_CACHE_PATH, ShaderCache::Kind::Vulkan, {
+		key.shader, environment(), key.groups,
+		SpirvPatchCacheHash(key.entry.data(), key.entry.size(), key.declarations ^ key.ini_params ^ key.code),
+		uint32_t(key.stage), key.source_size})
+{}
+
+bool SpirvPatchCache::load(SpirvPatchOutcome *outcome, SpirvPatched *patched, std::string *groups) const
 {
 	std::vector<BYTE> data;
-	wchar_t path[MAX_PATH];
-	std::span<const BYTE> payload;
-	std::string entry;
-	Header header{};
-	LARGE_INTEGER size;
-	HANDLE file;
-	DWORD read;
-	bool usable = false, valid = false;
-
-	if (!path_of(key, path) || rejected_paths.contains(path))
+	std::vector<uint32_t> indices;
+	Header header;
+	if (rejected_paths.contains(file.filename()) || !file.load(data, indices, 0) || data.size() < sizeof(header))
 		return false;
-	// Sharing deletion for another process to write over it meanwhile
-	file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (file == INVALID_HANDLE_VALUE)
+	memcpy(&header, data.data(), sizeof(header));
+	std::span<const BYTE> payload = std::span(data).subspan(sizeof(header));
+	if (header.code != key.code || header.declarations != key.declarations || header.ini_params != key.ini_params || header.entry_bytes != key.entry.size()
+		|| header.entry_bytes + uint64_t(header.code_words) * 4 + uint64_t(header.set_words) * 4
+			+ uint64_t(header.declaration_count) * 8 + header.groups_bytes != payload.size()
+		|| (!key.entry.empty() && memcmp(payload.data(), key.entry.data(), key.entry.size())))
 		return false;
-	if (GetFileSizeEx(file, &size) && size.QuadPart >= (LONGLONG)sizeof(Header) && size.QuadPart < 64 << 20) {
-		data.resize((size_t)size.QuadPart);
-		valid = ReadFile(file, data.data(), (DWORD)data.size(), &read, NULL) && read == data.size();
-	}
-	CloseHandle(file);
+	payload = payload.subspan(header.entry_bytes);
+	if (header.outcome == uint32_t(SpirvPatchOutcome::NO_MATCH)) {
+		if (header.code_words || header.set_words || header.declaration_count)
+			return false;
+	} else if (header.outcome != uint32_t(SpirvPatchOutcome::PATCHED) || !header.code_words)
+		return false;
 
-	if (valid) {
-		memcpy(&header, data.data(), sizeof(header));
-		payload = std::span(data).subspan(sizeof(header));
-		valid = header.magic == MAGIC && header.format == FORMAT
-			&& header.checksum == SpirvPatchCacheHash(payload.data(), payload.size());
+	SpirvPatched made;
+	made.code.resize(header.code_words);
+	take(payload, std::span(made.code));
+	if (!made.code.empty() && made.code.front() != SPIRV_MAGIC)
+		return false;
+	for (uint32_t i = 0; i < header.set_words; ++i) {
+		uint32_t word;
+		take(payload, std::span(&word, 1));
+		if (word >= made.code.size())
+			return false;
+		made.set_words.push_back(word);
 	}
-	// One for another configuration is written over once patched, not
-	// deleted: it would be of no use either way
-	valid = valid && header.entry_bytes + (uint64_t)header.code_words * 4 + (uint64_t)header.set_words * 4
-		+ (uint64_t)header.declaration_count * 8 + header.groups_bytes == payload.size();
-	if (valid && header.environment == environment() && header.shader == key.shader && header.code == key.code
-	    && header.groups == key.groups && header.declarations == key.declarations && header.stage == (uint32_t)key.stage
-	    && header.ini_params == key.ini_params) {
-		SpirvPatched made;
-		std::string names;
-
-		entry.resize(header.entry_bytes);
-		made.code.resize(header.code_words);
-		made.set_words.resize(header.set_words);
-		made.declarations.resize(header.declaration_count);
-		names.resize(header.groups_bytes);
-		take(payload, std::span(entry));
-		take(payload, std::span(made.code));
-		for (size_t &word : made.set_words) {
-			uint32_t taken;
-			take(payload, std::span(&taken, 1));
-			if (taken >= made.code.size()) {
-				valid = false;
-				break;
-			}
-			word = taken;
-		}
-		if (valid) {
-			for (SpirvDeclaration &declaration : made.declarations) {
-				uint32_t taken[2];
-				take(payload, std::span(taken));
-				declaration.kind = static_cast<SpirvDeclarationKind>(taken[0]);
-				declaration.reg = taken[1];
-			}
-			take(payload, std::span(names));
-		}
-		if (header.outcome == static_cast<uint32_t>(std::to_underlying(SpirvPatchOutcome::PATCHED)))
-			valid = valid && !made.code.empty() && made.code[0] == SPIRV_MAGIC;
-		else
-			valid = valid && header.outcome == static_cast<uint32_t>(std::to_underlying(SpirvPatchOutcome::NO_MATCH)) && made.code.empty();
-		usable = valid && entry == key.entry;
-		if (usable) {
-			*outcome = (SpirvPatchOutcome)header.outcome;
-			*patched = std::move(made);
-			*groups = std::move(names);
-		}
+	for (uint32_t i = 0; i < header.declaration_count; ++i) {
+		uint32_t fields[2];
+		take(payload, std::span(fields));
+		auto kind = SpirvDeclarationKind(fields[0]);
+		if (!((kind == SpirvDeclarationKind::TEXTURE2D && fields[1] < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			|| (kind == SpirvDeclarationKind::SAMPLER && fields[1] < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)
+			|| (kind == SpirvDeclarationKind::INI_PARAMS && fields[1] == uint32_t(G->IniParamsReg))))
+			return false;
+		made.declarations.push_back({kind, fields[1]});
 	}
-	if (!valid) {
-		VkDumpNote("*** ShaderRegex: %S in the cache is damaged and is deleted\n", wcsrchr(path, L'\\') + 1);
-		DeleteFileW(path);
-	}
-	return usable;
+	groups->assign(reinterpret_cast<const char*>(payload.data()), header.groups_bytes);
+	*outcome = SpirvPatchOutcome(header.outcome);
+	*patched = std::move(made);
+	return true;
 }
 
-void SpirvPatchCacheSave(const SpirvPatchCacheKey &key, SpirvPatchOutcome outcome, const SpirvPatched &patched, const std::string &groups)
+std::vector<BYTE> SpirvPatchCache::encode(SpirvPatchOutcome outcome, const SpirvPatched &patched, const std::string &groups) const
 {
 	std::vector<BYTE> data(sizeof(Header));
-	wchar_t path[MAX_PATH], temp[MAX_PATH];
 	Header header = {};
-	HANDLE file;
-	DWORD written;
-	bool done;
-
-	if (outcome == SpirvPatchOutcome::FAILED || !path_of(key, path))
-		return;
-	header.magic = MAGIC;
-	header.format = FORMAT;
-	header.environment = environment();
-	header.shader = key.shader;
 	header.code = key.code;
-	header.groups = key.groups;
 	header.declarations = key.declarations;
-	header.stage = key.stage;
 	header.ini_params = key.ini_params;
 	header.outcome = std::to_underlying(outcome);
 	header.entry_bytes = (uint32_t)key.entry.size();
@@ -216,27 +153,12 @@ void SpirvPatchCacheSave(const SpirvPatchCacheKey &key, SpirvPatchOutcome outcom
 		}
 	}
 	append(data, std::span(groups));
-	header.checksum = SpirvPatchCacheHash(data.data() + sizeof(Header), data.size() - sizeof(Header));
 	memcpy(data.data(), &header, sizeof(header));
-
-	// Whole or not at all, also with another process writing the same one
-	if (_snwprintf_s(temp, MAX_PATH, _TRUNCATE, L"%ls.%lu.%lu.tmp", path, GetCurrentProcessId(), GetCurrentThreadId()) <= 0)
-		return;
-	file = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (file == INVALID_HANDLE_VALUE)
-		return;
-	done = WriteFile(file, data.data(), (DWORD)data.size(), &written, NULL) && written == data.size();
-	CloseHandle(file);
-	if (!done || !MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING))
-		DeleteFileW(temp);
+	return data;
 }
 
-void SpirvPatchCacheDrop(const SpirvPatchCacheKey &key)
+void SpirvPatchCache::drop() const
 {
-	wchar_t path[MAX_PATH];
-
-	if (path_of(key, path)) {
-		rejected_paths.insert(path);
-		DeleteFileW(path);
-	}
+	rejected_paths.insert(file.filename());
+	DeleteFileW(file.filename().c_str());
 }

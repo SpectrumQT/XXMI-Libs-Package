@@ -59,7 +59,7 @@ private:
 };
 
 extern SRWLOCK file_buffer_lock;
-void ConfigureResourceCache(unsigned size_mb, unsigned percent, unsigned idle_seconds);
+void ConfigureResourceCache(int size_mb, unsigned percent, unsigned idle_seconds, unsigned cache_seconds);
 void ConfigureWicCache(const std::wstring &directory, unsigned size_mb);
 void MaintainResourceFiles(ID3D11Device *device);
 void ConfigureResourceStats(bool enabled);

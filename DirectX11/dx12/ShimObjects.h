@@ -116,6 +116,7 @@ struct ShimResource {
 	// the fence of the submission that use is in, whether it is evicted,
 	// and where it is among the resources that may be
 	ULONGLONG used_time;
+	ULONGLONG previous_use = 0;
 	ULONGLONG restored_time = 0;
 	UINT64 used_fence;
 	bool evicted;

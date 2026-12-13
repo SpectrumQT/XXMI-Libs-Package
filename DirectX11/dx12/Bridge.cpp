@@ -1225,7 +1225,8 @@ static ID3D12Fence *residency_fence;
 static std::mutex residency_lock;
 static std::atomic<UINT64> residency_asked;
 
-static HRESULT enqueue_make_resident(ID3D12Pageable *pageable, Dx12ResourceCreationTiming *timing = nullptr)
+static HRESULT enqueue_make_resident(ID3D12Pageable *pageable, Dx12ResourceCreationTiming *timing = nullptr,
+		D3D12_RESIDENCY_FLAGS flags = D3D12_RESIDENCY_FLAG_NONE)
 {
 	LARGE_INTEGER start, acquired, end;
 
@@ -1236,7 +1237,7 @@ static HRESULT enqueue_make_resident(ID3D12Pageable *pageable, Dx12ResourceCreat
 	if (timing)
 		QueryPerformanceCounter(&acquired);
 	UINT64 value = residency_asked + 1;
-	HRESULT hr = residency_device->EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, 1, &pageable, residency_fence, value);
+	HRESULT hr = residency_device->EnqueueMakeResident(flags, 1, &pageable, residency_fence, value);
 	if (timing) {
 		QueryPerformanceCounter(&end);
 		timing->residency_lock_ticks += acquired.QuadPart - start.QuadPart;
@@ -1374,6 +1375,42 @@ void Dx12ShimResidencyWait(ID3D12CommandQueue *queue)
 		Dx12GpuTimingWaited(queue, residency_fence, value, true);
 }
 
+static void restored(ShimResource *resource)
+{
+	resource->evicted = false;
+	resource->restored_time = present_time;
+	dx12_memory.evicted--;
+	dx12_memory.evicted_bytes -= resource->allocated;
+	dx12_memory.restores++;
+	dx12_memory.restore_bytes += resource->allocated;
+}
+
+static void prefetch_companion(ULONGLONG last, ULONGLONG previous)
+{
+	static UINT checked;
+	if (!previous || !last || !residency_device || !G->dx12_evict_idle || checked == presents)
+		return;
+	checked = presents;
+	DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+	if (!Dx12ShimProcessMemory(&memory) || !memory.Budget)
+		return;
+	const UINT64 limit = memory.Budget / 100 * std::min<UINT>(75, G->dx12_evict_budget_percent);
+	if (memory.CurrentUsage >= limit)
+		return;
+	// One small allocation used in both of the same preceding frames.
+	// Speculation must never trigger the synchronous fallback or evict others.
+	for (auto *other : residents) {
+		if (!other->evicted || other->used_time != last || other->previous_use != previous
+				|| other->allocated > std::min<UINT64>(32ull << 20, limit - memory.CurrentUsage))
+			continue;
+		if (SUCCEEDED(enqueue_make_resident(other->resource, nullptr, D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET))) {
+			restored(other);
+			Dx12DumpNote("Prefetched %llu bytes used with a restored resource in both previous uses\n", other->allocated);
+		}
+		break;
+	}
+}
+
 bool Dx12ShimUseResource(ShimResource *resource)
 {
 	if (ShimNative())
@@ -1383,7 +1420,11 @@ bool Dx12ShimUseResource(ShimResource *resource)
 	ID3D12Pageable *pageable = resource->resource;
 	HRESULT hr;
 
-	resource->used_time = present_time;
+	const auto last = resource->used_time, previous = resource->previous_use;
+	if (last != present_time) {
+		resource->previous_use = last;
+		resource->used_time = present_time;
+	}
 	resource->used_fence = Dx12ShimPendingFence();
 	if (!resource->evicted)
 		return true;
@@ -1410,12 +1451,8 @@ bool Dx12ShimUseResource(ShimResource *resource)
 		dx12_memory.restore_failures++;
 		return false;
 	}
-	resource->evicted = false;
-	resource->restored_time = present_time;
-	dx12_memory.evicted--;
-	dx12_memory.evicted_bytes -= resource->allocated;
-	dx12_memory.restores++;
-	dx12_memory.restore_bytes += resource->allocated;
+	restored(resource);
+	prefetch_companion(last, previous);
 	return true;
 }
 

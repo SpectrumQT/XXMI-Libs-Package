@@ -14,6 +14,25 @@ enabled, once per allocation even when several names share it. These sizes
 exclude alignment, driver overhead and backend mirrors. They do not measure
 residency and should not be added to process totals.
 
+To exercise pressure recovery, use an isolated run with a file buffer of
+at least 1 MiB, a stride dividing its length and a single command such as
+`cs-t0 = copy ResourceInput`. Unbind it after use. Read a known value
+through the slot with `store` before and after the idle interval. On D3D11
+and native Vulkan, lower `Rendering.resource_evict_budget_percent` below
+the observed usage ratio and set `Rendering.resource_evict_idle_seconds=1`.
+Allow multiple 60-frame checks after the idle interval for the background
+read and release. The cumulative suspended bytes should rise once, then
+restored bytes should rise on reuse. Test with an unchanged file and with
+the test copy removed after suspension. A file changed before suspension
+must keep its GPU allocation. A driver can retain freed storage.
+
+Compare with a resident run (`resource_evict_budget_percent=0`) and first
+loads with `prefetch_resource_files` off and on. Record the first affected
+frame separately from steady-state time. The OS can cache all file reads.
+On D3D12 use `dx12_evict_budget_percent` and `dx12_evict_idle_seconds`
+instead, and check residency failures in the D3D12 report. Keep stress
+settings in the test directory.
+
 The harness windows are hidden by default. Set `XH_VISIBLE=1` to show them,
 for example `XH_VISIBLE=1 bash tools/harness/dx12/check.sh`. Rendering, GPU
 copies and presents still run with a hidden window. The `skin` stall

@@ -1096,8 +1096,8 @@ static void set_input_slots_read(Dx12PipelineInfo *info, const D3D12_SHADER_BYTE
 Dx12PipelineInfo::~Dx12PipelineInfo()
 {
 	for (auto &variant : variants) {
-		if (variant.second)
-			variant.second->Release();
+		if (variant.pipeline)
+			variant.pipeline->Release();
 	}
 	if (root_signature)
 		root_signature->Release();
@@ -1344,6 +1344,25 @@ static const char* stage_list(UINT stages, char *text, size_t size)
 	return text;
 }
 
+static UINT64 variant_key(const Dx12PipelineVariantDesc *variant)
+{
+	UINT64 key = variant->layout_hash;
+	for (auto shader : variant->shaders)
+		key = key * 0x9e3779b97f4a7c15ull ^ (shader ? shader->hash : 0);
+	key = key * 0x9e3779b97f4a7c15ull ^ variant->removed_stages;
+	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)(uintptr_t)variant->root_signature;
+	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->blend_override;
+	if (variant->blend_override)
+		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(&variant->blend, sizeof(variant->blend));
+	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->sample_mask_override;
+	if (variant->sample_mask_override)
+		key = key * 0x9e3779b97f4a7c15ull ^ variant->sample_mask;
+	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->depth_stencil_override;
+	if (variant->depth_stencil_override)
+		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(&variant->depth_stencil, sizeof(variant->depth_stencil));
+	return key;
+}
+
 static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
 		const char **why_failed, bool &retry_patch, bool preparing)
 {
@@ -1358,8 +1377,7 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 	ID3D12Device2 *device2 = NULL;
 	const Dx12ShaderInfo *shaders[DX12_STAGE_COUNT];
 	const char *failed = NULL;
-	UINT64 key = variant->layout_hash;
-	UINT mod_stages = 0, changed_stages, patched = 0;
+	UINT mod_stages = 0, patched = 0;
 	Dx12ShaderStage stage;
 	char stages[32];
 	size_t pos, size;
@@ -1371,28 +1389,8 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 		shaders[stage] = variant->shaders[stage] ? variant->shaders[stage] : info->shaders[stage];
 		if (variant->shaders[stage])
 			mod_stages |= 1u << stage;
-		key = key * 0x9e3779b97f4a7c15ull ^ (variant->shaders[stage] ? variant->shaders[stage]->hash : 0);
 	}
-	key = key * 0x9e3779b97f4a7c15ull ^ variant->removed_stages;
-	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)(uintptr_t)variant->root_signature;
-	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->blend_override;
-	if (variant->blend_override)
-		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(&variant->blend, sizeof(variant->blend));
-	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->sample_mask_override;
-	if (variant->sample_mask_override)
-		key = key * 0x9e3779b97f4a7c15ull ^ variant->sample_mask;
-	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->depth_stencil_override;
-	if (variant->depth_stencil_override)
-		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(&variant->depth_stencil, sizeof(variant->depth_stencil));
-	changed_stages = mod_stages | variant->removed_stages;
-
-	for (const auto &made : info->variants) {
-		if (made.first == key) {
-			if (why_failed && !made.second)
-				*why_failed = "it could not be made before";
-			return made.second;
-		}
-	}
+	UINT changed_stages = mod_stages | variant->removed_stages;
 
 	auto start = preparing ? ShaderStats::now() : 0;
 	if (!elements) {
@@ -1555,8 +1553,6 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 	if (why_failed && !pipeline)
 		*why_failed = failed ? failed : "D3D12 refused it";
 
-	if (pipeline || !preparing)
-		info->variants.emplace_back(key, pipeline);
 	if (pipeline)
 		ShaderStats::pipeline_prepare.elapsed(start);
 	return pipeline;
@@ -1565,14 +1561,36 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
 		const char **why_failed, bool &retry_patch, bool preparing)
 {
-	if (!TryAcquireSRWLockExclusive(&info->variants_lock)) {
-		if (preparing)
-			return nullptr;
+	const auto key = variant_key(variant);
+	auto &variants = info->variants;
+	AcquireSRWLockExclusive(&info->variants_lock);
+	for (;;) {
+		auto entry = std::ranges::find(variants, key, &Dx12PipelineInfo::Variant::key);
+		if (entry == variants.end())
+			break;
+		if (!entry->creating || preparing) {
+			auto pipeline = entry->pipeline;
+			ReleaseSRWLockExclusive(&info->variants_lock);
+			if (why_failed && !pipeline && !preparing)
+				*why_failed = "it could not be made before";
+			return pipeline;
+		}
 		ShaderStats::Timer wait(ShaderStats::draw_wait);
-		AcquireSRWLockExclusive(&info->variants_lock);
+		SleepConditionVariableSRW(&info->variant_ready, &info->variants_lock, INFINITE, 0);
 	}
-	auto pipeline = make_variant(info, device, variant, why_failed, retry_patch, preparing);
+	variants.push_back({key, nullptr, true});
 	ReleaseSRWLockExclusive(&info->variants_lock);
+
+	auto pipeline = make_variant(info, device, variant, why_failed, retry_patch, preparing);
+
+	AcquireSRWLockExclusive(&info->variants_lock);
+	auto entry = std::ranges::find(variants, key, &Dx12PipelineInfo::Variant::key);
+	if (retry_patch || (!pipeline && preparing))
+		variants.erase(entry);
+	else
+		*entry = {key, pipeline, false};
+	ReleaseSRWLockExclusive(&info->variants_lock);
+	WakeAllConditionVariable(&info->variant_ready);
 	return pipeline;
 }
 

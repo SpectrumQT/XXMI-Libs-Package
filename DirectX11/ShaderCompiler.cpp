@@ -70,7 +70,8 @@ static ShaderCache::File compiled_shader_file(const wstring &directory, ShaderCa
 		const void *data, size_t size, const string &path, const string &model, UINT flags,
 		const D3D_SHADER_MACRO *macros, const vector<wstring> &args = {})
 {
-	uint32_t options = crc32c_hw(0, model.c_str(), model.size() + 1);
+	// Older DXC entries may have discarded diagnostics when saving bytecode.
+	uint32_t options = crc32c_hw(kind == Kind::DXBC ? 0 : 1, model.c_str(), model.size() + 1);
 	for (; macros && macros->Name; ++macros) {
 		options = crc32c_hw(options, macros->Name, strlen(macros->Name) + 1);
 		if (macros->Definition)
@@ -128,7 +129,7 @@ struct Compilation {
 	uint64_t bytes() const
 	{
 		uint64_t total = pending ? sizeof(*pending) + pending->file.filename().capacity() * sizeof(wchar_t) : 0;
-		total += source.capacity() + bytecode->GetBufferSize()
+		total += source.capacity() + errors.capacity() + bytecode->GetBufferSize()
 			+ (messages ? messages->GetBufferSize() : 0) + includes.capacity() * sizeof(ShaderIncludeFile);
 		for (const auto &file : includes)
 			total += file.path.capacity() * sizeof(wchar_t) + (file.contents ? file.contents->capacity() : 0);
@@ -207,11 +208,11 @@ static void compile_dxc(const Request &request, Compilation &out)
 			Dx12DxcCompile(out.source.data(), out.source.size(), path, stage.target, stage.macros,
 				request.flags, request.recursive_include > 0 ? Dx12HlslInput::Recursive : Dx12HlslInput::Original,
 				&out.bytecode, &out.errors, args);
-		if (out.bytecode && file)
+		if (out.bytecode && file && out.errors.empty())
 			out.pending = store_cached_shader(*file, out.bytecode.Get());
 	}
 	// Non-recursive DXC lookup may switch from the working directory to a newly created local header.
-	out.reusable = file && out.errors.empty() && (request.recursive_include > 0 || out.includes.empty());
+	out.reusable = file && (request.recursive_include > 0 || out.includes.empty());
 }
 
 struct Job {

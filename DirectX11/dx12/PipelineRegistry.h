@@ -224,10 +224,14 @@ struct Dx12PipelineInfo {
 	// of the subobject that ended the reading before the end
 	UINT stream_bytes = 0, stream_read = 0, stream_stopped_at = 0;
 	ID3D12RootSignature *root_signature = NULL;
-	// The pipelines created of it that way by the key Dx12PipelineVariant
-	// makes of what differs, NULL for one that could not be. Referenced.
+	struct Variant {
+		UINT64 key;
+		ID3D12PipelineState *pipeline;
+		bool creating;
+	};
 	mutable SRWLOCK variants_lock = SRWLOCK_INIT;
-	mutable std::vector<std::pair<UINT64, ID3D12PipelineState*>> variants;
+	mutable CONDITION_VARIABLE variant_ready = CONDITION_VARIABLE_INIT;
+	mutable std::vector<Variant> variants;
 
 	~Dx12PipelineInfo();
 };

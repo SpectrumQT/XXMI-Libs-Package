@@ -35,9 +35,11 @@ The six managed subdirectories of `cache_directory\Shaders\v2` share
 space in `xxmi-usage` before replacing a file. Reservations can overestimate
 space until the next capacity check, which recounts the files and removes
 the oldest managed entries if necessary. A contended or unwritable directory
-can skip a write. D3D11, D3D12 and Vulkan queue patch writes in the background.
-Writes still pending at process exit may be lost. Previous formats are ignored
-and left in place.
+can skip a write. D3D11, D3D12 and Vulkan queue both patch and CustomShader
+writes in the background. Queued CustomShader bytecode is available before
+publication. Reusing a retained compilation retries a failed write. Writes
+still pending at process exit may be lost. Previous formats are ignored and
+left in place.
 
 `shader_cache_memory_mb` (128 MiB by default) limits retained CustomShader
 sources, includes, diagnostics and bytecode across reloads. Set it to zero

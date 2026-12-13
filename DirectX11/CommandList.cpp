@@ -9212,7 +9212,15 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 		|| override_type == CustomResourceType::STRUCTURED_BUFFER
 		|| override_type == CustomResourceType::RAW_BUFFER;
 	if (!filename.empty() || buffer) {
-		resource = filename.empty() ? SubstantiateBuffer(mOrigDevice1) : LoadFile(mOrigDevice1, buffer);
+		if (suspended) {
+			resource = RestoreBuffer(mOrigDevice1);
+			if (!resource) {
+				substantiated = false;
+				return;
+			}
+		} else {
+			resource = filename.empty() ? SubstantiateBuffer(mOrigDevice1) : LoadFile(mOrigDevice1, buffer);
+		}
 		if (!resource && direct_shader_buffer) {
 			direct_shader_buffer = false;
 			has_shader_copy = false;
@@ -9489,6 +9497,9 @@ void CustomResource::OverrideOutOfBandInfo(DXGI_FORMAT *format, UINT *stride)
 
 void CustomResource::ResetRuntimeState()
 {
+	file_buffer_view.Reset();
+	suspended.reset();
+	buffer_last_use = buffer_restored = 0;
 	direct_shader_buffer = false;
 	vk_buffer_binding.reset();
 	if (resource) {
@@ -16208,11 +16219,15 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 		dst_info.size = (UINT)src.member_args[1].GetValue(state);
 	}
 
-	const auto *file = src.StaticCustomResource();
+	auto *file = src.StaticCustomResource();
 	const bool direct = file && file->direct_shader_buffer && file->resource == src_info.resource
 		&& options == ResourceCopyOptions::COPY && dst_target.type == ResourceCopyTargetType::SHADER_RESOURCE
 		&& !cache.source_region && !src_info.offset && !src_info.view && src_info.format == DXGI_FORMAT_UNKNOWN
 		&& src_info.stride == file->stride && src_info.size == file->buf_size;
+	if (direct) {
+		cache.view = file->file_buffer_view.GetAddressOf();
+		file->buffer_last_use = GetTickCount64();
+	}
 	if ((options & ResourceCopyOptions::COPY_MASK) && !direct)
 		have_destination = CopyToCachedResource(state, dst_target, &src_info, cache, &dst_info);
 	else
@@ -17572,6 +17587,11 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 	if (fixed_source && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG && TryBindReference(state, deferred))
 		return;
 
+	std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockShared)> residency(nullptr, ReleaseSRWLockShared);
+	if (auto *source = src.StaticCustomResource(); source && source->has_shader_copy && source->parsed_targets == 1) {
+		AcquireSRWLockShared(&file_buffer_lock);
+		residency.reset(&file_buffer_lock);
+	}
 	ResourceCopyInfo src_info;
 	src_info.resource = src.GetResource(state, &src_info, (options & ResourceCopyOptions::REFERENCE) ? &dst : nullptr);
 	CopyResolvedSource(state, src_info, deferred);

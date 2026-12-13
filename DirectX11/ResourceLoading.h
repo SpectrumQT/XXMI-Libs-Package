@@ -58,7 +58,8 @@ private:
 	std::shared_ptr<const uint8_t> cached;
 };
 
-void ConfigureResourceCache(unsigned size_mb);
+extern SRWLOCK file_buffer_lock;
+void ConfigureResourceCache(unsigned size_mb, unsigned percent, unsigned idle_seconds);
 void ConfigureWicCache(const std::wstring &directory, unsigned size_mb);
 void MaintainResourceFiles(ID3D11Device *device);
 void ConfigureResourceStats(bool enabled);

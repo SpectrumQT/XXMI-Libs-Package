@@ -817,6 +817,9 @@ public:
 	unsigned parsed_targets = 0;
 	bool has_shader_copy = false;
 	bool direct_shader_buffer = false;
+	ULONGLONG buffer_last_use = 0, buffer_restored = 0;
+	Microsoft::WRL::ComPtr<ID3D11View> file_buffer_view;
+	std::shared_ptr<struct SuspendedBuffer> suspended;
 
 	// Used to override description when copying or synthesise resources
 	// from scratch:
@@ -875,6 +878,7 @@ public:
 
 private:
 	ID3D11Resource *LoadFile(ID3D11Device *device, bool buffer);
+	ID3D11Resource *RestoreBuffer(ID3D11Device *device);
 	bool ShareableFromFile(D3D11_BIND_FLAG effective_bind_flags);
 	D3D11_BUFFER_DESC BufferDesc(UINT size);
 	ID3D11Buffer *CreateBuffer(ID3D11Device *device, const D3D11_BUFFER_DESC &desc, const void *data);

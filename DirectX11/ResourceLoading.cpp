@@ -65,6 +65,9 @@ struct CachedSource {
 static std::mutex source_lock;
 static std::list<CachedSource> sources;
 static std::atomic<UINT64> source_limit{}, source_bytes{}, source_hits{};
+SRWLOCK file_buffer_lock = SRWLOCK_INIT;
+static std::atomic<unsigned> evict_percent{}, evict_idle_ms{};
+static std::atomic<UINT64> suspended_bytes{}, restored_bytes{};
 
 struct BufferUpload {
 	CachedSource source;
@@ -150,14 +153,21 @@ static ID3D11Buffer *TakePreparedBuffer(ID3D11Device *device, const FileIdentity
 
 static void TrimSources(UINT64 limit, ULONGLONG now)
 {
-	while (!sources.empty() && (source_bytes > limit || now - sources.front().used >= 30000)) {
-		source_bytes -= sources.front().capacity;
-		sources.pop_front();
+	for (auto it = sources.begin(); it != sources.end() && (source_bytes > limit || now >= it->used + 30000); ) {
+		// The only remaining copy of a suspended buffer is not disposable.
+		if (it->bytes.use_count() != 1) {
+			++it;
+			continue;
+		}
+		source_bytes -= it->capacity;
+		it = sources.erase(it);
 	}
 }
 
-void ConfigureResourceCache(unsigned size_mb)
+void ConfigureResourceCache(unsigned size_mb, unsigned percent, unsigned idle_seconds)
 {
+	evict_percent = percent;
+	evict_idle_ms = idle_seconds * 1000;
 	std::shared_ptr<BufferUpload> cancelled;
 	{
 		std::lock_guard lock(upload_lock);
@@ -199,6 +209,8 @@ void FileContents::retain(const D3D11_BUFFER_DESC &desc)
 		return;
 	const auto now = GetTickCount64();
 	TrimSources(source_limit - capacity, now);
+	if (source_bytes + capacity > source_limit)
+		return;
 	cached.reset(std::exchange(buffer, nullptr), [](uint8_t *p) { VirtualFree(p, 0, MEM_RELEASE); });
 	sources.push_back({identity, cached, capacity, now, desc.ByteWidth == size ? desc : D3D11_BUFFER_DESC{}});
 	source_bytes += capacity;
@@ -743,6 +755,108 @@ static void ShareFileResource(const SharedResourceKey &key, const std::wstring &
 	std::lock_guard<std::mutex> lock(shared_resources_lock);
 	shared_resources[identity.size].push_back({ key, path, identity, resource, hash, full_hash, png_srgb, ++serial });
 	resource->AddRef();
+}
+
+struct SuspendedBuffer {
+	SharedResourceKey key;
+	FileIdentity identity;
+	uint32_t hash;
+	std::shared_ptr<const uint8_t> bytes;
+};
+
+static bool SuspendBuffer(CustomResource &file)
+{
+	// D3D11 can keep a resource alive internally without increasing its
+	// public COM count for the view. Drop our idle view before counting.
+	auto *view = file.file_buffer_view.Get();
+	if (!view)
+		return false;
+	view->AddRef();
+	if (view->Release() != 1)
+		return false;
+	file.file_buffer_view.Reset();
+	auto *resource = file.resource;
+	{
+		std::scoped_lock lock(shared_resources_lock, source_lock);
+		auto bucket = shared_resources.find(file.buf_size);
+		if (bucket == shared_resources.end())
+			return false;
+		auto &entries = bucket->second;
+		auto entry = std::find_if(entries.begin(), entries.end(), [&](const SharedEntry &e) { return e.resource == resource; });
+		if (entry == entries.end() || !entry->aliases.empty())
+			return false;
+		// Only the section and this registry may hold the buffer.
+		resource->AddRef();
+		if (resource->Release() != 2)
+			return false;
+		auto source = std::find_if(sources.begin(), sources.end(), [&](const CachedSource &s) { return s.identity == entry->identity; });
+		if (source == sources.end())
+			return false;
+		file.suspended = std::make_shared<SuspendedBuffer>(entry->key, entry->identity, entry->hash, source->bytes);
+		entries.erase(entry);
+		if (entries.empty())
+			shared_resources.erase(bucket);
+	}
+	file.resource = nullptr;
+	file.device = nullptr;
+	file.is_null = true;
+	file.substantiated = false;
+	resource->Release();
+	resource->Release();
+	suspended_bytes += file.buf_size;
+	return true;
+}
+
+ID3D11Resource *CustomResource::RestoreBuffer(ID3D11Device *device)
+{
+	auto &saved = *suspended;
+	saved.key.device = device;
+	auto *restored = FindByIdentity(saved.key, saved.identity, false);
+	if (!restored) {
+		D3D11_BUFFER_DESC desc{saved.key.byte_width, D3D11_USAGE_DEFAULT, saved.key.bind_flags, 0,
+			saved.key.misc_flags, saved.key.structure_stride};
+		restored = TakePreparedBuffer(device, saved.identity, desc);
+		if (!restored)
+			restored = CreateBuffer(device, desc, saved.bytes.get());
+		if (!restored)
+			return nullptr;
+		TrackResourceAllocation(restored, ResourceOrigin::File);
+		if (dx12_shim && device == dx12_shim->shim_device && ShimNative())
+			ShimResourceOf(restored)->read_only_file = true;
+		ShareFileResource(saved.key, filename, saved.identity, restored, saved.hash, false);
+	}
+	buffer_restored = GetTickCount64();
+	restored_bytes += buf_size;
+	suspended.reset();
+	return restored;
+}
+
+static void TrimFileBuffers(ID3D11Device *device, ULONGLONG now)
+{
+	const unsigned percent = evict_percent;
+	if (!percent || (dx12_shim && device == dx12_shim->shim_device && !ShimNative()))
+		return;
+	DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+	if (!QueryLocalMemory(device, &memory) || !memory.Budget || memory.CurrentUsage <= memory.Budget / 100 * percent)
+		return;
+	if (!TryAcquireSRWLockExclusive(&file_buffer_lock))
+		return;
+	std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockExclusive)> residency(&file_buffer_lock, ReleaseSRWLockExclusive);
+	if (!TryEnterCriticalSection(&G->mCriticalSection))
+		return;
+	std::unique_ptr<CRITICAL_SECTION, decltype(&LeaveCriticalSection)> config(&G->mCriticalSection, LeaveCriticalSection);
+	std::vector<CustomResource*> cold;
+	for (auto &[name, file] : customResources) {
+		if (file.has_shader_copy && file.parsed_targets == 1 && file.direct_shader_buffer && file.device == device
+				&& file.resource && file.buffer_last_use && now >= file.buffer_last_use + evict_idle_ms
+				&& (!file.buffer_restored || now >= file.buffer_restored + 60000))
+			cold.push_back(&file);
+	}
+	std::sort(cold.begin(), cold.end(), [](auto *a, auto *b) { return a->buffer_last_use < b->buffer_last_use; });
+	for (auto *file : cold) {
+		if (SuspendBuffer(*file))
+			break;
+	}
 }
 
 void ReleaseSharedFileResources(ID3D11Device *device)
@@ -1534,10 +1648,11 @@ void MaintainResourceFiles(ID3D11Device *device)
 		PrepareReloadBuffer(device);
 	if (source_bytes.load(std::memory_order_relaxed) && !(G->frame_no.load(std::memory_order_relaxed) % 60)) {
 		const auto now = GetTickCount64();
+		TrimFileBuffers(device, now);
 		std::shared_ptr<BufferUpload> expired;
 		{
 			std::lock_guard lock(upload_lock);
-			if (pending_upload && (pending_upload->device.Get() != device || now - pending_upload->requested > 2000))
+			if (pending_upload && (pending_upload->device.Get() != device || now > pending_upload->requested + 2000))
 				expired = std::move(pending_upload);
 		}
 		std::lock_guard lock(source_lock);
@@ -1556,6 +1671,7 @@ void MaintainResourceFiles(ID3D11Device *device)
 	const bool known = QueryLocalMemory(device, &gpu);
 	LogInfo("  Resource source cache: %llu bytes, %llu hits\n", source_bytes.load(), source_hits.load());
 	LogInfo("  Background buffer uploads: %llu requested, %llu used\n", uploads_started.load(), uploads_used.load());
+	LogInfo("  File buffer bytes since startup: %llu suspended, %llu restored\n", suspended_bytes.load(), restored_bytes.load());
 	UINT64 idle;
 	{
 		std::lock_guard lock(read_buffers_lock);
@@ -1721,7 +1837,8 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 	const size_t length = (size_t)file.identity.size;
 	if (!result && share && desc.ByteWidth <= length)
 		file.reuse();
-	bool direct = !result && length >= 2 * read_chunk_size && dx12_shim && device == dx12_shim->shim_device
+	const bool keep_source = direct_shader_buffer && share && length <= source_limit && ShimNative();
+	bool direct = !result && !keep_source && length >= 2 * read_chunk_size && dx12_shim && device == dx12_shim->shim_device
 		&& (buffer ? desc.ByteWidth == length && desc.Usage == D3D11_USAGE_DEFAULT
 			&& !(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)
 			&& !(G->extended_rendering && (desc.BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)))

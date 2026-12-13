@@ -1156,13 +1156,15 @@ static bool resource_idle(ShimResource *resource, ULONGLONG idle_since)
 
 // Evicts the resources idle since then, oldest first, until that many bytes
 // are freed. Whether any was.
-static bool evict(UINT64 bytes, ULONGLONG idle_since)
+static bool evict(UINT64 bytes, ULONGLONG idle_since, bool emergency = false)
 {
 	std::vector<std::pair<ULONGLONG, ShimResource*>> idle;
 	std::vector<ID3D12Pageable*> pageables;
 	UINT64 freed = 0;
 
 	for (ShimResource *resource : residents) {
+		if (!emergency && resource->restored_time && present_time - resource->restored_time < 60000)
+			continue;
 		if (resource_idle(resource, idle_since))
 			idle.push_back({ resource->used_time, resource });
 	}
@@ -1203,11 +1205,13 @@ static void evict_idle()
 	evicted_time = present_time;
 	if (!G->dx12_evict_idle)
 		return;
-	if (!Dx12ShimProcessMemory(&memory))
+	if (!Dx12ShimProcessMemory(&memory) || !memory.Budget)
 		return;
 	limit = memory.Budget / 100 * G->dx12_evict_budget_percent;
-	if (memory.CurrentUsage > limit && present_time >= idle_ms)
-		evict(memory.CurrentUsage - limit, present_time - idle_ms);
+	if (memory.CurrentUsage > limit && present_time >= idle_ms) {
+		const UINT64 headroom = std::min<UINT64>(memory.Budget / 50, limit / 10);
+		evict(std::min<UINT64>(memory.CurrentUsage - limit + headroom, 128ull << 20), present_time - idle_ms);
+	}
 }
 
 // CreateCommittedResource waits on the CPU until what it made is resident,
@@ -1394,7 +1398,7 @@ bool Dx12ShimUseResource(ShimResource *resource)
 	hr = make_resident_again(pageable);
 	// With room made by evicting whatever else is not in use, short of
 	// what was used since the last present
-	if (FAILED(hr) && evict(resource->allocated, present_time - 1))
+	if (FAILED(hr) && evict(resource->allocated, present_time - 1, true))
 		hr = make_resident_again(pageable);
 	QueryPerformanceCounter(&end);
 	dx12_memory.restore_ticks += end.QuadPart - start.QuadPart;
@@ -1407,6 +1411,7 @@ bool Dx12ShimUseResource(ShimResource *resource)
 		return false;
 	}
 	resource->evicted = false;
+	resource->restored_time = present_time;
 	dx12_memory.evicted--;
 	dx12_memory.evicted_bytes -= resource->allocated;
 	dx12_memory.restores++;

@@ -26,6 +26,12 @@ restored bytes should rise on reuse. Test with an unchanged file and with
 the test copy removed after suspension. A file changed before suspension
 must keep its GPU allocation. A driver can retain freed storage.
 
+For the short cache lifetime case, use `resource_cache_mb=-1` and
+`resource_cache_seconds=1` at 30 FPS. Load the file once, then leave
+the slot unbound. The next 60-frame check is about two seconds after
+the background read starts. Even if its cached bytes are already a
+second old, the idle buffer should still be released and restored on reuse.
+
 Compare with a resident run (`resource_evict_budget_percent=0`) and first
 loads with `prefetch_resource_files` off and on. Record the first affected
 frame separately from steady-state time. The OS can cache all file reads.

@@ -3231,6 +3231,10 @@ struct Dx12ComputeCache {
 		UINT slot;
 		UINT64 id = 0, version = 0;
 	};
+	struct Copy {
+		ResourceCopyOperation *operation;
+		UINT64 id = 0, version = 0;
+	};
 	struct Parameter {
 		ParamOverride *assignment;
 		bool initial;
@@ -3238,7 +3242,7 @@ struct Dx12ComputeCache {
 	};
 
 	ResourceCopyOperation *reset = nullptr;
-	std::vector<ResourceCopyOperation*> copies;
+	std::vector<Copy> copies;
 	std::vector<Input> inherited;
 	std::vector<Parameter> parameters;
 	std::vector<UINT> rows;
@@ -3792,7 +3796,7 @@ std::unique_ptr<Dx12ComputeCache> Dx12ComputeCache::Match(CommandList &list, con
 		    || op->src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
 			return false;
 		bound[dst.slot] = true;
-		plan->copies.push_back(op);
+		plan->copies.push_back({op});
 		return true;
 	};
 
@@ -3856,8 +3860,8 @@ std::unique_ptr<Dx12ComputeCache> Dx12ComputeCache::Match(CommandList &list, con
 	}
 	if (!plan->dispatches || !published || plan->reset->src.StaticCustomResource() == published)
 		return nullptr;
-	for (auto op : plan->copies)
-		if (op->src.StaticCustomResource() == published)
+	for (const auto &copy : plan->copies)
+		if (copy.operation->src.StaticCustomResource() == published)
 			return nullptr;
 
 	// A temporary SRV cleared by the list has no consumer on a cache hit.
@@ -3877,13 +3881,21 @@ static const ShimBuffer *compute_buffer(ResourceCopyOperation *copy, UINT stride
 {
 	auto input = copy->src.StaticCustomResource();
 	if (input->override_type == CustomResourceType::VIDEO || input->is_null || !input->resource || !is_shim_device(input->device)
-	    || input->offset || input->stride != stride || !copy->cached_resource || !copy->cached_view
-	    || ShimResourceOf(input->resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER
-	    || ShimResourceOf(copy->cached_resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+	    || input->offset || input->stride != stride || ShimResourceOf(input->resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
 		return nullptr;
 	auto src = static_cast<ShimBuffer*>(input->resource);
+	if (input->buf_size && input->buf_size != src->r.byte_width)
+		return nullptr;
+	if (!writes && input->file_buffer) {
+		auto view = ShimViewOf(input->file_buffer->view.Get());
+		return view && view->resource == &src->r && !ShimNotReady(&src->r)
+			&& src->mDesc.StructureByteStride == stride ? src : nullptr;
+	}
+	if (!copy->cached_resource || !copy->cached_view
+	    || ShimResourceOf(copy->cached_resource)->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+		return nullptr;
 	auto dst = static_cast<ShimBuffer*>(copy->cached_resource);
-	if ((input->buf_size && input->buf_size != src->r.byte_width) || dst->mDesc.StructureByteStride != stride)
+	if (dst->mDesc.StructureByteStride != stride)
 		return nullptr;
 	return dst->HasCopyOf(src, writes) ? dst : nullptr;
 }
@@ -3938,13 +3950,20 @@ void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const Shi
 		hit &= !memcmp(&value, &previous[i], sizeof(value));
 		previous[i] = value;
 	}
-	auto inputs_valid = [&] {
-		for (auto copy : copies)
-			if (!compute_buffer(copy, shader.srv_buffer[copy->dst.slot]))
+	auto inputs_valid = [&](bool record) {
+		for (auto &copy : copies) {
+			auto buffer = compute_buffer(copy.operation, shader.srv_buffer[copy.operation->dst.slot]);
+			if (!buffer)
 				return false;
+			if (record) {
+				copy.id = buffer->id;
+				copy.version = buffer->r.version;
+			} else if (copy.id != buffer->id || copy.version != buffer->r.version)
+				return false;
+		}
 		return true;
 	};
-	if (hit && inputs_valid()) {
+	if (hit && inputs_valid(false)) {
 		auto *view = static_cast<ID3D11UnorderedAccessView*>(reset->cached_view);
 		context->SetComputeUavs(reset->dst.slot, 1, &view);
 		_RunCommandList(&replay, state);
@@ -3955,7 +3974,7 @@ void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const Shi
 		if (context->mRecordedDispatches - before != dispatches || state->update_params)
 			return;
 		output = compute_buffer(reset, shader.uav_buffer[reset->dst.slot], dispatches);
-		if (!output || output->copied.fence != Dx12ShimPendingFence() || !inputs_valid())
+		if (!output || output->copied.fence != Dx12ShimPendingFence() || !inputs_valid(true))
 			return;
 	}
 	output_id = output->id;
@@ -8731,7 +8750,7 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 		|| override_type == CustomResourceType::STRUCTURED_BUFFER
 		|| override_type == CustomResourceType::RAW_BUFFER;
 	if (!filename.empty() || buffer) {
-		if (suspended) {
+		if (file_buffer && file_buffer->suspended) {
 			resource = RestoreBuffer(mOrigDevice1);
 			if (!resource) {
 				substantiated = false;
@@ -8740,8 +8759,8 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 		} else {
 			resource = filename.empty() ? SubstantiateBuffer(mOrigDevice1) : LoadFile(mOrigDevice1, buffer);
 		}
-		if (!resource && direct_shader_buffer) {
-			direct_shader_buffer = false;
+		if (!resource && file_buffer) {
+			file_buffer.reset();
 			resource = LoadFile(mOrigDevice1, buffer, false);
 		}
 		if (resource) {
@@ -9015,10 +9034,7 @@ void CustomResource::OverrideOutOfBandInfo(DXGI_FORMAT *format, UINT *stride)
 
 void CustomResource::ResetRuntimeState()
 {
-	file_buffer_view.Reset();
-	suspended.reset();
-	buffer_last_use = buffer_restored = 0;
-	direct_shader_buffer = false;
+	file_buffer.reset();
 	vk_buffer_binding.reset();
 	if (resource) {
 		resource->Release();
@@ -15738,13 +15754,13 @@ void ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, Resour
 	}
 
 	auto *file = src.StaticCustomResource();
-	const bool direct = file && file->direct_shader_buffer && file->resource == src_info.resource
+	const bool direct = file && file->file_buffer && file->resource == src_info.resource
 		&& options == ResourceCopyOptions::COPY && dst_target.type == ResourceCopyTargetType::SHADER_RESOURCE
 		&& !cache.source_region && !src_info.offset && !src_info.view && src_info.format == DXGI_FORMAT_UNKNOWN
 		&& src_info.stride == file->stride && src_info.size == file->buf_size;
 	if (direct) {
-		cache.view = file->file_buffer_view.GetAddressOf();
-		file->buffer_last_use = GetTickCount64();
+		cache.view = file->file_buffer->view.GetAddressOf();
+		file->file_buffer->last_use = GetTickCount64();
 	}
 	if ((options & ResourceCopyOptions::COPY_MASK) && !direct)
 		have_destination = CopyToCachedResource(state, dst_target, &src_info, cache, &dst_info);

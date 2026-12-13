@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d11_1.h>
+#include <wrl/client.h>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -16,6 +17,15 @@ struct FileIdentity
 	int64_t usn = 0;
 
 	bool operator==(const FileIdentity &) const = default;
+};
+
+struct FileShaderBuffer
+{
+	FileIdentity identity;
+	D3D11_BUFFER_DESC desc;
+	ULONGLONG last_use = 0, restored = 0, last_read_request = 0;
+	Microsoft::WRL::ComPtr<ID3D11View> view;
+	std::shared_ptr<const uint8_t> suspended;
 };
 
 // A whole file read into memory. Reading into a buffer kept for the next

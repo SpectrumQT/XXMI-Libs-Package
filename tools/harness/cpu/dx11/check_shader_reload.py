@@ -509,6 +509,14 @@ settings_auto_save_interval = -1
 reload_config = no_modifiers VK_F10
 [Rendering]
 resource_cache_mb = 8
+[ResourceFirst]
+type = Buffer
+stride = 16
+filename = input.buf
+[ResourceSecond]
+type = Buffer
+stride = 16
+filename = input.buf
 [ResourceFile]
 type = Buffer
 format = R32_FLOAT
@@ -517,7 +525,11 @@ filename = input.buf
 [Constants]
 global $probe = 0
 global persist $result = 0
+global persist $distinct = 0
 [Present]
+pre cs-t9 = copy ResourceFirst
+pre cs-t10 = copy ResourceSecond
+pre $distinct = @cs-t9 && @cs-t10 && @cs-t9 != @cs-t10
 pre store = $probe, ResourceFile, 0
 pre $result = $probe
 """)
@@ -528,6 +540,7 @@ pre $result = $probe
         reload()
         reload()
         assert "$result = 123" in settings.read_text().splitlines()
+        assert "$distinct = 1" in settings.read_text().splitlines(), "two file copies need independent buffers"
         with source.open("r+b") as handle:
             handle.write(struct.pack("<f", 456))
         os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))

@@ -819,10 +819,7 @@ public:
 	unsigned parsed_targets = 0;
 	bool has_shader_copy = false;
 	SRWLOCK file_buffer_mutex = SRWLOCK_INIT;
-	bool direct_shader_buffer = false;
-	ULONGLONG buffer_last_use = 0, buffer_restored = 0;
-	Microsoft::WRL::ComPtr<ID3D11View> file_buffer_view;
-	std::shared_ptr<struct SuspendedBuffer> suspended;
+	std::unique_ptr<struct FileShaderBuffer> file_buffer;
 
 	// Used to override description when copying or synthesise resources
 	// from scratch:

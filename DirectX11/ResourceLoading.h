@@ -2,6 +2,7 @@
 
 #include <d3d11_1.h>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 // The file a path leads to, as it was when opened: two paths to the same
@@ -39,6 +40,8 @@ public:
 	bool read(size_t padded_size = 0);
 	bool read_into(uint8_t *destination, size_t offset, size_t length) const;
 	bool equals(const FileContents &other) const;
+	bool reuse();
+	void retain();
 
 	bool valid() const { return data != nullptr; }
 
@@ -52,8 +55,10 @@ private:
 	const wchar_t *path = nullptr;
 	uint8_t *buffer = nullptr;
 	size_t capacity = 0;
+	std::shared_ptr<const uint8_t> cached;
 };
 
+void ConfigureResourceCache(unsigned size_mb);
 void ConfigureWicCache(const std::wstring &directory, unsigned size_mb);
 void MaintainResourceFiles(ID3D11Device *device);
 void ConfigureResourceStats(bool enabled);

@@ -5,6 +5,7 @@ import msvcrt
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -486,6 +487,45 @@ post $result = $result * 10 + vs-t127->size / 4
         assert "$result = 113313" in settings.read_text().splitlines(), "F10 kept the old resource binding"
 
 
+def check_resource_cache_reload(directory):
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n$result = 0\n")
+    (directory / "d3dx.ini").write_text("""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Rendering]
+resource_cache_mb = 8
+[ResourceFile]
+type = Buffer
+format = R32_FLOAT
+bind_flags = shader_resource
+filename = input.buf
+[Constants]
+global $probe = 0
+global persist $result = 0
+[Present]
+pre store = $probe, ResourceFile, 0
+pre $result = $probe
+""")
+    source = directory / "input.buf"
+    source.write_bytes(struct.pack("<f", 123) + bytes((1 << 20) - 4))
+    stamp = source.stat()
+    with harness(directory) as reload:
+        reload()
+        reload()
+        assert "$result = 123" in settings.read_text().splitlines()
+        with source.open("r+b") as handle:
+            handle.write(struct.pack("<f", 456))
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        # The first F10 saves the old frame. The next saves the new binding.
+        reload()
+        reload()
+        assert "$result = 456" in settings.read_text().splitlines(), "F10 reused stale file bytes"
+
+
 def check_locked_user_config(directory):
     ini = directory / "d3dx.ini"
     settings = directory / "d3dx_user.ini"
@@ -546,5 +586,6 @@ if __name__ == "__main__":
         check_command_dependencies(directory)
         check_command_paths(directory)
         check_reference_bindings(directory)
+        check_resource_cache_reload(directory)
         check_locked_user_config(directory)
     print("F10 cursor, window position, custom shader and persistent settings checks passed")

@@ -5920,6 +5920,7 @@ void LoadConfigFile()
 	G->CACHE_SHADERS = GetIniBool(L"Rendering", L"cache_shaders", true, NULL);
 	set_shader_regex_background(GetIniInt(L"Rendering", L"shader_regex_background", 0, NULL));
 	G->share_duplicate_resources = GetIniBool(L"Rendering", L"share_duplicate_resources", true, NULL);
+	ConfigureResourceCache(std::clamp(GetIniInt(L"Rendering", L"resource_cache_mb", 0, NULL), 0, 4096));
 	G->prefetch_resource_files = GetIniBool(L"Rendering", L"prefetch_resource_files", true, NULL);
 	if (load_includes) {
 		const int budget = GetIniBool(L"Rendering", L"cache_wic_textures", true, NULL)

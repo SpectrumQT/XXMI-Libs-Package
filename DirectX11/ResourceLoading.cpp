@@ -5,6 +5,8 @@
 #include <wrl/implements.h>
 #include <psapi.h>
 #include <deque>
+#include <list>
+#include <utility>
 #include <optional>
 #include <queue>
 
@@ -51,6 +53,65 @@ static const ULONGLONG large_read_buffer_idle_ms = 5000;
 // loading thread, which waits for it anyway. Copying out of the file cache is
 // bound by one core, and a cold file is read at a higher queue depth:
 static const size_t read_chunk_size = 1 << 20;
+
+struct CachedSource {
+	FileIdentity identity;
+	std::shared_ptr<const uint8_t> bytes;
+	size_t capacity;
+	ULONGLONG used;
+};
+static std::mutex source_lock;
+static std::list<CachedSource> sources;
+static std::atomic<UINT64> source_limit{}, source_bytes{}, source_hits{};
+
+static void TrimSources(UINT64 limit, ULONGLONG now)
+{
+	while (!sources.empty() && (source_bytes > limit || now - sources.front().used >= 30000)) {
+		source_bytes -= sources.front().capacity;
+		sources.pop_front();
+	}
+}
+
+void ConfigureResourceCache(unsigned size_mb)
+{
+	std::lock_guard lock(source_lock);
+	source_limit = UINT64(size_mb) << 20;
+	TrimSources(source_limit, GetTickCount64());
+}
+
+bool FileContents::reuse()
+{
+	if (!source_bytes.load(std::memory_order_relaxed))
+		return false;
+	std::lock_guard lock(source_lock);
+	for (auto it = sources.begin(); it != sources.end(); ++it) {
+		if (it->identity != identity)
+			continue;
+		cached = it->bytes;
+		data = cached.get();
+		size = (size_t)identity.size;
+		it->used = GetTickCount64();
+		sources.splice(sources.end(), sources, it);
+		++source_hits;
+		return true;
+	}
+	return false;
+}
+
+void FileContents::retain()
+{
+	if (!buffer || size < read_chunk_size || capacity > source_limit.load(std::memory_order_relaxed))
+		return;
+	std::lock_guard lock(source_lock);
+	if (capacity > source_limit || std::any_of(sources.begin(), sources.end(),
+			[&](const CachedSource &s) { return s.identity == identity; }))
+		return;
+	const auto now = GetTickCount64();
+	TrimSources(source_limit - capacity, now);
+	cached.reset(std::exchange(buffer, nullptr), [](uint8_t *p) { VirtualFree(p, 0, MEM_RELEASE); });
+	sources.push_back({identity, cached, capacity, now});
+	source_bytes += capacity;
+}
 static const unsigned max_read_helpers = 3;
 
 struct SplitRead
@@ -227,6 +288,10 @@ bool FileContents::read_into(uint8_t *destination, size_t offset, size_t length)
 {
 	if (offset > identity.size || length > identity.size - offset)
 		return false;
+	if (data) {
+		memcpy(destination, data + offset, length);
+		return true;
+	}
 	SplitRead read{ file, destination, length, nullptr, offset };
 	return !read.run();
 }
@@ -368,8 +433,7 @@ public:
 	MappedFile(const MappedFile&) = delete;
 	MappedFile& operator=(const MappedFile&) = delete;
 
-	bool valid() const { return data != nullptr; }
-	void prefetch() const;
+	bool prefetch() const;
 
 	const uint8_t *data = nullptr;
 	size_t size = 0;
@@ -413,17 +477,17 @@ MappedFile::~MappedFile()
 		CloseHandle(file);
 }
 
-void MappedFile::prefetch() const
+bool MappedFile::prefetch() const
 {
 	PrefetchVirtualMemory_t fn = GetPrefetchVirtualMemory();
 	MemoryRangeEntry range;
 
 	if (!fn || !data)
-		return;
+		return false;
 
 	range.VirtualAddress = (PVOID)data;
 	range.NumberOfBytes = size;
-	fn(GetCurrentProcess(), 1, &range, 0);
+	return fn(GetCurrentProcess(), 1, &range, 0) != FALSE;
 }
 
 #pragma endregion MappedFile
@@ -753,19 +817,26 @@ static void RecordResourceFileUse(const std::wstring &path)
 		recorded_files.insert(plain);
 }
 
-// Fallback for systems without PrefetchVirtualMemory:
-static void ReadFileIntoCache(const wchar_t *path, std::vector<uint8_t> &scratch)
+static uint64_t ReadFileIntoCache(const wchar_t *path, std::vector<uint8_t> &scratch)
 {
+	if (GetPrefetchVirtualMemory()) {
+		MappedFile file(path);
+		if (file.prefetch())
+			return file.size;
+	}
 	HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
 			FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
 	DWORD read;
 
 	if (f == INVALID_HANDLE_VALUE)
-		return;
+		return 0;
 
+	uint64_t bytes = 0;
+	scratch.resize(read_chunk_size);
 	while (!prefetch_stop && ReadFile(f, scratch.data(), (DWORD)scratch.size(), &read, NULL) && read)
-		;
+		bytes += read;
 	CloseHandle(f);
+	return bytes;
 }
 
 static void PrefetchFiles(const ResourceFileLog &log)
@@ -775,24 +846,15 @@ static void PrefetchFiles(const ResourceFileLog &log)
 	unsigned files = 0;
 	ULONGLONG start = GetTickCount64();
 
-	if (!GetPrefetchVirtualMemory())
-		scratch.resize(1 << 20);
-
 	for (const auto &entry : log) {
 		if (prefetch_stop)
 			break;
 
 		std::wstring path = long_path_for_open(entry.first);
-		if (scratch.empty()) {
-			MappedFile file(path.c_str());
-			if (!file.valid())
-				continue;
-			file.prefetch();
-			bytes += file.size;
-		} else {
-			ReadFileIntoCache(path.c_str(), scratch);
+		if (auto size = ReadFileIntoCache(path.c_str(), scratch)) {
+			bytes += size;
+			files++;
 		}
-		files++;
 	}
 
 	LogInfo("Prefetched %u resource files (%llu MB) into the file cache in %llu ms\n",
@@ -1377,6 +1439,10 @@ bool QueryLocalMemory(ID3D11Device *device, DXGI_QUERY_VIDEO_MEMORY_INFO *info)
 
 void MaintainResourceFiles(ID3D11Device *device)
 {
+	if (source_bytes.load(std::memory_order_relaxed) && !(G->frame_no.load(std::memory_order_relaxed) % 60)) {
+		std::lock_guard lock(source_lock);
+		TrimSources(source_limit, GetTickCount64());
+	}
 	ReleaseIdleReadBuffers();
 	WriteWicCacheChunk();
 	if (!resource_stats.load(std::memory_order_relaxed))
@@ -1388,6 +1454,7 @@ void MaintainResourceFiles(ID3D11Device *device)
 	GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
 	DXGI_QUERY_VIDEO_MEMORY_INFO gpu{};
 	const bool known = QueryLocalMemory(device, &gpu);
+	LogInfo("  Resource source cache: %llu bytes, %llu hits\n", source_bytes.load(), source_hits.load());
 	UINT64 idle;
 	{
 		std::lock_guard lock(read_buffers_lock);
@@ -1551,6 +1618,8 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 		&& G->gForceDetectColorSpace;
 	ID3D11Resource *result = share ? FindByIdentity(key, file.identity, detect_srgb) : nullptr;
 	const size_t length = (size_t)file.identity.size;
+	if (!result && share && desc.ByteWidth <= length)
+		file.reuse();
 	bool direct = !result && length >= 2 * read_chunk_size && dx12_shim && device == dx12_shim->shim_device
 		&& (buffer ? desc.ByteWidth == length && desc.Usage == D3D11_USAGE_DEFAULT
 			&& !(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)
@@ -1581,11 +1650,13 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 			}
 		}
 	}
-	if (!result && !file.read(desc.ByteWidth)) {
+	if (!result && !file.valid() && !file.read(desc.ByteWidth)) {
 		LogOverlayW(LOG_WARNING, L"Failed to load custom %ls resource %ls: %d\n", kind, strip_long_path_prefix(filename).c_str(), file.error);
 		return nullptr;
 	}
 	const uint32_t hash = !result && share ? ResourceFingerprint(file.data, length) : 0;
+	if (!result && share)
+		file.retain();
 	RecordResourceFileUse(filename);
 	if (buffer)
 		buf_size = (UINT)file.identity.size;

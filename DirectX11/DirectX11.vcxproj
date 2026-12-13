@@ -91,6 +91,7 @@
     <ClCompile Include="dx12\Dxc.cpp" />
     <ClCompile Include="dx12\HlslSignature.cpp" />
     <ClCompile Include="dx12\DxilPatch.cpp" />
+    <ClCompile Include="dx12\DxilPatchCache.cpp" />
     <ClCompile Include="dx12\DxilAtlas.cpp" />
     <ClCompile Include="dx12\DxilMetadata.cpp" />
     <ClCompile Include="dx12\LatencyMarkers.cpp" />
@@ -185,6 +186,7 @@
     <ClInclude Include="dx12\Dxc.h" />
     <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />
+    <ClInclude Include="dx12\DxilPatchCache.h" />
     <ClInclude Include="dx12\DxilAtlas.h" />
     <ClInclude Include="dx12\DxilMetadata.h" />
     <ClInclude Include="dx12\PresentPass.h" />

@@ -3438,7 +3438,7 @@ static const Dx12ShaderInfo* patched_game_shader(const ShimState *mod, Dx12Shade
 	textures[0] = textures[1] = 0;
 	if (!(scope->pipeline->filter.dxil_patched_stages & 1u << stage))
 		return NULL;
-	patched = DxilGameShader(scope->pipeline->shaders[stage], false, NULL, &added);
+	patched = DxilGameShader(scope->pipeline->shaders[stage], false, &added);
 	if (!patched || !patch_added_textures(added, textures))
 		return patched;
 	for (word = 0; word < ARRAYSIZE(bound->srv_mask); word++) {
@@ -3468,7 +3468,7 @@ bool Dx12ScopeCanBindSampler(wchar_t shader_type, UINT slot)
 	const ShimShader *mod_shader = mod_shader_form(dx12_shim->shim_context->mState, stage);
 	if (mod_shader && (mod_shader->sampler_used & 1u << slot))
 		return true;
-	const Dx12ShaderInfo *patched = DxilGameShader(scope->pipeline->shaders[stage], false, NULL);
+	const Dx12ShaderInfo *patched = DxilGameShader(scope->pipeline->shaders[stage], false);
 	return patched && (patched->samplers & 1u << slot);
 }
 
@@ -5738,17 +5738,20 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, bool extend)
 	// noted, as that is the shaders' or layout's.
 	wanted.quiet = (wanted.blend_override || wanted.depth_stencil_override)
 		&& (wanted.elements || variant_stages || wanted.removed_stages);
+	bool retry_patch = false;
 	if (wanted.elements || variant_stages || wanted.removed_stages || wanted.blend_override || wanted.depth_stencil_override)
-		variant = Dx12PipelineVariant(scope->pipeline, dx12_shim->device, &wanted, &why);
+		variant = Dx12PipelineVariant(scope->pipeline, dx12_shim->device, &wanted, &why, retry_patch);
 	if (!variant && wanted.quiet) {
 		wanted.blend_override = wanted.sample_mask_override = wanted.depth_stencil_override = false;
 		wanted.quiet = false;
-		variant = Dx12PipelineVariant(scope->pipeline, dx12_shim->device, &wanted, &why);
+		variant = Dx12PipelineVariant(scope->pipeline, dx12_shim->device, &wanted, &why, retry_patch);
 		if (variant) {
 			static bool noted;
 			log_once(&noted, "A mod's blend or depth/stencil state cannot be applied to the game's pipeline. The draw uses the mod's shaders with the game's state.");
 		}
 	}
+	if (retry_patch)
+		return apply_pipeline(mod, mod_draw, extend);
 	scope->blend_overridden = variant && wanted.blend_override;
 	scope->depth_stencil_overridden = variant && wanted.depth_stencil_override;
 	if (variant && extension)
@@ -6613,7 +6616,7 @@ static void work_out_filter(const Dx12PipelineInfo *pipeline, const Dx12ShaderIn
 	for (Dx12ShaderStage stage : graphics_stages) {
 		hashes[stage] = shaders[stage] ? shaders[stage]->hash : 0;
 		if (pipeline->shaders[DX12_STAGE_CS] || !shader_regex_dxil_groups || !shaders[stage]
-		    || !DxilGameShader(shaders[stage], false, NULL, &added))
+		    || !DxilGameShader(shaders[stage], false, &added))
 			continue;
 		pipeline->filter.dxil_patched_stages |= 1u << stage;
 		// One that adds no texture changes every draw of the shader

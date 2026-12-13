@@ -30,6 +30,16 @@ dcl_resource_texture2d (float,float,float,float) t60
 
 The shader is used unmodified if it does not match, or if the bundled `dxcompiler.dll` / `dxil.dll` rejects the patched disassembly. Patterns target the DXC version shipped with the runtime. Added resources require the original shader to have a resource metadata list.
 
+## Disk cache
+
+With the default `dx12_cache_patched_shaders = 1` in `[Rendering]`, the runtime stores DXIL patches and match results under `cache_directory` as `<hash>-<stage>_dxil.bin`. It skips shaders with no candidate groups and failed patches. Writes run in the background and may be skipped if the queue fills or the process exits.
+
+On a later run the runtime checks the original shader, candidate groups in order, IniParams register, runtime and DXC builds, and file checksum. It validates patched bytecode and reconstructs bindings from current declarations and reflection. An invalid entry causes a fresh patch. If D3D12 rejects a pipeline using a cached patch, the runtime reapplies the patch once. Identical bytecode keeps the cache entry. Otherwise the runtime discards the entry and retries the pipeline with the fresh result.
+
+Set `dx12_cache_patched_shaders = 0` to disable disk reads and writes for DXIL patches. This leaves in-memory reuse and the separate `cache_shaders` setting for CustomShader compilation unchanged.
+
+With `dx12_dump_hashes = 1` in `[Hunting]`, the `Shader totals` line in `dx12_report.txt` records cumulative shader hashing, reflection, DXIL processing, disk hits and mod pipeline creation. DXIL processing includes cache lookup, validation, patching on misses and preparation for writing. Background writes report successful and failed attempts separately, with their combined time.
+
 ## Legacy material atlases
 
 The DX12 runtime can recognize a legacy pixel shader patch that samples a packed mip atlas for four material textures. It reads the texture registers, typed buffer gates, mip layout, coverage mask and lighting constants from the original `Pattern`, `Pattern.Replace` and `InsertDeclarations` sections. It applies the converted patch to matching native DXIL pixel shaders. The conversion also supports the associated UV overlay, packed coverage flags and texture-array blend when their instruction patterns match.

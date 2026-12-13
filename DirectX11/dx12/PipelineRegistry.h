@@ -274,7 +274,7 @@ struct Dx12PipelineVariantDesc {
 // as the game's does. NULL if it cannot be made, for one because the game's
 // shaders were not kept, with why in why_failed if that is given.
 ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
-		const char **why_failed);
+		const char **why_failed, bool &retry_patch);
 const Dx12ShaderInfo* Dx12FindShader(UINT64 hash);
 bool Dx12BytecodeIsDxil(const void *bytecode, size_t size);
 // Reads resource metadata from a shader container without registering it.

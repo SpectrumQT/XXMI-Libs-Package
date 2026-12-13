@@ -14,6 +14,8 @@
 // d3d11.dll the first time they are needed.
 
 bool Dx12DxcAvailable();
+uint64_t Dx12DxcCacheIdentity();
+bool Dx12DxcValidate(const std::vector<BYTE> &bytecode);
 
 // Disassemble and assemble a DXIL container for ShaderRegex patches, then
 // validate and sign the assembled container for D3D12.

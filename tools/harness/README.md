@@ -133,6 +133,9 @@ the settings that harness needs. To change more settings, append
   load when it puts a hook for each export on that one function.
 - `check.sh ref`: compares the pictures of `run` and `ref` with the mod in
   `case/Mods` and with `test.ini`.
+- `check.sh dxil-cache` compares rendered frames across processes, including
+  cache reuse, corrupted files, edited patterns, match-only commands, PSO
+  rejection with identical bytecode and failed cache writes.
 - `check.sh dxil-legacy-atlas` checks that a legacy atlas patch changes the
   output of a native DXIL shader with both the original and relocated resource
   registers. Set `DXC` to the Windows SDK's `dxc.exe` if it is outside PATH.

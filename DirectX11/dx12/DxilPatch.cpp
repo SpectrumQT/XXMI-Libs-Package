@@ -9,6 +9,7 @@
 
 #include "Dxc.h"
 #include "DxilAtlas.h"
+#include "DxilPatchCache.h"
 #include "HashDump.h"
 #include "util.h"
 #include "../globals.h"
@@ -539,13 +540,14 @@ static bool group_matches_stage(const ShaderRegexGroup *group, const Dx12ShaderI
 }
 
 struct CacheEntry {
-	bool processed = false;
+	std::once_flag ready;
+	std::wstring loaded_from;
+	std::unique_ptr<CacheEntry> retry;
 	DxilPatchOutcome outcome = DxilPatchOutcome::NO_MATCH;
 	Dx12ShaderInfo shader = {};
 	UINT64 added_srv[2] = {};
 	std::vector<BYTE> bytecode;
 	std::vector<std::wstring> groups;
-	std::string why;
 };
 
 // Keyed by the ShaderRegex hash as well: a draw may hold an entry of the
@@ -555,16 +557,28 @@ static std::mutex cache_mutex;
 
 } // namespace
 
-DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std::vector<const ShaderRegexGroup*> &groups,
+static void patch_bindings(DxilPatched *patched)
+{
+	for (auto group : patched->groups) {
+		for (const DxilDeclaration &declaration : group->dxil_declarations) {
+			if (declaration.sampler)
+				patched->samplers |= 1u << declaration.reg;
+			else if (declaration.uav)
+				patched->uav |= 1ull << declaration.reg;
+			else {
+				patched->srv[declaration.reg / 64] |= 1ull << (declaration.reg % 64);
+				patched->srv_dimension[declaration.reg] = (BYTE)declaration.dimension;
+			}
+		}
+	}
+}
+
+static DxilPatchOutcome inspect_patch(DxilPatched *patched, std::string *why);
+
+static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std::vector<const ShaderRegexGroup*> &groups,
 		DxilPatched *patched, std::string *why)
 {
 	std::string original, text, errors;
-	*patched = DxilPatched();
-	why->clear();
-	if (!shader || !shader->dxil || !shader->bytecode || !shader->size)
-		return DxilPatchOutcome::NO_MATCH;
-	if (groups.empty())
-		return DxilPatchOutcome::NO_MATCH;
 	if (!Dx12DxcDisassemble(shader->bytecode, shader->size, &original, &errors)) {
 		*why = "could not be disassembled: " + errors;
 		return DxilPatchOutcome::FAILED;
@@ -606,16 +620,6 @@ DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std::vector
 			continue;
 		}
 		atlas_patched |= bool(group->dxil_atlas);
-		for (const DxilDeclaration &declaration : group->dxil_declarations) {
-			if (declaration.sampler)
-				patched->samplers |= 1u << declaration.reg;
-			else if (declaration.uav)
-				patched->uav |= 1ull << declaration.reg;
-			else {
-				patched->srv[declaration.reg / 64] |= 1ull << (declaration.reg % 64);
-				patched->srv_dimension[declaration.reg] = (BYTE)declaration.dimension;
-			}
-		}
 		patched->groups.push_back(group);
 	}
 
@@ -629,6 +633,7 @@ DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std::vector
 		}
 	if (text == original)
 		return DxilPatchOutcome::MATCH;
+	patch_bindings(patched);
 	// A replacement can write an existing game UAV without declaring a new
 	// one, so the release guard must cover the original shader as well.
 	if (patched->uav || shader->has_uav || !shader->reflected) {
@@ -649,7 +654,12 @@ DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std::vector
 		*why = "could not be assembled or validated: " + errors;
 		return DxilPatchOutcome::FAILED;
 	}
-	std::string assembled;
+	return inspect_patch(patched, why);
+}
+
+static DxilPatchOutcome inspect_patch(DxilPatched *patched, std::string *why)
+{
+	std::string assembled, errors;
 	if (!Dx12DxcDisassemble(patched->bytecode.data(), patched->bytecode.size(), &assembled, &errors)) {
 		patched->bytecode.clear();
 		*why = "the patched shader could not be inspected: " + errors;
@@ -715,21 +725,42 @@ void DxilForgetOldPatches()
 	}
 }
 
-const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_groups, const char **why,
-		const UINT64 **added_srv)
+bool DxilRetryCachedShader(const Dx12ShaderInfo *original, const Dx12ShaderInfo *patched)
 {
-	std::pair<UINT64, uint32_t> key;
-	CacheEntry *entry;
-	std::vector<const ShaderRegexGroup*> candidates;
+	std::wstring path;
+	CacheEntry *cached;
+	{
+		std::lock_guard guard(cache_mutex);
+		auto found = cache.find({ original->hash, shader_regex_hash });
+		if (found == cache.end() || &found->second.shader != patched || found->second.loaded_from.empty())
+			return false;
+		cached = &found->second;
+		path.swap(cached->loaded_from);
+		// A draw scope may still refer to the original bytecode.
+		cached->retry = std::make_unique<CacheEntry>();
+	}
+	// The PSO can fail for reasons unrelated to the shader, such as an incompatible layout.
+	if (DxilGameShader(original, false) && cached->bytecode == cached->retry->bytecode)
+		return false;
+	if (G->dx12_cache_patched_shaders)
+		DeleteFileW(path.c_str());
+	return true;
+}
 
-	if (why)
-		*why = NULL;
+const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_groups, const UINT64 **added_srv)
+{
 	if (!shader_regex_dxil_groups || !shader || !shader->dxil)
 		return NULL;
-	std::lock_guard<std::mutex> guard(cache_mutex);
-	key = std::make_pair(shader->hash, shader_regex_hash);
-	entry = &cache[key];
-	if (!entry->processed) {
+	CacheEntry *entry;
+	bool retry;
+	{
+		std::lock_guard guard(cache_mutex);
+		auto &first = cache[{ shader->hash, shader_regex_hash }];
+		retry = bool(first.retry);
+		entry = retry ? first.retry.get() : &first;
+	}
+	std::call_once(entry->ready, [&] {
+		std::vector<const ShaderRegexGroup*> candidates;
 		for (const auto &item : shader_regex_groups) {
 			const ShaderRegexGroup *group = &item.second;
 			if (!group->dxil() || !group_matches_stage(group, shader))
@@ -739,11 +770,38 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 				continue;
 			candidates.push_back(group);
 		}
+		if (candidates.empty() || !shader->bytecode || !shader->size)
+			return;
+		Dx12ShaderTimer processing(dx12_shader_stats.processing);
 		DxilPatched patched;
-		entry->outcome = DxilPatchShader(shader, candidates, &patched, &entry->why);
-		entry->processed = true;
+		std::string why;
+		DxilPatchCache disk(*shader, candidates);
+		bool hit = false;
+		if (!retry && !disk.path.empty()) {
+			Dx12ShaderTimer timer(dx12_shader_stats.cache_load);
+			hit = disk.load(entry->outcome, patched);
+			if (hit && entry->outcome == DxilPatchOutcome::PATCHED) {
+				patch_bindings(&patched);
+				hit = !patched.uav && !shader->has_uav && shader->reflected
+					&& Dx12DxcValidate(patched.bytecode)
+					&& inspect_patch(&patched, &why) == DxilPatchOutcome::PATCHED;
+				if (hit)
+					entry->loaded_from = disk.path;
+			}
+			if (hit && timer.active())
+				dx12_shader_stats.hits.fetch_add(1, std::memory_order_relaxed);
+		}
+		if (!hit) {
+			patched = {};
+			{
+				Dx12ShaderTimer timer(dx12_shader_stats.patch);
+				entry->outcome = DxilPatchShader(shader, candidates, &patched, &why);
+			}
+			if (!retry && !disk.path.empty() && entry->outcome != DxilPatchOutcome::FAILED)
+				disk.save(entry->outcome, patched);
+		}
 		if (entry->outcome == DxilPatchOutcome::FAILED && G->dx12_dump_hashes)
-			Dx12DumpNote("DXIL ShaderRegex patch failed for %016llx: %s\n", shader->hash, entry->why.c_str());
+			Dx12DumpNote("DXIL ShaderRegex patch failed for %016llx: %s\n", shader->hash, why.c_str());
 		if (entry->outcome == DxilPatchOutcome::PATCHED && G->dx12_dump_hashes)
 			Dx12DumpNote("DXIL ShaderRegex patch succeeded for %016llx\n", shader->hash);
 		if (entry->outcome != DxilPatchOutcome::FAILED)
@@ -774,7 +832,7 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 				}
 			}
 		}
-	}
+	});
 
 	if (link_groups) {
 		for (const std::wstring &name : entry->groups) {
@@ -783,8 +841,6 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 				group->second.link_command_lists_and_filter_index(shader->hash);
 		}
 	}
-	if (entry->outcome == DxilPatchOutcome::FAILED && why)
-		*why = entry->why.c_str();
 	if (added_srv)
 		*added_srv = entry->added_srv;
 	return entry->outcome == DxilPatchOutcome::PATCHED ? &entry->shader : NULL;

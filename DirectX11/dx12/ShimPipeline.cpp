@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "DrawPath.h"
+#include "HashDump.h"
 #include "ResourceTracker.h"
 #include "ShimDevice.h"
 #include "util.h"
@@ -782,6 +783,7 @@ static ID3D12PipelineState* get_pipeline(const ShimState *state, const PipelineK
 
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a draw of a mod, vs", key->ids[DX12_STAGE_VS]);
+		Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
 		hr = dx12_shim->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline));
 	}
 	if (FAILED(hr)) {
@@ -1046,6 +1048,7 @@ static void make_ahead(ID3DBlob *blob)
 	desc.CS.BytecodeLength = entry->bytecode.size();
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a dispatch of a mod, made ahead");
+		Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
 		if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline))))
 			pipeline = NULL;
 	}
@@ -1175,6 +1178,7 @@ bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game
 			desc.CS.pShaderBytecode = shader->bytecode.data();
 			desc.CS.BytecodeLength = shader->bytecode.size();
 			Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a dispatch of a mod, cs", shader->id);
+			Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
 			if (FAILED(dx12_shim->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&entry.pipeline))))
 				Dx12LogInfo("*** Failed to create a compute pipeline state for shader %llu of a mod\n", shader->id);
 			note_made(shader, entry.signature, entry.pipeline);

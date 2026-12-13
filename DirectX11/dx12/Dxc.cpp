@@ -28,6 +28,7 @@ static IDxcUtils *utils;
 static IDxcAssembler *dxc_assembler;
 static IDxcValidator *dxc_validator;
 static DxcCreateInstanceProc create_instance;
+static uint64_t cache_identity;
 
 static bool load()
 {
@@ -48,7 +49,8 @@ static bool load()
 	// finds it once it is loaded. Without it the DXIL is not signed and
 	// D3D12 does not take it.
 	wcscpy_s(path + dir, MAX_PATH - dir, L"dxil.dll");
-	if (!LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH))
+	HMODULE validator = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+	if (!validator)
 		Dx12DumpNote("*** %S is not there: the shaders of mods cannot be compiled to DXIL\n", path);
 	wcscpy_s(path + dir, MAX_PATH - dir, L"dxcompiler.dll");
 	dll = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -68,6 +70,18 @@ static bool load()
 		return false;
 	}
 	create_instance = create;
+	if (validator) {
+		UINT32 identity[3][2];
+		unsigned i = 0;
+		for (HMODULE module : { migoto_handle, dll, validator }) {
+			auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+			auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>((const BYTE*)module + dos->e_lfanew);
+			identity[i][0] = nt->FileHeader.TimeDateStamp;
+			identity[i][1] = nt->OptionalHeader.SizeOfImage;
+			++i;
+		}
+		cache_identity = fnv_64_buf(identity, sizeof(identity));
+	}
 	Dx12DumpNote("Loaded %S\n", path);
 	return true;
 }
@@ -80,6 +94,26 @@ bool Dx12DxcAvailable()
 	available = load();
 	ReleaseSRWLockExclusive(&compiler_lock);
 	return available;
+}
+
+uint64_t Dx12DxcCacheIdentity()
+{
+	static const uint64_t identity = Dx12DxcAvailable() ? cache_identity : 0;
+	return identity;
+}
+
+bool Dx12DxcValidate(const std::vector<BYTE> &bytecode)
+{
+	ComPtr<IDxcBlobEncoding> source;
+	ComPtr<IDxcOperationResult> result;
+	HRESULT status = E_FAIL;
+	AcquireSRWLockExclusive(&compiler_lock);
+	if (load() && (dxc_validator || SUCCEEDED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&dxc_validator))))
+	    && SUCCEEDED(utils->CreateBlob(bytecode.data(), (UINT32)bytecode.size(), DXC_CP_ACP, &source))
+	    && SUCCEEDED(dxc_validator->Validate(source.Get(), DxcValidatorFlags_Default, &result)) && result)
+		result->GetStatus(&status);
+	ReleaseSRWLockExclusive(&compiler_lock);
+	return SUCCEEDED(status);
 }
 
 bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, std::string *errors)

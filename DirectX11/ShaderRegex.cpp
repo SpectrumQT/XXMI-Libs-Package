@@ -628,7 +628,7 @@ bool link_shader_regex_groups_dx12(const Dx12ShaderInfo *shader)
 			break;
 		}
 	}
-	DxilGameShader(shader, true, NULL);
+	DxilGameShader(shader, true);
 
 	return linked;
 }

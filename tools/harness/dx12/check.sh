@@ -61,6 +61,7 @@
 #   root-uav  game UAV ranges in root signatures 1.1/1.2, including table gaps
 #   srv-type  a declared pixel SRV passes the override condition in DXIL and DXBC with or without RDEF
 #   dxil-iniparams  a DXIL patch reads a 1D IniParams texture on a game draw
+#   dxil-cache  reuse, invalidate and repair cached DXIL patches across runs
 #   dxil-iniparams-no-srv  the same patch on a shader without any SRV declarations
 #   dxil-typed-srvs  a DXIL patch reads typed float and uint buffers and a 2D texture array
 #   dxil-legacy-atlas  a legacy material patch works on native DXIL, also with different added registers
@@ -1388,6 +1389,7 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	root-uav) run_root_uav ;;
 	srv-type) run_srv_type ;;
 	dxil-iniparams|dxil-iniparams-no-srv|dxil-typed-srvs) run_dxil_red_channel_patch "$what" ;;
+	dxil-cache) python check_dxil_cache.py run || ok=0 ;;
 	dxil-legacy-atlas) run_legacy_atlas ;;
 	dxil-failures) run_dxil_failures ;;
 	dxil-failed-group) run_dxil_failed_group ;;

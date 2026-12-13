@@ -238,8 +238,7 @@ public:
 	FuzzyMatch dx12_targets;
 	FuzzyMatch dx12_cb_bytes[16];
 
-	// Of the lines it was made of: what a Vulkan shader it patched and that
-	// is kept on disk was patched by (vk/SpirvPatchCache.h)
+	// Section contents, including subsections, for the SPIR-V and DXIL patch caches.
 	uint32_t text_hash;
 
 	CommandList command_list;

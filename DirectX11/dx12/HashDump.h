@@ -27,6 +27,25 @@ extern std::atomic<bool> dx12_dump_draws;
 
 void Dx12ConfigureHashCollection(bool dump, bool debug_log);
 
+struct Dx12ShaderTiming {
+	std::atomic<UINT64> ticks{}, count{};
+};
+
+struct Dx12ShaderStats {
+	Dx12ShaderTiming hash, reflection, processing, patch, cache_load, cache_save, pipeline;
+	std::atomic<UINT64> hits{}, writes{}, write_failures{};
+};
+extern Dx12ShaderStats dx12_shader_stats;
+
+class Dx12ShaderTimer {
+	Dx12ShaderTiming &timing;
+	LARGE_INTEGER start{};
+public:
+	explicit Dx12ShaderTimer(Dx12ShaderTiming &timing);
+	bool active() const { return start.QuadPart != 0; }
+	~Dx12ShaderTimer();
+};
+
 void Dx12DumpShader(Dx12ShaderStage stage, const Dx12ShaderInfo *info);
 void Dx12DumpTexture(ID3D12Resource *texture, const char *source);
 void Dx12DumpBuffer(ID3D12Resource *buffer, UINT64 offset, const Dx12BufferHash *hash);

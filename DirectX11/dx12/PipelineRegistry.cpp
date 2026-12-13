@@ -9,6 +9,7 @@
 #include "../globals.h"
 
 #include "DxilMetadata.h"
+#include "DxilPatch.h"
 #include "HashDump.h"
 #include "ResourceTracker.h"
 #include "../ByteCodeReader.h"
@@ -426,7 +427,10 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 
 	// The same hash HackerDevice gives a D3D11 shader with the default
 	// shader_hash setting
-	hash = fnv_64_buf(bytecode->pShaderBytecode, bytecode->BytecodeLength);
+	{
+		Dx12ShaderTimer timer(dx12_shader_stats.hash);
+		hash = fnv_64_buf(bytecode->pShaderBytecode, bytecode->BytecodeLength);
+	}
 
 	AcquireSRWLockShared(&shader_lock);
 	auto i = shaders.find(hash);
@@ -459,8 +463,11 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		else if (find_part(container, "OSGN", &part))
 			info->targets = count_targets(part, false);
 	}
-	info->has_srv_types = Dx12ReflectShaderResources(container.data, container.size, info)
-		|| (!info->dxil && get_shader_srv_types_from_bytecode(container.data, container.size, info->srv_types));
+	{
+		Dx12ShaderTimer timer(dx12_shader_stats.reflection);
+		info->has_srv_types = Dx12ReflectShaderResources(container.data, container.size, info)
+			|| (!info->dxil && get_shader_srv_types_from_bytecode(container.data, container.size, info->srv_types));
+	}
 
 	// DXIL ShaderRegex groups patch shaders the game made before the mods
 	// were loaded, at the first present. A group added by a later reload only
@@ -1284,7 +1291,7 @@ static const char* stage_list(UINT stages, char *text, size_t size)
 }
 
 ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
-		const char **why_failed)
+		const char **why_failed, bool &retry_patch)
 {
 	static UINT reported;
 	std::vector<BYTE> creation;
@@ -1370,6 +1377,7 @@ ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Dev
 		desc->CachedPSO = {};
 		if (!failed) {
 			Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"a pipeline of the game with a mod's input layout");
+			Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
 			hr = device->CreateGraphicsPipelineState(desc, IID_PPV_ARGS(&pipeline));
 		}
 	} else {
@@ -1445,12 +1453,20 @@ ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Dev
 			D3D12_PIPELINE_STATE_STREAM_DESC desc = { creation.size(), creation.data() };
 
 			Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"a pipeline of the game with a mod's input layout");
+			Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
 			hr = device2->CreatePipelineState(&desc, IID_PPV_ARGS(&pipeline));
 		}
 		if (device2)
 			device2->Release();
 	}
 
+	if (FAILED(hr) && !variant->quiet) {
+		for (UINT i = 0; i < DX12_STAGE_COUNT; ++i)
+			if (variant->shaders[i] && info->shaders[i] && DxilRetryCachedShader(info->shaders[i], variant->shaders[i]))
+				retry_patch = true;
+		if (retry_patch)
+			return nullptr;
+	}
 	if (!pipeline && !variant->quiet && reported < 16) {
 		reported++;
 		if (!changed_stages && changed_states && failed)

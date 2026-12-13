@@ -5868,6 +5868,7 @@ void LoadConfigFile()
 		IniWarningW(L"Unknown vk_backend %ls, using native\n", setting);
 	G->vk_buffers_first = GetIniBool(L"Rendering", L"vk_buffers_first", false, NULL);
 	G->vk_cache_patched_shaders = GetIniBool(L"Rendering", L"vk_cache_patched_shaders", true, NULL);
+	G->dx12_cache_patched_shaders = GetIniBool(L"Rendering", L"dx12_cache_patched_shaders", true, NULL);
 	G->dx12_debug_layer = GetIniBool(L"Rendering", L"dx12_debug_layer", false, NULL);
 	G->dx12_dred = GetIniBool(L"Rendering", L"dx12_dred", false, NULL);
 	G->dx12_stall_dump_seconds = max(0, GetIniInt(L"Rendering", L"dx12_stall_dump_seconds", 0, NULL));

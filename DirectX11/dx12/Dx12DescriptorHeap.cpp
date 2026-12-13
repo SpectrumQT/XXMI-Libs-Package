@@ -1,9 +1,12 @@
 #include "Dx12DescriptorHeap.h"
 
 #include <iterator>
+#include <utility>
 #include <vector>
 
+#include "Bridge.h"
 #include "DescriptorShadow.h"
+#include "Dx12CommandList.h"
 #include "Dx12Device.h"
 
 // {634844CE-5C5A-4D3A-8685-27FD24F26C9D}
@@ -141,9 +144,15 @@ bool Dx12DescriptorArena::Take(UINT count, UINT *start)
 				continue;
 			*start = i->first;
 			rest = i->second - count;
-			mFree.erase(i);
-			if (rest)
-				mFree[*start + count] = rest;
+			if (rest) {
+				auto next = std::next(i);
+				auto node = mFree.extract(i);
+				node.key() += count;
+				node.mapped() = rest;
+				mFree.insert(next, std::move(node));
+			} else {
+				mFree.erase(i);
+			}
 			mNext = *start + count;
 			return true;
 		}
@@ -152,7 +161,7 @@ bool Dx12DescriptorArena::Take(UINT count, UINT *start)
 	return false;
 }
 
-bool Dx12DescriptorArena::Alloc(UINT count, UINT *start, Dx12DescriptorSpan **span)
+bool Dx12DescriptorArena::Alloc(Dx12GraphicsCommandList *list, UINT count, UINT *start)
 {
 	if (!count || count > mSize)
 		return false;
@@ -167,8 +176,16 @@ bool Dx12DescriptorArena::Alloc(UINT count, UINT *start, Dx12DescriptorSpan **sp
 		}
 	}
 
-	*span = new Dx12DescriptorSpan(*start, count);
-	mSpans.push_back(*span);
+	auto *span = list->mLastDescriptorSpan;
+	if (span && !mSpans.empty() && span == mSpans.back() && span->mStart + span->mCount == *start) {
+		span->mCount += count;
+		list->mShimFence = Dx12ShimPendingFence();
+	} else {
+		span = new Dx12DescriptorSpan(*start, count);
+		mSpans.push_back(span);
+		Dx12ShimPin(list, span);
+		list->mLastDescriptorSpan = span;
+	}
 	mLive += count;
 	return true;
 }
@@ -333,12 +350,12 @@ D3D12_CPU_DESCRIPTOR_HANDLE Dx12DescriptorHeap::MirrorCpuHandle(UINT64 gpu)
 	return handle;
 }
 
-bool Dx12DescriptorHeap::AllocReserved(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu,
-		Dx12DescriptorSpan **span)
+bool Dx12DescriptorHeap::AllocReserved(Dx12GraphicsCommandList *list, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE *cpu,
+		D3D12_GPU_DESCRIPTOR_HANDLE *gpu)
 {
 	UINT start;
 
-	if (!mReserve || !mGpuStart || !mArena.Alloc(count, &start, span))
+	if (!mReserve || !mGpuStart || !mArena.Alloc(list, count, &start))
 		return false;
 
 	*cpu = mOrig->GetCPUDescriptorHandleForHeapStart();

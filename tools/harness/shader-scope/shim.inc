@@ -1,11 +1,13 @@
 #include <initializer_list>
 
+#include "DirectX11/dx12/FrameDriver.h"
 #include "DirectX11/dx12/PipelineRegistry.h"
-#include "DirectX11/dx12/ShimObjects.h"
+#include "DirectX11/dx12/ShimContext.h"
+#include "DirectX11/dx12/ShimDevice.h"
 
 struct ShimInterfaces {
     ID3D12Device *native_device;
-    ID3D12CommandQueue *native_queue;
+    ID3D12CommandQueue *const &native_queue;
     ID3D11Device *device;
     ID3D11DeviceContext *context;
 };
@@ -620,15 +622,15 @@ static void shim_present_queues_probe(const ShimInterfaces &shim, const ShimSymb
         check(shim.native_device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)));
     IUnknown *present_queues[] = {queues[0].Get(), queues[1].Get()};
     const UINT nodes[] = {1, 1};
-    auto get_back_buffer = symbols.find<ID3D11Resource *(*)()>("xxmishim!Dx12ShimBackBuffer");
+    auto &presenter = *symbols.find<FramePresenter **>("xxmishim!presenting");
     ComPtr<ID3D11Resource> old_buffer;
-    old_buffer.Attach(get_back_buffer());
+    old_buffer.Attach(presenter ? presenter->back_buffer() : nullptr);
     expect(!!old_buffer, "shim has no back buffer before resize");
     ComPtr<ID3D11RenderTargetView> view;
     check(shim.device->CreateRenderTargetView(old_buffer.Get(), nullptr, &view));
     expect(FAILED(chain->ResizeBuffers(1, 32, 32, DXGI_FORMAT_UNKNOWN, 0)), "DXGI accepted a one-buffer flip chain");
     ComPtr<ID3D11Resource> restored;
-    restored.Attach(get_back_buffer());
+    restored.Attach(presenter ? presenter->back_buffer() : nullptr);
     expect(restored.Get() == old_buffer.Get(), "failed resize lost the existing back-buffer wrapper");
     check(shim.device->CreateRenderTargetView(restored.Get(), nullptr, view.ReleaseAndGetAddressOf()));
     auto close_window = [](HWND handle) { DestroyWindow(handle); };
@@ -764,36 +766,37 @@ static void shim_probe(const wchar_t *mode, const fs::path &dll, const fs::path 
     check(swap->Present(0, 0));
 
     // Use the built DLL's PDB to reach the same COM interfaces used by mods.
-    auto *shim = *symbols.find<ShimInterfaces **>("xxmishim!dx12_shim");
-    expect(shim && shim->device && shim->context, "Present did not initialize the shim");
+    auto *host = *symbols.find<Dx12Shim **>("xxmishim!dx12_shim");
+    expect(host && host->shim_device && host->shim_context, "Present did not initialize the shim");
+    const ShimInterfaces shim{host->device, host->queue, host->shim_device, host->shim_context};
     ComPtr<ID3D12InfoQueue> messages;
     if (!present_queues && !removed_resize) {
-        check(shim->native_device->QueryInterface(IID_PPV_ARGS(&messages)));
+        check(shim.native_device->QueryInterface(IID_PPV_ARGS(&messages)));
         messages->ClearStoredMessages();
     }
     try {
         if (!wcscmp(mode, L"copy"))
-            shim_copy_probe(*shim);
+            shim_copy_probe(shim);
         else if (!wcscmp(mode, L"texture-replay"))
-            shim_texture_replay_probe(*shim, swap.Get());
+            shim_texture_replay_probe(shim, swap.Get());
         else if (!wcscmp(mode, L"game-upload"))
-            shim_game_upload_probe(*shim, symbols, device.Get());
+            shim_game_upload_probe(shim, symbols, device.Get());
         else if (!wcscmp(mode, L"depth"))
-            shim_depth_probe(*shim);
+            shim_depth_probe(shim);
         else if (!wcscmp(mode, L"bindings"))
-            shim_bindings_probe(*shim, symbols, shader_path);
+            shim_bindings_probe(shim, symbols, shader_path);
         else if (!wcscmp(mode, L"bindings-indexed"))
-            shim_indexed_bindings_probe(*shim, shader_path);
+            shim_indexed_bindings_probe(shim, shader_path);
         else if (!wcscmp(mode, L"bindings-ray-query") || !wcscmp(mode, L"bindings-unsupported"))
-            shim_unsupported_bindings_probe(*shim, shader_path, !wcscmp(mode, L"bindings-ray-query"));
+            shim_unsupported_bindings_probe(shim, shader_path, !wcscmp(mode, L"bindings-ray-query"));
         else if (!wcscmp(mode, L"queue-lifetime"))
-            shim_queue_lifetime_probe(*shim, symbols, device.Get());
+            shim_queue_lifetime_probe(shim, symbols, device.Get());
         else if (!wcscmp(mode, L"queue-budget"))
-            shim_queue_budget_probe(*shim, symbols, queue.Get());
+            shim_queue_budget_probe(shim, symbols, queue.Get());
         else if (present_queues)
-            shim_present_queues_probe(*shim, symbols, swap.Get(), factory.Get(), desc);
+            shim_present_queues_probe(shim, symbols, swap.Get(), factory.Get(), desc);
         else if (removed_resize) {
-            shim_removed_resize_probe(*shim, swap.Get());
+            shim_removed_resize_probe(shim, swap.Get());
             swap.Reset();
             DestroyWindow(hwnd);
             return;
@@ -805,7 +808,7 @@ static void shim_probe(const wchar_t *mode, const fs::path &dll, const fs::path 
         throw;
     }
     check(swap->Present(0, 0));
-    wait_for_shim(*shim);
+    wait_for_shim(shim);
     check(device->GetDeviceRemovedReason());
     check_messages(messages.Get());
     swap.Reset();

@@ -6,6 +6,7 @@
 #include "Dx12Common.h"
 
 class Dx12Device;
+class Dx12GraphicsCommandList;
 
 // To know which heap and slot a descriptor handle refers to without searching
 // address ranges, a heap proxy does not give the game the heap's real CPU
@@ -82,7 +83,7 @@ struct Dx12DescriptorSlot;
 // How many descriptors to add to the game's shader visible view heaps
 const UINT DX12_HEAP_RESERVE = 1 << 17;
 
-// What a Dx12DescriptorArena handed out at once. The lists that use the
+// A contiguous allocation for one recording of a list. The lists that use the
 // descriptors have it pinned (Dx12ShimPin), and the arena hands them out
 // again once nothing but the arena refers to it: then the lists have been
 // executed and the GPU is done with them.
@@ -125,10 +126,7 @@ public:
 	Dx12DescriptorArena(UINT size = 0);
 	~Dx12DescriptorArena();
 
-	// *start is the index of the first of count descriptors. *span is not
-	// referenced: pin it to the list before anything else, or the arena
-	// takes it back on a later call.
-	bool Alloc(UINT count, UINT *start, Dx12DescriptorSpan **span);
+	bool Alloc(Dx12GraphicsCommandList *list, UINT count, UINT *start);
 	// Takes back the spans nothing but the arena refers to. Not before
 	// there is no room left, which keeps it from being done for every span.
 	void Reclaim();
@@ -178,9 +176,7 @@ public:
 	UINT mReserve;
 	ID3D12DescriptorHeap *mMirror;
 	Dx12DescriptorArena mArena;
-	// With the lock of Bridge.h held. *span as for Dx12DescriptorArena::Alloc.
-	bool AllocReserved(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu,
-			Dx12DescriptorSpan **span);
+	bool AllocReserved(Dx12GraphicsCommandList *list, UINT count, D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu);
 	// The descriptor of mMirror for the one a GPU handle of this heap
 	// refers to
 	D3D12_CPU_DESCRIPTOR_HANDLE MirrorCpuHandle(UINT64 gpu);

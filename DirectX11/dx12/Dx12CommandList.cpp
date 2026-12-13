@@ -187,6 +187,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	if (!mPins.empty())
 		Dx12ShimPinsAbandoned(&mPins, mExecuted);
 	memset(mPinned, 0, sizeof(mPinned));
+	mLastDescriptorSpan = nullptr;
 	mExecuted = false;
 	mShimFence = 0;
 

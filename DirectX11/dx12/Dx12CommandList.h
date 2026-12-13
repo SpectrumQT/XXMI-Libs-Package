@@ -11,6 +11,7 @@
 #include "TextureHash.h"
 
 class Dx12Device;
+class Dx12DescriptorSpan;
 
 struct Dx12Transition {
 	ID3D12Resource *resource;
@@ -62,6 +63,7 @@ public:
 	// Some of those by what they hash to, so that what every draw of a mod
 	// uses is not pinned once for each of them. Emptied along with mPins.
 	IUnknown *mPinned[32];
+	Dx12DescriptorSpan *mLastDescriptorSpan = nullptr;
 	// Pinned backing resources that may have been implicitly promoted for reads.
 	std::unordered_set<ID3D12Resource*> mShimReads;
 	// Whether the list has been executed since it was last reset

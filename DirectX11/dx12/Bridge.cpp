@@ -1727,14 +1727,23 @@ static void pin_game_resource(Dx12GraphicsCommandList *list, ID3D12Resource *res
 		game_uses[resource].pending++;
 }
 
+static void pin_game_read(Dx12GraphicsCommandList *list, ID3D12Resource *resource)
+{
+	// The list still owns the first pin even if another object displaced it
+	// in mPinned. Work recorded since that read may need a later fence.
+	if (list->mShimReads.insert(resource).second)
+		pin_game_resource(list, resource);
+	else
+		list->mShimFence = Dx12ShimPendingFence();
+}
+
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list)
 {
 	if (ShimNative() || !resource->resource || resource->foreign || pending_game_write(resource->resource, list)
 	    || !prepare_transition(resource, false, false, nullptr, true))
 		return false;
 	Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);
-	pin_game_resource(list, resource->resource);
-	list->mShimReads.insert(resource->resource);
+	pin_game_read(list, resource->resource);
 	return true;
 }
 
@@ -1776,8 +1785,7 @@ bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATE
 		if (!ShimRenameResource(resource, false))
 			return false;
 		if (!overwrite) {
-			pin_game_resource(list, old);
-			list->mShimReads.insert(old);
+			pin_game_read(list, old);
 			list->mOrig->CopyResource(resource->resource, old);
 			D3D12_RESOURCE_BARRIER barrier = {};
 			barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;

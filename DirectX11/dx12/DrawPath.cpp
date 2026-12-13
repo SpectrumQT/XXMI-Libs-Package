@@ -2858,22 +2858,32 @@ static void copy_depth_stencil_state(D3D12_DEPTH_STENCIL_DESC *dst, const D3D11_
 // number of registers from the first of the range. 0 if none does.
 static UINT declared_in_range(const Dx12RootRange *range, const Dx12ShaderInfo *const *shaders, size_t shader_count)
 {
-	UINT reg, bits = range->type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? 128 : 64, declared = 0;
-	UINT64 mask[2] = {};
-	size_t i;
+	UINT bits = range->type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? 128 : 64;
+	if (range->base >= bits)
+		return 0;
 
-	for (i = 0; i < shader_count; i++) {
+	UINT64 mask[2] = {};
+	for (size_t i = 0; i < shader_count; i++) {
 		switch (range->type) {
-		case D3D12_DESCRIPTOR_RANGE_TYPE_SRV: mask[0] = shaders[i]->srv[0]; mask[1] = shaders[i]->srv[1]; break;
-		case D3D12_DESCRIPTOR_RANGE_TYPE_CBV: mask[0] = shaders[i]->cbv; break;
-		default: mask[0] = shaders[i]->uav; break;
-		}
-		for (reg = range->base; reg < bits && reg - range->base < range->count; reg++) {
-			if (mask[reg / 64] & (1ull << (reg % 64)))
-				declared = max(declared, reg - range->base + 1);
+		case D3D12_DESCRIPTOR_RANGE_TYPE_SRV:
+			mask[0] |= shaders[i]->srv[0];
+			mask[1] |= shaders[i]->srv[1];
+			break;
+		case D3D12_DESCRIPTOR_RANGE_TYPE_CBV: mask[0] |= shaders[i]->cbv; break;
+		default: mask[0] |= shaders[i]->uav; break;
 		}
 	}
-	return declared;
+	UINT end = range->base + min(range->count, bits - range->base);
+	while (end > range->base) {
+		UINT first = (end - 1) & ~63u;
+		UINT64 used = mask[first / 64] & (UINT64_MAX >> (first + 64 - end));
+		if (used) {
+			UINT last = first + std::bit_width(used);
+			return last > range->base ? last - range->base : 0;
+		}
+		end = first;
+	}
+	return 0;
 }
 
 // How many descriptors of a table the draws of the scope can read, from where
@@ -2960,13 +2970,11 @@ static bool prepare_side_heap()
 static bool side_alloc(UINT count, D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu)
 {
 	UINT start, increment = dx12_shim_view_increment;
-	Dx12DescriptorSpan *span;
 
 	if (!prepare_side_heap())
 		return false;
-	if (!side_arena.Alloc(count, &start, &span))
+	if (!side_arena.Alloc(scope->list, count, &start))
 		return false;
-	Dx12ShimPin(scope->list, span);
 
 	*cpu = side_heap->GetCPUDescriptorHandleForHeapStart();
 	cpu->ptr += (SIZE_T)start * increment;
@@ -2992,10 +3000,8 @@ bool Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
 			return false;
 	}
 	UINT start;
-	Dx12DescriptorSpan *span;
-	if (!arena.Alloc(count, &start, &span))
+	if (!arena.Alloc(scope->list, count, &start))
 		return false;
-	Dx12ShimPin(scope->list, span);
 	UINT increment = dx12_shim->device->GetDescriptorHandleIncrementSize(type);
 	cpu->ptr = sampler_heap->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)start * increment;
 	gpu->ptr = sampler_heap->GetGPUDescriptorHandleForHeapStart().ptr + (UINT64)start * increment;
@@ -3010,7 +3016,6 @@ static bool table_room(UINT size, UINT parameter, D3D12_CPU_DESCRIPTOR_HANDLE *c
 {
 	static bool no_room, no_side_room;
 	Dx12DescriptorHeap *heap = scope->list->mState.view_heap;
-	Dx12DescriptorSpan *span;
 
 	if (!heap || !heap->mReserve && heap->mMirror) {
 		if (!scope->heaps_changed && (scope->side_impossible || !prepare_side_tables()))
@@ -3021,7 +3026,7 @@ static bool table_room(UINT size, UINT parameter, D3D12_CPU_DESCRIPTOR_HANDLE *c
 			return false;
 		}
 		stats.side_copies++;
-	} else if (!heap->AllocReserved(size, cpu, gpu, &span)) {
+	} else if (!heap->AllocReserved(scope->list, size, cpu, gpu)) {
 		stats.table_no_room++;
 		if (!no_room) {
 			no_room = true;
@@ -3032,7 +3037,6 @@ static bool table_room(UINT size, UINT parameter, D3D12_CPU_DESCRIPTOR_HANDLE *c
 		}
 		return false;
 	} else {
-		Dx12ShimPin(scope->list, span);
 		stats.table_copies++;
 	}
 	stats.table_descriptors += size;

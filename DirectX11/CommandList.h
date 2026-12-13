@@ -818,6 +818,7 @@ public:
 	bool written_by_command_list;
 	unsigned parsed_targets = 0;
 	bool has_shader_copy = false;
+	SRWLOCK file_buffer_mutex = SRWLOCK_INIT;
 	bool direct_shader_buffer = false;
 	ULONGLONG buffer_last_use = 0, buffer_restored = 0;
 	Microsoft::WRL::ComPtr<ID3D11View> file_buffer_view;
@@ -860,6 +861,11 @@ public:
 	CustomResource();
 	~CustomResource();
 
+	bool IsShaderCopySource() const
+	{
+		return has_shader_copy && parsed_targets == 1 && override_type == CustomResourceType::BUFFER && !filename.empty();
+	}
+
 	bool AddFlags(D3D11_BIND_FLAG extra_bind_flags, D3D11_RESOURCE_MISC_FLAG extra_misc_flags, bool recursive = true);
 	void InitializeHandleInfo(void* data, size_t data_size);
 	void SetHashReference(ID3D11Resource *source, UINT origin, UINT size);
@@ -879,7 +885,7 @@ public:
 	void expire(ID3D11Device *mOrigDevice1, ID3D11DeviceContext *mOrigContext1);
 
 private:
-	ID3D11Resource *LoadFile(ID3D11Device *device, bool buffer);
+	ID3D11Resource *LoadFile(ID3D11Device *device, bool buffer, bool allow_direct = true);
 	ID3D11Resource *RestoreBuffer(ID3D11Device *device);
 	bool ShareableFromFile(D3D11_BIND_FLAG effective_bind_flags);
 	D3D11_BUFFER_DESC BufferDesc(UINT size);

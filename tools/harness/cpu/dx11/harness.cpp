@@ -17,6 +17,7 @@
 // reload: present an F10 press and release for each newline on stdin, and
 // report the elapsed time of the press. reload-cwd=<dir> changes the working
 // directory after the initial Present. EOF ends the run.
+// concurrent-bind: check that simultaneous first draws all bind the file SRV.
 // user32-hooks: during reload, check a partial cursor hook installation and
 // SetWindowPos with upscaling before F10 and full_screen=2 after it.
 // appear: every object of the scene comes on screen `chars` at a time for
@@ -49,6 +50,8 @@
 #include <dbghelp.h>
 #include <algorithm>
 #include <atomic>
+#include <barrier>
+#include <thread>
 #include <map>
 #include <string>
 #include <vector>
@@ -1165,6 +1168,7 @@ int main(int argc, char **argv)
 	bool analysis_keys = false, log_markers = false;
 	bool warp = false;
 	bool reload = false;
+	bool concurrent_bind = false;
 	bool step_input = false;
 	bool user32_test = false;
 	const char *reload_cwd = nullptr;
@@ -1190,6 +1194,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "check")) check = true;
 		else if (!strcmp(a, "warp")) warp = true;
 		else if (!strcmp(a, "reload")) reload = true;
+		else if (!strcmp(a, "concurrent-bind")) concurrent_bind = true;
 		else if (!strcmp(a, "step-input")) step_input = check = true;
 		else if (!strcmp(a, "user32-hooks")) user32_test = true;
 		else if (!strncmp(a, "reload-cwd=", 11)) {
@@ -1393,6 +1398,38 @@ int main(int argc, char **argv)
 			puts("Presented input");
 		}
 		CHECK(dev->GetDeviceRemovedReason(), "device health after input");
+		return 0;
+	}
+
+	if (concurrent_bind) {
+		CHECK(swap->Present(0, 0), "initial Present");
+		std::thread workers[4];
+		std::barrier start(std::size(workers));
+		std::atomic<unsigned> bound = 0;
+		for (auto &worker : workers) {
+			worker = std::thread([&] {
+				ID3D11DeviceContext *deferred;
+				CHECK(dev->CreateDeferredContext(0, &deferred), "CreateDeferredContext");
+				deferred->VSSetShader(materials.front().vs, nullptr, 0);
+				deferred->PSSetShader(materials.front().ps, nullptr, 0);
+				deferred->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				start.arrive_and_wait();
+				deferred->Draw(3, 0);
+				ID3D11ShaderResourceView *view = nullptr;
+				deferred->CSGetShaderResources(9, 1, &view);
+				if (view) {
+					++bound;
+					view->Release();
+				}
+				deferred->Release();
+			});
+		}
+		for (auto &worker : workers)
+			worker.join();
+		if (bound != std::size(workers)) {
+			printf("FAIL: only %u deferred contexts bound the file SRV\n", bound.load());
+			return 1;
+		}
 		return 0;
 	}
 

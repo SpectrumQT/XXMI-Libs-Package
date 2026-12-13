@@ -55,6 +55,12 @@ static const ULONGLONG large_read_buffer_idle_ms = 5000;
 // bound by one core, and a cold file is read at a higher queue depth:
 static const size_t read_chunk_size = 1 << 20;
 
+static size_t ReadBufferCapacity(size_t size)
+{
+	constexpr size_t mask = read_chunk_size - 1;
+	return size > SIZE_MAX - mask ? size : (size + mask) & ~mask;
+}
+
 struct CachedSource {
 	FileIdentity identity;
 	std::shared_ptr<const uint8_t> bytes;
@@ -68,7 +74,6 @@ static std::list<CachedSource> sources;
 static std::atomic<UINT64> source_limit{}, source_bytes{}, source_hits{};
 static std::atomic<int> cache_mb{};
 static unsigned cache_ms;
-SRWLOCK file_buffer_lock = SRWLOCK_INIT;
 static std::atomic<unsigned> evict_percent{}, evict_idle_ms{};
 static std::atomic<UINT64> suspended_bytes{}, restored_bytes{};
 
@@ -219,8 +224,12 @@ bool FileContents::reuse()
 
 void FileContents::retain(const D3D11_BUFFER_DESC &desc)
 {
-	if (!buffer || size < read_chunk_size || capacity > source_limit.load(std::memory_order_relaxed))
+	const size_t required = ReadBufferCapacity(std::max<size_t>(size, desc.ByteWidth));
+	if (!buffer || size < read_chunk_size || required > source_limit.load(std::memory_order_relaxed))
 		return;
+	// A pooled read can own many more committed pages than this file needs.
+	if (required < capacity && VirtualFree(buffer + required, capacity - required, MEM_DECOMMIT))
+		capacity = required;
 	std::lock_guard lock(source_lock);
 	if (capacity > source_limit || std::any_of(sources.begin(), sources.end(),
 			[&](const CachedSource &s) { return s.identity == identity; }))
@@ -456,7 +465,7 @@ bool FileContents::read(size_t padded_size)
 	if (fresh) {
 		if (buffer)
 			VirtualFree(buffer, 0, MEM_RELEASE);
-		capacity = want > SIZE_MAX - 0xfffff ? want : (want + 0xfffff) & ~(size_t)0xfffff;
+		capacity = ReadBufferCapacity(want);
 		buffer = (uint8_t*)VirtualAlloc(NULL, capacity, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 		if (!buffer) {
 			capacity = 0;
@@ -820,7 +829,7 @@ static void RequestIdleBuffer(SharedEntry &entry)
 	const auto now = GetTickCount64();
 	if (source_read || (entry.last_read_request && now < entry.last_read_request + 30000))
 		return;
-	UINT64 needed = (entry.identity.size + read_chunk_size - 1) & ~(UINT64(read_chunk_size) - 1);
+	UINT64 needed = ReadBufferCapacity(entry.key.byte_width);
 	for (const auto &source : sources)
 		if (source.bytes.use_count() > 1)
 			needed += source.capacity;
@@ -836,12 +845,11 @@ static bool SuspendBuffer(CustomResource &file)
 {
 	// D3D11 can keep a resource alive internally without increasing its
 	// public COM count for the view. Drop our idle view before counting.
-	auto *view = file.file_buffer_view.Get();
-	if (!view)
-		return false;
-	view->AddRef();
-	if (view->Release() != 1)
-		return false;
+	if (auto *view = file.file_buffer_view.Get()) {
+		view->AddRef();
+		if (view->Release() != 1)
+			return false;
+	}
 	auto *resource = file.resource;
 	{
 		std::scoped_lock lock(shared_resources_lock, source_lock);
@@ -900,6 +908,13 @@ ID3D11Resource *CustomResource::RestoreBuffer(ID3D11Device *device)
 	return restored;
 }
 
+static auto TryLockFileBuffer(CustomResource &file)
+{
+	auto *lock = &file.file_buffer_mutex;
+	return std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockExclusive)>(
+		TryAcquireSRWLockExclusive(lock) ? lock : nullptr, ReleaseSRWLockExclusive);
+}
+
 static void TrimFileBuffers(ID3D11Device *device, ULONGLONG now)
 {
 	const unsigned percent = evict_percent;
@@ -908,23 +923,24 @@ static void TrimFileBuffers(ID3D11Device *device, ULONGLONG now)
 	DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
 	if (!QueryLocalMemory(device, &memory) || !memory.Budget || memory.CurrentUsage <= memory.Budget / 100 * percent)
 		return;
-	if (!TryAcquireSRWLockExclusive(&file_buffer_lock))
-		return;
-	std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockExclusive)> residency(&file_buffer_lock, ReleaseSRWLockExclusive);
 	if (!TryEnterCriticalSection(&G->mCriticalSection))
 		return;
 	std::unique_ptr<CRITICAL_SECTION, decltype(&LeaveCriticalSection)> config(&G->mCriticalSection, LeaveCriticalSection);
-	std::vector<CustomResource*> cold;
+	std::vector<std::pair<ULONGLONG, CustomResource*>> cold;
 	for (auto &[name, file] : customResources) {
-		if (file.has_shader_copy && file.parsed_targets == 1 && file.direct_shader_buffer && file.device == device
+		if (!file.IsShaderCopySource())
+			continue;
+		auto lock = TryLockFileBuffer(file);
+		if (lock && file.direct_shader_buffer && file.device == device
 				&& file.resource && file.buf_size >= read_chunk_size && file.buf_size <= source_limit
 				&& file.buffer_last_use && now >= file.buffer_last_use + evict_idle_ms
 				&& (!file.buffer_restored || now >= file.buffer_restored + 60000))
-			cold.push_back(&file);
+			cold.emplace_back(file.buffer_last_use, &file);
 	}
-	std::sort(cold.begin(), cold.end(), [](auto *a, auto *b) { return a->buffer_last_use < b->buffer_last_use; });
-	for (auto *file : cold) {
-		if (SuspendBuffer(*file))
+	std::sort(cold.begin(), cold.end());
+	for (auto [last_use, file] : cold) {
+		auto lock = TryLockFileBuffer(*file);
+		if (lock && file->buffer_last_use == last_use && file->resource && file->device == device && SuspendBuffer(*file))
 			break;
 	}
 }
@@ -974,7 +990,7 @@ static std::mutex file_log_lock;
 // loaded, which is a small buffered write next to the read of the file
 // itself and leaves nothing to save when the game exits or is killed:
 static HANDLE file_log = INVALID_HANDLE_VALUE;
-static std::unordered_set<std::wstring> recorded_files;
+static std::unordered_map<std::wstring, bool> used_files;
 
 static std::atomic<bool> prefetch_stop{false};
 
@@ -1077,20 +1093,18 @@ static void OpenResourceFileLog(const ResourceFileLog &previous)
 
 static bool RecordResourceFileUse(const std::wstring &path)
 {
-	if (!G->prefetch_resource_files)
+	if (!G->prefetch_resource_files && (cache_mb != -1 || dx12_shim))
 		return false;
 
 	Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_FILE_RECORD, path.c_str());
 	std::wstring plain = strip_long_path_prefix(path);
 	std::lock_guard<std::mutex> lock(file_log_lock);
 
-	if (recorded_files.count(plain))
-		return true;
-
-	// A file that could not be recorded is tried again on its next load:
-	if (file_log != INVALID_HANDLE_VALUE && AppendToFileLog(plain, 0))
-		recorded_files.insert(plain);
-	return false;
+	auto [entry, first_use] = used_files.try_emplace(std::move(plain), false);
+	bool &logged = entry->second;
+	if (!logged && G->prefetch_resource_files && file_log != INVALID_HANDLE_VALUE)
+		logged = AppendToFileLog(entry->first, 0);
+	return !first_use;
 }
 
 static uint64_t ReadFileIntoCache(const wchar_t *path, std::vector<uint8_t> &scratch)
@@ -1861,7 +1875,7 @@ static ID3D11Resource *UploadFile(const SharedResourceKey &key, const D3D11_BUFF
 	return texture.Detach();
 }
 
-ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
+ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer, bool allow_direct)
 {
 	ResourceLoader loader = ResourceLoader::BUFFER;
 	if (!buffer) {
@@ -1888,7 +1902,7 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 	auto desc = buffer ? BufferDesc((UINT)file.identity.size) : D3D11_BUFFER_DESC{};
 	// The only consumer would copy the entire file into an SRV of this
 	// layout. No other target may observe the original buffer descriptor.
-	if (has_shader_copy && parsed_targets == 1 && override_type == CustomResourceType::BUFFER
+	if (allow_direct && IsShaderCopySource()
 			&& ShareableFromFile(bind_flags) && !bind_flags && !misc_flags
 			&& override_bind_flags == CustomResourceBindFlags::INVALID && override_misc_flags == ResourceMiscFlags::INVALID
 			&& override_format == (DXGI_FORMAT)-1 && override_array == -1 && override_byte_width == -1

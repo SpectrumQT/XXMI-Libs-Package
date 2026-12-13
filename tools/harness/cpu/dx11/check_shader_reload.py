@@ -536,6 +536,26 @@ pre $result = $probe
         reload()
         assert "$result = 456" in settings.read_text().splitlines(), "F10 reused stale file bytes"
 
+    (directory / "d3dx.ini").write_text("""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+[Rendering]
+shader_regex_background = 0
+[ResourceFile]
+type = Buffer
+stride = 16
+filename = input.buf
+[ShaderRegexConcurrent]
+shader_model = ps_5_0
+cs-t9 = copy ResourceFile
+[ShaderRegexConcurrent.Pattern]
+^ret$
+""")
+    with source.open("r+b") as file:
+        file.truncate(16 << 20)
+    subprocess.run([directory / "harness.exe", "warp", "concurrent-bind", "materials=1"],
+                   cwd=directory, check=True, timeout=60)
+
 
 def check_locked_user_config(directory):
     ini = directory / "d3dx.ini"

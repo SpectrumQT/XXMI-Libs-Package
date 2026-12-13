@@ -8742,8 +8742,7 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 		}
 		if (!resource && direct_shader_buffer) {
 			direct_shader_buffer = false;
-			has_shader_copy = false;
-			resource = LoadFile(mOrigDevice1, buffer);
+			resource = LoadFile(mOrigDevice1, buffer, false);
 		}
 		if (resource) {
 			if (filename.empty())
@@ -17106,10 +17105,10 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 	if (fixed_source && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG && TryBindReference(state, deferred))
 		return;
 
-	std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockShared)> residency(nullptr, ReleaseSRWLockShared);
-	if (auto *source = src.StaticCustomResource(); source && source->has_shader_copy && source->parsed_targets == 1) {
-		AcquireSRWLockShared(&file_buffer_lock);
-		residency.reset(&file_buffer_lock);
+	std::unique_ptr<SRWLOCK, decltype(&ReleaseSRWLockExclusive)> residency(nullptr, ReleaseSRWLockExclusive);
+	if (auto *source = src.StaticCustomResource(); source && source->IsShaderCopySource()) {
+		AcquireSRWLockExclusive(&source->file_buffer_mutex);
+		residency.reset(&source->file_buffer_mutex);
 	}
 	ResourceCopyInfo src_info;
 	src_info.resource = src.GetResource(state, &src_info, (options & ResourceCopyOptions::REFERENCE) ? &dst : nullptr);

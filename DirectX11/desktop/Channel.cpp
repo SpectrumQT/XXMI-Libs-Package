@@ -194,18 +194,6 @@ std::vector<WatchedVarEntry> watched_vars;
 uint64_t config_generation = 0;
 uint64_t watch_built_generation = 0;
 
-std::wstring module_folder(HMODULE module)
-{
-	wchar_t path[MAX_PATH];
-	DWORD n = GetModuleFileNameW(module, path, MAX_PATH);
-	if (!n || n >= MAX_PATH)
-		return L"";
-	wchar_t *slash = wcsrchr(path, L'\\');
-	if (slash)
-		*slash = 0;
-	return path;
-}
-
 // Moves what the render thread queued to the pipe thread, unless that thread
 // holds the lock right now and wait is false, in which case it is tried again
 // next time
@@ -1020,7 +1008,8 @@ void start(uint8_t render_api)
 	std::wstring exe(MAX_PATH, L'\0');
 	exe.resize(GetModuleFileNameW(NULL, &exe[0], MAX_PATH));
 	hello_info.exe_path = DesktopUtf8(exe.c_str());
-	hello_info.importer_folder = DesktopUtf8(module_folder(migoto_handle).c_str());
+	const auto &directory = migoto_directory();
+	hello_info.importer_folder = DesktopUtf8(directory.c_str(), directory.empty() ? 0 : directory.size() - 1);
 	hello_info.render_api = render_api;
 	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
 		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
@@ -1314,7 +1303,7 @@ void DesktopChannelNoteDiagnostic(int log_level, const wchar_t *message)
 				std::wstring section(text.substr(open, close - open));
 				diag.section = DesktopUtf8(section.c_str(), section.size());
 				if (diag.ini_path.empty()) {
-					std::wstring path = GetIniSectionSource(section);
+					std::wstring path = GetIniSectionSource(section.c_str());
 					diag.ini_path = DesktopUtf8(path.c_str(), path.size());
 				}
 			}
@@ -1336,21 +1325,15 @@ static std::wstring normalize_rel_ini_path(const std::wstring &ini_path)
 	std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
 	while (!normalized.empty() && normalized.front() == L'\\')
 		normalized.erase(normalized.begin());
-	std::wstring dll_dir = module_folder(migoto_handle);
-	if (!dll_dir.empty()) {
-		if (dll_dir.back() != L'\\')
-			dll_dir.push_back(L'\\');
-		if (normalized.size() > dll_dir.size() && CompareStringOrdinal(normalized.c_str(), (int)dll_dir.size(),
-				dll_dir.c_str(), (int)dll_dir.size(), TRUE) == CSTR_EQUAL) {
-			normalized.erase(0, dll_dir.size());
-		}
-	}
+	const auto &dll_dir = migoto_directory();
+	if (!dll_dir.empty() && normalized.size() > dll_dir.size() && CompareStringOrdinal(normalized.c_str(),
+			(int)dll_dir.size(), dll_dir.c_str(), (int)dll_dir.size(), TRUE) == CSTR_EQUAL)
+		normalized.erase(0, dll_dir.size());
 	return normalized;
 }
 
-uint32_t DesktopChannelRegisterIniPath(const std::wstring &ini_path)
+static uint32_t register_normalized_ini_path(const std::wstring &normalized)
 {
-	std::wstring normalized = normalize_rel_ini_path(ini_path);
 	if (normalized.empty())
 		return 0;
 	std::wstring lower = normalized;
@@ -1369,6 +1352,11 @@ uint32_t DesktopChannelRegisterIniPath(const std::wstring &ini_path)
 	building_ini_ids.emplace(std::move(lower), id);
 	ReleaseSRWLockExclusive(&state_lock);
 	return id;
+}
+
+uint32_t DesktopChannelRegisterIniPath(const std::wstring &ini_path)
+{
+	return register_normalized_ini_path(normalize_rel_ini_path(ini_path));
 }
 
 void DesktopChannelRecordIniHit(uint32_t ini_id)
@@ -1455,7 +1443,7 @@ void DesktopChannelRegisterKeyBinding(const std::wstring &section, const std::ws
 	if (!listener)
 		return;
 	std::wstring normalized = normalize_rel_ini_path(ini_path);
-	uint32_t ini_id = DesktopChannelRegisterIniPath(normalized);
+	uint32_t ini_id = register_normalized_ini_path(normalized);
 	std::string utf8_section = DesktopUtf8(section.c_str(), section.size());
 	std::string utf8_path = DesktopUtf8(normalized.c_str(), normalized.size());
 	if (desktop_channel_enabled) {

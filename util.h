@@ -23,11 +23,11 @@
 
 #include "D3D_Shaders\stdafx.h"
 
-static std::string to_utf8(const std::wstring &wstr)
+static std::string to_utf8(std::wstring_view wstr)
 {
 	if (wstr.empty())
 		return std::string();
-	int len = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), (int)wstr.size(), NULL, 0, NULL, NULL);
+	int len = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), (int)wstr.size(), NULL, 0, NULL, NULL);
 	if (len == 0)
 		return {};
 	std::string utf8;

@@ -2,6 +2,8 @@
 #include "ResourceLoading.h"
 #include <winioctl.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
+#include <psapi.h>
 #include <deque>
 #include <optional>
 #include <queue>
@@ -25,6 +27,7 @@
 #include "profiling.h"
 #include <DirectXTex.h>
 #include "dx12/ShimDevice.h"
+#include "vk/VkDrawPath.h"
 
 #pragma region FileContents
 
@@ -1308,10 +1311,95 @@ void WicTexture::store(const FileContents &file)
 
 #pragma endregion WICCache
 
-void MaintainResourceFiles()
+static std::atomic<bool> resource_stats;
+
+struct ResourceTotals {
+	std::atomic<UINT64> count{}, bytes{};
+};
+static ResourceTotals file_resources, copy_resources, generated_resources;
+
+namespace {
+struct Allocation : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+	ResourceTotals &totals;
+	UINT64 bytes;
+
+	Allocation(ResourceTotals &totals, UINT64 bytes) : totals(totals), bytes(bytes)
+	{
+		totals.count++;
+		totals.bytes += bytes;
+	}
+
+	~Allocation()
+	{
+		totals.count--;
+		totals.bytes -= bytes;
+	}
+};
+}
+
+void ConfigureResourceStats(bool enabled)
+{
+	resource_stats = enabled;
+}
+
+void TrackResourceAllocation(ID3D11Resource *resource, ResourceOrigin origin)
+{
+	if (!resource_stats.load(std::memory_order_relaxed))
+		return;
+	static constexpr GUID guid = {0xec16c4fc, 0x6e09, 0x4853, {0x96, 0x3e, 0xcb, 0xb8, 0xd2, 0x8f, 0x7d, 0x11}};
+	auto desc = ResourceDescInfo::Describe(resource);
+	UINT64 bytes = desc.is_buffer() ? desc.width : 0;
+	for (UINT i = 0; i < desc.mip_levels; ++i) {
+		size_t row, slice;
+		if (FAILED(DirectX::ComputePitch(desc.format, std::max<UINT>(1, desc.width >> i),
+				std::max<UINT>(1, desc.height >> i), row, slice)))
+			return;
+		bytes += slice * std::max<UINT>(1, desc.depth >> i) * std::max<UINT>(1, desc.array_size) * desc.samples;
+	}
+	auto &totals = origin == ResourceOrigin::File ? file_resources :
+		origin == ResourceOrigin::Copy ? copy_resources : generated_resources;
+	auto allocation = Microsoft::WRL::Make<Allocation>(totals, bytes);
+	if (allocation)
+		resource->SetPrivateDataInterface(guid, allocation.Get());
+}
+
+bool QueryLocalMemory(ID3D11Device *device, DXGI_QUERY_VIDEO_MEMORY_INFO *info)
+{
+	if (dx12_shim && device == dx12_shim->shim_device)
+		return ShimNative() ? VkModsLocalMemory(&info->CurrentUsage, &info->Budget) : Dx12ShimProcessMemory(info);
+	Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+	Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+	Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+	return SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter))
+		&& SUCCEEDED(adapter.As(&adapter3))
+		&& SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, info));
+}
+
+void MaintainResourceFiles(ID3D11Device *device)
 {
 	ReleaseIdleReadBuffers();
 	WriteWicCacheChunk();
+	if (!resource_stats.load(std::memory_order_relaxed))
+		return;
+	const unsigned frame = G->frame_no.load(std::memory_order_relaxed) + 1;
+	if (frame > 4 && frame % 300)
+		return;
+	PROCESS_MEMORY_COUNTERS_EX memory{};
+	GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+	DXGI_QUERY_VIDEO_MEMORY_INFO gpu{};
+	const bool known = QueryLocalMemory(device, &gpu);
+	UINT64 idle;
+	{
+		std::lock_guard lock(read_buffers_lock);
+		idle = large_read_buffer_capacity;
+		for (auto &buffer : read_buffers)
+			idle += buffer.second;
+	}
+	LogInfo("Resource memory at frame %u (bytes): local %llu, budget %llu%s, private commit %zu, working set %zu, idle read buffers %llu\n",
+		frame, gpu.CurrentUsage, gpu.Budget, known ? "" : " (unavailable)", memory.PrivateUsage, memory.WorkingSetSize, idle);
+	LogInfo("  Live resource payload (count/bytes): file %llu/%llu, copy %llu/%llu, generated %llu/%llu\n",
+		file_resources.count.load(), file_resources.bytes.load(), copy_resources.count.load(), copy_resources.bytes.load(),
+		generated_resources.count.load(), generated_resources.bytes.load());
 }
 
 static ID3D11Resource *CreateFileTexture(const SharedResourceKey &key, const std::wstring &path,
@@ -1463,6 +1551,7 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 		if (!share || !NextCandidate(key, length, hash, candidate)) {
 			Profiling::Spike::Scope spike(Profiling::Spike::RESOURCE_FILE_UPLOAD, filename.c_str(), length);
 			if (auto *uploaded = UploadFile(key, desc, file, samples)) {
+				TrackResourceAllocation(uploaded, ResourceOrigin::File);
 				spike.add_bytes(length);
 				if (share)
 					ShareFileResource(key, filename, file.identity, uploaded, hash, false);
@@ -1498,6 +1587,8 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer)
 			if (!compare && !prepare) {
 				result = buffer ? CreateBuffer(device, desc, file.data)
 					: CreateFileTexture(key, filename, file, wic ? &*wic : nullptr);
+				if (result)
+					TrackResourceAllocation(result, ResourceOrigin::File);
 				if (result && share)
 					ShareFileResource(key, filename, file.identity, result, hash, png_srgb, candidate.full_hash);
 				break;

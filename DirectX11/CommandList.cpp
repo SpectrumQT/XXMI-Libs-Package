@@ -8627,6 +8627,7 @@ static ResourceType* GetResourceFromPool(
 		return NULL;
 	}
 	resource_pool->emplace(hash, resource, state->mOrigDevice1);
+	TrackResourceAllocation(resource, ResourceOrigin::Copy);
 	size = resource_pool->cache.size();
 	if (size > 1)
 		LogInfo("  NOTICE: cache now contains %Ii resources\n", size);
@@ -9213,6 +9214,8 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 	if (!filename.empty() || buffer) {
 		resource = filename.empty() ? SubstantiateBuffer(mOrigDevice1) : LoadFile(mOrigDevice1, buffer);
 		if (resource) {
+			if (filename.empty())
+				TrackResourceAllocation(resource, ResourceOrigin::Generated);
 			device = mOrigDevice1;
 			is_null = false;
 			if (buffer)
@@ -9234,6 +9237,8 @@ void CustomResource::Substantiate(ID3D11Device *mOrigDevice1,
 			SubstantiateTexture3D(mOrigDevice1);
 			break;
 	}
+	if (resource)
+		TrackResourceAllocation(resource, ResourceOrigin::Generated);
 }
 
 D3D11_BUFFER_DESC CustomResource::BufferDesc(UINT size)
@@ -14085,7 +14090,7 @@ namespace ResourcePropertyResult {
 	constexpr float NOT_A_TEXTURE       = -4.0f;
 }
 
-static ResourceDescInfo describe_resource(ID3D11Resource *resource)
+ResourceDescInfo ResourceDescInfo::Describe(ID3D11Resource *resource)
 {
 	ResourceDescInfo info;
 
@@ -14117,6 +14122,7 @@ static ResourceDescInfo describe_resource(ID3D11Resource *resource)
 		{
 			D3D11_TEXTURE2D_DESC desc;
 			static_cast<ID3D11Texture2D*>(resource)->GetDesc(&desc);
+			info.samples = desc.SampleDesc.Count;
 			info.width = desc.Width;
 			info.height = desc.Height;
 			info.array_size = desc.ArraySize;
@@ -14129,6 +14135,7 @@ static ResourceDescInfo describe_resource(ID3D11Resource *resource)
 		{
 			D3D11_TEXTURE3D_DESC desc;
 			static_cast<ID3D11Texture3D*>(resource)->GetDesc(&desc);
+			info.depth = desc.Depth;
 			info.width = desc.Width;
 			info.height = desc.Height;
 			info.mip_levels = desc.MipLevels;
@@ -14145,7 +14152,7 @@ static ResourceDescInfo describe_resource(ID3D11Resource *resource)
 const ResourceDescInfo &ResolvedResource::Description()
 {
 	if (!described) {
-		desc = describe_resource(info.resource);
+		desc = ResourceDescInfo::Describe(info.resource);
 		described = true;
 	}
 

@@ -1415,11 +1415,14 @@ struct ResourceCopyInfo {
 // This reads whichever one applies into the shape the <target>->Property accessors below ask about,
 // so that each of them is left with only the property it is for.
 struct ResourceDescInfo {
+	static ResourceDescInfo Describe(ID3D11Resource *resource);
 	D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
 	UINT width = 0;       // ByteWidth for a buffer
 	UINT height = 0;      // 1 for a 1D texture, 0 for a buffer
 	UINT array_size = 0;  // 1D and 2D textures only
 	UINT mip_levels = 0;  // Textures only
+	UINT depth = 1;
+	UINT samples = 1;
 	UINT stride = 0;      // StructureByteStride, buffers only
 	UINT bind_flags = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // Buffers have none

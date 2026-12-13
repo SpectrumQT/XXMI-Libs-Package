@@ -270,6 +270,7 @@ void VkModsDiagnostics(VkDevice device, PFN_vkGetDeviceFaultInfoEXT fault_info, 
 void VkModsCommandsBegun(VkCommandBuffer cmd);
 // The game enabled VK_EXT_memory_budget, which shared buffers are kept within
 void VkModsMemoryBudget(VkDevice device);
+bool VkModsLocalMemory(UINT64 *usage, UINT64 *limit);
 struct ShimResource;
 // With the shim lock held, returns the creation serial of the game buffer
 // published this frame, or zero if its range cannot be bound for this usage.

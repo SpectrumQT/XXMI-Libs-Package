@@ -1170,23 +1170,25 @@ static bool evict(UINT64 bytes, ULONGLONG idle_since)
 	for (auto &entry : idle) {
 		if (freed >= bytes)
 			break;
+		pageables.push_back(entry.second->resource);
+		freed += entry.second->allocated;
+	}
+	if (pageables.empty() || FAILED(shim.device->Evict((UINT)pageables.size(), pageables.data())))
+		return false;
+	for (size_t i = 0; i < pageables.size(); ++i) {
+		ShimResource *resource = idle[i].second;
 		// Its transition to the common state at the next submission
 		// has nothing to do, and would make it resident again
-		if (entry.second->touched_epoch == dx12_shim_epoch) {
-			Dx12ShimForgetResource(entry.second);
-			entry.second->touched_epoch = 0;
+		if (resource->touched_epoch == dx12_shim_epoch) {
+			Dx12ShimForgetResource(resource);
+			resource->touched_epoch = 0;
 		}
-		pageables.push_back(entry.second->resource);
-		entry.second->evicted = true;
-		freed += entry.second->allocated;
-		dx12_memory.evicted++;
-		dx12_memory.evicted_bytes += entry.second->allocated;
-		dx12_memory.evictions++;
-		dx12_memory.eviction_bytes += entry.second->allocated;
+		resource->evicted = true;
 	}
-	if (pageables.empty())
-		return false;
-	shim.device->Evict((UINT)pageables.size(), pageables.data());
+	dx12_memory.evicted += (LONG)pageables.size();
+	dx12_memory.evicted_bytes += freed;
+	dx12_memory.evictions += (LONG)pageables.size();
+	dx12_memory.eviction_bytes += freed;
 	return true;
 }
 

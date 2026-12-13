@@ -9,6 +9,7 @@
 #include "FrameBoundary.h"
 #include "PresentTimeline.h"
 #include "ShimContext.h"
+#include "ShimDevice.h"
 #include "ShimObjects.h"
 
 #include "util.h"
@@ -634,7 +635,7 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain)
 		G->gTime.store((ticks - G->ticks_at_launch) / 1'000'000.0f, std::memory_order_relaxed);
 		G->gSystemTickCount = ticks;
 		G->gFPSCounter.Update(ticks);
-		MaintainResourceFiles();
+		MaintainResourceFiles(dx12_shim->shim_device);
 
 		if (resolution_known)
 			dx12_shim->shim_context->RSSetViewports(1, &viewport);

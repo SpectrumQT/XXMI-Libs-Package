@@ -1,5 +1,6 @@
 #include "IniHandler.h"
 #include "ShaderStats.h"
+#include "ResourceLoading.h"
 #include "ShaderCache.h"
 
 #include <algorithm>
@@ -5913,6 +5914,7 @@ void LoadConfigFile()
 	}
 
 	ShaderStats::enabled = GetIniBool(L"Logging", L"shader_cache_stats", false, NULL);
+	ConfigureResourceStats(GetIniBool(L"Logging", L"resource_memory_stats", false, NULL));
 	ShaderCache::disk_budget = uint64_t(std::clamp(GetIniInt(L"Rendering", L"shader_cache_size_mb", 512, NULL), 1, 16384)) << 20;
 	ShaderCache::memory_budget = uint64_t(std::clamp(GetIniInt(L"Rendering", L"shader_cache_memory_mb", 128, NULL), 0, 4096)) << 20;
 	G->CACHE_SHADERS = GetIniBool(L"Rendering", L"cache_shaders", true, NULL);

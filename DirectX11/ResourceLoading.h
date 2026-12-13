@@ -55,7 +55,12 @@ private:
 };
 
 void ConfigureWicCache(const std::wstring &directory, unsigned size_mb);
-void MaintainResourceFiles();
+void MaintainResourceFiles(ID3D11Device *device);
+void ConfigureResourceStats(bool enabled);
+enum class ResourceOrigin { File, Copy, Generated };
+void TrackResourceAllocation(ID3D11Resource *resource, ResourceOrigin origin);
+struct DXGI_QUERY_VIDEO_MEMORY_INFO;
+bool QueryLocalMemory(ID3D11Device *device, DXGI_QUERY_VIDEO_MEMORY_INFO *info);
 
 // Drops the registry's references, all of them or those on one device:
 void ReleaseSharedFileResources(ID3D11Device *device = nullptr);

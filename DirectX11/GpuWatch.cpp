@@ -145,24 +145,12 @@ void write_markers(const char *prefix, UINT64 first, UINT64 last)
 
 void write_video_memory(ID3D11Device *device)
 {
-	IDXGIDevice *dxgi_device = NULL;
-	IDXGIAdapter *adapter = NULL;
-	IDXGIAdapter3 *adapter3 = NULL;
 	DXGI_QUERY_VIDEO_MEMORY_INFO info;
 
-	if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi_device))) &&
-	    SUCCEEDED(dxgi_device->GetAdapter(&adapter)) &&
-	    SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&adapter3))) &&
-	    SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+	if (QueryLocalMemory(device, &info)) {
 		fprintf(file, "  video memory of the process: %llu MB of a budget of %llu MB\n",
 				info.CurrentUsage / (1024 * 1024), info.Budget / (1024 * 1024));
 	}
-	if (adapter3)
-		adapter3->Release();
-	if (adapter)
-		adapter->Release();
-	if (dxgi_device)
-		dxgi_device->Release();
 }
 
 void write_report(UINT64 finished, ID3D11Device *device)

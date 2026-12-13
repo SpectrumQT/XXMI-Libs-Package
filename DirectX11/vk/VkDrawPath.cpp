@@ -2318,6 +2318,22 @@ static bool over_budget(VkDeviceSize more)
 	return false;
 }
 
+bool VkModsLocalMemory(UINT64 *usage, UINT64 *limit)
+{
+	VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
+	VkPhysicalDeviceMemoryProperties2 properties;
+	if (!memory_budget(&properties, &budget))
+		return false;
+	*usage = *limit = 0;
+	for (uint32_t i = 0; i < properties.memoryProperties.memoryHeapCount; ++i) {
+		if (properties.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+			*usage += budget.heapUsage[i];
+			*limit += budget.heapBudget[i];
+		}
+	}
+	return *limit != 0;
+}
+
 // With vk_dump_hashes: how much of the memory of the GPU the process uses, of
 // what it is given, as VK_EXT_memory_budget tells it
 static void note_memory(const char *when)

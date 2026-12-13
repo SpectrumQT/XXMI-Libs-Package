@@ -5,6 +5,15 @@ does, without a game. Each folder builds its own program, makes a run folder
 with the DLL to test, and has a check script that exits with 1 when a check
 fails.
 
+For memory comparisons, set `Logging.log_level=info` and
+`Logging.resource_memory_stats=1` before startup. Compare the same scene and
+frame numbers. Local usage and budget are process estimates from DXGI or
+Vulkan. Private commit and working set include the host. File, copy pool and
+generated payloads count live resource objects created while tracking was
+enabled, once per allocation even when several names share it. These sizes
+exclude alignment, driver overhead and backend mirrors. They do not measure
+residency and should not be added to process totals.
+
 The harness windows are hidden by default. Set `XH_VISIBLE=1` to show them,
 for example `XH_VISIBLE=1 bash tools/harness/dx12/check.sh`. Rendering, GPU
 copies and presents still run with a hidden window. The `skin` stall

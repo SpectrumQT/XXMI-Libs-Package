@@ -267,7 +267,7 @@ void HackerSwapChain::RunFrameActions()
 	G->gSystemTickCount = system_tick_count;
 
 	G->gFPSCounter.Update(system_tick_count);
-	MaintainResourceFiles();
+	MaintainResourceFiles(mHackerDevice->GetPassThroughOrigDevice1());
 
 	// Run the command list here, before drawing the overlay so that a
 	// custom shader on the present call won't remove the overlay. Also,

@@ -229,6 +229,9 @@
     <ClInclude Include="Hunting.h">
       <Filter>Overlay</Filter>
     </ClInclude>
+    <ClInclude Include="..\LongPath.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="..\util.h">
       <Filter>Utilities</Filter>
     </ClInclude>

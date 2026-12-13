@@ -724,7 +724,8 @@ static ShaderCache::File shader_regex_file(UINT64 hash, const wchar_t *type, con
 
 static bool load_shader_regex_cache(UINT64 hash, const wchar_t *type, ID3DBlob *original, ShaderRegexResult *result)
 {
-	if (!G->CACHE_SHADERS || !G->SHADER_CACHE_PATH[0] || !original)
+	// The cached bytecode lacks the assembly comments needed by export_fixed.
+	if (!G->CACHE_SHADERS || G->EXPORT_FIXED || !G->SHADER_CACHE_PATH[0] || !original)
 		return false;
 	auto file = shader_regex_file(hash, type, original->GetBufferPointer(), original->GetBufferSize());
 	if (!file.load(result->patched_bytecode, result->match_ids, shader_regex_group_index.size()))
@@ -956,7 +957,7 @@ static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *type, cons
 	if (!build_shader_regex_result(hash, type, data, size, model, result))
 		return false;
 	if (G->CACHE_SHADERS && G->SHADER_CACHE_PATH[0])
-		shader_regex_file(hash, type, data, size).save(result->patched_bytecode, result->match_ids);
+		shader_regex_file(hash, type, data, size).save_async(result->patched_bytecode, result->match_ids);
 	return true;
 }
 
@@ -1639,7 +1640,7 @@ bool apply_shader_regex_to_shader(ID3D11Device *device, OriginalShaderInfo *orig
 void drop_stale_shader_regex_results()
 {
 	for (auto i = shader_regex_results.begin(); i != shader_regex_results.end();) {
-		if (i->second.regex_hash != shader_regex_hash)
+		if (G->EXPORT_FIXED || i->second.regex_hash != shader_regex_hash)
 			i = shader_regex_results.erase(i);
 		else
 			i++;
@@ -1652,9 +1653,9 @@ void drop_stale_shader_regex_results()
 		ShaderRegexJob *job = &i->second;
 		// Running jobs are found stale when their outcome is taken.
 		// Queued ones without a result work with the new sections:
-		bool stale = job->state != ShaderRegexJobState::RUNNING
+		bool stale = G->EXPORT_FIXED || (job->state != ShaderRegexJobState::RUNNING
 			&& (job->have_result || job->state == ShaderRegexJobState::FAILED)
-			&& job->result.regex_hash != shader_regex_hash;
+			&& job->result.regex_hash != shader_regex_hash);
 
 		if (stale) {
 			release_shader_regex_job(job);

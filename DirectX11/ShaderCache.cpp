@@ -1,5 +1,6 @@
 #include "ShaderCache.h"
 #include "ShaderStats.h"
+#include "../LongPath.h"
 
 #include <algorithm>
 #include <deque>
@@ -50,7 +51,7 @@ struct Victim {
 
 	bool remove() const
 	{
-		HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr,
+		HANDLE file = CreateFileW(long_path_for_open(path.native()).c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr,
 			OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
 		if (file == INVALID_HANDLE_VALUE)
 			return false;
@@ -218,7 +219,7 @@ bool submit_worker(PTP_SIMPLE_CALLBACK callback)
 
 File::File(const wchar_t *directory, Kind kind, Key key) : kind(kind), key(key)
 {
-	path = std::wstring(directory) + L"\\Shaders\\v2\\" + folders[size_t(kind)] + L"\\" + filename_for(key);
+	path = long_path_for_open(std::wstring(directory) + L"\\Shaders\\v2\\" + folders[size_t(kind)] + L"\\" + filename_for(key));
 }
 
 bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t candidates)
@@ -302,10 +303,8 @@ bool File::save(std::span<const BYTE> code, std::span<const uint32_t> groups) co
 	Header header{key, 'CHSX', 2, kind, uint32_t(groups.size()), uint32_t(code.size())};
 	header.checksum = checksum(header, groups, code);
 
-	auto temporary = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"."
-		+ std::to_wstring(GetCurrentThreadId()) + L".tmp";
-	if (kind == Kind::Vulkan && temporary.size() >= MAX_PATH)
-		return false;
+	auto temporary = long_path_for_open(path + L"." + std::to_wstring(GetCurrentProcessId()) + L"."
+		+ std::to_wstring(GetCurrentThreadId()) + L".tmp");
 	fs::path destination(path);
 	auto folder = destination.parent_path();
 	auto root = folder.parent_path().parent_path();

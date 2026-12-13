@@ -18,8 +18,9 @@ To profile shader work on D3D11, D3D12 or Vulkan, set `shader_cache_stats = 1`
 and `log_level = info` in `[Logging]`. The log gives cumulative counts and CPU
 times through frame 4 and every 300 frames. Patch time includes nested compiler
 operations. Queue wait measures the delay before a patch worker starts a job.
-Pending draws include D3D11 dispatches. Keep `vk_dump_hashes = 0` when measuring
-reuse since a dump needs the assembly text and bypasses SPIR-V cache reads.
+Pending draws include D3D11 dispatches. Keep `export_fixed = 0` on D3D11 and
+`vk_dump_hashes = 0` on Vulkan when measuring reuse. Both options regenerate
+assembly text and bypass patch cache reads.
 Use a fresh process for each disk-cache measurement.
 
 The six managed subdirectories of `cache_directory\Shaders\v2` share
@@ -27,7 +28,9 @@ The six managed subdirectories of `cache_directory\Shaders\v2` share
 space in `xxmi-usage` before replacing a file. Reservations can overestimate
 space until the next capacity check, which recounts the files and removes
 the oldest managed entries if necessary. A contended or unwritable directory
-can skip a write. Previous formats are ignored and left in place.
+can skip a write. D3D11, D3D12 and Vulkan queue patch writes in the background.
+Writes still pending at process exit may be lost. Previous formats are ignored
+and left in place.
 
 `shader_cache_memory_mb` (128 MiB by default) limits retained CustomShader
 sources, includes, diagnostics and bytecode across reloads. Set it to zero

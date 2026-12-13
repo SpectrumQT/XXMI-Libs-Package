@@ -76,9 +76,9 @@ The native cache regression needs only MSVC and the Windows SDK:
 
 It uses isolated settings and cache files to check that a rejected cache cannot
 be loaded again when Windows denies deletion or the file is recreated. Other
-cache entries must remain usable. It also checks that oversized final and
-temporary cache paths do not terminate the process, and that skipping a save
-preserves an existing cache file. `-CacheSource` accepts a saved cache `.cpp`
+cache entries must remain usable. It checks saving, loading and deleting
+entries when the temporary or final path exceeds MAX_PATH, and verifies that
+a blocked replacement preserves the original file. `-CacheSource` accepts a saved cache `.cpp`
 implementation for verifying the same assertions before a fix.
 
 The group `spirv_patch_vs_group.ini` patches the harness's vertex shader to move

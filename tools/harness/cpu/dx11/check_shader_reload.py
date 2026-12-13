@@ -262,28 +262,34 @@ def check_regex_cache(directory):
     cache = directory / "RegexCache"
     ini = directory / "d3dx.ini"
 
-    def render(enabled, background=0, model="ps_5_0"):
+    def render(enabled, background=0, model="ps_5_0", *, export=False, color="1.0, 0.0"):
+        instruction = f"mov o0.xyzw, l({color}, 0.0, 1.0)"
         ini.write_text(f"""[System]
 config_initialization_delay = -1
 [Rendering]
 override_directory = ShaderFixes
 cache_directory = RegexCache
 cache_shaders = {int(enabled)}
+export_fixed = {int(export)}
 shader_regex_background = {background}
 [ShaderRegexProbe]
 shader_model = {model}
 [ShaderRegexProbe.Pattern]
 ^ret$
 [ShaderRegexProbe.Pattern.Replace]
-mov o0.xyzw, l(1.0, 0.0, 0.0, 1.0)\\nret
+{instruction}\\nret
 """)
         subprocess.run([directory / "harness.exe", "warp", "check", "chars=0", "frames=8",
                         "warmup=2", "scenery=5", "ui=1", "materials=2"], cwd=directory,
                        check=True, stdout=subprocess.DEVNULL, timeout=60)
+        if export:
+            exports = list(cache.glob("*_regex.txt"))
+            assert exports and all(instruction.encode() in path.read_bytes().splitlines() for path in exports), \
+                "exported assembly does not match the active patch"
         return (directory / "frames.txt").read_bytes()
 
     baseline = render(False, model="ps_4_0")
-    expected = render(True)
+    expected = render(True, export=True)
     assert expected != baseline, "probe did not change the pixel shaders"
     entries = list(cache.rglob("*.bin"))
     assert entries, "missing ShaderRegex patch"
@@ -302,6 +308,8 @@ mov o0.xyzw, l(1.0, 0.0, 0.0, 1.0)\\nret
         os.utime(entry, (1000000000, 1000000000))
     assert render(True, 2) == expected, "cached background patch changed the draw trace"
     assert all(entry.stat().st_mtime == 1000000000 for entry in entries), "valid patches were rewritten"
+    assert render(True, export=True, color="0.0, 1.0") != expected
+    assert render(True, 2, export=True) == expected
 
 
 def check_command_list_redirect(directory):

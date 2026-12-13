@@ -62,47 +62,43 @@ static void invalid_cache_path(const wchar_t *, const wchar_t *, const wchar_t *
 
 static void remove_folders(const wchar_t *file, const std::wstring &root)
 {
-	for (auto path = std::filesystem::path(file).parent_path(); path != root; path = path.parent_path())
+	for (auto path = std::filesystem::path(file).parent_path(); !std::filesystem::equivalent(path, root); path = path.parent_path())
 		require(RemoveDirectoryW(path.c_str()) != 0, "cache subdirectory must be empty");
 }
 
 static void require_long_paths(const SpirvPatchCacheKey &key, const SpirvPatched &expected, const wchar_t *cached_path)
 {
 	std::wstring original = settings.SHADER_CACHE_PATH;
-	std::wstring directory = original + L"\\";
 	auto suffix = wcslen(cached_path) - original.size();
-	require(directory.size() + suffix < MAX_PATH - 2, "fixture root must leave room for a long path");
-	directory.append(MAX_PATH - 2 - suffix - directory.size(), L'x');
-	std::wstring path = directory + (cached_path + original.size());
-	require(path.size() < MAX_PATH && path.size() + wcslen(L".1.1.tmp") >= MAX_PATH,
-		"final cache path must fit while even the shortest temporary suffix overflows");
-	require(std::filesystem::create_directories(std::filesystem::path(path).parent_path()), "create long cache directory");
-	require(CopyFileW(cached_path, path.c_str(), TRUE) != 0, "copy existing cache to long directory");
-	require(wcscpy_s(settings.SHADER_CACHE_PATH, directory.c_str()) == 0, "set long cache directory");
+	require(original.size() + 1 + suffix < MAX_PATH - 2, "fixture root must leave room for a long path");
 	auto previous = _set_invalid_parameter_handler(invalid_cache_path);
-	save(key, SpirvPatchOutcome::NO_MATCH, SpirvPatched(), "replacement");
-	SpirvPatchOutcome outcome;
-	SpirvPatched patched;
-	std::string groups;
-	SpirvPatchCache readable(key);
-	require(readable.load(&outcome, &patched, &groups), "long cache path must remain readable");
-	require(outcome == SpirvPatchOutcome::PATCHED && patched.code == expected.code && groups == "fixture-group",
-		"skipping an oversized temporary path must preserve the existing cache");
-	readable.drop();
-	require(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES, "long cache path must remain deletable");
-	remove_folders(path.c_str(), directory);
-	require(RemoveDirectoryW(directory.c_str()) != 0, "skipped save must leave no temporary files");
-	std::puts("PASS: oversized temporary path preserves the existing cache without terminating");
+	for (size_t length : { MAX_PATH - 2 - suffix, size_t(MAX_PATH - 1) }) {
+		std::wstring directory = original + L"\\";
+		directory.resize(length, L'x');
+		require(wcscpy_s(settings.SHADER_CACHE_PATH, directory.c_str()) == 0, "set long cache directory");
+		require_round_trip(key, expected);
 
-	directory.append(MAX_PATH - 1 - directory.size(), L'x');
-	require(wcscpy_s(settings.SHADER_CACHE_PATH, directory.c_str()) == 0, "set oversized final cache path");
-	require(!SpirvPatchCache(key).load(&outcome, &patched, &groups), "oversized final cache path must not load");
-	save(key, SpirvPatchOutcome::PATCHED, expected, "fixture-group");
-	SpirvPatchCache(key).drop();
+		SpirvPatchCache readable(key);
+		const auto &path = readable.file.filename();
+		HANDLE blocker = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+		require(blocker != INVALID_HANDLE_VALUE, "block replacement at long path");
+		save(key, SpirvPatchOutcome::NO_MATCH, SpirvPatched(), "replacement");
+		require(CloseHandle(blocker), "release replacement blocker");
+		SpirvPatchOutcome outcome;
+		SpirvPatched patched;
+		std::string groups;
+		require(readable.load(&outcome, &patched, &groups) && outcome == SpirvPatchOutcome::PATCHED
+			&& patched.code == expected.code && groups == "fixture-group", "failed save must preserve the existing cache");
+		readable.drop();
+		require(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES, "long cache path must remain deletable");
+		auto root = std::filesystem::path(path).parent_path().parent_path().parent_path();
+		require(DeleteFileW((root / L"xxmi-usage").c_str()), "remove long path ledger");
+		remove_folders(path.c_str(), directory);
+		require(RemoveDirectoryW(directory.c_str()), "long path save must leave no temporary files");
+	}
 	_set_invalid_parameter_handler(previous);
 	require(wcscpy_s(settings.SHADER_CACHE_PATH, original.c_str()) == 0, "restore cache directory");
-	require(SpirvPatchCache(key).load(&outcome, &patched, &groups), "normal cache must remain usable after long paths");
-	std::puts("PASS: oversized final paths are rejected by Load, Save and Drop without terminating");
+	std::puts("PASS: long temporary and final paths support round-trip, failed replacement and deletion");
 }
 
 int wmain(int argc, wchar_t **argv)

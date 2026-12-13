@@ -23,26 +23,8 @@
 
 using Microsoft::WRL::ComPtr;
 
-static SRWLOCK compiler_lock = SRWLOCK_INIT;
-static bool tried;
-static IDxcCompiler3 *compiler;
-static IDxcUtils *utils;
-static IDxcAssembler *dxc_assembler;
-static IDxcValidator *dxc_validator;
 static DxcCreateInstanceProc create_instance;
 static uint64_t cache_identity;
-
-static void acquire_compiler()
-{
-	if (ShaderStats::enabled.load(std::memory_order_relaxed)) {
-		if (TryAcquireSRWLockExclusive(&compiler_lock))
-			return;
-		ShaderStats::Timer timer(ShaderStats::compiler_wait);
-		AcquireSRWLockExclusive(&compiler_lock);
-	} else {
-		AcquireSRWLockExclusive(&compiler_lock);
-	}
-}
 
 static bool load()
 {
@@ -51,9 +33,8 @@ static bool load()
 	HMODULE dll;
 	DxcCreateInstanceProc create;
 
-	if (tried)
-		return compiler != NULL;
-	tried = true;
+	ComPtr<IDxcCompiler3> compiler;
+	ComPtr<IDxcUtils> utils;
 
 	if (!GetModuleFileName(migoto_handle, path, MAX_PATH))
 		return false;
@@ -75,12 +56,6 @@ static bool load()
 	create = (DxcCreateInstanceProc)GetProcAddress(dll, "DxcCreateInstance");
 	if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || FAILED(create(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))) {
 		Dx12DumpNote("*** %S could not be set up: the shaders of mods cannot be compiled to DXIL or SPIR-V\n", path);
-		if (compiler)
-			compiler->Release();
-		if (utils)
-			utils->Release();
-		compiler = NULL;
-		utils = NULL;
 		return false;
 	}
 	create_instance = create;
@@ -102,12 +77,7 @@ static bool load()
 
 bool Dx12DxcAvailable()
 {
-	static const bool available = [] {
-		acquire_compiler();
-		bool loaded = load();
-		ReleaseSRWLockExclusive(&compiler_lock);
-		return loaded;
-	}();
+	static const bool available = load();
 	return available;
 }
 
@@ -123,12 +93,13 @@ bool Dx12DxcValidate(const std::vector<BYTE> &bytecode)
 	ComPtr<IDxcBlobEncoding> source;
 	ComPtr<IDxcOperationResult> result;
 	HRESULT status = E_FAIL;
-	acquire_compiler();
-	if (load() && (dxc_validator || SUCCEEDED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&dxc_validator))))
+	ComPtr<IDxcUtils> utils;
+	ComPtr<IDxcValidator> validator;
+	if (Dx12DxcAvailable() && SUCCEEDED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))
+	    && SUCCEEDED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))
 	    && SUCCEEDED(utils->CreateBlob(bytecode.data(), (UINT32)bytecode.size(), DXC_CP_ACP, &source))
-	    && SUCCEEDED(dxc_validator->Validate(source.Get(), DxcValidatorFlags_Default, &result)) && result)
+	    && SUCCEEDED(validator->Validate(source.Get(), DxcValidatorFlags_Default, &result)) && result)
 		result->GetStatus(&status);
-	ReleaseSRWLockExclusive(&compiler_lock);
 	return SUCCEEDED(status);
 }
 
@@ -143,8 +114,8 @@ bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, st
 
 	text->clear();
 	errors->clear();
-	acquire_compiler();
-	if (!load()) {
+	ComPtr<IDxcCompiler3> compiler;
+	if (!Dx12DxcAvailable() || FAILED(create_instance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)))) {
 		errors->assign("the DXC compiler is not available");
 		goto out;
 	}
@@ -171,7 +142,6 @@ out:
 		disassembly->Release();
 	if (result)
 		result->Release();
-	ReleaseSRWLockExclusive(&compiler_lock);
 	return success;
 }
 
@@ -187,16 +157,18 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 
 	bytecode->clear();
 	errors->clear();
-	acquire_compiler();
-	if (!load()) {
+	ComPtr<IDxcUtils> utils;
+	ComPtr<IDxcAssembler> assembler;
+	ComPtr<IDxcValidator> validator;
+	if (!Dx12DxcAvailable() || FAILED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))) {
 		errors->assign("the DXC compiler is not available");
 		goto out;
 	}
-	if (!dxc_assembler && (!create_instance || FAILED(create_instance(CLSID_DxcAssembler, IID_PPV_ARGS(&dxc_assembler))))) {
+	if (FAILED(create_instance(CLSID_DxcAssembler, IID_PPV_ARGS(&assembler)))) {
 		errors->assign("the DXC assembler is not available");
 		goto out;
 	}
-	if (!dxc_validator && (!create_instance || FAILED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&dxc_validator))))) {
+	if (FAILED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&validator)))) {
 		errors->assign("the DXIL validator is not available");
 		goto out;
 	}
@@ -205,7 +177,7 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 		errors->assign("DXC could not read the disassembled text");
 		goto out;
 	}
-	hr = dxc_assembler->AssembleToContainer(source, &result);
+	hr = assembler->AssembleToContainer(source, &result);
 	if (FAILED(hr) || !result) {
 		errors->assign("DXC could not assemble the patched shader");
 		goto out;
@@ -220,7 +192,7 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 			errors->assign("DXC rejected the patched shader");
 		goto out;
 	}
-	hr = dxc_validator->Validate(object, DxcValidatorFlags_Default, &validation);
+	hr = validator->Validate(object, DxcValidatorFlags_Default, &validation);
 	if (FAILED(hr) || !validation) {
 		errors->append("\nthe DXIL validator could not run");
 		goto out;
@@ -255,7 +227,6 @@ out:
 		result->Release();
 	if (source)
 		source->Release();
-	ReleaseSRWLockExclusive(&compiler_lock);
 	return success;
 }
 
@@ -496,7 +467,6 @@ static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wc
 	ComPtr<IDxcBlobUtf8> diagnostics;
 	HRESULT status;
 	errors->clear();
-	// A background compile must not hold the lock needed by draw-time reflection.
 	ComPtr<IDxcCompiler3> hlsl;
 	if (!Dx12DxcAvailable())
 		return {};
@@ -577,13 +547,10 @@ bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **
 {
 	ShaderStats::Timer timer(ShaderStats::reflect);
 	DxcBuffer buffer = { bytecode, size, DXC_CP_ACP };
-	HRESULT hr;
-
+	ComPtr<IDxcUtils> utils;
 	*reflection = NULL;
-	acquire_compiler();
-	hr = load() ? utils->CreateReflection(&buffer, IID_PPV_ARGS(reflection)) : E_FAIL;
-	ReleaseSRWLockExclusive(&compiler_lock);
-	return SUCCEEDED(hr) && *reflection;
+	return Dx12DxcAvailable() && SUCCEEDED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))
+		&& SUCCEEDED(utils->CreateReflection(&buffer, IID_PPV_ARGS(reflection))) && *reflection;
 }
 
 // -----------------------------------------------------------------------------

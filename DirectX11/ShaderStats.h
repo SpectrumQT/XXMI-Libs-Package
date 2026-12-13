@@ -32,7 +32,7 @@ struct Metric {
 };
 
 inline Metric memory_hits, disk_hits, reads, writes, preprocess, patch;
-inline Metric fxc, dxil, spirv, spirv_probe, signature_fit, includes, compiler_wait, assembly, first_use;
+inline Metric fxc, dxil, spirv, spirv_probe, signature_fit, includes, dxc_source_read, assembly, first_use;
 inline Metric prepare, prepared_hits, pipeline_prepare;
 inline Metric validate, disassemble, reflect, driver, queue_wait, draw_wait, pending_draws;
 inline Metric jit, fit_wait, dxil_link, dxil_draw, dxil_prepare, dxil_wait;

@@ -39,7 +39,7 @@ void ShaderStats::report(unsigned frame)
 	log("SPIR-V", spirv);
 	log("SPIR-V probe", spirv_probe);
 	log("signature fit compile", signature_fit);
-	log("compiler lock wait", compiler_wait);
+	log("foreground DXC source read", dxc_source_read);
 	log("signature fit lock wait", fit_wait);
 	log("regex JIT", jit);
 	log("DXIL first use at link", dxil_link);

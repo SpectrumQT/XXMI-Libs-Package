@@ -258,6 +258,7 @@ static void release(Entry &entry)
 
 static std::shared_ptr<Compilation> compile_shader(const Request &request, unsigned generation, bool background = false)
 {
+	auto read_start = !background && request.kind != Kind::DXBC ? ShaderStats::now() : 0;
 	HANDLE file = CreateFileW(request.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (file == INVALID_HANDLE_VALUE)
 		return {};
@@ -265,6 +266,7 @@ static std::shared_ptr<Compilation> compile_shader(const Request &request, unsig
 	vector<char> source(size == INVALID_FILE_SIZE ? 0 : size);
 	bool loaded = size != INVALID_FILE_SIZE && ReadFile(file, source.data(), size, &read, nullptr) && read == size;
 	CloseHandle(file);
+	ShaderStats::dxc_source_read.elapsed(read_start);
 	if (!loaded)
 		return {};
 

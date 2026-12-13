@@ -98,9 +98,8 @@ def main():
     with open(os.path.join(source, 'd3dx.ini'), encoding='utf-8', errors='surrogateescape', newline='') as f:
         text = f.read()
     text = re.sub(r'(?im)^(\s*dll_initialization_delay\s*=\s*)\d+', r'\g<1>0', text)
-    # cache_shaders writes the .bin of a custom shader next to its HLSL, which
-    # is in the junctioned Mods or Core, and replaced shaders into ShaderFixes.
-    # Caches already there are still read.
+    # The reference DLL can write next to a mod's HLSL. ShaderFixes is also
+    # junctioned and compiled overrides would be written there.
     text = re.sub(r'(?im)^([ \t]*cache_shaders[ \t]*=)[^\r\n]*', r'\g<1> 0', text)
     text = set_value(text, 'Rendering', 'cache_shaders', '0')
     for setting in sets:

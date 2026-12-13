@@ -1,6 +1,7 @@
 // Include before util.h (or any header that includes util.h) to get pretty
 // version of LockResourceCreationMode:
 #include "lock.h"
+#include "ShaderCache.h"
 #include "ShaderStats.h"
 
 #include "CommandList.h"
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <immintrin.h>
 #include <optional>
+#include <mutex>
 #include <ranges>
 #include <sstream>
 #include <tuple>
@@ -3325,78 +3327,62 @@ CustomShader::~CustomShader()
 		sampler_state->Release();
 }
 
-static wstring shader_cache_path(const wstring &source, const wchar_t *target, D3DCompileFlags compile_flags)
+static wstring compiled_shader_directory()
 {
-	size_t ext = source.rfind(L'.');
-	size_t dir = source.rfind(L'\\');
-	wchar_t suffix[64];
-
-	if (ext == wstring::npos || (dir != wstring::npos && ext < dir))
-		ext = source.size();
-	swprintf_s(suffix, L".%ls.%x.bin", target, (UINT)compile_flags);
-	return long_path_for_open(source.substr(0, ext) + suffix);
+	if (!G->CACHE_SHADERS)
+		return {};
+	if (G->SHADER_CACHE_PATH[0])
+		return G->SHADER_CACHE_PATH;
+	wstring directory;
+	ResolveConfigFilePath({}, L"ShaderCache", &directory);
+	return directory;
 }
 
-struct CustomShaderCacheHeader {
-	UINT64 version;
-	UINT64 source_hash;
-	UINT64 bytecode_size;
-};
-
-static constexpr UINT64 custom_shader_cache_version = 1;
-
-static bool load_cached_shader(UINT64 source_hash, const wchar_t *path, ID3DBlob **bytecode)
+static UINT64 fxc_identity()
 {
-	ShaderStats::Timer timer(ShaderStats::reads);
-	HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (file == INVALID_HANDLE_VALUE)
-		return false;
-
-	CustomShaderCacheHeader header;
-	LARGE_INTEGER size;
-	DWORD read;
-	Microsoft::WRL::ComPtr<ID3DBlob> blob;
-	bool loaded = ReadFile(file, &header, sizeof(header), &read, nullptr) && read == sizeof(header)
-		&& header.version == custom_shader_cache_version && header.source_hash == source_hash
-		&& GetFileSizeEx(file, &size) && header.bytecode_size > 0 && header.bytecode_size <= MAXDWORD
-		&& size.QuadPart == sizeof(header) + header.bytecode_size
-		&& SUCCEEDED(D3DCreateBlob((SIZE_T)header.bytecode_size, &blob))
-		&& ReadFile(file, blob->GetBufferPointer(), (DWORD)header.bytecode_size, &read, nullptr)
-		&& read == header.bytecode_size;
-	CloseHandle(file);
-	if (loaded) {
-		ShaderStats::disk_hits.add();
-		LogInfo("    Loaded cached shader: %S\n", path);
-		*bytecode = blob.Detach();
-	}
-	return loaded;
+	static const UINT64 identity = []() -> UINT64 {
+		HMODULE module;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&D3DCompile), &module))
+			return 0;
+		auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+		auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(module) + dos->e_lfanew);
+		return (UINT64(nt->FileHeader.TimeDateStamp) << 32) | nt->OptionalHeader.SizeOfImage;
+	}();
+	return identity;
 }
 
-static bool store_cached_shader(UINT64 source_hash, const wstring &path, ID3DBlob *bytecode)
+static ShaderCache::File compiled_shader_file(const wstring &directory, ShaderCache::Kind kind,
+		const void *data, size_t size, const string &path, const string &model, UINT flags,
+		const D3D_SHADER_MACRO *macros, const vector<wstring> &args = {})
 {
-	ShaderStats::Timer timer(ShaderStats::writes);
-	const size_t size = bytecode->GetBufferSize();
-	if (size > MAXDWORD)
-		return false;
-
-	wstring temporary = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"."
-		+ std::to_wstring(GetCurrentThreadId()) + L".tmp";
-	FILE *file;
-	wfopen_ensuring_access(&file, temporary.c_str(), L"wb");
-	if (!file)
-		return false;
-
-	const CustomShaderCacheHeader header = { custom_shader_cache_version, source_hash, size };
-	bool complete = fwrite(&header, sizeof(header), 1, file) == 1
-		&& fwrite(bytecode->GetBufferPointer(), 1, size, file) == size;
-	complete = fclose(file) == 0 && complete;
-	if (complete && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-		LogInfo("    Stored compiled shader to %S\n", path.c_str());
-		return true;
+	uint32_t options = crc32c_hw(0, model.c_str(), model.size() + 1);
+	for (; macros && macros->Name; ++macros) {
+		options = crc32c_hw(options, macros->Name, strlen(macros->Name) + 1);
+		if (macros->Definition)
+			options = crc32c_hw(options, macros->Definition, strlen(macros->Definition) + 1);
 	}
-	DeleteFileW(temporary.c_str());
-	return false;
+	for (const auto &arg : args)
+		options = crc32c_hw(options, arg.c_str(), (arg.size() + 1) * sizeof(wchar_t));
+	UINT64 environment = kind == ShaderCache::Kind::DXBC ? fxc_identity() : Dx12DxcCacheIdentity();
+	return {directory.c_str(), kind, {fnv_64_buf(data, size), environment, UINT64(flags) << 32 | options,
+		fnv_64_buf(path.data(), path.size()), uint32_t(model[0]), uint32_t(size)}};
+}
+
+static bool load_cached_shader(const ShaderCache::File &file, ID3DBlob **bytecode)
+{
+	vector<BYTE> data;
+	vector<uint32_t> groups;
+	if (!file.load(data, groups, 0) || data.empty() || FAILED(D3DCreateBlob(data.size(), bytecode)))
+		return false;
+	memcpy((*bytecode)->GetBufferPointer(), data.data(), data.size());
+	ShaderStats::disk_hits.add();
+	return true;
+}
+
+static bool store_cached_shader(const ShaderCache::File &file, ID3DBlob *bytecode)
+{
+	return file.save({static_cast<const BYTE*>(bytecode->GetBufferPointer()), bytecode->GetBufferSize()}, {});
 }
 
 static const D3D_SHADER_MACRO vs_macros[] = { "VERTEX_SHADER", "", NULL, NULL };
@@ -3409,24 +3395,22 @@ static const D3D_SHADER_MACRO cs_macros[] = { "COMPUTE_SHADER", "", NULL, NULL }
 struct CustomShaderCompileResult {
 	vector<char> source;
 	vector<ShaderIncludeFile> includes;
-	FILETIME timestamp;
 	int recursive_include;
 	unsigned generation;
-	// Compiled with the disk cache on; disk_hash is empty if preprocessing
-	// gave diagnostics, which keeps it out of the disk cache
-	bool disk_cached;
-	std::optional<UINT64> disk_hash;
+	wstring directory;
+	std::optional<ShaderCache::File> pending;
 	Microsoft::WRL::ComPtr<ID3DBlob> bytecode, messages;
 };
 
 static std::map<std::tuple<string, string, UINT>, CustomShaderCompileResult> custom_shader_compile_cache;
+using DxcKey = std::tuple<wstring, wstring, UINT, vector<wstring>>;
+static std::map<DxcKey, std::shared_ptr<CustomShaderCompileResult>> dxc_cache;
+static std::mutex dxc_cache_lock;
 
 static std::unordered_map<wstring, ShaderIncludeRead> reload_include_reads;
 
-static bool include_unchanged(const ShaderIncludeFile &file)
+static bool include_unchanged(const ShaderIncludeFile &file, const ShaderIncludeRead &read)
 {
-	wstring path = ShaderIncludeRead::resolve_path(file.path);
-	const auto &read = reload_include_reads.try_emplace(path, path).first->second;
 	if (!file.contents)
 		return !read.opened;
 	return read.data && read.size == file.contents->size()
@@ -3438,30 +3422,33 @@ void CustomShader::prune_compile_cache()
 	LogDebug("    Validated %zu distinct custom shader include paths\n", reload_include_reads.size());
 	reload_include_reads.clear();
 	unsigned generation = custom_shaders_generation.load();
-	std::erase_if(custom_shader_compile_cache, [generation](const auto &entry) {
-		return entry.second.generation != generation;
-	});
+	std::erase_if(custom_shader_compile_cache, [generation](const auto &entry) { return entry.second.generation != generation; });
+	std::lock_guard guard(dxc_cache_lock);
+	std::erase_if(dxc_cache, [generation](const auto &entry) { return entry.second->generation != generation; });
 }
 
-static HRESULT compile_custom_shader(vector<char> &source, const string &path, const FILETIME &timestamp,
-	const D3D_SHADER_MACRO *macros, const char *model, UINT flags, bool standard_include, const wstring &cache_path,
+static HRESULT compile_custom_shader(vector<char> &source, const string &path,
+	const D3D_SHADER_MACRO *macros, const char *model, UINT flags, bool standard_include,
 	ID3DBlob **bytecode, ID3DBlob **messages)
 {
 	auto key = std::make_tuple(path, string(model), flags);
+	wstring directory = compiled_shader_directory();
 	if (!standard_include) {
 		auto it = custom_shader_compile_cache.find(key);
 		if (it != custom_shader_compile_cache.end()) {
 			auto &cached = it->second;
-			if (cached.recursive_include == G->recursive_include && !CompareFileTime(&timestamp, &cached.timestamp)
-				&& cached.source == source && (cache_path.empty() || cached.disk_cached)
-				&& std::all_of(cached.includes.begin(), cached.includes.end(), include_unchanged)) {
+			if (cached.recursive_include == G->recursive_include && cached.source == source && cached.directory == directory
+					&& std::ranges::all_of(cached.includes, [](const ShaderIncludeFile &file) {
+						wstring resolved = ShaderIncludeRead::resolve_path(file.path);
+						return include_unchanged(file, reload_include_reads.try_emplace(resolved, resolved).first->second);
+					})) {
 				cached.generation = custom_shaders_generation.load();
 				cached.bytecode.CopyTo(bytecode);
 				cached.messages.CopyTo(messages);
 				ShaderStats::memory_hits.add();
 				LogInfo("    Reused compiled custom shader: %s (%s)\n", path.c_str(), model);
-				if (!cache_path.empty() && cached.disk_hash && store_cached_shader(*cached.disk_hash, cache_path, *bytecode))
-					custom_shader_compile_cache.erase(it);
+				if (cached.pending && store_cached_shader(*cached.pending, *bytecode))
+					cached.pending.reset();
 				return S_OK;
 			}
 		}
@@ -3473,8 +3460,9 @@ static HRESULT compile_custom_shader(vector<char> &source, const string &path, c
 	const void *input = source.data();
 	size_t size = source.size();
 	Microsoft::WRL::ComPtr<ID3DBlob> preprocessed;
-	std::optional<UINT64> disk_hash;
-	if (!cache_path.empty()) {
+	std::optional<ShaderCache::File> pending;
+	bool loaded = false;
+	if (!directory.empty() && fxc_identity()) {
 		Microsoft::WRL::ComPtr<ID3DBlob> diagnostics;
 		auto start = ShaderStats::now();
 		HRESULT hr = D3DPreprocess(input, size, path.c_str(), macros, include, &preprocessed, &diagnostics);
@@ -3486,9 +3474,12 @@ static HRESULT compile_custom_shader(vector<char> &source, const string &path, c
 		if (!diagnostics || diagnostics->GetBufferSize() <= 1) {
 			input = preprocessed->GetBufferPointer();
 			size = preprocessed->GetBufferSize();
-			disk_hash = fnv_64_buf(input, size);
-			if (load_cached_shader(*disk_hash, cache_path.c_str(), bytecode))
-				return S_OK;
+			pending = compiled_shader_file(directory, ShaderCache::Kind::DXBC, input, size, path, model, flags, macros);
+			loaded = load_cached_shader(*pending, bytecode);
+			if (loaded) {
+				LogInfo("    Loaded cached shader: %s (%s)\n", path.c_str(), model);
+				pending.reset();
+			}
 			macros = nullptr;
 			include = nullptr;
 		} else {
@@ -3497,25 +3488,25 @@ static HRESULT compile_custom_shader(vector<char> &source, const string &path, c
 		}
 	}
 
-	auto start = ShaderStats::now();
-	HRESULT hr = D3DCompile(input, size, path.c_str(), macros, include, "main", model, flags, 0, bytecode, messages);
-	ShaderStats::compile.elapsed(start);
-	if (SUCCEEDED(hr)) {
-		if (disk_hash && store_cached_shader(*disk_hash, cache_path, *bytecode)) {
-			custom_shader_compile_cache.erase(key);
-		} else if (!standard_include) {
-			custom_shader_compile_cache[std::move(key)] = { std::move(source), std::move(includes), timestamp,
-				G->recursive_include, custom_shaders_generation.load(), !cache_path.empty(), disk_hash, *bytecode, *messages };
-		}
+	if (!loaded) {
+		auto start = ShaderStats::now();
+		HRESULT hr = D3DCompile(input, size, path.c_str(), macros, include, "main", model, flags, 0, bytecode, messages);
+		ShaderStats::compile.elapsed(start);
+		if (FAILED(hr))
+			return hr;
+		if (pending && store_cached_shader(*pending, *bytecode))
+			pending.reset();
 	}
-	return hr;
+	if (!standard_include) {
+		custom_shader_compile_cache[std::move(key)] = { std::move(source), std::move(includes),
+			G->recursive_include, custom_shaders_generation.load(), std::move(directory), std::move(pending), *bytecode, *messages };
+	}
+	return S_OK;
 }
 
-// This is similar to the other compile routines, but still distinct enough to
-// get it's own function for now - TODO: Refactor out the common code
 bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, const wstring *namespace_path)
 {
-	wstring wpath, cache_path;
+	wstring wpath;
 	string apath;
 	HANDLE f;
 	DWORD srcDataSize, readSize;
@@ -3526,7 +3517,6 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 	ID3DBlob *pErrorMsgs = NULL;
 	const D3D_SHADER_MACRO *macros = NULL;
 	wstring *source = NULL;
-	FILETIME timestamp = {};
 
 	LogInfo("  %cs=%S\n", type, filename);
 
@@ -3596,14 +3586,6 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 	// overridden in the future:
 	_snprintf_s(shaderModel, 7, 7, "%cs_5_0", type);
 
-	// XXX: If we allow the compilation to be customised further (e.g. with
-	// addition preprocessor defines), make the cache filename unique for
-	// each possible combination
-	if (G->CACHE_SHADERS)
-		cache_path = shader_cache_path(wpath, wstring(shaderModel, shaderModel + strlen(shaderModel)).c_str(), compile_flags);
-
-	GetFileTime(f, NULL, NULL, &timestamp);
-
 	srcDataSize = GetFileSize(f, 0);
 	srcData.resize(srcDataSize);
 
@@ -3619,8 +3601,8 @@ bool CustomShader::compile(char type, wchar_t *filename, const wstring *wname, c
 	// in the ini
 
 	apath = to_utf8(strip_long_path_prefix(wpath));
-	hr = compile_custom_shader(srcData, apath, timestamp, macros, shaderModel, (UINT)compile_flags,
-		G->recursive_include == -1 && wpath.size() < MAX_PATH, cache_path, ppBytecode, &pErrorMsgs);
+	hr = compile_custom_shader(srcData, apath, macros, shaderModel, (UINT)compile_flags,
+		G->recursive_include == -1 && wpath.size() < MAX_PATH, ppBytecode, &pErrorMsgs);
 
 	if (pErrorMsgs) {
 		LPVOID errMsg = pErrorMsgs->GetBufferPointer();
@@ -3671,29 +3653,63 @@ static void compile_dxc(const wstring &source, D3DCompileFlags compile_flags, ID
 	if (!loaded)
 		return;
 
-	wstring cache_path;
-	string preprocessed, diagnostics;
-	std::optional<UINT64> disk_hash;
-	// Compiling preprocessed text would lose warnings from preprocessing.
-	if (G->CACHE_SHADERS && Dx12DxcPreprocess(src.data(), size, source.c_str(), target, macros,
-			(UINT)compile_flags, &preprocessed, &diagnostics, args) && diagnostics.empty()) {
-		wstring profile = target;
-		if (native)
-			profile += L"_spv13";
-		cache_path = shader_cache_path(source, profile.c_str(), compile_flags);
-		disk_hash = fnv_64_buf(preprocessed.data(), preprocessed.size());
-		load_cached_shader(*disk_hash, cache_path.c_str(), &bytecode);
+	wstring directory = compiled_shader_directory();
+	DxcKey key{source, target, UINT(compile_flags), args};
+	const unsigned generation = custom_shaders_generation.load();
+	std::shared_ptr<CustomShaderCompileResult> cached;
+	if (!directory.empty()) {
+		std::lock_guard guard(dxc_cache_lock);
+		auto found = dxc_cache.find(key);
+		if (found != dxc_cache.end())
+			cached = found->second;
 	}
-	if (!bytecode) {
-		if (disk_hash)
-			Dx12DxcCompile(preprocessed.data(), preprocessed.size(), source.c_str(), target, nullptr,
-				(UINT)compile_flags, true, &bytecode, &errors, args);
-		else
-			Dx12DxcCompile(src.data(), size, source.c_str(), target, macros, (UINT)compile_flags, false, &bytecode, &errors, args);
-		if (bytecode) {
-			Dx12DumpNote("Compiled %S as %S\n", source.c_str(), target);
-			if (disk_hash)
-				store_cached_shader(*disk_hash, cache_path, bytecode.Get());
+	if (cached && cached->recursive_include == G->recursive_include && cached->source == src && cached->directory == directory
+			&& std::ranges::all_of(cached->includes, [](const ShaderIncludeFile &file) {
+				return include_unchanged(file, ShaderIncludeRead(ShaderIncludeRead::resolve_path(file.path)));
+			})) {
+		bytecode = cached->bytecode;
+		ShaderStats::memory_hits.add();
+		std::optional<ShaderCache::File> retry;
+		{
+			std::lock_guard guard(dxc_cache_lock);
+			cached->generation = generation;
+			retry.swap(cached->pending);
+		}
+		if (retry && !store_cached_shader(*retry, bytecode.Get())) {
+			std::lock_guard guard(dxc_cache_lock);
+			cached->pending = std::move(retry);
+		}
+	} else {
+		string preprocessed, diagnostics;
+		vector<ShaderIncludeFile> includes;
+		std::optional<ShaderCache::File> file;
+		bool retry = false;
+		// Compiling preprocessed text would lose warnings from preprocessing.
+		if (!directory.empty() && Dx12DxcCacheIdentity() && Dx12DxcPreprocess(src.data(), size, source.c_str(), target, macros,
+				UINT(compile_flags), &preprocessed, &diagnostics, args, &includes) && diagnostics.empty()) {
+			file = compiled_shader_file(directory, native ? ShaderCache::Kind::SPIRV : ShaderCache::Kind::DXIL,
+				preprocessed.data(), preprocessed.size(), to_utf8(source), to_utf8(target), UINT(compile_flags), macros, args);
+			load_cached_shader(*file, &bytecode);
+		}
+		if (!bytecode) {
+			if (file)
+				Dx12DxcCompile(preprocessed.data(), preprocessed.size(), source.c_str(), target, nullptr,
+					UINT(compile_flags), true, &bytecode, &errors, args);
+			else
+				Dx12DxcCompile(src.data(), size, source.c_str(), target, macros, UINT(compile_flags), false, &bytecode, &errors, args);
+			if (bytecode) {
+				Dx12DumpNote("Compiled %S as %S\n", source.c_str(), target);
+				if (file)
+					retry = !store_cached_shader(*file, bytecode.Get());
+			}
+		}
+		// Non-recursive DXC lookup may switch from the working directory to a newly created local header.
+		if (file && bytecode && errors.empty() && (G->recursive_include > 0 || includes.empty())) {
+			auto result = std::make_shared<CustomShaderCompileResult>(std::move(src), std::move(includes),
+				G->recursive_include, generation, std::move(directory), retry ? std::move(file) : std::nullopt, bytecode, nullptr);
+			std::lock_guard guard(dxc_cache_lock);
+			if (generation == custom_shaders_generation.load())
+				dxc_cache[std::move(key)] = std::move(result);
 		}
 	}
 	if (!errors.empty()) {

@@ -24,6 +24,7 @@ config_initialization_delay = -1
 [Hunting]
 reload_config = no_modifiers VK_F10
 [Rendering]
+cache_directory = ShaderCache
 cache_shaders = {int(disk)}
 recursive_include = {int(recursive)}
 [CustomShaderReload]
@@ -200,24 +201,40 @@ def check_disk_cache(directory):
     configure(directory, "disk.hlsl", disk=True)
     (directory / "disk.hlsl").write_text('#include "disk-leaf.hlsl"\nfloat4 main(): SV_Target { return COLOR; }')
     leaf = directory / "disk-leaf.hlsl"
-    leaf.write_text("#define COLOR 1\n")
+    leaf.write_text("#define COLOR 1".ljust(len("#error disk_include_changed")) + "\n")
     with harness(directory) as reload:
-        binary, = directory.glob("disk.ps_5_0.*.bin")
-        binary.unlink()
-        binary.mkdir()  # A directory at the cache path makes the write fail.
         reload()
+    first, = reload_logs(directory)
+    assert "Reused compiled custom shader:" in first, "a disk write discarded the in-memory result"
+
+    folder = directory / "ShaderCache" / "Shaders" / "v2" / "Compiled" / "DXBC"
+    binary, = folder.glob("*.bin")
+    cached_bytes = binary.read_bytes()
+    binary.write_bytes(cached_bytes[:-1] + bytes([cached_bytes[-1] ^ 1]))
+    with harness(directory) as reload:
+        assert binary.read_bytes() == cached_bytes, "a damaged shader was not rebuilt"
+        binary.unlink()
+    binary.mkdir()
+    with harness(directory) as reload:
         reload()
         binary.rmdir()
         reload()
         assert binary.is_file(), "F10 did not retry saving the disk cache"
+    retry, _ = reload_logs(directory)
+    assert "Reused compiled custom shader:" in retry, "a failed disk write caused repeated shader compilation"
+    os.utime(binary, (1000000000, 1000000000))
+    with harness(directory) as reload:
         reload()
+        assert binary.stat().st_mtime == 1000000000, "a disk hit rewrote a valid shader"
+        stamp = leaf.stat().st_mtime_ns
         leaf.write_text("#error disk_include_changed\n")
+        os.utime(leaf, ns=(stamp, stamp))
         reload()
         configure(directory, "disk.hlsl", disk=False)
         reload()
-    _, retry, _, cached, changed, disabled = reload_logs(directory)
-    assert "Reused compiled custom shader:" in retry, "a failed disk write caused repeated shader compilation"
-    assert "Loaded cached shader:" in cached, "an unchanged shader missed the disk cache"
+    assert "Loaded cached shader:" in (directory / "d3d11_log.txt").read_text(errors="replace").split("Reloading d3dx.ini...")[0]
+    cached, changed, disabled = reload_logs(directory)
+    assert "Reused compiled custom shader:" in cached, "a disk hit was not reused in memory"
     assert "disk_include_changed" in changed, "F10 accepted stale bytecode after a disk-cached include changed"
     assert "disk_include_changed" in disabled and "Loaded cached shader:" not in disabled, \
         "F10 read an existing cache with cache_shaders disabled"

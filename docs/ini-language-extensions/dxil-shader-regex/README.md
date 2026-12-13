@@ -32,7 +32,7 @@ The shader is used unmodified if it does not match, or if the bundled `dxcompile
 
 ## Disk cache
 
-With the default `dx12_cache_patched_shaders = 1` in `[Rendering]`, the runtime stores DXIL patches and match results under `cache_directory` as `<hash>-<stage>_dxil.bin`. It skips shaders with no candidate groups and failed patches. Writes run in the background and may be skipped if the queue fills or the process exits.
+With the default `dx12_cache_patched_shaders = 1` in `[Rendering]`, the runtime stores DXIL patches and match results in `cache_directory/Shaders/v2/Patched/DX12` with a separate file for each shader, stage and patch configuration. It skips shaders with no candidate groups and failed patches. Writes run in the background and may be skipped if the queue fills or the process exits.
 
 On a later run the runtime checks the original shader, candidate groups in order, IniParams register, runtime and DXC builds, and file checksum. It validates patched bytecode and reconstructs bindings from current declarations and reflection. An invalid entry causes a fresh patch. If D3D12 rejects a pipeline using a cached patch, the runtime reapplies the patch once. Identical bytecode keeps the cache entry. Otherwise the runtime discards the entry and retries the pipeline with the fresh result.
 

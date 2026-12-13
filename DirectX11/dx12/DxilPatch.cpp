@@ -7,6 +7,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <tuple>
 
 #include "Dxc.h"
 #include "DxilAtlas.h"
@@ -553,7 +554,7 @@ struct CacheEntry {
 
 // Keyed by the ShaderRegex hash as well: a draw may hold an entry of the
 // configuration before a reload until DxilForgetOldPatches
-static std::map<std::pair<UINT64, uint32_t>, CacheEntry> cache;
+static std::map<std::tuple<UINT64, uint32_t, int>, CacheEntry> cache;
 static std::mutex cache_mutex;
 
 } // namespace
@@ -719,7 +720,7 @@ void DxilForgetOldPatches()
 	std::lock_guard<std::mutex> guard(cache_mutex);
 
 	for (auto i = cache.begin(); i != cache.end();) {
-		if (i->first.second != shader_regex_hash)
+		if (std::get<1>(i->first) != shader_regex_hash || std::get<2>(i->first) != G->IniParamsReg)
 			i = cache.erase(i);
 		else
 			++i;
@@ -732,7 +733,7 @@ bool DxilRetryCachedShader(const Dx12ShaderInfo *original, const Dx12ShaderInfo 
 	CacheEntry *cached;
 	{
 		std::lock_guard guard(cache_mutex);
-		auto found = cache.find({ original->hash, shader_regex_hash });
+		auto found = cache.find({ original->hash, shader_regex_hash, G->IniParamsReg });
 		if (found == cache.end() || &found->second.shader != patched || found->second.loaded_from.empty())
 			return false;
 		cached = &found->second;
@@ -756,7 +757,7 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 	bool retry;
 	{
 		std::lock_guard guard(cache_mutex);
-		auto &first = cache[{ shader->hash, shader_regex_hash }];
+		auto &first = cache[{ shader->hash, shader_regex_hash, G->IniParamsReg }];
 		retry = bool(first.retry);
 		entry = retry ? first.retry.get() : &first;
 	}
@@ -780,7 +781,7 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 		std::string why;
 		DxilPatchCache disk(*shader, candidates);
 		bool hit = false;
-		if (!retry && !disk.path.empty()) {
+		if (!retry && disk.file) {
 			Dx12ShaderTimer timer(dx12_shader_stats.cache_load);
 			hit = disk.load(entry->outcome, patched);
 			if (hit && entry->outcome == DxilPatchOutcome::PATCHED) {
@@ -789,7 +790,7 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 					&& Dx12DxcValidate(patched.bytecode)
 					&& inspect_patch(&patched, &why) == DxilPatchOutcome::PATCHED;
 				if (hit)
-					entry->loaded_from = disk.path;
+					entry->loaded_from = disk.file->filename();
 			}
 			if (hit)
 				ShaderStats::disk_hits.add();
@@ -803,8 +804,8 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, bool link_gro
 				Dx12ShaderTimer timer(dx12_shader_stats.patch);
 				entry->outcome = DxilPatchShader(shader, candidates, &patched, &why);
 			}
-			if (!retry && !disk.path.empty() && entry->outcome != DxilPatchOutcome::FAILED)
-				disk.save(entry->outcome, patched);
+			if (!retry && disk.file && entry->outcome != DxilPatchOutcome::FAILED)
+				disk.save(patched);
 		}
 		if (entry->outcome == DxilPatchOutcome::FAILED && G->dx12_dump_hashes)
 			Dx12DumpNote("DXIL ShaderRegex patch failed for %016llx: %s\n", shader->hash, why.c_str());

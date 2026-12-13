@@ -1,4 +1,5 @@
 #include "HashDump.h"
+#include "../ShaderCache.h"
 #include "../ShaderStats.h"
 
 #include <share.h>
@@ -49,12 +50,13 @@ static void report_shader_times()
 	LARGE_INTEGER frequency;
 	QueryPerformanceFrequency(&frequency);
 	const auto &s = dx12_shader_stats;
-	auto ms = [&](const Dx12ShaderTiming &time) { return time.ticks.load() * 1000.0 / frequency.QuadPart; };
+	const auto &writer = ShaderCache::background[size_t(ShaderCache::Kind::DX12)];
+	auto ms = [&](const auto &time) { return time.ticks.load() * 1000.0 / frequency.QuadPart; };
 	const UINT64 reads = s.cache_load.count.load(), hits = s.hits.load();
 	Dx12DumpNote("Shader totals: hash %llu (%.3f ms), reflection %llu (%.3f ms), DXIL processing %.3f ms, patch %llu (%.3f ms), "
 		"cache hits %llu/%llu (%.1f%%), load and check %.3f ms, background writes %llu succeeded, %llu failed (%.3f ms), mod PSO %llu (%.3f ms)\n",
 		s.hash.count.load(), ms(s.hash), s.reflection.count.load(), ms(s.reflection), ms(s.processing), s.patch.count.load(), ms(s.patch),
-		hits, reads, reads ? 100.0 * hits / reads : 0.0, ms(s.cache_load), s.writes.load(), s.write_failures.load(), ms(s.cache_save),
+		hits, reads, reads ? 100.0 * hits / reads : 0.0, ms(s.cache_load), writer.writes.load(), writer.failures.load(), ms(writer),
 		s.pipeline.count.load(), ms(s.pipeline));
 }
 

@@ -2,7 +2,9 @@
 #include "ShaderStats.h"
 
 #include <algorithm>
+#include <deque>
 #include <filesystem>
+#include <mutex>
 
 #include "crc32c.h"
 
@@ -17,6 +19,40 @@ struct Header {
 	uint32_t groups, bytes, checksum;
 };
 static_assert(sizeof(Header) == 64);
+
+struct PendingWrite {
+	File file;
+	std::vector<BYTE> code;
+	std::vector<uint32_t> groups;
+	WriteStats *stats;
+
+	size_t bytes() const { return sizeof(Header) + code.size() + groups.size() * sizeof(uint32_t); }
+};
+
+std::mutex writer_mutex;
+std::deque<PendingWrite> queue;
+size_t queued_bytes;
+bool writing;
+
+void CALLBACK write_patches(PTP_CALLBACK_INSTANCE instance, void *module)
+{
+	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
+	std::unique_lock guard(writer_mutex);
+	while (!queue.empty()) {
+		PendingWrite next = std::move(queue.front());
+		queue.pop_front();
+		guard.unlock();
+		LARGE_INTEGER start, end;
+		QueryPerformanceCounter(&start);
+		bool saved = next.file.save(next.code, next.groups);
+		QueryPerformanceCounter(&end);
+		next.stats->ticks.fetch_add(end.QuadPart - start.QuadPart, std::memory_order_relaxed);
+		(saved ? next.stats->writes : next.stats->failures).fetch_add(1, std::memory_order_relaxed);
+		guard.lock();
+		queued_bytes -= next.bytes();
+	}
+	writing = false;
+}
 
 uint32_t checksum(const Header &header, std::span<const uint32_t> groups, std::span<const BYTE> code)
 {
@@ -66,6 +102,26 @@ bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t c
 		return false;
 	return groups.empty() || (groups.back() < candidates &&
 		std::adjacent_find(groups.begin(), groups.end(), std::greater_equal<>()) == groups.end());
+}
+
+void File::save_async(std::vector<BYTE> code, std::vector<uint32_t> groups) const
+{
+	PendingWrite pending{*this, std::move(code), std::move(groups), &background[size_t(kind)]};
+	std::lock_guard guard(writer_mutex);
+	if (pending.bytes() > max_bytes - queued_bytes || queue.size() >= 4096)
+		return;
+	if (!writing) {
+		HMODULE module;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&write_patches), &module))
+			return;
+		if (!TrySubmitThreadpoolCallback(write_patches, module, nullptr)) {
+			FreeLibrary(module);
+			return;
+		}
+		writing = true;
+	}
+	queued_bytes += pending.bytes();
+	queue.push_back(std::move(pending));
 }
 
 bool File::save(std::span<const BYTE> code, std::span<const uint32_t> groups) const

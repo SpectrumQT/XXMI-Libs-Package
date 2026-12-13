@@ -41,7 +41,7 @@ public:
 	bool read_into(uint8_t *destination, size_t offset, size_t length) const;
 	bool equals(const FileContents &other) const;
 	bool reuse();
-	void retain();
+	void retain(const D3D11_BUFFER_DESC &desc);
 
 	bool valid() const { return data != nullptr; }
 

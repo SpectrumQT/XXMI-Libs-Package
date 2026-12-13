@@ -522,6 +522,7 @@ struct CommandProgram::VulkanCommands {
 		std::vector<VkModDraw> draws;
 		DrawCommand *first{};
 		uint32_t end{}, next{};
+		unsigned control{};
 		bool indexed{};
 
 		bool track(CommandListEvaluatable *node);
@@ -17247,6 +17248,12 @@ size_t CommandProgram::plan_path(uint32_t start)
 	return paths.back().dependencies.size();
 }
 
+static unsigned expression_control()
+{
+	// Rounding and denormal modes affect arithmetic, sticky exception flags do not.
+	return _mm_getcsr() & ~_MM_EXCEPT_MASK;
+}
+
 uint32_t CommandProgram::Path::run(const CommandProgram &program, uint32_t start, CommandListState *state) const
 {
 	struct Route {
@@ -17260,7 +17267,7 @@ uint32_t CommandProgram::Path::run(const CommandProgram &program, uint32_t start
 	};
 	static thread_local Pair slots[64]{};
 	auto &slot = slots[id % std::size(slots)];
-	const unsigned control = _mm_getcsr() & ~_MM_EXCEPT_MASK;
+	const unsigned control = expression_control();
 	UINT current[max_inputs];
 	for (size_t i = 0; i < inputs.size(); ++i)
 		current[i] = inputs[i].bits();
@@ -17421,8 +17428,7 @@ CommandProgram::CachePlan::Slot &CommandProgram::CachePlan::lookup(bool &hit) co
 	// compare exact bits: INI's === distinguishes signed zeros and NaN payloads.
 	static thread_local Slot slots[256]{};
 	auto &slot = slots[id % std::size(slots)];
-	// Rounding and denormal modes affect arithmetic, sticky exception flags do not.
-	const unsigned control = _mm_getcsr() & ~_MM_EXCEPT_MASK;
+	const unsigned control = expression_control();
 	hit = slot.id == id && slot.control == control;
 	for (size_t i = 0; i < inputs.size() && inputs[i]; ++i) {
 		const auto &input = *inputs[i];
@@ -17577,13 +17583,15 @@ bool CommandProgram::VulkanCommands::try_draw_batch(const CommandProgram &progra
 			state->shim->mState->stages[DX12_STAGE_PS].shader)
 		return false;
 	auto &batch = batches[instruction.batch - 1];
-	bool changed = !batch.next;
+	const unsigned control = expression_control();
+	bool changed = !batch.next || batch.control != control;
 	for (auto &input : batch.inputs) {
 		const UINT bits = std::bit_cast<UINT>(input.operand->evaluate(state));
 		changed |= input.bits != bits;
 		input.bits = bits;
 	}
 	if (changed) {
+		batch.control = control;
 		batch.draws.clear();
 		uint32_t pc = (uint32_t)next - 1;
 		while (pc < batch.end) {

@@ -1,9 +1,11 @@
 #!/bin/bash
-# check.sh [tests] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
+# check.sh [tests] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
+#   rounding the conditional triangle must match test_plain only when the
+#          final frame switches to upward rounding with unchanged draw inputs.
 #   postdraw replaces a skipped draw from a post command list. The picture,
 #          including a following game draw (--tail), must match test_plain.
 #          If a post draw fails after a valid pre draw, the picture must match
@@ -136,6 +138,25 @@ run_tests() {
 	done
 	restore_dll || { echo "tests: FAILED, cannot put d3d11.dll.new back as d3d11.dll"; ok=0; }
 	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+run_rounding() {
+	local want nearest upward
+	local args=(--pool --frames 15 --min-seconds 0)
+	cp ../case/tests/test_plain.ini Mods/test.ini || return 1
+	want=$(picture "${args[@]}")
+	cp ../case/tests/rounding.ini Mods/test.ini || return 1
+	nearest=$(picture "${args[@]}")
+	upward=$(picture "${args[@]}" --round-up-last)
+	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
+	if [ "$upward" = "$want" ] && [ "$nearest" != "$want" ] &&
+		echo "$upward" | grep -q "^middle.*checksum.*exit 0$" &&
+		echo "$nearest" | grep -q "^middle.*checksum.*exit 0$"; then
+		echo "same  rounding: $upward"
+	else
+		echo "DIFF  rounding: want [$want] nearest [$nearest] upward [$upward]"
+		return 1
+	fi
 }
 
 run_postdraw() {
@@ -591,9 +612,10 @@ PY
 	done
 }
 
-for what in ${@:-tests postdraw fg upload lowmip filter bind2 resetsets submits native native-draw native-present native-overlay native-fg}; do
+for what in ${@:-tests rounding postdraw fg upload lowmip filter bind2 resetsets submits native native-draw native-present native-overlay native-fg}; do
 	case $what in
 	tests) run_tests ;;
+	rounding) run_rounding || ok=0 ;;
 	postdraw) run_postdraw ;;
 	fg) run_fg ;;
 	upload) run_upload ;;

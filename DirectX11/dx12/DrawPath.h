@@ -224,6 +224,14 @@ ID3D11UnorderedAccessView* Dx12ScopeUnorderedAccess(UINT slot);
 // register: a view of a buffer of ours that stands in for the game's. NULL if
 // there is nothing a mod could write.
 ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot);
+struct ModDraw {
+	UINT count, instances, start;
+	INT base_vertex;
+	UINT start_instance;
+};
+
+bool Dx12CanBatchDraws();
+void Dx12ScopeDrawBatch(bool indexed, std::span<const ModDraw> draws);
 void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance);
 void Dx12ScopeUnsupported(const char *what);
 // For a ps-s0 = ... line of a mod, which only does something on D3D11 so far

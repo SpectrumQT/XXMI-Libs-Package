@@ -6510,7 +6510,7 @@ struct ModDrawBatch {
 // part of the replacement. Keep them together so a failed part leaves the
 // original mesh visible.
 static std::vector<ModDrawBatch> mod_batches;
-static std::vector<VkModDraw> mod_draws;
+static std::vector<ModDraw> mod_draws;
 
 // Where the GPU was when the game's device was lost (VkModsDeviceLost), with
 // VK_NV_device_diagnostic_checkpoints: a checkpoint recorded to a command
@@ -7425,7 +7425,7 @@ static bool bind_for_mod(const ShimState *mod, ModDrawBatch *draw)
 	return true;
 }
 
-static void limit_indices(VkModDraw &draw, const ModDrawBatch &batch)
+static void limit_indices(ModDraw &draw, const ModDrawBatch &batch)
 {
 	// D3D11 reads an index past the end as 0, Vulkan leaves it to the GPU to
 	// read what is there, if anything. In a triangle list those zeros only
@@ -8884,7 +8884,7 @@ static void patch_for_mod(const ShimState *mod, ModDrawBatch *draw)
 	stats.patch_drawn += draw->draw_count;
 }
 
-void VkScopeDraw(bool indexed, std::span<const VkModDraw> draws)
+void VkScopeDraw(bool indexed, std::span<const ModDraw> draws)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_MOD_BINDINGS);
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_VK_MOD_BINDINGS);

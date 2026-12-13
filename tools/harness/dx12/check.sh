@@ -1,6 +1,6 @@
 #!/bin/bash
-# check.sh [test] [decay] [refetch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [rename] [rename-uav] [ref]
-# Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch fold
+# check.sh [test] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [rename] [rename-uav] [ref]
+# Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch draw-batch fold
 # move lowmip srv-type filter present shape-keys rename rename-uav).
 # Exits with 1 when one fails.
 #   test   matching by hash (case/test.ini): which watched meshes are hidden
@@ -10,6 +10,7 @@
 #   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
 #          decay): the same meshes hidden, and every index reach worked out
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
+#   draw-batch  two calls with different branches and index ranges draw the original mesh
 #   fold   conditions on targets in a list of a game's draw: which meshes each
 #          form leaves hidden
 #   move   hashes carried along GPU copies, frame by frame (harness.cpp, move),
@@ -434,6 +435,19 @@ picture() {
 	out=$(cd $1 && ./harness.exe frames=$2 $3 dump=$4 2>&1); status=$?
 	echo "$out" | grep -v "draws a frame\|of that\|^other processes"
 	[ $status = 0 ] && echo "$out" | grep -q "^picture checksum"
+}
+
+run_draw_batch() {
+	local whole split
+	whole=$(picture run 120 "warmup=30 passes=1" whole.bmp) || { ok=0; return; }
+	cp case/draw-batch.ini run/Mods/test.ini || { ok=0; return; }
+	split=$(picture run 120 "warmup=30 passes=1" split.bmp) || ok=0
+	rm -f run/Mods/test.ini
+	if [ "$whole" = "$split" ]; then
+		echo "draw-batch: OK ($whole)"
+	else
+		echo "draw-batch: FAILED, whole [$whole], split [$split]"; ok=0
+	fi
 }
 
 compare() {
@@ -1338,7 +1352,7 @@ run = RestoreInitialTextures
 	fi
 }
 
-for what in ${@:-test decay refetch fold move lowmip srv-type filter present shape-keys rename rename-uav}; do
+for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter present shape-keys rename rename-uav}; do
 	case $what in
 	test) run_test; run_null_ib ;;
 	reshade)
@@ -1352,6 +1366,7 @@ for what in ${@:-test decay refetch fold move lowmip srv-type filter present sha
 		fi ;;
 	decay) run_decay ;;
 	refetch) run_refetch ;;
+	draw-batch) run_draw_batch ;;
 	fold) run_fold ;;
 	move) run_move ;;
 	lowmip) run_lowmip ;;

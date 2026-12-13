@@ -49,13 +49,8 @@ ID3D11InputLayout* VkScopeGameLayout();
 // a mod to find the layout they make
 UINT64 VkScopeLayoutHash();
 void VkScopeSetLayoutHash(UINT64 hash);
-struct VkModDraw {
-	UINT count, instances, start;
-	INT base_vertex;
-	UINT start_instance;
-};
-
-void VkScopeDraw(bool indexed, std::span<const VkModDraw> draws);
+struct ModDraw;
+void VkScopeDraw(bool indexed, std::span<const ModDraw> draws);
 
 // A resource of the shim that is marked as mirrored is going
 struct ShimResource;

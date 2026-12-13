@@ -416,7 +416,7 @@ static void run_with_binding_changes(CommandListCommand *command, CommandListSta
 struct CommandProgram {
 	enum class Op : uint8_t {
 		BranchFalse, CachedBranch, Select, Path, Jump, Call, Link, Assign, Parameter, Bind, Execute, ExecuteWithChanges,
-		VulkanCompute, VulkanDraw, VulkanBinding
+		Draw, VulkanCompute, VulkanBinding
 	};
 	struct Instruction {
 		CommandListCommand *command;
@@ -485,12 +485,32 @@ struct CommandProgram {
 	std::vector<Value> values;
 	std::vector<CommandList*> calls;
 	std::vector<CachePlan> caches;
+	struct DrawBatch {
+		struct Input {
+			CommandListOperand *operand;
+			UINT bits{};
+		};
+		std::vector<Input> inputs;
+		std::vector<ModDraw> draws;
+		DrawCommand *first{};
+		uint32_t end{}, next{};
+		unsigned control{};
+		bool indexed{};
+
+		bool track(CommandListEvaluatable *node);
+	};
+	mutable std::vector<DrawBatch> batches;
 	struct VulkanCommands;
 	std::unique_ptr<VulkanCommands> vulkan;
 
 	unsigned inline_depth{};
 	void compile(CommandList &list, unsigned depth = 0, unsigned nested = 0);
 	void compile_call(CommandList &target, bool post, unsigned depth, unsigned nested);
+	void specialize();
+	void plan_draws();
+	ModDraw arguments(const Instruction &instruction, CommandListState *state) const;
+	void draw(const Instruction &instruction, CommandListState *state, ShimShader *compute) const;
+	bool try_draw_batch(const Instruction &instruction, size_t &pc, CommandListState *state) const;
 	void plan_caches();
 	void plan_selections();
 	size_t plan_path(uint32_t start);
@@ -513,30 +533,10 @@ struct CommandProgram::VulkanCommands {
 
 		bool apply(ResourceCopyOperation &copy, CommandListState *state) const;
 	};
-	struct DrawBatch {
-		struct Input {
-			CommandListOperand *operand;
-			UINT bits{};
-		};
-		std::vector<Input> inputs;
-		std::vector<VkModDraw> draws;
-		DrawCommand *first{};
-		uint32_t end{}, next{};
-		unsigned control{};
-		bool indexed{};
-
-		bool track(CommandListEvaluatable *node);
-	};
-	mutable std::vector<DrawBatch> batches;
 	std::vector<Binding> bindings;
 	bool dispatch_only = false;
 
-	void specialize(CommandProgram &program);
 	bool compile_binding(ResourceCopyOperation &copy);
-	void plan_draws(CommandProgram &program);
-	VkModDraw arguments(const CommandProgram &program, const Instruction &instruction, CommandListState *state) const;
-	void draw(const CommandProgram &program, const Instruction &instruction, CommandListState *state, ShimShader *compute) const;
-	bool try_draw_batch(const CommandProgram &program, const Instruction &instruction, size_t &pc, CommandListState *state) const;
 	static void run_compute(RunCustomShaderCommand &cmd, CommandListState *state);
 	void bind(const Instruction &instruction, CommandListState *state) const;
 };
@@ -16874,46 +16874,53 @@ void CommandList::Compile()
 	auto compiled = std::make_shared<CommandProgram>();
 	compiled->code.reserve(commands.size());
 	compiled->compile(*this);
-	if (ShimNative()) {
-		compiled->vulkan = std::make_unique<CommandProgram::VulkanCommands>();
-		compiled->vulkan->specialize(*compiled);
-	}
+	if (dx12_shim && direct_shim_commands())
+		compiled->specialize();
 	compiled->plan_caches();
 	program = std::move(compiled);
 }
 
-void CommandProgram::VulkanCommands::specialize(CommandProgram &program)
+void CommandProgram::specialize()
 {
-	for (auto &inst : program.code) {
+	if (ShimNative())
+		vulkan = std::make_unique<VulkanCommands>();
+	for (auto &inst : code) {
 		if (inst.op != Op::ExecuteWithChanges && inst.op != Op::Bind && inst.op != Op::Execute)
 			continue;
 		auto *cmd = inst.command;
-		if (auto *run = dynamic_cast<RunCustomShaderCommand*>(cmd); run && run->custom_shader->cs_override
-				&& !run->custom_shader->max_executions_per_frame) {
-			inst.op = Op::VulkanCompute;
-		} else if (auto *draw = dynamic_cast<DrawCommand*>(cmd)) {
+		if (auto *draw = dynamic_cast<DrawCommand*>(cmd)) {
 			unsigned count = 0;
 			switch (draw->type) {
 			case DrawCommandType::DRAW: count = 2; break;
-			case DrawCommandType::DRAW_INDEXED:
-			case DrawCommandType::DISPATCH: count = 3; break;
+			case DrawCommandType::DISPATCH:
+				if (!vulkan)
+					continue;
+				[[fallthrough]];
+			case DrawCommandType::DRAW_INDEXED: count = 3; break;
 			case DrawCommandType::DRAW_INSTANCED: count = 4; break;
 			case DrawCommandType::DRAW_INDEXED_INSTANCED: count = 5; break;
 			default: continue;
 			}
-			inst.op = Op::VulkanDraw;
-			inst.operand = (uint32_t)program.values.size();
+			inst.op = Op::Draw;
+			inst.operand = (uint32_t)values.size();
 			for (unsigned i = 0; i < count; ++i)
-				program.values.emplace_back(draw->args[i]);
-		} else if (typeid(*cmd) == typeid(ResourceCopyOperation) && compile_binding(*static_cast<ResourceCopyOperation*>(cmd))) {
+				values.emplace_back(draw->args[i]);
+		} else if (!vulkan) {
+			continue;
+		} else if (auto *run = dynamic_cast<RunCustomShaderCommand*>(cmd); run && run->custom_shader->cs_override
+				&& !run->custom_shader->max_executions_per_frame) {
+			inst.op = Op::VulkanCompute;
+		} else if (typeid(*cmd) == typeid(ResourceCopyOperation) && vulkan->compile_binding(*static_cast<ResourceCopyOperation*>(cmd))) {
 			inst.op = Op::VulkanBinding;
-			inst.operand = (uint32_t)bindings.size() - 1;
+			inst.operand = (uint32_t)vulkan->bindings.size() - 1;
 		}
 	}
-	plan_draws(program);
+	plan_draws();
+	if (!vulkan)
+		return;
 	// Only leaf programs can take a pipeline directly. A nested command may
 	// query the current shader or dispatch through the compatibility context.
-	dispatch_only = std::ranges::all_of(program.code, [](const Instruction &inst) {
+	vulkan->dispatch_only = std::ranges::all_of(code, [](const Instruction &inst) {
 		switch (inst.op) {
 		case Op::BranchFalse:
 		case Op::Jump:
@@ -16921,7 +16928,7 @@ void CommandProgram::VulkanCommands::specialize(CommandProgram &program)
 		case Op::Parameter:
 		case Op::VulkanBinding:
 			return true;
-		case Op::VulkanDraw:
+		case Op::Draw:
 			return static_cast<DrawCommand*>(inst.command)->type == DrawCommandType::DISPATCH;
 		default:
 			return dynamic_cast<ConstantAssignmentBatch*>(inst.command)
@@ -17474,7 +17481,7 @@ static bool indexed_draw(DrawCommandType type)
 	return type == DrawCommandType::DRAW_INDEXED || type == DrawCommandType::DRAW_INDEXED_INSTANCED;
 }
 
-bool CommandProgram::VulkanCommands::DrawBatch::track(CommandListEvaluatable *node)
+bool CommandProgram::DrawBatch::track(CommandListEvaluatable *node)
 {
 	if (auto *op = dynamic_cast<CommandListOperator*>(node))
 		return is_deterministic_operator(op) && (!op->lhs || track(op->lhs.get())) && track(op->rhs.get());
@@ -17493,14 +17500,12 @@ bool CommandProgram::VulkanCommands::DrawBatch::track(CommandListEvaluatable *no
 	return true;
 }
 
-void CommandProgram::VulkanCommands::plan_draws(CommandProgram &program)
+void CommandProgram::plan_draws()
 {
-	auto &code = program.code;
-	const auto &values = program.values;
-	if (std::ranges::count(code, Op::VulkanDraw, &Instruction::op) < 2)
+	if (std::ranges::count(code, Op::Draw, &Instruction::op) < 2)
 		return;
 	for (uint32_t pc = 0; pc < code.size();) {
-		if (code[pc].op != Op::VulkanDraw && code[pc].op != Op::BranchFalse) {
+		if (code[pc].op != Op::Draw && code[pc].op != Op::BranchFalse) {
 			++pc;
 			continue;
 		}
@@ -17511,7 +17516,7 @@ void CommandProgram::VulkanCommands::plan_draws(CommandProgram &program)
 			const auto &inst = code[pc];
 			if (inst.op == Op::Jump)
 				continue;
-			if (inst.op != Op::VulkanDraw && inst.op != Op::BranchFalse)
+			if (inst.op != Op::Draw && inst.op != Op::BranchFalse)
 				break;
 			const auto before = batch.inputs.size();
 			if (inst.op == Op::BranchFalse) {
@@ -17543,32 +17548,38 @@ void CommandProgram::VulkanCommands::plan_draws(CommandProgram &program)
 	}
 }
 
-VkModDraw CommandProgram::VulkanCommands::arguments(const CommandProgram &program, const Instruction &instruction, CommandListState *state) const
+ModDraw CommandProgram::arguments(const Instruction &instruction, CommandListState *state) const
 {
 	const auto type = static_cast<DrawCommand*>(instruction.command)->type;
 	const bool instanced = type == DrawCommandType::DRAW_INSTANCED || type == DrawCommandType::DRAW_INDEXED_INSTANCED;
-	const Value *arg = program.values.data() + instruction.operand;
+	const Value *arg = values.data() + instruction.operand;
 	auto next = [&] { return (INT)(arg++)->evaluate(state); };
 	return {(UINT)next(), instanced ? (UINT)next() : 1u, (UINT)next(),
 		indexed_draw(type) ? next() : 0, instanced ? (UINT)next() : 0u};
 }
 
-void CommandProgram::VulkanCommands::draw(const CommandProgram &program, const Instruction &instruction, CommandListState *state, ShimShader *compute) const
+void CommandProgram::draw(const Instruction &instruction, CommandListState *state, ShimShader *compute) const
 {
 	auto &draw = *static_cast<DrawCommand*>(instruction.command);
+	if (!vulkan && (!state->shim || !Dx12InDrawScope() || Dx12InSkinDispatch())) {
+		draw.run(state);
+		return;
+	}
 	if (!prepare_draw(draw, state))
 		return;
 	const auto &bindings = *state->shim->mState;
 	if (draw.type == DrawCommandType::DISPATCH) {
-		const Value *arg = program.values.data() + instruction.operand;
+		const Value *arg = values.data() + instruction.operand;
 		const UINT x = (INT)arg[0].evaluate(state);
 		const UINT y = (INT)arg[1].evaluate(state);
 		const UINT z = (INT)arg[2].evaluate(state);
 		VkShimDispatch(bindings, compute ? compute : ShimShaderOf(bindings.stages[DX12_STAGE_CS].shader), x, y, z);
 		return;
 	}
-	const auto args = arguments(program, instruction, state);
-	if (VkInDrawScope())
+	const auto args = arguments(instruction, state);
+	if (!vulkan)
+		Dx12ScopeDraw(indexed_draw(draw.type), args.count, args.instances, args.start, args.base_vertex, args.start_instance);
+	else if (VkInDrawScope())
 		VkScopeDraw(indexed_draw(draw.type), {&args, 1});
 	else
 		VkShimDraw(bindings, indexed_draw(draw.type), args.count, args.instances, args.start, args.base_vertex, args.start_instance);
@@ -17576,12 +17587,16 @@ void CommandProgram::VulkanCommands::draw(const CommandProgram &program, const I
 
 // Only the draw scope under the shim lock uses this cache. The bindings are
 // resolved for each invocation, even when the control flow and arguments match.
-bool CommandProgram::VulkanCommands::try_draw_batch(const CommandProgram &program, const Instruction &instruction,
+bool CommandProgram::try_draw_batch(const Instruction &instruction,
 		size_t &next, CommandListState *state) const
 {
-	if (!VkInDrawScope() || state->shim->mState->stages[DX12_STAGE_VS].shader ||
-			state->shim->mState->stages[DX12_STAGE_PS].shader)
+	if (vulkan) {
+		if (!VkInDrawScope() || state->shim->mState->stages[DX12_STAGE_VS].shader ||
+				state->shim->mState->stages[DX12_STAGE_PS].shader)
+			return false;
+	} else if (!state->shim || !state->input_layout_overrides.empty() || !Dx12CanBatchDraws()) {
 		return false;
+	}
 	auto &batch = batches[instruction.batch - 1];
 	const unsigned control = expression_control();
 	bool changed = !batch.next || batch.control != control;
@@ -17595,12 +17610,12 @@ bool CommandProgram::VulkanCommands::try_draw_batch(const CommandProgram &progra
 		batch.draws.clear();
 		uint32_t pc = (uint32_t)next - 1;
 		while (pc < batch.end) {
-			const auto &inst = program.code[pc++];
-			if (inst.op == Op::VulkanDraw) {
+			const auto &inst = code[pc++];
+			if (inst.op == Op::Draw) {
 				if (batch.draws.empty())
 					batch.first = static_cast<DrawCommand*>(inst.command);
-				batch.draws.push_back(arguments(program, inst, state));
-			} else if (inst.op == Op::Jump || !program.values[inst.operand].evaluate(state)) {
+				batch.draws.push_back(arguments(inst, state));
+			} else if (inst.op == Op::Jump || !values[inst.operand].evaluate(state)) {
 				pc = inst.target;
 			}
 		}
@@ -17613,10 +17628,13 @@ bool CommandProgram::VulkanCommands::try_draw_batch(const CommandProgram &progra
 				// A failed layout lookup or parameter upload is retried at the next draw.
 				for (auto &args : batch.draws)
 					if (&args == batch.draws.data() || prepare_draw(*batch.first, state))
-						VkScopeDraw(batch.indexed, {&args, 1});
+						Dx12ScopeDraw(batch.indexed, args.count, args.instances, args.start, args.base_vertex, args.start_instance);
 			} else {
 				Profiling::injected_draw_calls += (unsigned)batch.draws.size() - 1;
-				VkScopeDraw(batch.indexed, batch.draws);
+				if (vulkan)
+					VkScopeDraw(batch.indexed, batch.draws);
+				else
+					Dx12ScopeDrawBatch(batch.indexed, batch.draws);
 			}
 		}
 		forget_command_bindings(state);
@@ -17680,7 +17698,7 @@ void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 {
 	for (size_t pc = 0; pc < code.size() && !state->aborted;) {
 		const auto &instruction = code[pc++];
-		if (instruction.batch && vulkan->try_draw_batch(*this, instruction, pc, state))
+		if (instruction.batch && try_draw_batch(instruction, pc, state))
 			continue;
 		auto *cmd = instruction.command;
 		switch (instruction.op) {
@@ -17719,9 +17737,9 @@ void CommandProgram::execute(CommandListState *state, ShimShader *compute) const
 		case Op::Path:
 			pc = paths[instruction.cache - 1].run(*this, (uint32_t)pc - 1, state);
 			break;
-		case Op::VulkanDraw:
+		case Op::Draw:
 			begin_binding_changes(state);
-			vulkan->draw(*this, instruction, state, compute);
+			draw(instruction, state, compute);
 			forget_command_bindings(state);
 			break;
 		case Op::VulkanBinding:

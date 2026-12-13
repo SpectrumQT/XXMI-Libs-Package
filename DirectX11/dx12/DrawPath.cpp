@@ -6190,17 +6190,53 @@ static bool has_local_draw_targets(const ShimState &state)
 	return any;
 }
 
+bool Dx12CanBatchDraws()
+{
+	if (!scope || scope->compute || scope->confirm_skin || scope->post_skin != Dx12DrawScope::PostSkin::Inactive ||
+			G->dx12_dump_hashes || !scope->pipeline->shaders_known)
+		return false;
+	const auto &mod = *dx12_shim->shim_context->mState;
+	for (auto stage : graphics_stages) {
+		const auto *shader = scope->pipeline->shaders[stage];
+		if (mod.stages[stage].shader || mod.stages[stage].shader_unbound || (shader && (!shader->reflected || shader->has_uav)))
+			return false;
+	}
+	return true;
+}
+
+static bool record_mod_draw(bool indexed, const ModDraw &draw)
+{
+	auto *list = scope->list->mOrig;
+	stats.mod_draws++;
+	if (G->dx12_dump_hashes)
+		note_mod_draw(indexed, draw.count, draw.start);
+	if (!indexed)
+		list->DrawInstanced(draw.count, draw.instances, draw.start, draw.start_instance);
+	else if (scope->index_replacement || scope->list->mState.index_buffer.BufferLocation)
+		list->DrawIndexedInstanced(draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
+	else
+		return false;
+	return true;
+}
+
+void Dx12ScopeDrawBatch(bool indexed, std::span<const ModDraw> draws)
+{
+	if (indexed && dx12_shim->shim_context->mState->ib_unbound)
+		return;
+	apply_overrides(true);
+	for (const auto &draw : draws)
+		record_mod_draw(indexed, draw);
+}
+
 void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance)
 {
 	const ShimState *mod = dx12_shim->shim_context->mState;
-	ID3D12GraphicsCommandList *list;
 
 	if (!scope) {
-		const VkModDraw draw{count, instances, start, base_vertex, start_instance};
+		const ModDraw draw{count, instances, start, base_vertex, start_instance};
 		VkScopeDraw(indexed, {&draw, 1});
 		return;
 	}
-	list = scope->list->mOrig;
 
 	if (scope->skin) {
 		if (indexed)
@@ -6243,17 +6279,8 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 	static const bool draw_with_game_shaders_instead = true;
 	if (scope->custom_failed && !draw_with_game_shaders_instead)
 		return;
-	stats.mod_draws++;
-	if (G->dx12_dump_hashes)
-		note_mod_draw(indexed, count, start);
-
-	if (!indexed) {
-		list->DrawInstanced(count, instances, start, start_instance);
-	} else if (scope->index_replacement || scope->list->mState.index_buffer.BufferLocation) {
-		list->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
-	} else {
+	if (!record_mod_draw(indexed, {count, instances, start, base_vertex, start_instance}))
 		return;
-	}
 	if (track_skin_draw && (scope->skin_vb0_for_game
 	    || (scope->skin_vb0_replaced && !ShimResourceOf(mod->vbs[0])->skin_va && matches_pending_skin_index(true))))
 		scope->submitted_skin_draws.push_back(draw);

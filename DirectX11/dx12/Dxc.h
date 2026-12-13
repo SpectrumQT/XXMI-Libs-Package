@@ -22,16 +22,18 @@ bool Dx12DxcValidate(const std::vector<BYTE> &bytecode);
 bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, std::string *errors);
 bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::string *errors);
 
+enum class Dx12HlslInput { Original, Recursive, Preprocessed };
+
 // Compiles HLSL to DXIL for the shader model 6.0 profile of the stage (the
 // first letter of the target, as D3DCompile takes it) with the same macros and
 // compile flags as D3DCompile would, as far as the compiler has them. What
 // the compiler said goes to errors whether it succeeded or not.
 bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool preprocessed, ID3DBlob **bytecode, std::string *errors,
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, Dx12HlslInput input, ID3DBlob **bytecode, std::string *errors,
 		const std::vector<std::wstring> &extra = {});
 struct ShaderIncludeFile;
 bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, std::string *text, std::string *errors,
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool recursive, std::string *text, std::string *errors,
 		const std::vector<std::wstring> &extra = {}, std::vector<ShaderIncludeFile> *dependencies = nullptr);
 
 // Whether dxcompiler.dll compiles to SPIR-V. Builds without SPIR-V code

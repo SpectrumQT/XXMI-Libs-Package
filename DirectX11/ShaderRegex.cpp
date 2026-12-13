@@ -1357,7 +1357,8 @@ static bool shader_regex_background_allowed(ID3D11Device *device, ID3D11ClassLin
 void prewarm_shader_regex(ID3D11Device *device, UINT64 hash, const wchar_t *shader_type,
 		ID3DBlob *bytecode, ID3D11ClassLinkage *linkage)
 {
-	if (!shader_regex_d3d_groups || !bytecode || !shader_regex_background_allowed(device, linkage))
+	if (!shader_regex_d3d_groups || !bytecode || !shader_regex_background_allowed(device, linkage)
+			|| shader_regex_results.contains(hash))
 		return;
 
 	ShaderRegexJobs &j = shader_regex_jobs();
@@ -1385,7 +1386,7 @@ static ShaderRegexJobStatus take_shader_regex_job_result(UINT64 hash, const wcha
 
 		switch (job->state) {
 		case ShaderRegexJobState::QUEUED:
-			if (!job->cache_checked) {
+			if (!job->cache_checked && shader_regex_background_mode != 2) {
 				// Not started, and for most shaders the cache
 				// files answer in less time than a frame of
 				// drawing them unpatched would be noticed for:

@@ -17,6 +17,7 @@
 #include "util.h"
 #include "../CommandList.h"
 #include "../profiling.h"
+#include "../ShaderStats.h"
 
 // The shaders of mods are D3D11 shaders: every stage has its own registers,
 // all in space 0, and binds by slot. The root signature for a set of them
@@ -1131,6 +1132,7 @@ static ID3D12PipelineState* take_made_ahead(const ShimShader *shader, ID3D12Root
 		return NULL;
 	if (!entry.made) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a dispatch of a mod, waiting for the one made ahead", shader->id);
+		ShaderStats::Timer timer(ShaderStats::draw_wait);
 		ahead_made.wait(lock, [&] { return entry.made; });
 	}
 	if (entry.pipeline)

@@ -640,6 +640,8 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain)
 		if (resolution_known)
 			dx12_shim->shim_context->RSSetViewports(1, &viewport);
 		if (new_frame) {
+			if (!dx12_mods_disabled)
+				CustomShader::prepare_dxc_shaders();
 			presenting->prepare_pipelines();
 			frame_actions(by_submission, external, ticks);
 		}

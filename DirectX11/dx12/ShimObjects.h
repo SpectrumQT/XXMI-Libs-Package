@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -506,8 +507,8 @@ struct ShimShader {
 	bool uses_acceleration_structure;
 	// The same shader compiled to DXIL (Dx12DxcCompile), for the pipelines
 	// of the game whose own shaders are: a pipeline state does not take
-	// DXBC and DXIL together. NULL if there is none. Owned.
-	ShimShader *dxil_form;
+	// DXBC and DXIL together. Shared between instances of the same compilation.
+	std::shared_ptr<ShimShader> dxil_form;
 	// How many render targets a pixel shader writes
 	UINT targets;
 	UINT cbv_count;

@@ -117,6 +117,7 @@ struct Dx12ExtraRegisters {
 // its t registers, then its u registers, one descriptor each
 struct Dx12ExtendedSignature {
 	UINT64 key;
+	bool prepared;
 	Dx12ExtraRegisters extra;
 	std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
 	// NULL where none is needed or it could not be made. Referenced.
@@ -223,10 +224,14 @@ struct Dx12PipelineInfo {
 	// of the subobject that ended the reading before the end
 	UINT stream_bytes = 0, stream_read = 0, stream_stopped_at = 0;
 	ID3D12RootSignature *root_signature = NULL;
-	// The pipelines created of it that way by the key Dx12PipelineVariant
-	// makes of what differs, NULL for one that could not be. Referenced.
-	// For DrawPath, with its lock held.
-	mutable std::vector<std::pair<UINT64, ID3D12PipelineState*>> variants;
+	struct Variant {
+		UINT64 key;
+		ID3D12PipelineState *pipeline;
+		bool creating;
+	};
+	mutable SRWLOCK variants_lock = SRWLOCK_INIT;
+	mutable CONDITION_VARIABLE variant_ready = CONDITION_VARIABLE_INIT;
+	mutable std::vector<Variant> variants;
 
 	~Dx12PipelineInfo();
 };
@@ -235,6 +240,7 @@ struct Dx12PipelineInfo {
 // them (Dx12ShaderInfo::bytecode) without hunting being on. DXIL shaders are
 // also kept until the mods have first been loaded, dx12_config_loaded.
 extern volatile bool dx12_keep_shader_bytecode;
+extern std::atomic<unsigned> dx12_patch_queue_limit;
 extern volatile bool dx12_config_loaded;
 
 // For the methods creating these objects, on success. ppv is what the game
@@ -274,7 +280,7 @@ struct Dx12PipelineVariantDesc {
 // as the game's does. NULL if it cannot be made, for one because the game's
 // shaders were not kept, with why in why_failed if that is given.
 ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Device *device, const Dx12PipelineVariantDesc *variant,
-		const char **why_failed, bool &retry_patch);
+		const char **why_failed, bool &retry_patch, bool preparing = false);
 const Dx12ShaderInfo* Dx12FindShader(UINT64 hash);
 bool Dx12BytecodeIsDxil(const void *bytecode, size_t size);
 // Reads resource metadata from a shader container without registering it.

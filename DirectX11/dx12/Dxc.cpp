@@ -32,6 +32,18 @@ static IDxcValidator *dxc_validator;
 static DxcCreateInstanceProc create_instance;
 static uint64_t cache_identity;
 
+static void acquire_compiler()
+{
+	if (ShaderStats::enabled.load(std::memory_order_relaxed)) {
+		if (TryAcquireSRWLockExclusive(&compiler_lock))
+			return;
+		ShaderStats::Timer timer(ShaderStats::compiler_wait);
+		AcquireSRWLockExclusive(&compiler_lock);
+	} else {
+		AcquireSRWLockExclusive(&compiler_lock);
+	}
+}
+
 static bool load()
 {
 	wchar_t path[MAX_PATH];
@@ -90,11 +102,12 @@ static bool load()
 
 bool Dx12DxcAvailable()
 {
-	bool available;
-
-	AcquireSRWLockExclusive(&compiler_lock);
-	available = load();
-	ReleaseSRWLockExclusive(&compiler_lock);
+	static const bool available = [] {
+		acquire_compiler();
+		bool loaded = load();
+		ReleaseSRWLockExclusive(&compiler_lock);
+		return loaded;
+	}();
 	return available;
 }
 
@@ -110,7 +123,7 @@ bool Dx12DxcValidate(const std::vector<BYTE> &bytecode)
 	ComPtr<IDxcBlobEncoding> source;
 	ComPtr<IDxcOperationResult> result;
 	HRESULT status = E_FAIL;
-	AcquireSRWLockExclusive(&compiler_lock);
+	acquire_compiler();
 	if (load() && (dxc_validator || SUCCEEDED(create_instance(CLSID_DxcValidator, IID_PPV_ARGS(&dxc_validator))))
 	    && SUCCEEDED(utils->CreateBlob(bytecode.data(), (UINT32)bytecode.size(), DXC_CP_ACP, &source))
 	    && SUCCEEDED(dxc_validator->Validate(source.Get(), DxcValidatorFlags_Default, &result)) && result)
@@ -130,7 +143,7 @@ bool Dx12DxcDisassemble(const void *bytecode, size_t size, std::string *text, st
 
 	text->clear();
 	errors->clear();
-	AcquireSRWLockExclusive(&compiler_lock);
+	acquire_compiler();
 	if (!load()) {
 		errors->assign("the DXC compiler is not available");
 		goto out;
@@ -164,6 +177,7 @@ out:
 
 bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::string *errors)
 {
+	ShaderStats::Timer timer(ShaderStats::assembly);
 	IDxcBlobEncoding *source = NULL, *diagnostics = NULL;
 	IDxcBlob *object = NULL, *validated = NULL;
 	IDxcBlobEncoding *validation_diagnostics = NULL;
@@ -173,7 +187,7 @@ bool Dx12DxcAssemble(const std::string &text, std::vector<BYTE> *bytecode, std::
 
 	bytecode->clear();
 	errors->clear();
-	AcquireSRWLockExclusive(&compiler_lock);
+	acquire_compiler();
 	if (!load()) {
 		errors->assign("the DXC compiler is not available");
 		goto out;
@@ -340,6 +354,7 @@ static std::wstring dir_of(const std::wstring &path)
 class IncludeHandler : public IDxcIncludeHandler
 {
 	std::wstring root;
+	ComPtr<IDxcUtils> include_utils;
 	bool recursive;
 	std::vector<ShaderIncludeFile> *dependencies;
 public:
@@ -372,26 +387,31 @@ public:
 		long size;
 		HRESULT hr;
 
-		*source = NULL;
-		if (_wfopen_s(&file, long_path_for_open(filename).c_str(), L"rb") || !file) {
-			if (dependencies)
-				dependencies->push_back({filename, std::nullopt});
-			return E_FAIL;
-		}
-		fseek(file, 0, SEEK_END);
-		size = ftell(file);
-		fseek(file, 0, SEEK_SET);
-		text.resize(size > 0 ? size : 0);
-		if (size > 0 && fread(&text[0], 1, size, file) != (size_t)size) {
+		{
+			ShaderStats::Timer timer(ShaderStats::includes);
+			*source = NULL;
+			if (_wfopen_s(&file, long_path_for_open(filename).c_str(), L"rb") || !file) {
+				if (dependencies)
+					dependencies->push_back({filename, std::nullopt});
+				return E_FAIL;
+			}
+			fseek(file, 0, SEEK_END);
+			size = ftell(file);
+			fseek(file, 0, SEEK_SET);
+			text.resize(size > 0 ? size : 0);
+			if (size > 0 && fread(&text[0], 1, size, file) != (size_t)size) {
+				fclose(file);
+				return E_FAIL;
+			}
 			fclose(file);
-			return E_FAIL;
 		}
-		fclose(file);
 
 		if (dependencies)
 			dependencies->push_back({filename, text});
 		text = resolve(text.data(), text.size(), filename);
-		hr = utils->CreateBlob(text.data(), (UINT32)text.size(), DXC_CP_UTF8, &blob);
+		if (!include_utils && FAILED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&include_utils))))
+			return E_FAIL;
+		hr = include_utils->CreateBlob(text.data(), (UINT32)text.size(), DXC_CP_UTF8, &blob);
 		if (FAILED(hr))
 			return hr;
 		*source = blob;
@@ -402,14 +422,14 @@ public:
 enum class HlslSource { Original, Preprocess, Preprocessed };
 
 static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, HlslSource kind, std::string *errors,
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool recursive, HlslSource kind, std::string *errors,
 		const std::vector<std::wstring> &extra = {}, std::vector<ShaderIncludeFile> *dependencies = nullptr)
 {
 	std::vector<std::wstring> owned;
 	std::vector<const wchar_t*> args;
 	std::wstring file = full_path_name(path);
 	// -1 and 0 use the same lookup locations as D3DCompile's standard handler.
-	IncludeHandler includes(dir_of(file), G->recursive_include > 0, dependencies);
+	IncludeHandler includes(dir_of(file), recursive, dependencies);
 	std::string resolved;
 	DxcBuffer buffer = { source, size, DXC_CP_UTF8 };
 	if (kind != HlslSource::Preprocessed) {
@@ -476,17 +496,16 @@ static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wc
 	ComPtr<IDxcBlobUtf8> diagnostics;
 	HRESULT status;
 	errors->clear();
-	AcquireSRWLockExclusive(&compiler_lock);
-	const bool loaded = load();
-	if (loaded)
-		compiler->Compile(&buffer, args.data(), (UINT32)args.size(),
+	// A background compile must not hold the lock needed by draw-time reflection.
+	ComPtr<IDxcCompiler3> hlsl;
+	if (!Dx12DxcAvailable())
+		return {};
+	if (SUCCEEDED(create_instance(CLSID_DxcCompiler, IID_PPV_ARGS(&hlsl))))
+		hlsl->Compile(&buffer, args.data(), (UINT32)args.size(),
 			kind == HlslSource::Preprocessed ? nullptr : &includes, IID_PPV_ARGS(&result));
-	ReleaseSRWLockExclusive(&compiler_lock);
 
 	if (!result) {
-		// A missing compiler is noted once by load(), not for every shader
-		if (loaded)
-			*errors = "the DXC compiler did not run";
+		*errors = "the DXC compiler did not run";
 		return {};
 	}
 	if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&diagnostics), nullptr))
@@ -496,9 +515,7 @@ static ComPtr<IDxcResult> compile_hlsl(const char *source, size_t size, const wc
 		if (kind == HlslSource::Preprocess || extra.empty() || wcscmp(target, L"ps_6_0")
 		    || errors->find("VUID-FrontFacing-FrontFacing-04231") == std::string::npos)
 			return {};
-		AcquireSRWLockExclusive(&compiler_lock);
-		auto retry = CompileWithBooleanFrontFace(create_instance, compiler, buffer, args, &includes);
-		ReleaseSRWLockExclusive(&compiler_lock);
+		auto retry = CompileWithBooleanFrontFace(create_instance, hlsl.Get(), buffer, args, &includes);
 		if (!retry)
 			return {};
 		errors->clear();
@@ -519,21 +536,21 @@ static bool get_bytecode(IDxcResult *result, ID3DBlob **bytecode)
 }
 
 bool Dx12DxcCompile(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool preprocessed, ID3DBlob **bytecode, std::string *errors,
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, Dx12HlslInput input, ID3DBlob **bytecode, std::string *errors,
 		const std::vector<std::wstring> &extra)
 {
-	ShaderStats::Timer timer(ShaderStats::compile);
-	auto result = compile_hlsl(source, size, path, target, macros, compile_flags,
-		preprocessed ? HlslSource::Preprocessed : HlslSource::Original, errors, extra);
+	ShaderStats::Timer timer(std::ranges::find(extra, L"-spirv") == extra.end() ? ShaderStats::dxil : ShaderStats::spirv);
+	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, input == Dx12HlslInput::Recursive,
+		input == Dx12HlslInput::Preprocessed ? HlslSource::Preprocessed : HlslSource::Original, errors, extra);
 	return get_bytecode(result.Get(), bytecode);
 }
 
 bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, const wchar_t *target,
-		const D3D_SHADER_MACRO *macros, UINT compile_flags, std::string *text, std::string *errors,
+		const D3D_SHADER_MACRO *macros, UINT compile_flags, bool recursive, std::string *text, std::string *errors,
 		const std::vector<std::wstring> &extra, std::vector<ShaderIncludeFile> *dependencies)
 {
 	ShaderStats::Timer timer(ShaderStats::preprocess);
-	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, HlslSource::Preprocess, errors, extra, dependencies);
+	auto result = compile_hlsl(source, size, path, target, macros, compile_flags, recursive, HlslSource::Preprocess, errors, extra, dependencies);
 	ComPtr<IDxcBlobUtf8> preprocessed;
 	if (!result || FAILED(result->GetOutput(DXC_OUT_HLSL, IID_PPV_ARGS(&preprocessed), nullptr)) || !preprocessed)
 		return false;
@@ -548,8 +565,10 @@ bool Dx12DxcSpirvAvailable()
 		ComPtr<ID3DBlob> code;
 		std::string errors;
 
-		return Dx12DxcCompile(source, sizeof(source) - 1, L"SPIR-V probe", L"cs_6_0", nullptr, 0, false,
-			&code, &errors, VkShimSpirvArgs(DX12_STAGE_CS));
+		ShaderStats::Timer timer(ShaderStats::spirv_probe);
+		auto result = compile_hlsl(source, sizeof(source) - 1, L"SPIR-V probe", L"cs_6_0", nullptr, 0, false,
+			HlslSource::Original, &errors, VkShimSpirvArgs(DX12_STAGE_CS));
+		return get_bytecode(result.Get(), &code);
 	}();
 	return available;
 }
@@ -561,7 +580,7 @@ bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **
 	HRESULT hr;
 
 	*reflection = NULL;
-	AcquireSRWLockExclusive(&compiler_lock);
+	acquire_compiler();
 	hr = load() ? utils->CreateReflection(&buffer, IID_PPV_ARGS(reflection)) : E_FAIL;
 	ReleaseSRWLockExclusive(&compiler_lock);
 	return SUCCEEDED(hr) && *reflection;
@@ -702,7 +721,7 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 		macros.push_back({ macro.first.c_str(), macro.second.c_str() });
 	macros.push_back({ nullptr, nullptr });
 	if (!Dx12DxcPreprocess(source.data(), source.size(), origin.path.c_str(), origin.target.c_str(), macros.data(),
-			origin.compile_flags, &preprocessed, &errors)) {
+			origin.compile_flags, G->recursive_include > 0, &preprocessed, &errors)) {
 		entry->why = "preprocessing its source failed: " + errors;
 		goto failed;
 	}
@@ -710,8 +729,11 @@ int Dx12DxcFitPixelShader(const Dx12ShaderInfo *ps, const Dx12ShaderInfo *upstre
 	if (!FitHlslInputs(create_instance, &source, narrow(origin.target), fits, &entry->why))
 		goto failed;
 
-	result = compile_hlsl(source.data(), source.size(), origin.path.c_str(), origin.target.c_str(), nullptr,
-		origin.compile_flags, HlslSource::Preprocessed, &errors);
+	{
+		ShaderStats::Timer timer(ShaderStats::signature_fit);
+		result = compile_hlsl(source.data(), source.size(), origin.path.c_str(), origin.target.c_str(), nullptr,
+			origin.compile_flags, false, HlslSource::Preprocessed, &errors);
+	}
 	if (!get_bytecode(result.Get(), &blob)) {
 		entry->why = "compiling it cut down failed: " + errors;
 		goto failed;

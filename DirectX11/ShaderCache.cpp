@@ -6,7 +6,7 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
 
 #include "crc32c.h"
 
@@ -162,7 +162,7 @@ struct DiskReservation {
 };
 
 struct PendingWrite {
-	File file;
+	std::shared_ptr<Write> write;
 	std::vector<BYTE> code;
 	std::vector<uint32_t> groups;
 	WriteStats *stats;
@@ -172,27 +172,29 @@ struct PendingWrite {
 
 std::mutex writer_mutex, publication_mutex;
 std::deque<PendingWrite> queue;
-std::unordered_set<std::wstring> pending_paths;
+std::unordered_map<std::wstring, PendingWrite*> pending_paths;
 size_t queued_bytes;
 bool writing;
 
-void CALLBACK write_patches(PTP_CALLBACK_INSTANCE instance, void *module)
+void CALLBACK write_files(PTP_CALLBACK_INSTANCE instance, void *module)
 {
 	FreeLibraryWhenCallbackReturns(instance, static_cast<HMODULE>(module));
 	std::unique_lock guard(writer_mutex);
 	while (!queue.empty()) {
-		PendingWrite next = std::move(queue.front());
-		queue.pop_front();
+		// Keep the active entry addressable until the file is published.
+		PendingWrite &next = queue.front();
 		guard.unlock();
 		LARGE_INTEGER start, end;
 		QueryPerformanceCounter(&start);
-		bool saved = next.file.save(next.code, next.groups);
+		bool saved = next.write->file.save(next.code, next.groups);
 		QueryPerformanceCounter(&end);
 		next.stats->ticks.fetch_add(end.QuadPart - start.QuadPart, std::memory_order_relaxed);
 		(saved ? next.stats->writes : next.stats->failures).fetch_add(1, std::memory_order_relaxed);
 		guard.lock();
 		queued_bytes -= next.bytes();
-		pending_paths.erase(next.file.filename());
+		pending_paths.erase(next.write->file.filename());
+		next.write->failed = !saved;
+		queue.pop_front();
 	}
 	writing = false;
 }
@@ -273,25 +275,39 @@ void File::discard() const
 	CloseHandle(file);
 }
 
-void File::save_async(std::vector<BYTE> code, std::vector<uint32_t> groups) const
+std::shared_ptr<Write> File::pending(std::vector<BYTE> &code) const
 {
-	PendingWrite pending{*this, std::move(code), std::move(groups), &background[size_t(kind)]};
 	std::lock_guard guard(writer_mutex);
-	if (pending_paths.contains(path)) {
+	auto found = pending_paths.find(path);
+	if (found == pending_paths.end() || found->second->write->file.key != key)
+		return {};
+	code = found->second->code;
+	return found->second->write;
+}
+
+std::shared_ptr<Write> File::save_async(std::vector<BYTE> code, std::vector<uint32_t> groups) const
+{
+	std::lock_guard guard(writer_mutex);
+	auto found = pending_paths.find(path);
+	if (found != pending_paths.end() && found->second->write->file.key == key) {
 		++merged;
-		return;
+		return found->second->write;
 	}
-	if (pending.bytes() > max_bytes - queued_bytes || pending_paths.size() >= 4096
-			|| (!writing && !submit_worker(write_patches))) {
+	auto write = std::make_shared<Write>(*this);
+	PendingWrite pending{write, std::move(code), std::move(groups), &background[size_t(kind)]};
+	if (found != pending_paths.end() || pending.bytes() > max_bytes - queued_bytes || pending_paths.size() >= 4096
+			|| (!writing && !submit_worker(write_files))) {
 		++dropped;
-		return;
+		write->failed = true;
+		return write;
 	}
 	writing = true;
-	pending_paths.insert(path);
 	queued_bytes += pending.bytes();
 	if (queued_bytes > peak_queued)
 		peak_queued = queued_bytes;
 	queue.push_back(std::move(pending));
+	pending_paths.emplace(path, &queue.back());
+	return write;
 }
 
 bool File::save(std::span<const BYTE> code, std::span<const uint32_t> groups) const

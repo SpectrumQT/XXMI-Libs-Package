@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -26,6 +27,8 @@ struct Key {
 	bool operator==(const Key &) const = default;
 };
 
+struct Write;
+
 class File {
 	Kind kind;
 	Key key;
@@ -34,9 +37,16 @@ class File {
 public:
 	File(const wchar_t *directory, Kind kind, Key key);
 	const std::wstring &filename() const { return path; }
-	void save_async(std::vector<BYTE> code, std::vector<uint32_t> groups = {}) const;
+	std::shared_ptr<Write> pending(std::vector<BYTE> &code) const;
+	std::shared_ptr<Write> save_async(std::vector<BYTE> code, std::vector<uint32_t> groups = {}) const;
 	bool load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t candidates);
 	void discard() const;
 	bool save(std::span<const BYTE> code, std::span<const uint32_t> groups) const;
+};
+
+struct Write {
+	File file;
+	std::atomic<bool> failed{};
+	explicit Write(const File &file) : file(file) {}
 };
 }

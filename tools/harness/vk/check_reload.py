@@ -1,5 +1,6 @@
 """Check live config reloads in an isolated Vulkan run folder."""
 import argparse
+import configparser
 import json
 from pathlib import Path
 import re
@@ -112,12 +113,17 @@ try:
         raise AssertionError("Expected 300-frame Vulkan report after the final reload in d3d11_log.txt.")
     textures_held, texture_blocks = map(int, held[-1])
     meshes_copied = int(meshes[-1])
-    if textures_held != 1 or texture_blocks != 1 or meshes_copied != 2:
+    # The native shim binds the read-only BC7 image directly. Only the
+    # D3D12 bridge needs an additional Vulkan mirror allocation.
+    settings = configparser.ConfigParser(strict=False, allow_no_value=True)
+    settings.read(folder / "d3dx.ini", encoding="utf-8")
+    expected_blocks = 1 if settings.get("Rendering", "vk_backend", fallback="native").lower() == "d3d12" else 0
+    if textures_held != 1 or texture_blocks != expected_blocks or meshes_copied != 2:
         raise AssertionError(
             f"Stale Vulkan mod resources survived reload: "
-            f"textures_held={textures_held} (want 1), texture_blocks={texture_blocks} (want 1), "
+            f"textures_held={textures_held} (want 1), texture_blocks={texture_blocks} (want {expected_blocks}), "
             f"meshes_copied={meshes_copied} (want 2)"
         )
-    print(f"PASS: texture and mesh reloads released prior Vulkan resources ({textures_held} texture in {texture_blocks} block, {meshes_copied} meshes)")
+    print(f"PASS: texture and mesh reloads released prior Vulkan resources ({textures_held} texture, {texture_blocks} mirror blocks, {meshes_copied} meshes)")
 finally:
     mod.write_bytes(original)

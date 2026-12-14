@@ -4771,7 +4771,6 @@ CommandListState::CommandListState() :
 	aborted(false),
 	scissor_valid(false)
 {
-	memset(&cursor_info, 0, sizeof(CURSORINFO));
 	memset(&cursor_info_ex, 0, sizeof(ICONINFO));
 	memset(&window_rect, 0, sizeof(RECT));
 }
@@ -4797,28 +4796,34 @@ CommandListState::~CommandListState()
 
 #pragma region WindowCursorHelpers
 
+static HWND CommandListWindow()
+{
+	return ShimNative() ? VkShimPresentWindow() : G->hWnd;
+}
+
 static void UpdateWindowInfo(CommandListState *state)
 {
 	if (state->window_rect.right)
 		return;
 
-	if (G->hWnd)
-		CursorUpscalingBypass_GetClientRect(G->hWnd, &state->window_rect);
+	if (HWND window = CommandListWindow())
+		CursorUpscalingBypass_GetClientRect(window, &state->window_rect);
 	else
 		LogDebug("UpdateWindowInfo: No hWnd\n");
 }
 
 static void UpdateCursorInfo(CommandListState *state)
 {
-	if (state->cursor_info.cbSize)
+	if (state->cursor_sampled)
 		return;
 
-	state->cursor_info.cbSize = sizeof(CURSORINFO);
+	// GetCursorInfo can clear cbSize. Keep one sample for all coordinates in this command list.
+	state->cursor_sampled = true;
 	CursorUpscalingBypass_GetCursorInfo(&state->cursor_info);
-	memcpy(&state->cursor_window_coords, &state->cursor_info.ptScreenPos, sizeof(POINT));
+	state->cursor_window_coords = state->cursor_info.ptScreenPos;
 
-	if (G->hWnd)
-		CursorUpscalingBypass_ScreenToClient(G->hWnd, &state->cursor_window_coords);
+	if (HWND window = CommandListWindow())
+		CursorUpscalingBypass_ScreenToClient(window, &state->cursor_window_coords);
 	else
 		LogDebug("UpdateCursorInfo: No hWnd\n");
 }
@@ -5084,7 +5089,7 @@ static float HeuristicGetWindowWidth(CommandListState* state)
 	// Try to get width from window_rect
 	UpdateWindowInfo(state);
 	fret = (float)state->window_rect.right;
-	if (fret >= 640) {
+	if (fret >= 640 || (fret > 0 && ShimNative())) {
 		return fret;
 	}
 	// Fallback to RES_WIDTH
@@ -5109,7 +5114,7 @@ static float HeuristicGetWindowHeight(CommandListState* state)
 	// Try to get height from window_rect
 	UpdateWindowInfo(state);
 	fret = (float)state->window_rect.bottom;
-	if (fret >= 480) {
+	if (fret >= 480 || (fret > 0 && ShimNative())) {
 		return fret;
 	}
 	// Fallback to RES_HEIGHT
@@ -5134,9 +5139,6 @@ static float HeuristicGetWindowHeight(CommandListState* state)
 
 float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device)
 {
-	float ftemp;
-	float fret;
-
 	if (state)
 		device = state->mHackerDevice;
 	else if (!device) {
@@ -5269,36 +5271,16 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 		case ParamOverrideType::CURSOR_WINDOW_Y:
 			UpdateCursorInfo(state);
 			return (float)state->cursor_window_coords.y;
-		case ParamOverrideType::CURSOR_X:
+		case ParamOverrideType::CURSOR_X: {
 			UpdateCursorInfo(state);
-			ftemp = HeuristicGetWindowWidth(state);
-			// Try to get cursor X from cursor_window_coords
-			fret = (float)state->cursor_window_coords.x / ftemp;
-			if (abs(fret) > 0.000001) {
-				return fret;
-			}
-			// Fallback to CURSOR_SCREEN_X
-			fret = (float)state->cursor_info.ptScreenPos.x / ftemp;
-			if (abs(fret) > 0.000001) {
-				return fret;
-			}
-			// All methods failed, return zero
-			return 0;
-		case ParamOverrideType::CURSOR_Y:
+			const float width = HeuristicGetWindowWidth(state);
+			return width > 0 ? state->cursor_window_coords.x / width : 0;
+		}
+		case ParamOverrideType::CURSOR_Y: {
 			UpdateCursorInfo(state);
-			ftemp = HeuristicGetWindowHeight(state);
-			// Try to get cursor Y from cursor_window_coords
-			fret = (float)state->cursor_window_coords.y / ftemp;
-			if (abs(fret) > 0.000001) {
-				return fret;
-			}
-			// Fallback to CURSOR_SCREEN_Y
-			fret = (float)state->cursor_info.ptScreenPos.y / ftemp;
-			if (abs(fret) > 0.000001) {
-				return fret;
-			}
-			// All methods failed, return zero
-			return 0;
+			const float height = HeuristicGetWindowHeight(state);
+			return height > 0 ? state->cursor_window_coords.y / height : 0;
+		}
 		case ParamOverrideType::CURSOR_HOTSPOT_X:
 			UpdateCursorInfoEx(state);
 			return (float)state->cursor_info_ex.xHotspot;

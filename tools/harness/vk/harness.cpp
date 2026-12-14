@@ -533,6 +533,12 @@ int main(int argc, char **argv)
 	HWND window = CreateWindowA("VkHarness", "VkHarness", WS_OVERLAPPEDWINDOW, 100, 100, 640, 480,
 		NULL, NULL, window_class.hInstance, NULL);
 	show_harness_window(window);
+	auto report_origin = [window]() {
+		POINT origin{};
+		if (ClientToScreen(window, &origin))
+			printf("client origin: %ld %ld\n", origin.x, origin.y);
+	};
+	report_origin();
 
 	VkWin32SurfaceCreateInfoKHR surface_info = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR };
 	VkSurfaceKHR surface;
@@ -1557,9 +1563,10 @@ int main(int argc, char **argv)
 			RECT rect = {0, 0, (LONG)(capabilities.currentExtent.width * 3 / 4),
 				(LONG)(capabilities.currentExtent.height * 3 / 4)};
 			if (!AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE) ||
-			    !SetWindowPos(window, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
-				SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER))
+			    !SetWindowPos(window, nullptr, 180, 160, rect.right - rect.left, rect.bottom - rect.top,
+				SWP_NOACTIVATE | SWP_NOZORDER))
 				return 1;
+			report_origin();
 			CHECK(vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &capabilities));
 			swapchain_info.imageExtent = capabilities.currentExtent;
 			swapchain_info.preTransform = capabilities.currentTransform;

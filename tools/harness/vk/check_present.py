@@ -20,6 +20,8 @@ require("frames: 160" in output.splitlines(), "expected 160 presents")
 chains = [tuple(map(int, m)) for m in re.findall(
     r"^(?:swapchain|resized at 80): (\d+) x (\d+), (\d+) images$", output, re.M)]
 require(len(chains) == (2 if mode == "resize" else 1), f"unexpected swapchains {chains}")
+origins = [tuple(map(int, m)) for m in re.findall(r"^client origin: (-?\d+) (-?\d+)$", output, re.M)]
+require(len(origins) == len(set(origins)) == len(chains), f"unexpected client origins {origins}")
 if mode == "resize":
     require(chains[1][:2] == tuple(v * 3 // 4 for v in chains[0][:2]), "wrong resized client extent")
 counts = [tuple(map(int, m)) for m in re.findall(r"^image (\d+) presents: (\d+)$", output, re.M)]
@@ -39,6 +41,7 @@ require(not counts, "unexpected image counts")
 pre = re.split(r"^3DMigoto\s+\[Present\] \$frames = \$frames \+ 1$", log, flags=re.M)[1:]
 samples = [[] for _ in chains]
 phase = 0
+moved_before_resize = False
 for block in pre:
     if not re.search(r"^3DMigoto\s+\[Present\] run = customshaderpresentdraw$", block, re.M):
         require(not native, "native present omitted the draw")
@@ -52,6 +55,17 @@ for block in pre:
         phase = 1
     expected = (3, *chains[phase][:2], 2)
     require(values == expected, f"expected {expected}, read {values}")
+    origin = (checks.get("origin_x"), checks.get("origin_y"))
+    # The last asynchronous D3D12 present can read the moved HWND before the swapchain changes.
+    if moved_before_resize:
+        require(phase == 1, "old swapchain persisted after the window moved")
+    if not native and mode == "resize" and phase == 0 and origin == origins[1]:
+        moved_before_resize = True
+    else:
+        require(origin == origins[phase], f"expected client origin {origins[phase]}, read {origin}")
+    if native:
+        scaled = (checks["scaled_x"], checks["scaled_y"])
+        require(tuple(map(round, scaled)) == origin, f"normalized cursor gave origin {scaled}, expected {origin}")
     samples[phase].append(values)
 for chain, group in zip(chains, samples):
     require(len(group) >= 2 * chain[2], f"only {len(group)} readbacks at {chain[:2]}")

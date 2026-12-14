@@ -116,7 +116,8 @@ public:
 	// somewhere that is updated at most once per frame rather than once
 	// per command list execution, and we would ideally skip the resource
 	// creation if the cursor is unchanged.
-	CURSORINFO cursor_info;
+	bool cursor_sampled = false;
+	CURSORINFO cursor_info{sizeof(CURSORINFO)};
 	POINT cursor_window_coords;
 	ICONINFO cursor_info_ex;
 	ID3D11Texture2D *cursor_mask_tex;

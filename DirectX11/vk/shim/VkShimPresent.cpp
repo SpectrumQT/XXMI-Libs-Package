@@ -16,6 +16,7 @@ struct Image {
 struct Presenter final : FramePresenter {
 	VkShimRuntime *runtime{};
 	VkSwapchainKHR chain{};
+	HWND window{};
 	VkExtent2D extent{};
 	uint32_t layers{};
 	VkFormat format{};
@@ -48,6 +49,7 @@ struct Presenter final : FramePresenter {
 	void submit(bool) override {}
 };
 
+std::map<VkSurfaceKHR, HWND> windows;
 std::map<std::pair<VkDevice, VkSwapchainKHR>, Presenter> chains;
 Presenter *active;
 
@@ -130,6 +132,24 @@ ID3D11Resource *Presenter::back_buffer()
 }
 }
 
+void VkShimSurfaceWindow(VkSurfaceKHR surface, HWND window)
+{
+	Dx12ShimLock();
+	if (window)
+		windows[surface] = window;
+	else
+		windows.erase(surface);
+	Dx12ShimUnlock();
+}
+
+HWND VkShimPresentWindow()
+{
+	Dx12ShimLock();
+	HWND window = active ? active->window : nullptr;
+	Dx12ShimUnlock();
+	return window;
+}
+
 VkResult VkShimCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
 		const VkAllocationCallbacks *allocator, VkSwapchainKHR *out, PFN_vkCreateSwapchainKHR next)
 {
@@ -153,6 +173,8 @@ VkResult VkShimCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *
 	auto &p = chains[{device, *out}];
 	p.runtime = r;
 	p.chain = *out;
+	if (auto it = windows.find(ci.surface); it != windows.end())
+		p.window = it->second;
 	p.extent = ci.imageExtent;
 	p.layers = ci.imageArrayLayers;
 	p.format = ci.imageFormat;

@@ -102,6 +102,8 @@ void VkShimForgetDevice(VkDevice device);
 void VkShimQueue(VkDevice device, VkQueue queue, uint32_t family);
 void VkShimBeforeSubmit(VkQueue queue);
 VkResult VkShimPresent(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueuePresentKHR next);
+void VkShimSurfaceWindow(VkSurfaceKHR surface, HWND window);
+HWND VkShimPresentWindow();
 VkResult VkShimCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
 		const VkAllocationCallbacks *allocator, VkSwapchainKHR *out, PFN_vkCreateSwapchainKHR next);
 void VkShimSwapchainImages(VkDevice device, VkSwapchainKHR chain, uint32_t count, const VkImage *images);

@@ -144,6 +144,8 @@ volatile UINT vk_frame;
 
 static PFN_vkCreateInstance fnOrigCreateInstance;
 static PFN_vkDestroyInstance fnOrigDestroyInstance;
+static PFN_vkCreateWin32SurfaceKHR fnOrigCreateWin32SurfaceKHR;
+static PFN_vkDestroySurfaceKHR fnOrigDestroySurfaceKHR;
 static std::map<VkPhysicalDevice, std::pair<VkInstance, uint32_t>> native_versions;
 static PFN_vkCreateDevice fnOrigCreateDevice;
 static PFN_vkGetDeviceProcAddr fnOrigGetDeviceProcAddr;
@@ -1447,6 +1449,21 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	return submitted(queue, result, shown_cmds);
 }
 
+static VkResult VKAPI_CALL Hooked_vkCreateWin32SurfaceKHR(VkInstance instance, const VkWin32SurfaceCreateInfoKHR *info,
+		const VkAllocationCallbacks *allocator, VkSurfaceKHR *out)
+{
+	VkResult result = fnOrigCreateWin32SurfaceKHR(instance, info, allocator, out);
+	if (result == VK_SUCCESS && mods_enabled() && G->vk_native_backend)
+		VkShimSurfaceWindow(*out, info->hwnd);
+	return result;
+}
+
+static void VKAPI_CALL Hooked_vkDestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks *allocator)
+{
+	VkShimSurfaceWindow(surface, nullptr);
+	fnOrigDestroySurfaceKHR(instance, surface, allocator);
+}
+
 static VkResult VKAPI_CALL Hooked_vkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR *info,
 		const VkAllocationCallbacks *allocator, VkSwapchainKHR *out)
 {
@@ -2622,6 +2639,11 @@ static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetInstanceProcAddr(VkInstance ins
 	if (!real || !instance || !name)
 		return real;
 
+	if (fnOrigCreateWin32SurfaceKHR && !strcmp(name, "vkCreateWin32SurfaceKHR"))
+		return (PFN_vkVoidFunction)Hooked_vkCreateWin32SurfaceKHR;
+	if (fnOrigDestroySurfaceKHR && !strcmp(name, "vkDestroySurfaceKHR"))
+		return (PFN_vkVoidFunction)Hooked_vkDestroySurfaceKHR;
+
 #define X(name) INSTANCE_ENTRY(name, name)
 #define INSTANCE_ENTRY(entry, func) \
 	if (!strcmp(name, "vk" #entry)) \
@@ -2661,6 +2683,8 @@ static PFN_vkVoidFunction VKAPI_CALL Hooked_vkGetDeviceProcAddr(VkDevice device,
 static ExportHook loader_export_hooks[] = {
 	{ { "vkCreateInstance", (void**)&fnOrigCreateInstance, (void*)Hooked_vkCreateInstance } },
 	{ { "vkDestroyInstance", (void**)&fnOrigDestroyInstance, (void*)Hooked_vkDestroyInstance } },
+	{ { "vkCreateWin32SurfaceKHR", (void**)&fnOrigCreateWin32SurfaceKHR, (void*)Hooked_vkCreateWin32SurfaceKHR } },
+	{ { "vkDestroySurfaceKHR", (void**)&fnOrigDestroySurfaceKHR, (void*)Hooked_vkDestroySurfaceKHR } },
 	{ { "vkCreateDevice", (void**)&fnOrigCreateDevice, (void*)Hooked_vkCreateDevice } },
 	{ { "vkGetInstanceProcAddr", (void**)&fnOrigGetInstanceProcAddr, (void*)Hooked_vkGetInstanceProcAddr } },
 	{ { "vkGetDeviceProcAddr", (void**)&fnOrigGetDeviceProcAddr, (void*)Hooked_vkGetDeviceProcAddr } },

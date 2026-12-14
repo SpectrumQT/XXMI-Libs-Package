@@ -78,8 +78,19 @@ enum class CommandListPass : uint8_t {
 	PRESENTATION,
 };
 
+struct PixelSlotMap {
+	unsigned logical, physical, count;
+
+	unsigned resolve(unsigned slot) const
+	{
+		return slot >= logical && slot - logical < count ? physical + (slot - logical) : slot;
+	}
+	bool operator==(const PixelSlotMap &) const = default;
+};
+
 class CommandListState {
 public:
+	const PixelSlotMap *pixel_slots = nullptr;
 	HackerDevice *mHackerDevice;
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
@@ -271,8 +282,23 @@ static inline void LogVariableWrite(float *fval)
 // remove it from the CommandList class altogether).
 typedef std::forward_list<std::unordered_map<std::wstring, CommandListVariable*>> CommandListScope;
 
+struct MaterialCondition {
+	unsigned cb = UINT_MAX;
+	unsigned vectors = 0;
+	struct Texture {
+		unsigned slot;
+		DXGI_FORMAT format;
+	};
+	std::vector<Texture> textures;
+
+	bool read(class CommandListEvaluatable *node);
+};
+
 class CommandList {
 public:
+	std::vector<MaterialCondition> material_conditions;
+	CommandList *material_peer = nullptr;
+	bool material_scope() const { return material_peer || !material_conditions.empty(); }
 	// Using vector of pointers to allow mixed types, and shared_ptr to handle
 	// destruction of each object:
 	typedef std::vector<std::shared_ptr<CommandListCommand>> Commands;

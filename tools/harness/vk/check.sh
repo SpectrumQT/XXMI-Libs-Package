@@ -1,9 +1,10 @@
 #!/bin/bash
-# check.sh [tests] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
+# check.sh [tests] [material] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
+#   material a displaced texture is classified, replaced and restored across command lists
 #   rounding the conditional triangle must match test_plain only when the
 #          final frame switches to upward rounding with unchanged draw inputs.
 #   postdraw replaces a skipped draw from a post command list. The picture,
@@ -138,6 +139,21 @@ run_tests() {
 	done
 	restore_dll || { echo "tests: FAILED, cannot put d3d11.dll.new back as d3d11.dll"; ok=0; }
 	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+run_material() {
+	local want got
+	cp ../case/tests/test_plain.ini Mods/test.ini || return 1
+	want=$(picture --pool)
+	cp ../case/tests/material.ini Mods/test.ini || return 1
+	got=$(picture --pool)
+	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
+	if [ "$got" = "$want" ] && echo "$got" | grep -q "^middle.*checksum.*exit 0$"; then
+		echo "same  material: $got"
+	else
+		echo "DIFF  material: want [$want] got [$got]"
+		return 1
+	fi
 }
 
 run_rounding() {
@@ -616,9 +632,10 @@ PY
 	done
 }
 
-for what in ${@:-tests rounding postdraw fg upload lowmip filter bind2 resetsets submits native native-draw native-present native-overlay native-fg}; do
+for what in ${@:-tests material rounding postdraw fg upload lowmip filter bind2 resetsets submits native native-draw native-present native-overlay native-fg}; do
 	case $what in
 	tests) run_tests ;;
+	material) run_material || ok=0 ;;
 	rounding) run_rounding || ok=0 ;;
 	postdraw) run_postdraw ;;
 	fg) run_fg ;;

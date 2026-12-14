@@ -65,6 +65,7 @@
 #   dxil-iniparams-no-srv  the same patch on a shader without any SRV declarations
 #   dxil-typed-srvs  a DXIL patch reads typed float and uint buffers and a 2D texture array
 #   dxil-legacy-atlas  a legacy material patch works on native DXIL, also with different added registers
+#   dxil-material  DXIL and DXBC sampler matches, unique and ambiguous material slots
 #   dxil-legacy-cutout  a legacy mask discards only with the matching IniParams value and a bound texture
 #   dxil-uav-blocked  an ordinary build must refuse a writable DXIL UAV patch
 #   dxil-uav-replace-blocked  also refuse a UAV injected only by replacement text
@@ -518,6 +519,28 @@ run_dxil_red_channel_patch() {
 		echo "$name: OK"
 	else
 		echo "$name: FAILED (exit $a, $b)"; ok=0
+	fi
+}
+
+run_material() {
+	local mode fixture=run/Mods/material.ini
+	for mode in original physical mapped ambiguous; do
+		case "$mode" in
+			original) : > "$fixture" ;;
+			physical) sed 's/ps-t4/ps-t0/g; s/ps-t5/ps-t1/g' case/material.ini > "$fixture" ;;
+			mapped) cp case/material.ini "$fixture" ;;
+			ambiguous) sed 's/ && ps-t4->format == 28//' case/material.ini > "$fixture" ;;
+		esac || return 1
+		(cd run && ./harness.exe "$@" late-pipelines frames=8 meshes=70 passes=1 "dump=material-$mode.bmp" >"material-$mode.log" 2>&1) ||
+			{ echo "dxil-material: FAILED (${*:-dxbc} $mode)"; rm -f "$fixture"; return 1; }
+	done
+	rm -f "$fixture"
+	if cmp -s run/material-physical.bmp run/material-mapped.bmp && cmp -s run/material-original.bmp run/material-ambiguous.bmp &&
+	    ! cmp -s run/material-original.bmp run/material-physical.bmp; then
+		echo "dxil-material: OK (${*:-dxbc})"
+	else
+		echo "dxil-material: FAILED (${*:-dxbc})"
+		return 1
 	fi
 }
 
@@ -1416,6 +1439,10 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	dxil-cache) python check_dxil_cache.py run || ok=0 ;;
 	dxil-legacy-atlas) run_legacy_atlas ;;
 	dxil-legacy-cutout) run_legacy_cutout ;;
+	dxil-material)
+		run_material dxil || ok=0
+		run_material || ok=0
+		run_material dxbc-5.1 strip-dxbc-reflection || ok=0 ;;
 	dxil-failures) run_dxil_failures ;;
 	dxil-failed-group) run_dxil_failed_group ;;
 	dxil-matched-group) run_dxil_matched_group ;;

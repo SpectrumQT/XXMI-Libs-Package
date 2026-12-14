@@ -377,6 +377,10 @@ static void forget_command_bindings(CommandListState *state)
 
 static void forget_written_slots(CommandListCommand *command, CommandListState *state)
 {
+	if (state->pixel_slots && command->bound_shader_type == L'p') {
+		forget_command_bindings(state);
+		return;
+	}
 	state->mHackerContext->ForgetCheckTextureOverrideResults(command->bound_type,
 			command->bound_shader_type, command->bound_first_slot, command->bound_slot_count);
 	state->mHackerContext->ForgetGameBindings(command->bound_type,
@@ -540,6 +544,9 @@ bool CommandProgram::can_run(const CommandList &list, const CommandListState &st
 		(!vulkan || (state.shim && ShimNative()));
 }
 
+static std::optional<PixelSlotMap> match_material(CommandListState *state, const CommandList &list);
+static void collect_material_conditions(CommandList &list);
+
 static void _RunCommandList(CommandList *command_list, CommandListState *state, bool recursive=true)
 {
 	CommandList::Commands::iterator i;
@@ -554,6 +561,31 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 
 	if (command_list->commands.empty())
 		return;
+	std::optional<PixelSlotMap> slots;
+	if (!state->pixel_slots && command_list->material_scope() &&
+	    state->mHackerContext->IsDx12ShimContext() && !state->mHackerContext->mCurrentPixelShaderHandle) {
+		if (!state->post)
+			slots = match_material(state, *command_list);
+		if (command_list->material_peer && state->mHackerContext->InDrawCommandLists(state->call_info)) {
+			// The pre commands may already have replaced the textures used for identification.
+			auto &saved = state->mHackerContext->material_restores;
+			const auto *post = state->post ? command_list : command_list->material_peer;
+			auto it = std::ranges::find_if(saved, [post](const auto &entry) { return entry.first == post; });
+			if (state->post) {
+				if (it != saved.end())
+					slots = it->second;
+			} else if (it != saved.end()) {
+				if (slots)
+					it->second = *slots;
+				else
+					saved.erase(it);
+			} else if (slots) {
+				saved.emplace_back(post, *slots);
+			}
+		}
+		if (slots)
+			state->pixel_slots = &*slots;
+	}
 	if (command_list->program && command_list->program->can_run(*command_list, *state) &&
 			state->pass == CommandListPass::NORMAL && !G->analyse_frame &&
 			Profiling::mode == Profiling::Mode::NONE && !Profiling::Spike::threshold && !GpuWatch::enabled &&
@@ -561,6 +593,8 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 		state->recursion += recursive;
 		command_list->program->execute(state);
 		state->recursion -= recursive;
+		if (slots)
+			state->pixel_slots = nullptr;
 		return;
 	}
 	// The branches of an if and linked lists are part of the section
@@ -605,6 +639,8 @@ static void _RunCommandList(CommandList *command_list, CommandListState *state, 
 	}
 
 	profile_command_list_end(command_list, state, &profiling_state);
+	if (slots)
+		state->pixel_slots = nullptr;
 
 	if (recursive) {
 		state->recursion--;
@@ -1077,6 +1113,32 @@ void optimise_command_lists(HackerDevice *device)
 	const bool shim = dx12_shim && device == dx12_shim->hacker_device && direct_shim_commands();
 	if (shim)
 		analyse_shim_custom_shaders();
+
+	if (dx12_shim && device == dx12_shim->hacker_device) {
+		for (auto *list : registered_command_lists)
+			if (!list->post && !list->branch_body)
+				collect_material_conditions(*list);
+		std::vector<std::pair<CommandList*, CommandList*>> callers;
+		for (auto *list : registered_command_lists) {
+			if (list->post || list->branch_body || !list->material_conditions.empty())
+				continue;
+			for (auto &cmd : list->commands) {
+				auto *run = dynamic_cast<RunExplicitCommandList*>(cmd.get());
+				if (run && !run->command_list_section->command_list.material_conditions.empty())
+					callers.emplace_back(list, &run->command_list_section->command_list);
+			}
+		}
+		for (auto [caller, classifier] : callers)
+			caller->material_conditions.append_range(classifier->material_conditions);
+		// Section pairs are registered together once their storage is stable.
+		for (auto [pre, post] : registered_command_lists | std::views::pairwise) {
+			if (!pre->material_conditions.empty() && post->post && !post->branch_body &&
+			    !post->commands.empty() && pre->ini_section == post->ini_section) {
+				pre->material_peer = post;
+				post->material_peer = pre;
+			}
+		}
+	}
 
 	// Branch bodies belong to their parent. Compiling every nested else-if
 	// as an entry point as well would make long chains quadratic.
@@ -1972,7 +2034,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	// call all being the same) cannot differ later in the same draw call
 	// unless something touched the binding in between, so only look it up
 	// the first time:
-	bool memoise = static_slot && !native_weights.Active();
+	bool memoise = static_slot && !native_weights.Active() && !state->pixel_slots;
 
 	if (!memoise || !RecallMatches(state, &matches)) {
 		COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
@@ -1987,7 +2049,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 			ID3D11ShaderResourceView *view = NULL;
 			ID3D11Resource *resource = NULL;
 
-			GetCommandListSrvs(state, target.shader_type, target.slot, 1, &view);
+			GetCommandListSrvs(state, target.shader_type, target.ResolveSlot(state), 1, &view);
 			if (view) {
 				if (!TextureOverrideViewKnownMiss(view))
 					view->GetResource(&resource);
@@ -2087,6 +2149,8 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 		}
 	}
 	const auto *saved_override = state->texture_override;
+	const auto *saved_slots = state->pixel_slots;
+	state->pixel_slots = nullptr;
 	const auto run = [&] {
 		for (auto *match : matches) {
 			Dx12InferredSkinOverride inferred(skin_slot, match);
@@ -2107,6 +2171,7 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 		run();
 	}
 	state->texture_override = saved_override;
+	state->pixel_slots = saved_slots;
 
 	invalidate_resolved_resources(state);
 	state->this_target = saved_this;
@@ -4281,7 +4346,7 @@ void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 {
 	// ShaderRegex also links new pipelines after the INI optimiser has run.
 	commands.push_back(entry);
-	if (commands.size() == 1 && !entry->link->runtime_populated && entry->link->post == post)
+	if (commands.size() == 1 && !entry->link->runtime_populated && !entry->link->material_scope() && entry->link->post == post)
 		program = entry->link->program;
 	else if (program || entry->link->program)
 		Compile();
@@ -4697,6 +4762,8 @@ float CommandListOperand::process_resource_filter(CommandListState* state)
 void CommandList::clear()
 {
 	program.reset();
+	material_conditions.clear();
+	material_peer = nullptr;
 	commands.clear();
 	static_vars.clear();
 }
@@ -7342,6 +7409,132 @@ static uint8_t fast_op_of(CommandListOperator *op)
 	FAST_OPS(FAST_OP_OF)
 #undef FAST_OP_OF
 	return FAST_OP_NONE;
+}
+
+bool MaterialCondition::read(CommandListEvaluatable *node)
+{
+	auto *op = dynamic_cast<CommandListOperator*>(node);
+	if (!op || !op->lhs || !op->rhs)
+		return false;
+	const auto operation = fast_op_of(op);
+	if (operation == FAST_OP_AND)
+		return read(op->lhs.get()) && read(op->rhs.get());
+	if (operation != FAST_OP_EQUAL)
+		return false;
+	auto *left = op->lhs->as_operand;
+	auto *right = op->rhs->as_operand;
+	if (!left || !right)
+		return false;
+	if (left->type == ParamOverrideType::VALUE)
+		std::swap(left, right);
+	if (right->type != ParamOverrideType::VALUE || !(right->val > 0 && right->val <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT) || right->val != std::floor(right->val))
+		return false;
+	const auto &shader = left->shader_target;
+	if (left->type == ParamOverrideType::SHADER && shader.shader_type == L'p' &&
+	    shader.evaluation_mode == ShaderTargetEvaluationMode::DCL_CB_SIZE && cb == UINT_MAX) {
+		const auto &arg = shader.member_args[0];
+		if (arg.expression || arg.variable || !(arg.constant_value >= 0 && arg.constant_value < D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT)
+		    || arg.constant_value != std::floor(arg.constant_value))
+			return false;
+		cb = (unsigned)arg.constant_value;
+		vectors = (unsigned)right->val;
+		return true;
+	}
+	const auto &target = left->texture_filter_target;
+	if (left->type != ParamOverrideType::TEXTURE || target.type != ResourceCopyTargetType::SHADER_RESOURCE ||
+	    target.shader_type != L'p' || target.slot_expression || target.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE_FORMAT)
+		return false;
+	textures.push_back({target.slot, (DXGI_FORMAT)(unsigned)right->val});
+	return true;
+}
+
+// A caller may save its textures before a separate command list classifies
+// them, then bind and restore them after the call. Resolve once for that scope.
+static void collect_material_conditions(CommandList &list)
+{
+	for (const auto &command : list.commands) {
+		auto *branch = dynamic_cast<IfCommand*>(command.get());
+		while (branch) {
+			MaterialCondition condition;
+			if (condition.read(branch->expression.evaluatable.get()) && condition.vectors && !condition.textures.empty()) {
+				std::ranges::sort(condition.textures, {}, &MaterialCondition::Texture::slot);
+				list.material_conditions.push_back(std::move(condition));
+			}
+			if (!branch->has_nested_else_if || !branch->false_commands_pre || branch->false_commands_pre->commands.size() != 1)
+				break;
+			branch = dynamic_cast<IfCommand*>(branch->false_commands_pre->commands.front().get());
+		}
+	}
+}
+
+static std::optional<PixelSlotMap> match_material(CommandListState *state, const CommandList &list)
+{
+	const ShaderBindings *bindings = state->mHackerContext->Dx12CurrentShaderBindings(L'p');
+	if (!bindings || bindings->sampled.empty())
+		return {};
+	const auto &sampled = bindings->sampled;
+	const auto &resources = bindings->resources;
+	ResourceCopyTarget target;
+	target.type = ResourceCopyTargetType::SHADER_RESOURCE;
+	target.shader_type = L'p';
+	auto matches = [&](const MaterialCondition &condition, unsigned first) {
+		for (auto &texture : condition.textures) {
+			target.slot = first + texture.slot - condition.textures.front().slot;
+			if (target.slot >= resources.size() || target.GetResourceFormat(state) != (float)texture.format)
+				return false;
+		}
+		return true;
+	};
+	std::optional<PixelSlotMap> result;
+	for (const auto &condition : list.material_conditions) {
+		const auto &buffer = bindings->constant_buffers[condition.cb];
+		if (buffer.size != condition.vectors)
+			continue;
+		const unsigned logical = condition.textures.front().slot;
+		if (matches(condition, logical))
+			return {};
+		const unsigned required = condition.textures.back().slot - logical + 1;
+		for (size_t i = 0; i < sampled.size(); ++i) {
+			const unsigned first = sampled[i];
+			if (resources[first].set != buffer.set || resources[first].dimension != D3D_SRV_DIMENSION_TEXTURE2D ||
+			    !matches(condition, first))
+				continue;
+			unsigned count = 1;
+			while (first + count < resources.size() && logical + count < resources.size()) {
+				// FXC can schedule samples in reverse order. Only Vulkan has
+				// descriptor sets to justify extending a run past the checked slots.
+				if (buffer.set < 0) {
+					if (count == required || !std::ranges::contains(sampled, first + count))
+						break;
+				} else if (i + count >= sampled.size() || sampled[i + count] != first + count) {
+					break;
+				}
+				const auto &resource = resources[first + count];
+				if (resource.dimension != D3D_SRV_DIMENSION_TEXTURE2D || resource.set != buffer.set)
+					break;
+				++count;
+			}
+			if (count < required)
+				continue;
+			const PixelSlotMap slots{logical, first, count};
+			if (result && *result != slots)
+				return {};
+			result = slots;
+		}
+	}
+	if (result) {
+		for (const auto &cmd : list.commands) {
+			if (!cmd->binds_known_slots || cmd->bound_shader_type != L'p' ||
+			    cmd->bound_type != ResourceCopyTargetType::SHADER_RESOURCE)
+				continue;
+			for (unsigned i = 0; i < cmd->bound_slot_count; ++i) {
+				const unsigned slot = cmd->bound_first_slot + i;
+				if (slot - result->physical < result->count && result->resolve(slot) == slot)
+					return PixelSlotMap{}; // Keep the nested classifier on the original slots too.
+			}
+		}
+	}
+	return result;
 }
 
 static __forceinline float apply_operator(const ExpressionStep &step, float lhs, float rhs)
@@ -12578,8 +12771,12 @@ CommandListVariable* ResourceCopyTarget::GetPoolVariable(CommandListState* state
 
 unsigned ResourceCopyTarget::ResolveSlot(CommandListState *state)
 {
-	if (!slot_expression)
+	if (!slot_expression) {
+		if (type == ResourceCopyTargetType::SHADER_RESOURCE && shader_type == L'p' && state && state->pixel_slots &&
+		    !state->mHackerContext->mCurrentPixelShaderHandle)
+			return state->pixel_slots->resolve(slot);
 		return slot;
+	}
 
 	float value = slot_expression->evaluate(state);
 	if (value < 0 || value >= (float)max_slot) {
@@ -13774,7 +13971,7 @@ ResolvedResource *ResourceCopyTarget::ResolveForProperty(CommandListState *state
 		ResolvedResourceKey key;
 		key.type = type;
 		key.shader_type = shader_type;
-		key.slot = slot;
+		key.slot = ResolveSlot(state);
 		key.custom_resource = custom_resource;
 		key.pool = custom_resource_pool;
 
@@ -16276,9 +16473,10 @@ bool CommandProgram::VulkanCommands::Binding::apply(ResourceCopyOperation &copy,
 		if (source && !view)
 			return false;
 		if (kind == Srv) {
-			invalidate_resolved_slot(state, copy.dst.type, copy.dst.shader_type, slot);
+			const auto resolved = copy.dst.ResolveSlot(state);
+			invalidate_resolved_slot(state, copy.dst.type, copy.dst.shader_type, resolved);
 			auto *srv = static_cast<ID3D11ShaderResourceView*>(view);
-			context->SetShaderResources(stage, slot, 1, &srv);
+			context->SetShaderResources(stage, resolved, 1, &srv);
 		} else {
 			// An output can also remove overlapping inputs in other stages.
 			invalidate_resolved_resources(state);
@@ -16384,7 +16582,7 @@ void CommandProgram::compile(CommandList &list, unsigned depth, unsigned nested)
 // Inlined commands cannot re-enter the interpreter or query a bound shader.
 static bool inline_commands(CommandList &list, bool post, unsigned &remaining)
 {
-	if (list.runtime_populated || list.post != post || list.commands.size() > remaining)
+	if (list.material_scope() || list.runtime_populated || list.post != post || list.commands.size() > remaining)
 		return false;
 	remaining -= (unsigned)list.commands.size();
 	for (auto &entry : list.commands) {
@@ -16432,7 +16630,7 @@ void CommandProgram::call(CommandList &list, CommandListState *state, bool recur
 	const bool saved_post = state->post;
 	if (recursive)
 		state->post = list.post;
-	if (target->program && target->program->can_run(*target, *state)) {
+	if (!target->material_scope() && target->program && target->program->can_run(*target, *state)) {
 		state->recursion += recursive;
 		target->program->execute(state);
 		state->recursion -= recursive;
@@ -17187,6 +17385,11 @@ bool ShaderResourceBindBatch::TryBindReferences(CommandListState *state)
 
 void ShaderResourceBindBatch::run(CommandListState *state)
 {
+	if (state->pixel_slots && shader_type == L'p') {
+		for (auto &op : operations)
+			op->run(state);
+		return;
+	}
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_BINDINGS);
 	if (fixed_references && !G->analyse_frame && !Profiling::Spike::command_detail && gLogVerbosity < LogVerbosity::DEBUG
 	    && TryBindReferences(state))
@@ -17362,6 +17565,11 @@ bool HackerContext::GuardShaderResources(bool compute)
 
 void ShaderResourceFetchBatch::run(CommandListState *state)
 {
+	if (state->pixel_slots && shader_type == L'p') {
+		for (auto &op : operations)
+			op->run(state);
+		return;
+	}
 	ID3D11ShaderResourceView *views[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 
 	// Only the slots of the batch are looked at:
@@ -18064,6 +18272,14 @@ static bool game_binding_known_miss(HackerContext *context, ResourceCopyTargetTy
 
 void CheckTextureOverrideBatch::run(CommandListState *state)
 {
+	if (state->pixel_slots) {
+		for (auto &check : checks) {
+			if (state->aborted)
+				break;
+			check.command->run(state);
+		}
+		return;
+	}
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_CHECK_BATCH);
 	HackerContext *context = state->mHackerContext;
 	if (!dx12_shim && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG

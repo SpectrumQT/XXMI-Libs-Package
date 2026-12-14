@@ -420,6 +420,7 @@ public:
 	// these, along with the shaders the Set*Shader methods would have seen
 	void Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes);
 	void Dx12AfterDraw(DrawContext &data);
+	std::vector<std::pair<const CommandList*, PixelSlotMap>> material_restores;
 	// Has the input layout of the pipeline of the game's draw set as the
 	// current one, which D3D12 has no call for
 	void Dx12PublishInputLayout();

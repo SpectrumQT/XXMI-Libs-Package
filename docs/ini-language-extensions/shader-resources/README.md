@@ -1,10 +1,33 @@
 # Pixel shader resources
 
-## Vulkan constant buffer size
+## Legacy material slots on Direct3D 12 and Vulkan
 
 For Vulkan pixel shaders, `ps->cb_size(n)` uses the highest accessed 16-byte vector
 when reflection can establish that range. It falls back to the block size.
 The buffer bound to the game keeps its original range.
+
+A pre command list can identify a material by combining one constant buffer
+size with one or more fixed texture formats.
+
+```ini
+if ps->cb_size(0) == 2 && ps-t4->format == 28 && ps-t5->format == 28
+    ps-t5 = ref ResourceReplacement
+endif
+```
+
+If the original slots match, they keep their numbering. Otherwise the runtime
+looks for a unique sequence of sampled 2D textures with the same formats and
+spacing. On Vulkan the textures must share the constant buffer's descriptor set.
+Adjacent textures sampled consecutively in that set move together. On Direct3D 12
+only the span covered by the checks moves. Each register in that span must be
+sampled, in any order. Ambiguous matches keep the original slots.
+
+The mapping applies to fixed pixel texture slots in the command list, its
+direct caller and their nested commands, including saves and restores. The
+corresponding post list reuses the mapping for the same draw. A mapping from
+`t5` to `t0` leaves an independent read of `t0` on `t0`.
+Dynamic slots such as `ps-t[$slot]` and `ps->srv_sampled(index)` use the
+shader's actual numbering. Unrelated command lists keep their own numbering.
 
 ## API-specific shader hashes
 

@@ -7283,6 +7283,7 @@ void HackerContext::Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashe
 void HackerContext::Dx12AfterDraw(DrawContext &data)
 {
 	AfterDraw(data);
+	material_restores.clear();
 }
 
 UINT64 HackerContext::Dx12CurrentShader(wchar_t shader_type)

@@ -29,6 +29,7 @@ build/
 [Oo]bj/
 *.zip
 version.generated.h
+DirectX11/ShaderCompatibility.generated.h
 /tools/release-planning/node_modules/
 
 # Enable "build/" folder in the NuGet Packages folder since NuGet packages use it for MSBuild targets

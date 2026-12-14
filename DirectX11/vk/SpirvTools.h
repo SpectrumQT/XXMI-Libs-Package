@@ -11,7 +11,7 @@
 
 bool SpirvToolsAvailable();
 
-// Of the file of the DLL, its size and time: 0 if it is not there
+// Zero if the loaded tool could not be identified.
 uint64_t SpirvToolsIdentity();
 
 // friendly: types and constants by names like %float rather than numbers

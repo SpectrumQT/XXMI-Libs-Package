@@ -37,9 +37,5 @@ struct CacheTestGlobals {
 };
 
 extern CacheTestGlobals *G;
-extern HINSTANCE migoto_handle;
-
-#define VER_FILE_VERSION_STR "cache-regression-fixture"
-#define VER_COMPANYNAME_STR "cache-regression-fixture"
 
 void VkDumpNote(const char *format, ...);

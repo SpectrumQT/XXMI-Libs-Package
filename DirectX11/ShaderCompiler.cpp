@@ -19,6 +19,18 @@
 
 std::atomic<unsigned> custom_shaders_generation;
 
+uint64_t ShaderCache::fxc_identity()
+{
+	static const uint64_t identity = []() -> uint64_t {
+		HMODULE module;
+		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&D3DCompile), &module))
+			return 0;
+		return module_identity(module);
+	}();
+	return identity;
+}
+
 namespace {
 using ShaderCache::Kind;
 using Microsoft::WRL::ComPtr;
@@ -52,20 +64,6 @@ static wstring compiled_shader_directory()
 	return directory;
 }
 
-static UINT64 fxc_identity()
-{
-	static const UINT64 identity = []() -> UINT64 {
-		HMODULE module;
-		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-				reinterpret_cast<LPCWSTR>(&D3DCompile), &module))
-			return 0;
-		auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
-		auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(module) + dos->e_lfanew);
-		return (UINT64(nt->FileHeader.TimeDateStamp) << 32) | nt->OptionalHeader.SizeOfImage;
-	}();
-	return identity;
-}
-
 static ShaderCache::File compiled_shader_file(const wstring &directory, ShaderCache::Kind kind,
 		const void *data, size_t size, const string &path, const string &model, UINT flags,
 		const D3D_SHADER_MACRO *macros, const vector<wstring> &args = {})
@@ -79,7 +77,7 @@ static ShaderCache::File compiled_shader_file(const wstring &directory, ShaderCa
 	}
 	for (const auto &arg : args)
 		options = crc32c_hw(options, arg.c_str(), (arg.size() + 1) * sizeof(wchar_t));
-	UINT64 environment = kind == ShaderCache::Kind::DXBC ? fxc_identity() : Dx12DxcCacheIdentity();
+	UINT64 environment = kind == ShaderCache::Kind::DXBC ? ShaderCache::fxc_identity() : Dx12DxcCacheIdentity();
 	return {directory.c_str(), kind, {fnv_64_buf(data, size), environment, UINT64(flags) << 32 | options,
 		fnv_64_buf(path.data(), path.size()), uint32_t(model[0]), uint32_t(size)}};
 }
@@ -151,7 +149,7 @@ static void compile_fxc(const Request &request, Compilation &out)
 	ComPtr<ID3DBlob> preprocessed;
 	std::optional<ShaderCache::File> file;
 	out.reusable = !request.standard_include();
-	if (!request.directory.empty() && fxc_identity()) {
+	if (!request.directory.empty() && ShaderCache::fxc_identity()) {
 		ComPtr<ID3DBlob> diagnostics;
 		auto start = ShaderStats::now();
 		HRESULT hr = D3DPreprocess(input, size, path.c_str(), macros, include, &preprocessed, &diagnostics);

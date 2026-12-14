@@ -12,6 +12,9 @@ namespace ShaderCache {
 enum class Kind : uint32_t { DX11, DX12, Vulkan, DXBC, DXIL, SPIRV };
 
 bool submit_worker(PTP_SIMPLE_CALLBACK callback);
+uint64_t module_identity(HMODULE module);
+uint64_t fxc_identity();
+inline std::atomic<uint64_t> strict_build{};
 
 inline std::atomic<uint64_t> disk_budget{512ull << 20}, memory_budget{128ull << 20};
 inline std::atomic<uint64_t> retained_bytes{}, peak_retained{}, peak_queued{}, dropped{}, merged{}, evicted{};

@@ -1,12 +1,17 @@
 #include "ShaderCache.h"
+#include "ShaderCompatibility.generated.h"
 #include "ShaderStats.h"
 #include "../LongPath.h"
 
 #include <algorithm>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <unordered_map>
+#include <bcrypt.h>
+
+#pragma comment(lib, "bcrypt.lib")
 
 #include "crc32c.h"
 
@@ -219,8 +224,42 @@ bool submit_worker(PTP_SIMPLE_CALLBACK callback)
 	return false;
 }
 
-File::File(const wchar_t *directory, Kind kind, Key key) : kind(kind), key(key)
+uint64_t module_identity(HMODULE module)
 {
+	if (!module)
+		return 0;
+	std::wstring path(32768, L'\0');
+	DWORD length = GetModuleFileNameW(module, path.data(), DWORD(path.size()));
+	if (!length || length == path.size())
+		return 0;
+	path.resize(length);
+	std::ifstream file(long_path_for_open(path).c_str(), std::ios::binary | std::ios::ate);
+	std::streamoff remaining = file.tellg();
+	if (remaining <= 0 || !file.seekg(0))
+		return 0;
+	BCRYPT_HASH_HANDLE hash;
+	if (!BCRYPT_SUCCESS(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0)))
+		return 0;
+	BYTE buffer[16384];
+	uint64_t digest[4]{};
+	while (remaining) {
+		auto bytes = ULONG((std::min)(remaining, std::streamoff(sizeof(buffer))));
+		if (!file.read(reinterpret_cast<char*>(buffer), bytes) || !BCRYPT_SUCCESS(BCryptHashData(hash, buffer, bytes, 0)))
+			break;
+		remaining -= bytes;
+	}
+	bool ok = !remaining && BCRYPT_SUCCESS(BCryptFinishHash(hash, reinterpret_cast<BYTE*>(digest), sizeof(digest), 0));
+	BCryptDestroyHash(hash);
+	return ok ? digest[0] : 0;
+}
+
+File::File(const wchar_t *directory, Kind kind, Key input) : kind(kind), key(input)
+{
+	static constexpr uint64_t revisions[] = {
+		Compatibility::DX11, Compatibility::DX12, Compatibility::Vulkan,
+		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV
+	};
+	key.environment ^= revisions[size_t(kind)] ^ strict_build.load();
 	path = long_path_for_open(std::wstring(directory) + L"\\Shaders\\v2\\" + folders[size_t(kind)] + L"\\" + filename_for(key));
 }
 
@@ -230,8 +269,10 @@ bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t c
 	ShaderStats::Timer timer(ShaderStats::reads);
 	HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
 		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (file == INVALID_HANDLE_VALUE)
+	if (file == INVALID_HANDLE_VALUE) {
+		ShaderStats::unavailable.add();
 		return false;
+	}
 	Header header{};
 	LARGE_INTEGER size;
 	DWORD read;
@@ -253,10 +294,12 @@ bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t c
 			revision = uint64_t(info.nFileIndexHigh) << 32 | info.nFileIndexLow;
 	}
 	CloseHandle(file);
-	if (!valid || header.checksum != checksum(header, groups, code))
-		return false;
-	return groups.empty() || (groups.back() < candidates &&
-		std::adjacent_find(groups.begin(), groups.end(), std::greater_equal<>()) == groups.end());
+	valid = valid && header.checksum == checksum(header, groups, code) &&
+		(groups.empty() || (groups.back() < candidates &&
+			std::adjacent_find(groups.begin(), groups.end(), std::greater_equal<>()) == groups.end()));
+	if (!valid)
+		ShaderStats::invalid_files.add();
+	return valid;
 }
 
 void File::discard() const

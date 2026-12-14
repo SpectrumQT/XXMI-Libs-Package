@@ -447,10 +447,6 @@ enum class AsyncQueryType
 	COUNTER,
 };
 
-struct ShaderModelCacheEntry {
-	std::string shaderModel;
-};
-
 enum class InputDisableScope: int8_t {
 	INVALID = -1,
 	NONE    = 0,
@@ -595,6 +591,7 @@ struct Globals
 	bool track_texture_subresources = false;
 	int EXPORT_HLSL;		// 0=off, 1=HLSL only, 2=HLSL+OriginalASM, 3= HLSL+OriginalASM+recompiledASM
 	bool EXPORT_SHADERS, EXPORT_FIXED, EXPORT_BINARY, CACHE_SHADERS, SCISSOR_DISABLE;
+	bool strict_shader_cache = false;
 	int track_texture_updates;
 	bool match_lower_mip_textures;
 	bool assemble_signature_comments;
@@ -723,8 +720,6 @@ struct Globals
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
 	std::array<std::vector<const FuzzyMatchResourceDesc *>, D3D11_RESOURCE_DIMENSION_TEXTURE3D + 1> fuzzy_texture_overrides_by_dimension;
 	CRITICAL_SECTION resource_creation_overrides_lock;
-
-	std::unordered_map<UINT64, ShaderModelCacheEntry> mShaderModelCache;
 
 	CRITICAL_SECTION mShaderBindingsLock;
 	std::unordered_map<UINT64, ShaderBindings> mShaderBindingsCache;

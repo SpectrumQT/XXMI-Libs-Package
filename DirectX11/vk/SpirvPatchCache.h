@@ -10,9 +10,7 @@
 // Shaders of a Vulkan game as the ShaderRegex sections with SpirvPattern
 // patched them, kept in cache_directory with vk_cache_patched_shaders, so that
 // the next start uses them as they are. A file is of one shader, stage and
-// entry point, and is used only if all of what it was patched with is as it
-// is now, which includes this DLL and SPIRV-Tools; otherwise the shader is
-// patched again and the file written over.
+// entry point, keyed by patch compatibility, SPIRV-Tools and the inputs below.
 
 struct SpirvPatchCacheKey {
 	// The hash the game's shader goes by, and of all of its code

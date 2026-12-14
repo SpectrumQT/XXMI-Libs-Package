@@ -1088,18 +1088,20 @@ static void CopyToFixes(UINT64 hash, HackerDevice *device)
 				// RDEF making it not all that useful to look at. Instead we will disassemble the
 				// original shader now (with RDEF assuming the game didn't strip that), run
 				// ShaderRegex and output that.
-				asmText = BinaryToAsmText(iter.second.byteCode->GetBufferPointer(), iter.second.byteCode->GetBufferSize(), G->patch_cb_offsets);
+				asmText = disassemble_shader_regex(iter.second.byteCode->GetBufferPointer(), iter.second.byteCode->GetBufferSize());
 				if (asmText.empty())
 					break;
 				wstring tagline(L"// MANUALLY DUMPED ");
 				bool patched = false;
 				try {
-					patched = apply_shader_regex_groups(&asmText, iter.second.shaderType.c_str(), &iter.second.shaderModel, hash, &tagline);
+					patched = apply_shader_regex_groups(&asmText, iter.second.shaderType.c_str(), iter.second.shaderModel, hash, &tagline);
 				} catch (...) {
 					LogOverlay(LOG_WARNING, "Exception while patching shader\n");
 				}
 
 				if (patched) {
+					if (!G->strict_shader_cache)
+						asmText.insert(0, shader_assembly_header());
 					success = WriteASM(&asmText, NULL, NULL, hash, iter.second, device, &tagline);
 					break;
 				}

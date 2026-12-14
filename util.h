@@ -133,9 +133,8 @@ static uint32_t crc32c_hw(uint32_t seed, const void *buffer, size_t length)
 
 // 64 bit magic FNV-0 and FNV-1 prime
 #define FNV_64_PRIME ((UINT64)0x100000001b3ULL)
-static UINT64 fnv_64_buf(const void *buf, size_t len)
+static UINT64 fnv_64_buf(const void *buf, size_t len, UINT64 hval = 0)
 {
-	UINT64 hval = 0;
 	unsigned const char *bp = (unsigned const char *)buf;	/* start of buffer */
 	unsigned const char *be = bp + len;		/* beyond end of buffer */
 
@@ -795,17 +794,23 @@ static const char* type_name_dx9(IUnknown *object)
 // New version using Flugan's wrapper around D3DDisassemble to replace the
 // problematic %f floating point values with %.9e, which is enough that a 32bit
 // floating point value will be reproduced exactly:
+// ShaderCache begin DXBC
+static string shader_assembly_header()
+{
+	return "//   using 3Dmigoto v" + string(VER_FILE_VERSION_STR) + " on " + LogTime() + "//\n";
+}
+
 static string BinaryToAsmText(const void *pShaderBytecode, size_t BytecodeLength,
 		bool patch_cb_offsets,
 		bool disassemble_undecipherable_data = true,
-		int hexdump = 0, bool d3dcompiler_46_compat = true)
+		int hexdump = 0, bool d3dcompiler_46_compat = true, bool diagnostic_header = true)
 {
 	string comments;
 	vector<BYTE> byteCode(BytecodeLength);
 	vector<BYTE> disassembly;
 	HRESULT r;
 
-	comments = "//   using 3Dmigoto v" + string(VER_FILE_VERSION_STR) + " on " + LogTime() + "//\n";
+	comments = diagnostic_header ? shader_assembly_header() : "//   using 3Dmigoto\n//\n";
 	memcpy(byteCode.data(), pShaderBytecode, BytecodeLength);
 
 #if MIGOTO_DX == 9
@@ -821,6 +826,7 @@ static string BinaryToAsmText(const void *pShaderBytecode, size_t BytecodeLength
 
 	return string(disassembly.begin(), disassembly.end());
 }
+// ShaderCache end DXBC
 
 // Get the shader model from the binary shader bytecode.
 //

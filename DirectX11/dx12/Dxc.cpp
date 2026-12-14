@@ -1,4 +1,5 @@
 #include "Dxc.h"
+#include "../ShaderCache.h"
 #include "../ShaderStats.h"
 
 #include <d3dcompiler.h>
@@ -24,7 +25,7 @@
 using Microsoft::WRL::ComPtr;
 
 static DxcCreateInstanceProc create_instance;
-static uint64_t cache_identity;
+static HMODULE compiler_module, validator_module;
 
 static bool load()
 {
@@ -59,18 +60,8 @@ static bool load()
 		return false;
 	}
 	create_instance = create;
-	if (validator) {
-		UINT32 identity[3][2];
-		unsigned i = 0;
-		for (HMODULE module : { migoto_handle, dll, validator }) {
-			auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
-			auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>((const BYTE*)module + dos->e_lfanew);
-			identity[i][0] = nt->FileHeader.TimeDateStamp;
-			identity[i][1] = nt->OptionalHeader.SizeOfImage;
-			++i;
-		}
-		cache_identity = fnv_64_buf(identity, sizeof(identity));
-	}
+	compiler_module = dll;
+	validator_module = validator;
 	Dx12DumpNote("Loaded %S\n", path);
 	return true;
 }
@@ -83,7 +74,12 @@ bool Dx12DxcAvailable()
 
 uint64_t Dx12DxcCacheIdentity()
 {
-	static const uint64_t identity = Dx12DxcAvailable() ? cache_identity : 0;
+	static const uint64_t identity = []() -> uint64_t {
+		if (!Dx12DxcAvailable() || !validator_module)
+			return 0;
+		const uint64_t tools[] = {ShaderCache::module_identity(compiler_module), ShaderCache::module_identity(validator_module)};
+		return tools[0] && tools[1] ? fnv_64_buf(tools, sizeof(tools)) : 0;
+	}();
 	return identity;
 }
 

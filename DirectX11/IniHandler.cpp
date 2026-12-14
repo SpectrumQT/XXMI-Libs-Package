@@ -2923,6 +2923,7 @@ static void ParseShaderOverrideSections()
 	LeaveCriticalSection(&G->mCriticalSection);
 }
 
+// ShaderCache begin Regex
 // Oh C++, do you really not have a .split() in your standard library?
 static std::vector<std::wstring> split_string(const std::wstring *str, wchar_t sep)
 {
@@ -2947,20 +2948,14 @@ static std::vector<std::string> split_string(const std::string *str, char sep)
 	return list;
 }
 
-static uint32_t hash_ini_section(uint32_t hash, const wstring *sname)
+static uint64_t hash_ini_section(const wstring &name, const IniSectionVector &lines)
 {
-	IniSectionVector *svec = NULL;
-	IniSectionVector::iterator entry;
-
-	// In bytes, with the terminator that keeps one line from running into
-	// the next
-	hash = crc32c_hw(hash, sname->c_str(), (sname->size() + 1) * sizeof(wchar_t));
-
-	GetIniSection(&svec, sname->c_str());
-	for (entry = svec->begin(); entry < svec->end(); entry++) {
-		hash = crc32c_hw(hash, entry->raw_line.c_str(), (entry->raw_line.size() + 1) * sizeof(wchar_t));
-	}
-
+	// A pattern line may be identical to the next section's name without brackets.
+	const uint64_t count = lines.size();
+	uint64_t hash = fnv_64_buf(name.c_str(), (name.size() + 1) * sizeof(wchar_t));
+	hash = fnv_64_buf(&count, sizeof(count), hash);
+	for (const auto &entry : lines)
+		hash = fnv_64_buf(entry.raw_line.c_str(), (entry.raw_line.size() + 1) * sizeof(wchar_t), hash);
 	return hash;
 }
 
@@ -3273,7 +3268,6 @@ static void ParseShaderRegexSections()
 	size_t namespace_endpos = 0;
 	uint32_t hash = 0;
 
-	shader_regex_group_index.clear();
 	shader_regex_groups.clear();
 
 	// Hash any settings that may alter assembly or otherwise have an
@@ -3281,11 +3275,8 @@ static void ParseShaderRegexSections()
 	hash = crc32c_hw(hash, &G->assemble_signature_comments, sizeof(G->assemble_signature_comments));
 	hash = crc32c_hw(hash, &G->disassemble_undecipherable_custom_data, sizeof(G->disassemble_undecipherable_custom_data));
 	hash = crc32c_hw(hash, &G->patch_cb_offsets, sizeof(G->patch_cb_offsets));
-	// The cached patched shaders came out of this build's disassembler,
-	// assembler and patching code, which another build may change. The
-	// company string names the commit:
-	hash = crc32c_hw(hash, VER_FILE_VERSION_STR, sizeof(VER_FILE_VERSION_STR));
-	hash = crc32c_hw(hash, VER_COMPANYNAME_STR, sizeof(VER_COMPANYNAME_STR));
+	const uint32_t settings = hash;
+	hash = crc32c_hw(hash, &G->strict_shader_cache, sizeof(G->strict_shader_cache));
 
 	lower = ini_sections.lower_bound(wstring(L"ShaderRegex"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"ShaderRegex"));
@@ -3294,7 +3285,8 @@ static void ParseShaderRegexSections()
 		section_id = &i->first;
 		LogInfo("[%S]\n", section_id->c_str());
 
-		hash = hash_ini_section(hash, section_id);
+		const auto section_hash = hash_ini_section(*section_id, i->second.kv_vec);
+		hash = crc32c_hw(hash, &section_hash, sizeof(section_hash));
 
 		// namespaced sections may have a dot in the namespace, so we
 		// only split the string after the namespace text
@@ -3310,7 +3302,11 @@ static void ParseShaderRegexSections()
 		regex_group = get_regex_group(&subsection_names[0], subsection_names.size() == 1);
 		if (!regex_group)
 			continue;
-		regex_group->text_hash = hash_ini_section(regex_group->text_hash, section_id);
+		regex_group->text_hash = crc32c_hw(regex_group->text_hash, &section_hash, sizeof(section_hash));
+		// Commands and filter_index are linked from the current main section.
+		// Only the model, temps and subsection inputs determine the DXBC patch.
+		if (subsection_names.size() > 1)
+			regex_group->dx11_hash = fnv_64_buf(&section_hash, sizeof(section_hash), regex_group->dx11_hash);
 
 		switch (subsection_names.size()) {
 			case 1:
@@ -3405,18 +3401,11 @@ static void ParseShaderRegexSections()
 		}
 	}
 
-	// When we load ShaderRegex metadata from the cache we need to look up
-	// the command lists and filter_index from the data structures. The
-	// shader_regex_hash means we know the data structures should be
-	// identical to when the shader was first cached, and since
-	// shader_regex_groups is sorted the order should be the same too.
-	// Copy pointers to each of the groups to a vector so we can look them
-	// up directly without iterating over the map:
+	index_shader_regex_groups(settings);
 	shader_regex_hash = hash;
 	LogInfo("ShaderRegex hash: %08x\n", shader_regex_hash);
-	for (j = shader_regex_groups.begin(); j != shader_regex_groups.end(); j++)
-		shader_regex_group_index.push_back(&j->second);
 }
+// ShaderCache end Regex
 
 void GetShaderRegexSources(std::vector<ShaderRegexSource> *groups, std::set<wstring> *files_with_vulkan_sections)
 {
@@ -5869,10 +5858,23 @@ void LoadConfigFile()
 	}
 
 	ShaderStats::enabled = GetIniBool(L"Logging", L"shader_cache_stats", false, NULL);
+	G->CACHE_SHADERS = GetIniBool(L"Rendering", L"cache_shaders", true, NULL);
+	G->strict_shader_cache = GetIniInt(L"Rendering", L"shader_cache_policy", 1, NULL) != 1;
+	static uint64_t identity = 0;
+	if (G->strict_shader_cache && !identity) {
+		identity = ShaderCache::module_identity(migoto_handle);
+		if (!identity) {
+			G->CACHE_SHADERS = false;
+			G->dx12_cache_patched_shaders = false;
+			G->vk_cache_patched_shaders = false;
+			LogInfo("Strict shader cache disabled until reload: unable to identify the DLL\n");
+		}
+	}
+	ShaderCache::strict_build = G->strict_shader_cache ? identity : 0;
+	LogInfo("Shader cache policy: %s\n", G->strict_shader_cache ? "strict" : "compatible");
 	ConfigureResourceStats(GetIniBool(L"Logging", L"resource_memory_stats", false, NULL));
 	ShaderCache::disk_budget = uint64_t(std::clamp(GetIniInt(L"Rendering", L"shader_cache_size_mb", 512, NULL), 1, 16384)) << 20;
 	ShaderCache::memory_budget = uint64_t(std::clamp(GetIniInt(L"Rendering", L"shader_cache_memory_mb", 128, NULL), 0, 4096)) << 20;
-	G->CACHE_SHADERS = GetIniBool(L"Rendering", L"cache_shaders", true, NULL);
 	set_shader_regex_background(GetIniInt(L"Rendering", L"shader_regex_background", 0, NULL));
 	G->share_duplicate_resources = GetIniBool(L"Rendering", L"share_duplicate_resources", true, NULL);
 	ConfigureResourceCache(std::clamp(GetIniInt(L"Rendering", L"resource_cache_mb", -1, NULL), -1, 4096),

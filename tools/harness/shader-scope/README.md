@@ -81,6 +81,16 @@ resize.
 python tools\harness\shader-scope\check_shim.py --exe C:\temp\scope-build\harness.exe --dll x64\Release\d3d11.dll --dxc "%WindowsSdkVerBinPath%x64\dxc.exe" --output C:\temp\shim-results
 ```
 
+## Compare callback order
+
+Capture the same scene with `log_level = debug` in each backend. Pass the two logs and the fully qualified section name as printed in the log, without brackets.
+
+```bat
+python tools\harness\shader-scope\compare_callbacks.py dx11.log vulkan.log "TextureOverride\Example\Component" --occurrence 1
+```
+
+The comparison includes the surrounding commands and evaluated values. It pairs occurrences in log order, so use a scene with reproducible draw order. Use `--phase post` for post commands. Exit codes are 0 for equal traces, 1 for a difference and 2 for missing data or invalid arguments.
+
 ## Shader hunting
 
 With the x64 Release DLL built, run the D3D12 and Vulkan harnesses on a GPU

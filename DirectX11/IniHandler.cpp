@@ -4343,6 +4343,9 @@ struct SkinCandidateHash {
 
 static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 {
+	if (!G->extended_rendering || Dx12IsD3D11Game())
+		return;
+
 	struct SkinNamespace {
 		std::map<uint32_t, uint32_t> outputs;
 		std::map<uint32_t, std::map<SkinPositionLayout, std::set<wstring, WStringInsensitiveLess>>> positions;
@@ -4353,8 +4356,6 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 	};
 	std::map<wstring, SkinNamespace, WStringInsensitiveLess> namespaces;
 	auto &candidates = G->dx12_inferred_skin_candidates;
-	if (!G->extended_rendering)
-		return;
 
 	SkinCommandScan scan;
 	for (const auto &[hash, overrides] : texture_overrides) {

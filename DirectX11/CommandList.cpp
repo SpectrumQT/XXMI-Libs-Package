@@ -4541,13 +4541,6 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 			const ShaderBindings *declared = mHackerContext->Dx12CurrentShaderBindings(shader_target.shader_type);
 			if (declared)
 				return evaluate_shader_bindings(state, *declared);
-			if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::DCL_SRV_TYPE) {
-				const auto types = Dx12ScopeShaderResourceTypes(shader_target.shader_type);
-				if (!types.empty()) {
-					UINT slot = (UINT)shader_target.member_args[0].GetValue(state);
-					return slot < types.size() ? (float)types[slot] : -1.0f;
-				}
-			}
 			switch (shader_target.evaluation_mode) {
 			case ShaderTargetEvaluationMode::DCL_CB_FIRST_SLOT:
 			case ShaderTargetEvaluationMode::DCL_CB_LAST_SLOT:
@@ -4598,7 +4591,9 @@ float CommandListOperand::evaluate_shader_bindings(CommandListState *state, cons
 	// Negative one means there is no such: the shader samples fewer textures.
 	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::DCL_SRV_SAMPLED)
 		return slot_id < bindings.sampled.size() ? (float)bindings.sampled[slot_id] : -1.0f;
-	if (slot_id >= bindings.resources.size())
+	if (slot_id >= bindings.resources.size() ||
+		((shader_target.evaluation_mode == ShaderTargetEvaluationMode::DCL_CB_TYPE ||
+		  shader_target.evaluation_mode == ShaderTargetEvaluationMode::DCL_CB_SIZE) && slot_id >= bindings.constant_buffers.size()))
 		return -1.0;
 
 	switch (shader_target.evaluation_mode)
@@ -4615,7 +4610,7 @@ float CommandListOperand::evaluate_shader_bindings(CommandListState *state, cons
 	{
 		const ShaderConstantBuffer& cb = bindings.constant_buffers[slot_id];
 
-		if (cb.type == ShaderConstantBufferType::NONE)
+		if (!cb.size)
 			return -1.0;  // Negative one means CB is not declared for this slot.
 
 		return (float)cb.size;
@@ -7862,13 +7857,18 @@ bool CommandListOperand::parse_target(const wstring* operand, const wstring* ini
 
 bool CommandListOperand::parse_shader(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)
 {
-	int ret;
-	ret = shader_target.ParseTarget(operand->c_str(), true, ini_namespace, scope);
-	if (ret) {
-		type = ParamOverrideType::SHADER;
-		return operand_allowed_in_context(type, scope);
-	}
-	return false;
+	if (!shader_target.ParseTarget(operand->c_str(), true, ini_namespace, scope))
+		return false;
+	type = ParamOverrideType::SHADER;
+	if (!operand_allowed_in_context(type, scope))
+		return false;
+
+	const auto mode = shader_target.evaluation_mode;
+	Dx12ShaderStage stage;
+	if ((mode == ShaderTargetEvaluationMode::DCL_CB_TYPE || mode == ShaderTargetEvaluationMode::DCL_CB_SIZE ||
+	     mode == ShaderTargetEvaluationMode::DCL_SRV_SAMPLED) && Dx12ShaderStageFromType(shader_target.shader_type, &stage))
+		G->pending_dxil_access_stages |= 1u << stage;
+	return true;
 }
 
 bool CommandListOperand::parse_resource_filter(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope)
@@ -11232,7 +11232,6 @@ static const ShaderBindings* ResolvePixelShaderBindings(CommandListState* state)
 
 	ID3D11PixelShader* shader = state->mHackerContext->mCurrentPixelShaderHandle.Get();
 
-	// Only Vulkan supplies a full ShaderBindings table for shim shaders.
 	if (!shader)
 		return state->mHackerContext->Dx12CurrentShaderBindings(L'p');
 

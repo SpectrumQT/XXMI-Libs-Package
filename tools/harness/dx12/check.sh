@@ -483,7 +483,7 @@ run_root_uav() {
 
 run_srv_type() {
 	local args baseline gated expected fixture=run/Mods/srv-type.ini
-	for args in '' dxil strip-dxbc-reflection 'dxbc-5.1 strip-dxbc-reflection'; do
+	for args in '' dxil 'dxil late-pipelines' strip-dxbc-reflection 'dxbc-5.1 strip-dxbc-reflection'; do
 		sed 's/^if ps->srv_type.*$/if 0/' case/srv-type.ini > "$fixture" || { ok=0; return; }
 		baseline=$(cd run && ./harness.exe $args frames=8 meshes=70 passes=1 dump=srv-type-base.bmp 2>&1) || { ok=0; echo "$baseline"; rm -f "$fixture"; return; }
 		cp case/srv-type.ini "$fixture" || { ok=0; rm -f "$fixture"; return; }

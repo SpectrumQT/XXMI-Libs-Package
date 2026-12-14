@@ -50,7 +50,8 @@ struct Dx12ShaderInfo {
 	// Whether the registers below could be read from the shader: PSV0
 	// for DXIL, RDEF for DXBC
 	bool reflected;
-	bool has_srv_types;
+	const struct ShaderBindings *bindings = nullptr;
+	const std::string *declarations = nullptr;
 	// An SRV range without an upper bound. Any register may be read.
 	bool unbounded_srv;
 	// Whether this vertex shader actually reads POSITION0.
@@ -243,6 +244,7 @@ struct Dx12PipelineInfo {
 // also kept until the mods have first been loaded, dx12_config_loaded.
 extern volatile bool dx12_keep_shader_bytecode;
 extern std::atomic<unsigned> dx12_patch_queue_limit;
+extern std::atomic<unsigned> dx12_access_stages;
 void Dx12PrepareExistingPipelines();
 extern volatile bool dx12_config_loaded;
 
@@ -288,7 +290,8 @@ const Dx12ShaderInfo* Dx12FindShader(UINT64 hash);
 bool Dx12BytecodeIsDxil(const void *bytecode, size_t size);
 // Reads resource metadata from a shader container without registering it.
 // Returns false when neither PSV0 nor RDEF can be read completely.
-bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info, bool *no_heap_handles = nullptr);
+bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info, bool *no_heap_handles = nullptr,
+		struct ShaderSamplers *samplers = nullptr);
 
 // An element of the input or output signature of a shader
 struct Dx12SignatureElement {

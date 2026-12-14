@@ -42,6 +42,7 @@
 #include "../HackerContext.h"
 #include "../ResourceHash.h"
 #include "../ShaderRegex.h"
+#include "../ShaderDeclarations.h"
 
 std::atomic<bool> vk_mods_active;
 
@@ -308,12 +309,9 @@ static size_t matched_shaders;
 // registers that follow.
 static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 {
-	static const char *const masks[] = { "x", "xy", "xyz", "xyzw" };
-	std::string *text = &layout->declarations;
 	int stage = stage_of((VkShaderStageFlagBits)info.stage);
 	std::vector<SpirvVarying> in = info.in, out = info.out;
 	UINT samplers = 0, i;
-	char line[128];
 
 	if (stage < 0)
 		return;
@@ -321,47 +319,35 @@ static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 	std::sort(in.begin(), in.end(), by_location);
 	std::sort(out.begin(), out.end(), by_location);
 
-	_snprintf_s(line, _TRUNCATE, "%s_5_0\ndcl_globalFlags refactoringAllowed\n", dx12_stage_names[stage]);
-	*text = line;
+	ShaderDeclarations declarations(dx12_stage_names[stage]);
 	for (i = 0; i < layout->cbs.size(); i++) {
-		if (!layout->cbs[i].used)
-			continue;
-		_snprintf_s(line, _TRUNCATE, "dcl_constantbuffer CB%u[%u], %s\n", i, (layout->cbs[i].used + 15) / 16,
-			layout->cbs[i].dynamic ? "dynamicIndexed" : "immediateIndexed");
-		*text += line;
+		const auto &cb = layout->cbs[i];
+		if (cb.used)
+			declarations.constant_buffer(i, (cb.used + 15) / 16, cb.dynamic);
 	}
 	for (const SpirvBinding &binding : info.bindings) {
-		if (binding.kind != SPIRV_SAMPLER && binding.kind != SPIRV_TEXTURE_SAMPLER)
-			continue;
-		_snprintf_s(line, _TRUNCATE, "dcl_sampler s%u, mode_default\n", samplers++);
-		*text += line;
+		if (binding.kind == SPIRV_SAMPLER || binding.kind == SPIRV_TEXTURE_SAMPLER)
+			declarations.sampler(samplers++);
 	}
 	for (i = 0; i < layout->views.size(); i++) {
 		const SpirvBinding &view = layout->views[i];
-
 		if (view.kind == SPIRV_SSBO)
-			_snprintf_s(line, _TRUNCATE, "dcl_resource_structured t%u, %u\n", i, view.stride);
+			declarations.structured(i, view.stride);
 		else
-			_snprintf_s(line, _TRUNCATE, "dcl_resource_%s (float,float,float,float) t%u\n",
-				view.kind == SPIRV_TEXEL_BUFFER ? "buffer" : view.dim == 3 ? "texturecube"
-				: view.dim == 2 ? "texture3d" : view.arrayed ? "texture2darray" : "texture2d", i);
-		*text += line;
+			declarations.texture(i, view.kind == SPIRV_TEXEL_BUFFER ? "buffer" : view.dim == 3 ? "texturecube"
+				: view.dim == 2 ? "texture3d" : view.arrayed ? "texture2darray" : "texture2d");
 	}
 	if (stage == DX12_STAGE_PS)
-		*text += "dcl_input_ps_siv linear noperspective v0.xyzw, position\n";
-	for (const SpirvVarying &varying : in) {
-		_snprintf_s(line, _TRUNCATE, "dcl_input%s v%u.%s\n", stage == DX12_STAGE_PS ? "_ps linear" : "",
-			varying.location + (stage == DX12_STAGE_PS), masks[varying.components - 1]);
-		*text += line;
-	}
+		declarations.signature(false, true, 0, 15, true);
+	for (const SpirvVarying &varying : in)
+		declarations.signature(false, stage == DX12_STAGE_PS, varying.location + (stage == DX12_STAGE_PS),
+			(1u << varying.components) - 1, false);
 	if (stage == DX12_STAGE_VS)
-		*text += "dcl_output_siv o0.xyzw, position\n";
-	for (const SpirvVarying &varying : out) {
-		_snprintf_s(line, _TRUNCATE, "dcl_output o%u.%s\n", varying.location + (stage == DX12_STAGE_VS),
-			masks[varying.components - 1]);
-		*text += line;
-	}
-	*text += "dcl_temps 1\n";
+		declarations.signature(true, false, 0, 15, true);
+	for (const SpirvVarying &varying : out)
+		declarations.signature(true, false, varying.location + (stage == DX12_STAGE_VS),
+			(1u << varying.components) - 1, false);
+	layout->declarations = declarations.finish();
 }
 
 static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
@@ -7256,9 +7242,13 @@ const ShaderBindings* VkScopeShaderBindings(int stage)
 
 	declared = new ShaderBindings();
 	for (i = 0; i < shader->cbs.size() && i < declared->constant_buffers.size(); i++) {
-		declared->constant_buffers[i].type = ShaderConstantBufferType::IMMEDIATE_INDEXED;
+		declared->constant_buffers[i].type = shader->cbs[i].dynamic
+			? ShaderConstantBufferType::DYNAMIC_INDEXED : ShaderConstantBufferType::IMMEDIATE_INDEXED;
 		// In vectors of four, as a D3D11 shader declares it
-		declared->constant_buffers[i].size = (shader->cbs[i].bytes + 15) / 16;
+		const auto &block = shader->cbs[i];
+		const auto bytes = stage == DX12_STAGE_PS && block.used && block.used <= block.bytes ? block.used : block.bytes;
+		declared->constant_buffers[i].size = (bytes + 15) / 16;
+		declared->constant_buffers[i].set = block.set;
 		declared->constant_buffer_slots.include((uint32_t)i);
 	}
 	for (i = 0; i < shader->views.size() && i < declared->resources.size(); i++) {
@@ -9252,23 +9242,14 @@ static void link_shader_regex()
 		return;
 
 	for (const SeenShader &shader : found) {
-		// Nothing of what a section matches a D3D12 shader by is known,
-		// which leaves the sections that take every shader of a stage
-		Dx12ShaderInfo info = {};
 		ShaderLayout *layout = NULL;
-
-		info.hash = shader.hash;
-		info.stage = (Dx12ShaderStage)shader.stage;
-		link_shader_regex_groups_dx12(&info);
-
-		// and those with patterns that what the shader declares is enough for
 		AcquireSRWLockShared(&registry_lock);
 		auto known = shader_layouts.find(shader.hash);
 		if (known != shader_layouts.end())
 			layout = known->second;
 		ReleaseSRWLockShared(&registry_lock);
-		if (layout && !layout->declarations.empty()
-		    && link_shader_regex_groups_declared(dx12_stage_names[shader.stage], shader.hash, &layout->declarations))
+		if (link_shader_regex_groups(dx12_stage_names[shader.stage], shader.hash,
+			    layout ? &layout->declarations : nullptr).classified)
 			matched_shaders++;
 	}
 }

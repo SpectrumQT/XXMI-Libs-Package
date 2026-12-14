@@ -445,6 +445,19 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 		}
 	}
 
+	if (resources->operands.size() > 3 && (list = reader.node(resources->operands[3]))) {
+		for (UINT64 operand : list->operands) {
+			const auto *sampler = reader.node(operand);
+			UINT space, first, count, kind;
+			if (sampler && sampler->operands.size() >= 7 &&
+			    reader.integer(sampler->operands[3], &space) && !space &&
+			    reader.integer(sampler->operands[4], &first) &&
+			    reader.integer(sampler->operands[5], &count) &&
+			    reader.integer(sampler->operands[6], &kind))
+				found.samplers.declare(first, count, kind);
+		}
+	}
+
 	for (UINT i = 0; i < 2; i++) {
 		list = reader.node(resources->operands[i]);
 		if (!list)
@@ -455,23 +468,38 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 		for (UINT64 operand : list->operands) {
 			buffer = reader.node(operand);
 			UINT kind;
-			if (!buffer || buffer->operands.size() <= tag_list
-			    || !reader.integer(buffer->operands[6], &kind) || kind != DXIL_STRUCTURED_BUFFER)
+			Dx12DxilStructuredBuffer binding = {};
+			if (!buffer || buffer->operands.size() < 7 ||
+			    !reader.integer(buffer->operands[3], &binding.space) ||
+			    !reader.integer(buffer->operands[4], &binding.reg) ||
+			    !reader.integer(buffer->operands[5], &binding.count) ||
+			    !reader.integer(buffer->operands[6], &kind))
+				continue;
+			if (kind != DXIL_STRUCTURED_BUFFER) {
+				// DXIL ResourceKind orders the array forms after the non-array textures.
+				static constexpr BYTE dimensions[] = { 0, D3D12_SRV_DIMENSION_TEXTURE1D, D3D12_SRV_DIMENSION_TEXTURE2D,
+					D3D12_SRV_DIMENSION_TEXTURE2DMS, D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
+					D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+					D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_SRV_DIMENSION_BUFFER };
+				if (!i && !binding.space && kind < ARRAYSIZE(dimensions)) {
+					for (UINT slot = binding.reg; slot < found.srv_dimensions.size() && slot - binding.reg < binding.count; ++slot)
+						found.srv_dimensions[slot] = dimensions[kind];
+				}
+				continue;
+			}
+			if (buffer->operands.size() <= tag_list)
 				continue;
 			const MetadataEntry *tags = reader.node(buffer->operands[tag_list]);
-			Dx12DxilStructuredBuffer structured = {};
-			if (!tags || !reader.integer(buffer->operands[3], &structured.space)
-			    || !reader.integer(buffer->operands[4], &structured.reg)
-			    || !reader.integer(buffer->operands[5], &structured.count))
+			if (!tags)
 				continue;
 			for (auto pair : tags->operands | std::views::chunk(2)) {
 				if (pair.size() != 2)
 					break;
 				UINT tag;
 				if (reader.integer(pair[0], &tag) && tag == DXIL_ELEMENT_STRIDE_TAG
-				    && reader.integer(pair[1], &structured.stride)) {
-					structured.uav = i != 0;
-					found.structured.push_back(structured);
+				    && reader.integer(pair[1], &binding.stride)) {
+					binding.uav = i != 0;
+					found.structured.push_back(binding);
 					break;
 				}
 			}

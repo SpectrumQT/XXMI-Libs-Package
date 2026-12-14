@@ -10,8 +10,7 @@ bool ReloadConfig(HackerDevice *device);
 void LoadSkippedIncludes();
 const std::wstring &migoto_directory();
 std::wstring GetIniSectionSource(const wchar_t *section);
-// Whether [ShaderOverride] sections with a hash_dx12 were read without
-// knowing whether the game is D3D12, and so went by their D3D11 hash
+// ShaderOverride hashes selected before the active rendering API was known.
 bool IniDx12HashesProvisional();
 void RegisterUnknownSetting(const wchar_t* name, float value);
 void SavePersistentSettingsInBackground();

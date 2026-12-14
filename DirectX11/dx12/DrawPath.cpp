@@ -2016,29 +2016,6 @@ bool Dx12ScopeHasShader(Dx12ShaderStage stage)
 	return !!scope->pipeline->shaders[stage];
 }
 
-std::span<const ShaderResourceType> Dx12ScopeShaderResourceTypes(wchar_t shader_type)
-{
-	if (!scope)
-		return {};
-
-	Dx12ShaderStage stage;
-	switch (shader_type) {
-	case L'v': stage = scope->skin ? DX12_STAGE_CS : DX12_STAGE_VS; break;
-	case L'p': stage = DX12_STAGE_PS; break;
-	case L'g': stage = DX12_STAGE_GS; break;
-	case L'h': stage = DX12_STAGE_HS; break;
-	case L'd': stage = DX12_STAGE_DS; break;
-	case L'c': stage = DX12_STAGE_CS; break;
-	default: return {};
-	}
-
-	const Dx12ShaderInfo *shader = scope->pipeline->shaders[stage];
-	if (!shader || !shader->has_srv_types)
-		return {};
-
-	return shader->srv_types;
-}
-
 void Dx12ScopeUnsupported(const char *what)
 {
 	static std::unordered_set<std::string> reported;
@@ -7333,17 +7310,15 @@ bool HackerContext::IsDx12ShimContext() const
 
 const ShaderBindings* HackerContext::Dx12CurrentShaderBindings(wchar_t shader_type)
 {
-	if (scope)
-		return NULL;
-
-	switch (shader_type) {
-	case L'v': return VkScopeShaderBindings(DX12_STAGE_VS);
-	case L'h': return VkScopeShaderBindings(DX12_STAGE_HS);
-	case L'd': return VkScopeShaderBindings(DX12_STAGE_DS);
-	case L'g': return VkScopeShaderBindings(DX12_STAGE_GS);
-	case L'p': return VkScopeShaderBindings(DX12_STAGE_PS);
-	}
-	return NULL;
+	Dx12ShaderStage stage;
+	if (!Dx12ShaderStageFromType(shader_type, &stage))
+		return nullptr;
+	if (!scope)
+		return VkScopeShaderBindings(stage);
+	if (scope->skin && stage == DX12_STAGE_VS)
+		stage = DX12_STAGE_CS;
+	const auto *shader = scope->pipeline->shaders[stage];
+	return shader ? shader->bindings : nullptr;
 }
 
 bool HackerContext::Dx12BeforeDispatch(DispatchContext *context, UINT64 shader_hash)
@@ -7740,18 +7715,12 @@ static void link_shader_regex()
 		return;
 
 	for (const Dx12ShaderInfo *shader : found) {
-		link_shader_regex_groups_dx12(shader);
+		link_shader_regex_groups(dx12_stage_names[shader->stage], shader->hash, shader->declarations, shader);
 
 		// The engine is shown a dispatch that skins as a draw with this
 		// shader for its vertex shader, see Dx12Dispatch
-		if (is_skinning_shader(shader)) {
-			Dx12ShaderInfo as_vertex_shader = {};
-
-			as_vertex_shader.hash = shader->hash;
-			as_vertex_shader.stage = DX12_STAGE_VS;
-			if (link_shader_regex_groups_dx12(&as_vertex_shader))
-				Dx12DumpNote("Skinning: compute shader %016llx is taken to skin meshes, its dispatches are draws to the mods\n", shader->hash);
-		}
+		if (is_skinning_shader(shader) && link_shader_regex_groups("vs", shader->hash, nullptr).linked)
+			Dx12DumpNote("Skinning: compute shader %016llx is taken to skin meshes, its dispatches are draws to the mods\n", shader->hash);
 	}
 }
 

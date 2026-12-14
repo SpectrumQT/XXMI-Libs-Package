@@ -1,4 +1,19 @@
-# Original Vulkan texture formats
+# Pixel shader resources
+
+## Vulkan constant buffer size
+
+For Vulkan pixel shaders, `ps->cb_size(n)` uses the highest accessed 16-byte vector
+when reflection can establish that range. It falls back to the block size.
+The buffer bound to the game keeps its original range.
+
+## API-specific shader hashes
+
+An existing `[ShaderOverride]` can specify `hash_vulkan` for the exact SPIR-V
+module hash from `vk_shaders.csv`. It takes precedence on Vulkan. Without it,
+the existing `hash_dx12` and `hash` selection still applies. A matching texture
+layout alone does not establish that two shaders implement the same effect.
+
+## Original Vulkan texture formats
 
 `ps->srv_original_format(slot)` returns the DXGI format of the original texture
 bound by the Vulkan game at the pixel shader's SRV slot. The slot uses the same

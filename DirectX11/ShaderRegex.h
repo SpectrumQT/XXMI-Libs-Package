@@ -23,6 +23,7 @@ struct ShaderConstantBuffer
 {
 	ShaderConstantBufferType type = ShaderConstantBufferType::NONE;
 	uint32_t size = 0;
+	int32_t set = -1;
 };
 
 enum class ShaderResourceType : uint8_t
@@ -74,7 +75,7 @@ struct ShaderBindings
 	std::array<ShaderConstantBuffer, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT> constant_buffers{};
 	std::array<ShaderResource, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> resources{};
 	// The registers of the textures the code samples, in the order it first
-	// does. Only known of a Vulkan shader.
+	// does, when the shader analysis can identify them.
 	std::vector<uint8_t> sampled;
 
 	ShaderSlotRange constant_buffer_slots{};
@@ -87,16 +88,13 @@ std::string disassemble_shader_regex(const void *data, size_t size);
 bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, const std::string &shader_model,
 		UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out = nullptr);
 bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash);
-// For the shader of a D3D12 game, which there is no assembly text of for a
-// pattern to match: links the groups that name any shader model of its type
-// ("vs", "ps", ...) and either have no patterns or say with dx12_match_* keys
-// what the shader has to declare, which it does. True if there was one.
 struct Dx12ShaderInfo;
-bool link_shader_regex_groups_dx12(const Dx12ShaderInfo *shader);
-// For a shader there is only a list of declarations of, written the way the
-// D3D11 disassembler would: links the groups of its type ("vs", "ps", ...)
-// whose patterns all match that and replace nothing.
-bool link_shader_regex_groups_declared(const char *shader_type, UINT64 hash, std::string *declarations);
+struct ShaderRegexLinks {
+	bool linked = false;
+	bool classified = false;
+};
+ShaderRegexLinks link_shader_regex_groups(const char *stage, UINT64 hash, const std::string *declarations,
+	const Dx12ShaderInfo *dx12 = nullptr);
 
 // Works out and applies the ShaderRegex outcome for one shader registered in
 // G->mReloadedShaders: links the command lists of the matched groups to its
@@ -253,6 +251,7 @@ public:
 	bool dxil() const { return dxil_atlas || !dxil_patterns.empty(); }
 	void apply_regex_patterns(std::string *asm_text, bool *match, bool *patch, ShaderRegexScratch &scratch);
 	void link_command_lists_and_filter_index(UINT64 shader_hash);
+	bool declaration_only() const;
 	bool dx12_matches(const Dx12ShaderInfo *shader) const;
 
 	ShaderRegexGroup() :

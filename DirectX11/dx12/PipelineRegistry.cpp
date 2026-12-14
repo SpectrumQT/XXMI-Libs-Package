@@ -1,9 +1,11 @@
 #include "PipelineRegistry.h"
 
 #include <algorithm>
+#include <charconv>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <ranges>
 #include <wrl/client.h>
 #include <unordered_map>
 #include <type_traits>
@@ -13,7 +15,9 @@
 #include "DrawPath.h"
 #include "../globals.h"
 
+#include "Dxc.h"
 #include "DxilMetadata.h"
+#include "../ShaderDeclarations.h"
 #include "DxilPatch.h"
 #include "HashDump.h"
 #include "ResourceTracker.h"
@@ -33,6 +37,7 @@ static std::unordered_map<ID3D12PipelineState*, std::shared_ptr<Dx12PipelineInfo
 
 volatile bool dx12_keep_shader_bytecode;
 volatile bool dx12_config_loaded;
+std::atomic<unsigned> dx12_access_stages;
 static volatile bool graphics_dxil;
 
 static SRWLOCK signature_lock = SRWLOCK_INIT;
@@ -386,7 +391,8 @@ static bool reflect_rdef(Blob rdef, Dx12ShaderInfo *info)
 	return true;
 }
 
-bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info, bool *no_heap_handles)
+bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInfo *info, bool *no_heap_handles,
+		ShaderSamplers *samplers)
 {
 	Blob container = { (const BYTE*)bytecode, size }, part;
 
@@ -396,9 +402,15 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 		info->reflected = reflect_psv0(part, info);
 		Dx12DxilResources resources;
 		if (find_part(container, "DXIL", &part) && Dx12ReadDxilResources({ part.data, part.size }, &resources, no_heap_handles)) {
+			if (samplers)
+				*samplers = resources.samplers;
 			for (const auto &cbuffer : resources.cbuffers) {
 				if (!cbuffer.space && cbuffer.reg < DX12_CB_SIZES)
 					info->cb_bytes[cbuffer.reg] = cbuffer.bytes;
+			}
+			for (UINT i = 0; i < resources.srv_dimensions.size(); ++i) {
+				if (resources.srv_dimensions[i] && info->srv_types[i] == ShaderResourceType::TYPED)
+					info->srv_dimension[i] = resources.srv_dimensions[i];
 			}
 			for (const auto &buffer : resources.structured) {
 				if (buffer.space)
@@ -422,9 +434,175 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 	return false;
 }
 
+struct GameShader : Dx12ShaderInfo {
+	ShaderBindings declared;
+	std::string text;
+};
+
+// The DXC disassembly names handles by SSA value. An indirect handle or
+// unsupported load cannot establish a DX11 register and vector count.
+static bool dxil_accesses(Blob code, ShaderBindings &bindings)
+{
+	std::string assembly, errors;
+	if (!Dx12DxcDisassemble(code.data, code.size, &assembly, &errors))
+		return false;
+
+	std::unordered_map<UINT, UINT> constants, textures;
+	decltype(bindings.constant_buffers) accessed{};
+	std::vector<uint8_t> sampled;
+	for (auto range : std::string_view(assembly) | std::views::split('\n')) {
+		std::string_view line(range.begin(), range.end());
+		if (!line.starts_with("  %") || !line.contains(" = call %dx.types."))
+			continue;
+		UINT id, slot, handle, index;
+		auto number = [&](UINT &value) {
+			const auto end = line.data() + line.size();
+			auto result = std::from_chars(line.data(), end, value);
+			if (result.ec != std::errc())
+				return false;
+			line.remove_prefix(result.ptr - line.data());
+			return true;
+		};
+		auto consume = [&](std::string_view prefix) {
+			if (!line.starts_with(prefix))
+				return false;
+			line.remove_prefix(prefix.size());
+			return true;
+		};
+		line.remove_prefix(3);
+		if (!number(id))
+			continue;
+		if (consume(" = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 ")) {
+			UINT kind, range_id;
+			if (number(kind) && (kind == 0 || kind == 2) && consume(", i32 ") && number(range_id) &&
+			    consume(", i32 ") && number(slot) && consume(", i1 false)"))
+				(kind == 2 ? constants : textures).emplace(id, slot);
+			continue;
+		}
+		const size_t call = line.find("@dx.op.");
+		if (call == line.npos)
+			continue;
+		line.remove_prefix(call + 7);
+		const bool cb_load = line.starts_with("cbufferLoad");
+		if (!cb_load && !line.starts_with("sample") && !line.starts_with("textureLoad"))
+			continue;
+		const size_t args = line.find("(i32 ");
+		if (args == line.npos)
+			return false;
+		line.remove_prefix(args + 5);
+		UINT opcode;
+		if (!number(opcode) || !consume(", %dx.types.Handle %") || !number(handle))
+			return false;
+		if (!cb_load) {
+			auto found = textures.find(handle);
+			if (found == textures.end() || found->second >= bindings.resources.size())
+				return false;
+			if (!std::ranges::contains(sampled, found->second))
+				sampled.push_back(static_cast<uint8_t>(found->second));
+			continue;
+		}
+		auto found = constants.find(handle);
+		if (opcode != 59 || found == constants.end() || found->second >= accessed.size() || !consume(", i32 "))
+			return false;
+		slot = found->second;
+		auto &cb = accessed[slot];
+		if (line.starts_with('%')) {
+			cb = { ShaderConstantBufferType::DYNAMIC_INDEXED, bindings.constant_buffers[slot].size };
+		} else {
+			if (!number(index) || !consume(")") || index >= bindings.constant_buffers[slot].size)
+				return false;
+			if (cb.type != ShaderConstantBufferType::DYNAMIC_INDEXED) {
+				cb.type = ShaderConstantBufferType::IMMEDIATE_INDEXED;
+				cb.size = (std::max)(cb.size, index + 1);
+			}
+		}
+	}
+	for (UINT i = 0; i < accessed.size(); ++i)
+		if (bindings.constant_buffers[i].size && !accessed[i].size)
+			return false;
+	bindings.constant_buffers = accessed;
+	bindings.sampled = std::move(sampled);
+	return true;
+}
+
+static void reflect_bindings(GameShader &shader, Blob code, ShaderSamplers &samplers)
+{
+	auto &bindings = shader.declared;
+	if (!shader.dxil) {
+		if (get_shader_bindings_from_bytecode(code.data, code.size, &bindings, &samplers)) {
+			shader.bindings = &bindings;
+			return;
+		}
+		bindings = {};
+		samplers = {};
+	}
+	if (!shader.reflected)
+		return;
+
+	for (UINT i = 0; i < bindings.resources.size(); ++i) {
+		auto &resource = bindings.resources[i];
+		resource.type = shader.srv_types[i];
+		if (resource.type == ShaderResourceType::NONE)
+			continue;
+		bindings.resource_slots.include(i);
+		resource.dimension = static_cast<D3D_SRV_DIMENSION>(shader.srv_dimension[i]);
+		if (resource.type == ShaderResourceType::STRUCTURED)
+			resource.stride = shader.srv_buffer[i];
+		if (resource.type == ShaderResourceType::RAW)
+			resource.dimension = D3D_SRV_DIMENSION_BUFFEREX;
+	}
+	for (UINT i = 0; i < bindings.constant_buffers.size(); ++i) {
+		if (!(shader.cbv & (1ull << i)))
+			continue;
+		bindings.constant_buffer_slots.include(i);
+		bindings.constant_buffers[i].size = (shader.cb_bytes[i] + 15) / 16;
+	}
+	shader.bindings = &bindings;
+}
+
+static std::string shader_declarations(const GameShader &shader, Blob code, const ShaderSamplers &samplers)
+{
+	ShaderDeclarations declarations(dx12_stage_names[shader.stage]);
+	const auto &bindings = *shader.bindings;
+	for (UINT i = 0; i < bindings.constant_buffers.size(); ++i) {
+		const auto &cb = bindings.constant_buffers[i];
+		if (cb.type != ShaderConstantBufferType::NONE && cb.size)
+			declarations.constant_buffer(i, cb.size, cb.type == ShaderConstantBufferType::DYNAMIC_INDEXED);
+	}
+	for (UINT i = 0; i < samplers.slots.size(); ++i)
+		if (samplers.slots[i] != ShaderSamplers::None)
+			declarations.sampler(i, samplers.slots[i]);
+	for (UINT i = 0; i < bindings.resources.size(); ++i) {
+		const auto &resource = bindings.resources[i];
+		if (resource.type == ShaderResourceType::STRUCTURED && resource.stride)
+			declarations.structured(i, resource.stride);
+		else if (resource.type == ShaderResourceType::RAW)
+			declarations.text += std::format("dcl_resource_raw t{}\n", i);
+		else if (resource.type == ShaderResourceType::TYPED && resource.dimension != D3D_SRV_DIMENSION_UNKNOWN) {
+			static const char *const types[] = { "", "buffer", "texture1d", "texture1darray", "texture2d",
+				"texture2darray", "texture2dms", "texture2dmsarray", "texture3d", "texturecube", "texturecubearray" };
+			if (resource.dimension < ARRAYSIZE(types))
+				declarations.texture(i, types[resource.dimension]);
+		}
+	}
+	std::vector<Dx12SignatureElement> signature;
+	for (bool output : {false, true}) {
+		if (!Dx12ReadSignature(code.data, code.size, output, &signature))
+			return {};
+		std::ranges::stable_sort(signature, {}, &Dx12SignatureElement::reg);
+		for (auto &element : signature) {
+			if (element.reg == UINT_MAX || !element.mask)
+				continue;
+			declarations.signature(output, shader.stage == DX12_STAGE_PS, element.reg, element.mask,
+				element.system_value == D3D_NAME_POSITION);
+		}
+	}
+	return declarations.finish();
+}
+
 static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHADER_BYTECODE *bytecode)
 {
-	Dx12ShaderInfo *info, *existing = NULL;
+	Dx12ShaderInfo *existing = NULL;
 	Blob container, part;
 	BYTE *copy = NULL;
 	UINT64 hash;
@@ -447,7 +625,7 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 	if (existing)
 		return existing;
 
-	info = new Dx12ShaderInfo();
+	auto *info = new GameShader();
 	info->hash = hash;
 	info->stage = stage;
 	info->size = (UINT32)bytecode->BytecodeLength;
@@ -472,8 +650,16 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 	}
 	{
 		Dx12ShaderTimer timer(dx12_shader_stats.reflection);
-		info->has_srv_types = Dx12ReflectShaderResources(container.data, container.size, info)
-			|| (!info->dxil && get_shader_srv_types_from_bytecode(container.data, container.size, info->srv_types));
+		ShaderSamplers samplers;
+		Dx12ReflectShaderResources(container.data, container.size, info, nullptr, &samplers);
+		reflect_bindings(*info, container, samplers);
+		const bool need_declarations = !info->dxil || !dx12_config_loaded || (dx12_access_stages.load() & (1u << stage));
+		if (need_declarations && (stage == DX12_STAGE_VS || stage == DX12_STAGE_PS) &&
+		    info->bindings && !info->unmasked && !info->unbounded_srv &&
+		    (!info->dxil || dxil_accesses(container, info->declared))) {
+			info->text = shader_declarations(*info, container, samplers);
+			info->declarations = &info->text;
+		}
 	}
 
 	// DXIL ShaderRegex groups patch shaders the game made before the mods

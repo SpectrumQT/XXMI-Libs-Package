@@ -554,6 +554,7 @@ struct Globals
 
 	ShaderHashType shader_hash_type;
 	bool extended_rendering;
+	unsigned pending_dxil_access_stages = 0;
 	bool dx12_dump_hashes;
 	bool dx12_debug_layer;
 	bool dx12_dred;

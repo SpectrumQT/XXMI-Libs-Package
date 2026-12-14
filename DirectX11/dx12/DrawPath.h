@@ -171,7 +171,6 @@ bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage);
 bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, UINT *bits);
 // Whether the game's pipeline has a shader for the stage
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);
-std::span<const ShaderResourceType> Dx12ScopeShaderResourceTypes(wchar_t shader_type);
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
 Dx12GraphicsCommandList* Dx12ScopePostSkinList(const ShimResource *resource = nullptr);
 bool Dx12ScopePostSkinReady();

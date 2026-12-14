@@ -1,9 +1,11 @@
 #pragma once
 
+#include <array>
 #include <span>
 #include <vector>
 
 #include "Dx12Common.h"
+#include "../ShaderDeclarations.h"
 
 struct Dx12DxilCBuffer {
 	UINT space;
@@ -21,6 +23,8 @@ struct Dx12DxilStructuredBuffer {
 struct Dx12DxilResources {
 	std::vector<Dx12DxilCBuffer> cbuffers;
 	std::vector<Dx12DxilStructuredBuffer> structured;
+	std::array<BYTE, 128> srv_dimensions{};
+	ShaderSamplers samplers;
 };
 
 // Reads sizes and strides from the DXIL part of the container. PSV0 omits them.

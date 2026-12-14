@@ -2575,7 +2575,7 @@ static bool create_engine_host()
 	// D3D12, and are not read again at the first present when
 	// config_initialization_delay says not to
 	if (G->gConfigInitialized && !G->gReloadConfigPending && IniDx12HashesProvisional()) {
-		Dx12LogInfo("Reloading the configuration for the hash_dx12 of the shader overrides\n");
+		Dx12LogInfo("Reloading the configuration for API-specific shader override hashes\n");
 		G->gReloadConfigPending = true;
 	}
 	return true;

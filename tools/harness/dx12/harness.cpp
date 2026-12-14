@@ -534,6 +534,7 @@ static UINT64 signal()
 }
 
 static bool use_dxil;
+static bool late_pipelines;
 static bool use_dxbc_51;
 static bool strip_dxbc_reflection;
 // Pixel shaders without SRVs, for testing added shader resources.
@@ -1658,6 +1659,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "gpu-upload")) gpu_upload = true;
 		else if (!strcmp(argv[a], "upload-queue=copy")) copy_queue_uploads = true;
 		else if (!strcmp(argv[a], "dxil")) use_dxil = true;
+		else if (!strcmp(argv[a], "late-pipelines")) late_pipelines = true;
 		else if (!strcmp(argv[a], "dxbc-5.1")) use_dxbc_51 = true;
 		else if (!strcmp(argv[a], "strip-dxbc-reflection")) strip_dxbc_reflection = true;
 		else if (!strcmp(argv[a], "debug")) debug = true;
@@ -1959,6 +1961,8 @@ int main(int argc, char **argv)
 		CHECK(lists[i]->Close());
 	}
 
+	if (late_pipelines)
+		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
 	create_pipelines();
 	if (probe_shader)
 		register_probe_shader();

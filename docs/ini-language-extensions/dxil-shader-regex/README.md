@@ -40,6 +40,19 @@ Set `dx12_cache_patched_shaders = 0` to disable disk reads and writes for DXIL p
 
 With `dx12_dump_hashes = 1` in `[Hunting]`, the `Shader totals` line in `dx12_report.txt` records cumulative shader hashing, reflection, DXIL processing, disk hits and mod pipeline creation. DXIL processing includes cache lookup, validation, patching on misses and preparation for writing. Background writes report successful and failed attempts separately, with their combined time.
 
+## Legacy declaration matches
+
+The declaration list includes space-zero samplers and their modes from DXBC
+declarations or DXIL metadata. For DXBC pixel shaders, `ps->srv_sampled(i)`
+uses the first access to each texture in instruction order. Indirect texture
+selection disables automatic slot matching when the register cannot be determined.
+
+Direct3D 12 and Vulkan link declaration matches and unconditional stage callbacks in the same section order. On Direct3D 12 this order also includes successful DXIL patch groups. A classifier can set a variable before a later section runs `CheckTextureOverride = ib`. A `post` command can clear it after the draw. The order includes the section namespace.
+
+For a legacy group without replacements or inserted declarations, the runtime tests every pattern against a Direct3D 11 style declaration list. Explicit `dx12_match_*` conditions take precedence on Direct3D 12. Instruction sequences and exact temporary register counts cannot be recovered from this list.
+
+Direct3D 12 reads vertex and pixel declarations from DXBC tokens or DXIL reflection and direct handle uses. Constant buffer access analysis supports DXIL `createHandle` and `cbufferLoadLegacy` with direct register selection. It uses the highest constant vector read for immediate indexing and the declared range for dynamic indexing. If access analysis fails, the runtime skips the DXIL declaration match. The runtime analyzes a stage at shader registration when a classifier or a command using `cb_type`, `cb_size` or `srv_sampled` needs it. After adding the first such rule for a stage, restart the game if earlier shader creations lack this information.
+
 ## Legacy material atlases
 
 The DX12 runtime can recognize a legacy pixel shader patch that samples a packed mip atlas for four material textures. It reads the texture registers, typed buffer gates, mip layout, coverage mask and lighting constants from the original `Pattern`, `Pattern.Replace` and `InsertDeclarations` sections. It applies the converted patch to matching native DXIL pixel shaders. The conversion also supports the associated UV overlay, packed coverage flags and texture-array blend when their instruction patterns match.

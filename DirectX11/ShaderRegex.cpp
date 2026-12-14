@@ -466,7 +466,6 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 {
 	ShaderOverride *shader_override = NULL;
-	wstring ini_section, ini_line;
 	CommandList::Commands::reverse_iterator i;
 
 	// Only link the command lists if we have something in ours to link in,
@@ -476,14 +475,15 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 	if (command_list.noop() && post_command_list.noop() && filter_index == FLT_MAX)
 		return;
 
+	LogDebug("ShaderRegex: %016I64x callback [%S]\n", shader_hash, ini_section.c_str());
 	shader_override = &G->mShaderOverrideMap[shader_hash];
 	G->shader_override_generation++;
 
 	// Initialise the ShaderOverride's command lists if they aren't already:
 	if (shader_override->command_list.ini_section.empty()) {
-		ini_section = command_list.ini_section + L".Match";
-		shader_override->command_list.ini_section = ini_section;
-		shader_override->post_command_list.ini_section = ini_section;
+		const auto match_section = command_list.ini_section + L".Match";
+		shader_override->command_list.ini_section = match_section;
+		shader_override->post_command_list.ini_section = match_section;
 		shader_override->post_command_list.post = true;
 	}
 
@@ -518,7 +518,7 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 
 	// This is the first shader this pattern has matched. Create a new
 	// RunLinkedCommandList command and link it up:
-	ini_line = L"[" + command_list.ini_section + L".Match] run = linked command list";
+	const auto ini_line = L"[" + command_list.ini_section + L".Match] run = linked command list";
 
 	if (!command_list.noop()) {
 		link = std::make_shared<RunLinkedCommandList>(&command_list);
@@ -552,87 +552,64 @@ bool ShaderRegexGroup::dx12_matches(const Dx12ShaderInfo *shader) const
 	return true;
 }
 
-bool link_shader_regex_groups_dx12(const Dx12ShaderInfo *shader)
+bool ShaderRegexGroup::declaration_only() const
+{
+	return !patterns.empty() && declarations.empty() && !dx12_match &&
+		std::none_of(patterns.begin(), patterns.end(), [](const auto &p) { return p.second.do_replace; });
+}
+
+ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, const std::string *declarations,
+	const Dx12ShaderInfo *shader)
 {
 	static uint32_t reported_hash;
 	static std::unordered_set<std::wstring> reported_legacy;
 	static std::mutex reported_mutex;
-	const char *shader_type = dx12_stage_names[shader->stage];
 	std::string_view stage(shader_type);
 	size_t length = stage.size();
-	bool linked = false;
+	ShaderRegexLinks result;
+	ShaderRegexScratch scratch;
+	const auto dxil_groups = DxilMatchedGroups(shader);
 	std::unique_lock<std::mutex> report_guard(reported_mutex, std::defer_lock);
-	if (G->dx12_dump_hashes && shader->dxil)
+	if (shader && shader->dxil && G->dx12_dump_hashes)
 		report_guard.lock();
 	if (report_guard.owns_lock() && reported_hash != shader_regex_hash) {
 		reported_hash = shader_regex_hash;
 		reported_legacy.clear();
 	}
 
-	for (auto &entry : shader_regex_groups) {
-		ShaderRegexGroup *group = &entry.second;
-		if (report_guard.owns_lock() && !group->spirv() && !group->dxil() && !group->patterns.empty()) {
-			bool stage_matches = std::any_of(group->shader_models.begin(), group->shader_models.end(), [&](const std::string &model) {
-				return model.size() > length && model.starts_with(stage) && model[length] == '_';
-			});
-			if (stage_matches && reported_legacy.insert(group->ini_section).second)
-				Dx12DumpNote("DXIL does not apply legacy Pattern/Replace in [%S]; a DxilPattern is required for shader changes.\n", group->ini_section.c_str());
-		}
-
-		if (group->spirv() || group->dxil() || (group->dx12_match ? !group->dx12_matches(shader) : !group->patterns.empty()))
+	// A classifier can set a variable read by a later, unconditional group
+	// during this same draw. Link both kinds in the original section order.
+	for (auto &[name, group] : shader_regex_groups) {
+		if (group.spirv() || (group.dxil() && !shader && group.patterns.empty()))
 			continue;
-		if (group->command_list.noop() && group->post_command_list.noop() && group->filter_index == FLT_MAX)
-			continue;
-
-		for (const std::string &model : group->shader_models) {
-			if (model.size() <= length || !model.starts_with(stage) || model[length] != '_')
-				continue;
-			group->link_command_lists_and_filter_index(shader->hash);
-			linked = true;
-			break;
-		}
-	}
-	DxilGameShader(shader, DxilPatchUse::Link);
-
-	return linked;
-}
-
-bool link_shader_regex_groups_declared(const char *shader_type, UINT64 hash, std::string *declarations)
-{
-	ShaderRegexScratch scratch;
-	std::string_view stage(shader_type);
-	size_t length = stage.size();
-	bool linked = false;
-
-	for (auto &entry : shader_regex_groups) {
-		ShaderRegexGroup *group = &entry.second;
-		bool match = true;
-
-		if (group->patterns.empty() || group->dx12_match || !group->declarations.empty() || group->spirv()
-		    || (group->dxil() && group->patterns.empty()))
-			continue;
-		if (group->command_list.noop() && group->post_command_list.noop() && group->filter_index == FLT_MAX)
-			continue;
-		if (std::none_of(group->shader_models.begin(), group->shader_models.end(), [&](const std::string &model) {
+		if (std::none_of(group.shader_models.begin(), group.shader_models.end(), [&](const std::string &model) {
 			return model.size() > length && model.starts_with(stage) && model[length] == '_'; }))
 			continue;
-
-		for (auto &pattern : group->patterns) {
-			// One that rewrites the shader is after its instructions
-			if (pattern.second.do_replace || !pattern.second.matches(*declarations, scratch)) {
-				match = false;
-				break;
-			}
-		}
-		if (!match)
+		if (report_guard.owns_lock() && !group.dxil() && std::any_of(group.patterns.begin(), group.patterns.end(),
+			    [](const auto &pattern) { return pattern.second.do_replace; }) && reported_legacy.insert(name).second)
+			Dx12DumpNote("DXIL does not apply legacy Pattern/Replace in [%S]; a DxilPattern is required for shader changes.\n", name.c_str());
+		if (group.command_list.noop() && group.post_command_list.noop() && group.filter_index == FLT_MAX)
 			continue;
 
-		LogInfo("ShaderRegex: %s %016I64x matches [%S] by its declarations\n", shader_type, hash, group->ini_section.c_str());
-		group->link_command_lists_and_filter_index(hash);
-		linked = true;
+		if (group.dxil() && shader) {
+			if (!std::ranges::contains(dxil_groups, name))
+				continue;
+		} else if (group.dx12_match) {
+			if (!shader || !group.dx12_matches(shader))
+				continue;
+		} else if (!group.patterns.empty()) {
+			if (!declarations || declarations->empty() || !group.declaration_only())
+				continue;
+			if (!std::all_of(group.patterns.begin(), group.patterns.end(), [&](const auto &pattern) {
+				return pattern.second.matches(*declarations, scratch);
+			}))
+				continue;
+			result.classified = true;
+		}
+		group.link_command_lists_and_filter_index(hash);
+		result.linked = true;
 	}
-
-	return linked;
+	return result;
 }
 
 bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
@@ -693,10 +670,17 @@ void index_shader_regex_groups(uint32_t settings)
 	for (auto &[name, group] : shader_regex_groups) {
 		if (group.spirv() || (group.dxil() && group.patterns.empty()))
 			continue;
+		const bool needs_access = !group.dxil() && group.declaration_only();
 		uint64_t key = fnv_64_buf(name.c_str(), (name.size() + 1) * sizeof(wchar_t), group.dx11_hash);
 		for (const auto &temp : group.temp_regs)
 			key = fnv_64_buf(temp.c_str(), temp.size() + 1, key);
 		for (const auto &model : group.shader_models) {
+			if (needs_access) {
+				if (model.starts_with("vs_"))
+					G->pending_dxil_access_stages |= 1u << DX12_STAGE_VS;
+				if (model.starts_with("ps_"))
+					G->pending_dxil_access_stages |= 1u << DX12_STAGE_PS;
+			}
 			auto &candidates = shader_regex_candidates[model];
 			if (candidates.groups.empty())
 				candidates.configuration = fnv_64_buf(model.c_str(), model.size() + 1, settings);

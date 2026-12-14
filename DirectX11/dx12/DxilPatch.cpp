@@ -752,7 +752,7 @@ bool DxilRetryCachedShader(const Dx12ShaderInfo *original, const Dx12ShaderInfo 
 	return true;
 }
 
-const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, DxilPatchUse use, const UINT64 **added_srv)
+static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse use)
 {
 	if (!shader_regex_dxil_groups || !shader || !shader->dxil)
 		return NULL;
@@ -853,13 +853,22 @@ const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, DxilPatchUse 
 		ShaderStats::dxil_wait.elapsed(start);
 	if (reused && entry->outcome != DxilPatchOutcome::FAILED)
 		ShaderStats::memory_hits.add();
-	if (use == DxilPatchUse::Link) {
-		for (const std::wstring &name : entry->groups) {
-			auto group = shader_regex_groups.find(name);
-			if (group != shader_regex_groups.end())
-				group->second.link_command_lists_and_filter_index(shader->hash);
-		}
-	}
+	return entry;
+}
+
+std::span<const std::wstring> DxilMatchedGroups(const Dx12ShaderInfo *shader)
+{
+	const auto *entry = dxil_patch(shader, DxilPatchUse::Link);
+	if (!entry)
+		return {};
+	return entry->groups;
+}
+
+const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, DxilPatchUse use, const UINT64 **added_srv)
+{
+	const auto *entry = dxil_patch(shader, use);
+	if (!entry)
+		return nullptr;
 	if (added_srv)
 		*added_srv = entry->added_srv;
 	return entry->outcome == DxilPatchOutcome::PATCHED ? &entry->shader : NULL;

@@ -32,6 +32,7 @@
 #include "dx12/DxilAtlas.h"
 #include "dx12/HashDump.h"
 #include "dx12/PipelineRegistry.h"
+#include "vk/VkDrawPath.h"
 #include "desktop/Channel.h"
 #include <chrono>
 #include <mutex>
@@ -2817,6 +2818,7 @@ static void warn_deprecated_shaderoverride_options(const wchar_t *id, ShaderOver
 const wchar_t *const ShaderOverrideIniKeys[] = {
 	L"hash",
 	L"hash_dx12",
+	L"hash_vulkan",
 	L"allow_duplicate_hash",
 	L"depth_filter",
 	L"model",
@@ -2837,10 +2839,11 @@ static void ParseShaderOverrideSections()
 	wchar_t setting[MAX_PATH];
 	const wchar_t *id;
 	ShaderOverride *override;
-	UINT64 hash, hash_dx12;
-	bool duplicate, found, found_dx12;
+	UINT64 hash;
+	bool duplicate, found;
 	bool disable_scissor;
-	bool dx12 = dx12_shim != NULL;
+	const bool vulkan = vk_mods_active;
+	const bool dx12 = dx12_shim != nullptr;
 
 	// Lock entire routine. This can be re-inited live.  These shaderoverrides
 	// are unlikely to be changing much, but for consistency.
@@ -2860,21 +2863,19 @@ static void ParseShaderOverrideSections()
 		LogInfo("[%S]\n", id);
 
 		hash = GetIniHash(id, L"Hash", 0, &found);
-		// A D3D12 game compiles its shaders differently, so their
-		// hashes are not the D3D11 ones. A section can name both.
-		hash_dx12 = GetIniHash(id, L"hash_dx12", 0, &found_dx12);
-		if (dx12) {
-			if (found_dx12)
-				hash = hash_dx12;
-			found |= found_dx12;
-		} else if (found_dx12) {
-			// Read again once the shim is there, see Dx12ShimCreate
-			if (G->extended_rendering)
+		bool found_dx12, found_vulkan;
+		const auto hash_dx12 = GetIniHash(id, L"hash_dx12", 0, &found_dx12);
+		const auto hash_vulkan = GetIniHash(id, L"hash_vulkan", 0, &found_vulkan);
+		if (vulkan && found_vulkan) {
+			hash = hash_vulkan;
+		} else if (dx12 && found_dx12) {
+			hash = hash_dx12;
+		} else if (found_dx12 || found_vulkan) {
+			if (!dx12 && !vulkan && G->extended_rendering)
 				dx12_hashes_provisional = true;
 			if (!found)
 				continue;
-		}
-		if (!found) {
+		} else if (!found) {
 			IniWarningW(L"Section missing Hash=\n - [%ls]\n", id);
 			continue;
 		}
@@ -5572,6 +5573,7 @@ void BuildTextureOverrideDrawMaps()
 void LoadConfigFile()
 {
 	CriticalSectionGuard(&G->mCriticalSection);
+	G->pending_dxil_access_stages = 0;
 	wchar_t iniFile[MAX_PATH], logFilename[MAX_PATH];
 	wchar_t setting[MAX_PATH];
 
@@ -6126,6 +6128,7 @@ void LoadConfigFile()
 	setlocale(LC_CTYPE, G->gDefaultLocale.c_str());
 
 	dx12_patch_queue_limit = shader_regex_dxil_groups ? G->shader_precompile_limit : 0;
+	dx12_access_stages.store(G->pending_dxil_access_stages);
 	DesktopChannelEndConfigLoad(loaded_ini_files_count);
 	emit_ini_warning_tone();
 }

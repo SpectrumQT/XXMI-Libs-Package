@@ -3388,10 +3388,27 @@ static void ParseShaderRegexSections()
 				std::vector<std::string> lines;
 				for (const auto &line : pattern->second.kv_vec)
 					lines.emplace_back(line.raw_line.begin(), line.raw_line.end());
-				if (ParseDxilAtlas(lines, &current->second)) {
+				auto &group = current->second;
+				if (group.patterns.size() == 1 && !group.dx12_match && group.declarations.size() == 2) {
+					auto replacement = ini_sections.find(regex_id + L".Pattern.Replace");
+					if (replacement != ini_sections.end()) {
+						std::vector<std::string> body;
+						for (const auto &line : replacement->second.kv_vec)
+							body.emplace_back(line.raw_line.begin(), line.raw_line.end());
+						group.cutout = ParseCutoutPatch(lines, body, group.declarations);
+						if (group.cutout && group.cutout->ini != static_cast<unsigned>(G->IniParamsReg))
+							group.cutout.reset();
+					}
+				}
+				if (group.cutout) {
+					group.dxil_declarations = { {group.cutout->ini, D3D_SRV_DIMENSION_TEXTURE1D},
+						{group.cutout->mask, D3D_SRV_DIMENSION_TEXTURE2D} };
+				}
+				if (group.cutout || ParseDxilAtlas(lines, &group)) {
 					shader_regex_dxil_groups = true;
 					dx12_keep_shader_bytecode = true;
-					LogInfo("ShaderRegex: [%S] material atlas can be converted for DX12\n", regex_id.c_str());
+					LogInfo("ShaderRegex: [%S] %s can be converted for DX12\n", regex_id.c_str(),
+						group.cutout ? "cutout mask" : "material atlas");
 				}
 			}
 		}

@@ -670,7 +670,7 @@ void index_shader_regex_groups(uint32_t settings)
 	for (auto &[name, group] : shader_regex_groups) {
 		if (group.spirv() || (group.dxil() && group.patterns.empty()))
 			continue;
-		const bool needs_access = !group.dxil() && group.declaration_only();
+		const bool needs_access = group.cutout || (!group.dxil() && group.declaration_only());
 		uint64_t key = fnv_64_buf(name.c_str(), (name.size() + 1) * sizeof(wchar_t), group.dx11_hash);
 		for (const auto &temp : group.temp_regs)
 			key = fnv_64_buf(temp.c_str(), temp.size() + 1, key);

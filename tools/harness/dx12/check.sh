@@ -65,6 +65,7 @@
 #   dxil-iniparams-no-srv  the same patch on a shader without any SRV declarations
 #   dxil-typed-srvs  a DXIL patch reads typed float and uint buffers and a 2D texture array
 #   dxil-legacy-atlas  a legacy material patch works on native DXIL, also with different added registers
+#   dxil-legacy-cutout  a legacy mask discards only with the matching IniParams value and a bound texture
 #   dxil-uav-blocked  an ordinary build must refuse a writable DXIL UAV patch
 #   dxil-uav-replace-blocked  also refuse a UAV injected only by replacement text
 #   dxil-direct-heap-blocked  refuse quoted direct descriptor-heap handles
@@ -517,6 +518,29 @@ run_dxil_red_channel_patch() {
 		echo "$name: OK"
 	else
 		echo "$name: FAILED (exit $a, $b)"; ok=0
+	fi
+}
+
+run_legacy_cutout() {
+	local mode fixture=run/Mods/cutout.ini
+	for mode in original skipped inactive unbound active; do
+		case "$mode" in
+			original) : > "$fixture" ;;
+			skipped) printf '[ShaderRegexSkip]\nshader_model = ps_5_0\nhandling = skip\n' > "$fixture" ;;
+			inactive) sed 's/^x37 = 123$/x37 = 124/' case/legacy-cutout.ini > "$fixture" ;;
+			unbound) sed '/^[[:space:]]*ps-t61 = /d' case/legacy-cutout.ini > "$fixture" ;;
+			active) cp case/legacy-cutout.ini "$fixture" ;;
+		esac || { ok=0; return; }
+		(cd run && ./harness.exe dxil frames=12 meshes=70 passes=1 "dump=cut-$mode.bmp" >"cut-$mode.log" 2>&1) ||
+			{ echo "dxil-legacy-cutout: FAILED ($mode)"; rm -f "$fixture"; ok=0; return; }
+	done
+	rm -f "$fixture"
+	if cmp -s run/cut-original.bmp run/cut-inactive.bmp && cmp -s run/cut-original.bmp run/cut-unbound.bmp &&
+	    cmp -s run/cut-skipped.bmp run/cut-active.bmp && ! cmp -s run/cut-original.bmp run/cut-active.bmp; then
+		echo 'dxil-legacy-cutout: OK'
+	else
+		echo 'dxil-legacy-cutout: FAILED'
+		ok=0
 	fi
 }
 
@@ -1391,6 +1415,7 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	dxil-iniparams|dxil-iniparams-no-srv|dxil-typed-srvs) run_dxil_red_channel_patch "$what" ;;
 	dxil-cache) python check_dxil_cache.py run || ok=0 ;;
 	dxil-legacy-atlas) run_legacy_atlas ;;
+	dxil-legacy-cutout) run_legacy_cutout ;;
 	dxil-failures) run_dxil_failures ;;
 	dxil-failed-group) run_dxil_failed_group ;;
 	dxil-matched-group) run_dxil_matched_group ;;

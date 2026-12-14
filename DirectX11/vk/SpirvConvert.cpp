@@ -1,6 +1,9 @@
 #include "SpirvConvert.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <format>
 #include <map>
 #include <memory>
 
@@ -235,46 +238,18 @@ public:
 
 	bool match(const Group &group, std::vector<std::string> *key) const override
 	{
-		static const Regex body(
-			R"(\$\{header\}\n)"
-			R"(ld_indexable\(texture1d\)\(float,float,float,float\) \$\{(?P<i>\w+)\}\.xyzw, l\((?P<index>\d+), 0\), t(?P<ini>\d+)\.xyzw\n)"
-			R"(eq \$\{(?P=i)\}\.x, \$\{(?P=i)\}\.x, l\((?P<id>[-0-9.]+)\)\n)"
-			R"(if_nz \$\{(?P=i)\}\.x\n)"
-			R"(resinfo_indexable\(texture2d\)\(float,float,float,float\) \$\{(?P<s>\w+)\}\.xy, l\(0\), t(?P<mask>\d+)\.xyzw\n)"
-			R"(add \$\{(?P=s)\}\.z, \$\{(?P=s)\}\.x, \$\{(?P=s)\}\.y\n)"
-			R"(if_nz \$\{(?P=s)\}\.z\n)"
-			R"(frc \$\{(?P<c>\w+)\}\.xy, v(?P<input>\d+)\.xyxx\n)"
-			R"(mul \$\{(?P=c)\}\.xy, \$\{(?P=c)\}\.xyxx, \$\{(?P=s)\}\.xyxx\n)"
-			R"(ftou \$\{(?P=c)\}\.xy, \$\{(?P=c)\}\.xyxx\n)"
-			R"(mov \$\{(?P=c)\}\.zw, l\(0, 0, 0, 0\)\n)"
-			R"(ld_indexable\(texture2d\)\(float,float,float,float\) \$\{(?P<m>\w+)\}\.(?P<channel>[xyzw]), \$\{(?P=c)\}\.xyzz, t(?P=mask)\.xyzw\n)"
-			R"(lt \$\{(?P=m)\}\.x, \$\{(?P=m)\}\.(?P=channel), l\((?P<threshold>[-0-9.]+)\)\n)"
-			R"(discard_nz \$\{(?P=m)\}\.x\n)"
-			R"(endif\n)"
-			R"(endif\z)");
-		std::map<std::string, std::string> m;
-
 		if (group.shader_model.compare(0, 3, "ps_") || group.replacements() != std::vector<std::wstring>{ L"pattern.replace" })
 			return false;
-		std::string pattern = join(group.section(L"pattern"), "");
-		if (pattern.find("(?<header>") == pattern.npos)
+		const auto &lines = group.section(L"pattern");
+		auto patch = ParseCutoutPatch(lines, group.section(L"pattern.replace"), group.section(L"insertdeclarations"));
+		if (!patch)
 			return false;
-		if (!body.match(join(content(group.section(L"pattern.replace")), "\n"), true, &m))
-			return false;
-		if (content(group.section(L"insertdeclarations")) != std::vector<std::string>{
-				"dcl_resource_texture1d (float,float,float,float) t" + m["ini"],
-				"dcl_resource_texture2d (float,float,float,float) t" + m["mask"] })
-			return false;
-		// SV_Position is v0 in these shaders and a BuiltIn in SPIR-V, which
-		// numbers the other inputs from 0
-		int input = atoi(m["input"].c_str());
-		if (input < 1)
-			return false;
+		const auto pattern = join(lines, "");
 		// Whether the pattern takes shaders where that input is a float2, a
 		// float4 or both
 		std::string widths;
 		for (int width : { 2, 4 }) {
-			std::string line = "dcl_input_ps linear v" + m["input"] + "." + std::string("xyzw", width) + "\n";
+			std::string line = "dcl_input_ps linear v" + std::to_string(patch->input) + "." + std::string("xyzw", width) + "\n";
 			bool all = true;
 			for (const std::string &part : lookahead_texts(pattern)) {
 				if (part.find("dcl_input_ps") == part.npos)
@@ -287,8 +262,10 @@ public:
 		}
 		if (widths.empty())
 			return false;
-		*key = { m["ini"], m["index"], number(m["id"]), m["mask"], std::to_string(input - 1),
-			std::to_string(std::string("xyzw").find(m["channel"])), number(m["threshold"]), widths };
+		// SPIR-V uses a BuiltIn for SV_Position, so Location 0 corresponds to v1.
+		*key = { std::to_string(patch->ini), std::to_string(patch->index), std::format("{}", patch->id),
+			std::to_string(patch->mask), std::to_string(patch->input - 1), std::to_string(patch->channel),
+			std::format("{}", patch->threshold), widths };
 		return true;
 	}
 
@@ -633,6 +610,55 @@ bool build_groups(const SpirvConverted &converted, ShaderRegexGroups *groups, st
 }
 
 }
+
+// ShaderCache begin Cutout
+std::optional<CutoutPatch> ParseCutoutPatch(const std::vector<std::string> &lines,
+	const std::vector<std::string> &replacement, const ShaderRegexDeclarations &declarations)
+{
+	static const Regex body(
+		R"(\$\{header\}\n)"
+		R"(ld_indexable\(texture1d\)\(float,float,float,float\) \$\{(?P<i>\w+)\}\.xyzw, l\((?P<index>\d+), 0\), t(?P<ini>\d+)\.xyzw\n)"
+		R"(eq \$\{(?P=i)\}\.x, \$\{(?P=i)\}\.x, l\((?P<id>[-0-9.]+)\)\n)"
+		R"(if_nz \$\{(?P=i)\}\.x\n)"
+		R"(resinfo_indexable\(texture2d\)\(float,float,float,float\) \$\{(?P<s>\w+)\}\.xy, l\(0\), t(?P<mask>\d+)\.xyzw\n)"
+		R"(add \$\{(?P=s)\}\.z, \$\{(?P=s)\}\.x, \$\{(?P=s)\}\.y\n)"
+		R"(if_nz \$\{(?P=s)\}\.z\n)"
+		R"(frc \$\{(?P<c>\w+)\}\.xy, v(?P<input>\d+)\.xyxx\n)"
+		R"(mul \$\{(?P=c)\}\.xy, \$\{(?P=c)\}\.xyxx, \$\{(?P=s)\}\.xyxx\n)"
+		R"(ftou \$\{(?P=c)\}\.xy, \$\{(?P=c)\}\.xyxx\n)"
+		R"(mov \$\{(?P=c)\}\.zw, l\(0, 0, 0, 0\)\n)"
+		R"(ld_indexable\(texture2d\)\(float,float,float,float\) \$\{(?P<m>\w+)\}\.(?P<channel>[xyzw]), \$\{(?P=c)\}\.xyzz, t(?P=mask)\.xyzw\n)"
+		R"(lt \$\{(?P=m)\}\.x, \$\{(?P=m)\}\.(?P=channel), l\((?P<threshold>[-0-9.]+)\)\n)"
+		R"(discard_nz \$\{(?P=m)\}\.x\n)"
+		R"(endif\n)"
+		R"(endif\z)");
+	std::map<std::string, std::string> m;
+
+	std::string pattern = join(lines, "");
+	if (pattern.find("(?<header>") == pattern.npos)
+		return std::nullopt;
+	if (!body.match(join(content(replacement), "\n"), true, &m))
+		return std::nullopt;
+	if (content(declarations) != std::vector<std::string>{
+			"dcl_resource_texture1d (float,float,float,float) t" + m["ini"],
+			"dcl_resource_texture2d (float,float,float,float) t" + m["mask"] })
+		return std::nullopt;
+	auto read = [&](const char *field, auto &value) {
+		const auto &text = m.at(field);
+		const auto end = text.data() + text.size();
+		auto result = std::from_chars(text.data(), end, value);
+		return result.ec == std::errc() && result.ptr == end;
+	};
+	CutoutPatch patch;
+	if (!read("ini", patch.ini) || !read("index", patch.index) || !read("id", patch.id) ||
+	    !read("mask", patch.mask) || !read("input", patch.input) || !read("threshold", patch.threshold) ||
+	    patch.ini >= 128 || patch.mask >= 128 || patch.ini == patch.mask || !patch.input || patch.input >= 32 ||
+	    !std::isfinite(patch.id) || !std::isfinite(patch.threshold))
+		return std::nullopt;
+	patch.channel = static_cast<unsigned>(std::string_view("xyzw").find(m.at("channel")));
+	return patch;
+}
+// ShaderCache end Cutout
 
 void SpirvConvertSources(const std::vector<ShaderRegexSource> &sources, const std::set<std::wstring> &files_with_vulkan_sections,
 		std::vector<SpirvConverted> *converted, std::vector<std::pair<std::wstring, std::string>> *not_converted)

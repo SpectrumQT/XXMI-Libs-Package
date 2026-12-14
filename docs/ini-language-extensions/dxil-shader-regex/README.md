@@ -51,7 +51,11 @@ Direct3D 12 and Vulkan link declaration matches and unconditional stage callback
 
 For a legacy group without replacements or inserted declarations, the runtime tests every pattern against a Direct3D 11 style declaration list. Explicit `dx12_match_*` conditions take precedence on Direct3D 12. Instruction sequences and exact temporary register counts cannot be recovered from this list.
 
-Direct3D 12 reads vertex and pixel declarations from DXBC tokens or DXIL reflection and direct handle uses. Constant buffer access analysis supports DXIL `createHandle` and `cbufferLoadLegacy` with direct register selection. It uses the highest constant vector read for immediate indexing and the declared range for dynamic indexing. If access analysis fails, the runtime skips the DXIL declaration match. The runtime analyzes a stage at shader registration when a classifier or a command using `cb_type`, `cb_size` or `srv_sampled` needs it. After adding the first such rule for a stage, restart the game if earlier shader creations lack this information.
+Direct3D 12 reads vertex and pixel declarations from DXBC tokens or DXIL reflection and direct handle uses. Constant buffer access analysis supports DXIL `createHandle` and `cbufferLoadLegacy` with direct register selection. It uses the highest constant vector read for immediate indexing and the declared range for dynamic indexing. If access analysis fails, the runtime skips the DXIL declaration match. The runtime analyzes a stage at shader registration when a classifier, cutout mask or a command using `cb_type`, `cb_size` or `srv_sampled` needs it. After adding the first such rule for a stage, restart the game if earlier shader creations lack this information.
+
+## Legacy cutout masks
+
+Direct3D 12 and Vulkan recognize the same [cutout mask](../spirv-shader-regex/README.md#d3d11-patches-of-mods-on-vulkan) operation. The legacy patch checks an IniParams value, reads a channel of a Texture2D at the fractional UV and discards pixels below a threshold. The Direct3D 12 conversion requires a matching DXIL pixel shader with a separate UV input, the configured IniParams register and an unused mask register in space 0. A missing mask or a different IniParams value leaves the pixels unchanged.
 
 ## Legacy material atlases
 

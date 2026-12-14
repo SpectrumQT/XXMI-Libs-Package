@@ -2,8 +2,10 @@
 #include "../ShaderStats.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstring>
+#include <format>
 #include <map>
 #include <mutex>
 #include <string>
@@ -408,6 +410,70 @@ static bool add_declaration(std::string *text, const DxilDeclaration &declaratio
 	return add_handle(text, declaration.reg, range_id, declaration.uav, declaration.sampler, why);
 }
 
+static bool patch_cutout(std::string &text, const Dx12ShaderInfo &shader, const CutoutPatch &patch, size_t ordinal)
+{
+	std::vector<Dx12SignatureElement> inputs;
+	if (!Dx12ReadSignature(shader.bytecode, shader.size, false, &inputs))
+		return false;
+	const auto uv = std::ranges::find(inputs, patch.input, &Dx12SignatureElement::reg);
+	if (uv == inputs.end() || (uv->mask & 3) != 3 || uv->system_value != D3D_NAME_UNDEFINED ||
+	    std::ranges::count(inputs, patch.input, &Dx12SignatureElement::reg) != 1)
+		return false;
+	const auto entry = shader_entry(text);
+	if (entry == text.npos)
+		return false;
+	const auto pos = text.find('\n', text.find('{', entry));
+	if (pos == text.npos)
+		return false;
+
+	// A predicate on discard keeps the game's basic blocks and PHIs intact.
+	size_t at = pos + 1;
+	while (std::string_view(text).substr(at).starts_with("  %zz_d3dmigoto_")) {
+		at = text.find('\n', at);
+		if (at == text.npos)
+			return false;
+		++at;
+	}
+	const auto prefix = std::format("%zz_cut{}_", ordinal);
+	const auto input = uv - inputs.begin();
+	auto literal = [](float value) { return std::format("0x{:016X}", std::bit_cast<uint64_t>(double(value))); };
+	std::string code = std::format(
+		"  {0}ini = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %zz_d3dmigoto_t{1}, i32 0, i32 {2}, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\n"
+		"  {0}id = extractvalue %dx.types.ResRet.f32 {0}ini, 0\n"
+		"  {0}active = fcmp oeq float {0}id, {3}\n"
+		"  {0}size = call %dx.types.Dimensions @dx.op.getDimensions(i32 72, %dx.types.Handle %zz_d3dmigoto_t{4}, i32 0)\n",
+		prefix, patch.ini, patch.index, literal(patch.id), patch.mask);
+	for (int axis : {0, 1})
+		code += std::format(
+			"  {0}uv{1} = call float @dx.op.loadInput.f32(i32 4, i32 {2}, i32 0, i8 {1}, i32 undef)\n"
+			"  {0}frac{1} = call float @dx.op.unary.f32(i32 22, float {0}uv{1})\n"
+			"  {0}n{1} = extractvalue %dx.types.Dimensions {0}size, {1}\n"
+			"  {0}dim{1} = uitofp i32 {0}n{1} to float\n"
+			"  {0}f{1} = fmul float {0}dim{1}, {0}frac{1}\n"
+			"  {0}i{1} = fptoui float {0}f{1} to i32\n", prefix, axis, input);
+	code += std::format(
+		"  {0}mask = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %zz_d3dmigoto_t{1}, i32 0, i32 {0}i0, i32 {0}i1, i32 undef, i32 undef, i32 undef, i32 undef)\n"
+		"  {0}value = extractvalue %dx.types.ResRet.f32 {0}mask, {2}\n"
+		"  {0}below = fcmp olt float {0}value, {3}\n"
+		"  {0}bound = icmp ne i32 {0}n0, 0\n"
+		"  {0}enabled = and i1 {0}active, {0}bound\n"
+		"  {0}discard = and i1 {0}enabled, {0}below\n"
+		"  call void @dx.op.discard(i32 82, i1 {0}discard)\n",
+		prefix, patch.mask, patch.channel, literal(patch.threshold));
+	text.insert(at, code);
+	if (!text.contains("%dx.types.Dimensions = type"))
+		text.insert(entry, "%dx.types.Dimensions = type { i32, i32, i32, i32 }\n");
+	for (std::string_view declaration : {
+		"declare %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i32)",
+		"declare %dx.types.Dimensions @dx.op.getDimensions(i32, %dx.types.Handle, i32)",
+		"declare float @dx.op.unary.f32(i32, float)",
+		"declare void @dx.op.discard(i32, i1)" }) {
+		if (!text.contains(declaration.substr(0, declaration.find('('))))
+			text += std::format("\n{}\n", declaration);
+	}
+	return true;
+}
+
 static bool local_id(const std::string &line, size_t at, size_t *end, std::string *key)
 {
 	size_t pos = at + 1;
@@ -610,6 +676,10 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std:
 		if (!match)
 			continue;
 
+		if (group->cutout && !patch_cutout(text, *shader, *group->cutout, patched->groups.size())) {
+			text = saved;
+			continue;
+		}
 		for (const auto &entry : group->dxil_patterns) {
 			const ShaderRegexPattern &pattern = entry.second;
 			match = pattern.do_replace ? pattern.patch_with(&text, pattern.replace, scratch) : pattern.matches(text, scratch);
@@ -769,11 +839,18 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 	std::call_once(entry->ready, [&] {
 		reused = false;
 		std::vector<const ShaderRegexGroup*> candidates;
+		ShaderRegexScratch scratch;
 		for (const auto &item : shader_regex_groups) {
 			const ShaderRegexGroup *group = &item.second;
 			if (!group->dxil() || !group_matches_stage(group, shader))
 				continue;
-			if (group->dxil_atlas ? !DxilAtlasMatches(*group->dxil_atlas, *shader)
+			if (group->cutout) {
+				const auto &patch = *group->cutout;
+				if (!shader->declarations || !group->patterns.begin()->second.matches(*shader->declarations, scratch) ||
+				    (shader->srv[patch.ini / 64] & (1ull << (patch.ini % 64))) ||
+				    (shader->srv[patch.mask / 64] & (1ull << (patch.mask % 64))))
+					continue;
+			} else if (group->dxil_atlas ? !DxilAtlasMatches(*group->dxil_atlas, *shader)
 			    : group->dx12_match ? !group->dx12_matches(shader) : !group->patterns.empty())
 				continue;
 			candidates.push_back(group);

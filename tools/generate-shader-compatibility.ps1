@@ -35,6 +35,7 @@ $domains = [ordered]@{
         (Get-ShaderSource 'D3D_Shaders/stdafx.h') + (Get-ShaderSource 'shader.h')
     Assembly = '1' + (Get-ShaderSource 'D3D_Shaders/SignatureParser.cpp')
     DX12 = '1' + $regex + $dxc + (Get-ShaderSource 'DirectX11/dx12/DxilPatch.cpp') +
+        (Get-ShaderSource 'DirectX11/vk/SpirvConvert.cpp' Cutout) +
         (Get-ShaderSource 'DirectX11/dx12/DxilPatch.h') + (Get-ShaderSource 'DirectX11/dx12/DxilPatchCache.cpp') +
         (Get-ShaderSource 'DirectX11/dx12/DxilAtlas.cpp') + (Get-ShaderSource 'DirectX11/dx12/DxilAtlas.h') +
         (Get-ShaderSource 'DirectX11/dx12/DxilMetadata.cpp') + (Get-ShaderSource 'DirectX11/dx12/DxilMetadata.h')

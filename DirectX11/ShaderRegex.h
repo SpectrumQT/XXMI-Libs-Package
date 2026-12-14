@@ -4,6 +4,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -203,6 +204,13 @@ struct DxilDeclaration {
 
 bool parse_dxil_declaration(const std::string &line, DxilDeclaration *declaration);
 
+struct CutoutPatch {
+	unsigned ini, index, mask, input, channel;
+	float id, threshold;
+};
+std::optional<CutoutPatch> ParseCutoutPatch(const std::vector<std::string> &pattern,
+	const std::vector<std::string> &replacement, const ShaderRegexDeclarations &declarations);
+
 struct DxilAtlas;
 
 class ShaderRegexGroup {
@@ -224,6 +232,7 @@ public:
 	ShaderRegexPatterns dxil_patterns;
 	std::vector<DxilDeclaration> dxil_declarations;
 	std::shared_ptr<const DxilAtlas> dxil_atlas;
+	std::optional<CutoutPatch> cutout;
 
 	ShaderRegexDeclarations declarations;
 	ShaderRegexModels shader_models;
@@ -248,7 +257,7 @@ public:
 	std::shared_ptr<RunLinkedCommandList> post_link;
 
 	bool spirv() const { return !spirv_patterns.empty(); }
-	bool dxil() const { return dxil_atlas || !dxil_patterns.empty(); }
+	bool dxil() const { return cutout || dxil_atlas || !dxil_patterns.empty(); }
 	void apply_regex_patterns(std::string *asm_text, bool *match, bool *patch, ShaderRegexScratch &scratch);
 	void link_command_lists_and_filter_index(UINT64 shader_hash);
 	bool declaration_only() const;

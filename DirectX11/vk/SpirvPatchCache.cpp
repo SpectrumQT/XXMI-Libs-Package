@@ -27,16 +27,7 @@ struct Header {
 
 uint64_t environment()
 {
-	static const uint64_t identity = [] {
-		const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(migoto_handle);
-		const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const BYTE*>(migoto_handle) + dos->e_lfanew);
-		uint64_t hash = SpirvPatchCacheHash(VER_FILE_VERSION_STR, sizeof(VER_FILE_VERSION_STR));
-		hash = SpirvPatchCacheHash(VER_COMPANYNAME_STR, sizeof(VER_COMPANYNAME_STR), hash);
-		hash = SpirvPatchCacheHash(&nt->FileHeader.TimeDateStamp, sizeof(nt->FileHeader.TimeDateStamp), hash);
-		auto tools = SpirvToolsIdentity();
-		return SpirvPatchCacheHash(&tools, sizeof(tools), hash);
-	}();
-	return SpirvPatchCacheHash(&G->IniParamsReg, sizeof(G->IniParamsReg), identity);
+	return SpirvPatchCacheHash(&G->IniParamsReg, sizeof(G->IniParamsReg), SpirvToolsIdentity());
 }
 
 template <typename T, size_t Extent>
@@ -68,7 +59,7 @@ uint64_t SpirvPatchCacheHash(const void *data, size_t bytes, uint64_t seed)
 
 bool SpirvPatchCacheEnabled()
 {
-	return G->vk_cache_patched_shaders && G->SHADER_CACHE_PATH[0];
+	return G->vk_cache_patched_shaders && G->SHADER_CACHE_PATH[0] && SpirvToolsIdentity();
 }
 
 SpirvPatchCache::SpirvPatchCache(SpirvPatchCacheKey input)

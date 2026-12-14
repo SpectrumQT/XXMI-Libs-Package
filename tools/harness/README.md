@@ -46,6 +46,39 @@ diagnostic shows its window because it checks foreground-window behavior.
 Rebuild each harness and copy the new executable into existing run folders
 to apply this behavior there; the DLL does not need rebuilding.
 
+## Shader cache compatibility
+
+The default `[Rendering] shader_cache_policy = 1` shares compatible disk entries
+across DLL builds. Set it to `0` to isolate entries by DLL build. Both policies
+keep the existing enable flags, integrity checks and size limits. The first run
+after switching from older keys populates new entries as shaders are used.
+If strict mode cannot identify the DLL, it disables shader disk caching and
+retries identification on the next configuration reload.
+
+The build runs [generate-shader-compatibility.ps1](../generate-shader-compatibility.ps1)
+before compiling the DLL. Each domain hashes its listed sources with normalized
+line endings. In shared files the paired `ShaderCache begin` and `ShaderCache end`
+directives delimit the tracked implementation. Keep these inputs up to date when
+moving code. For a change to an untracked dependency or compiler setting that
+can affect output, extend the input list or bump the affected domain revision.
+Missing sources and broken boundaries fail the build. Runtime tool identities
+use the contents of the loaded module files and are computed once on first use.
+
+D3D11 stores match indices relative to the ordered candidates for the original
+shader model. Changing only commands or `filter_index` relinks the current
+commands without changing the disk key. A signature assembly revision change
+only rebuilds entries containing patched bytecode. The shared DXBC assembler
+also checks instructions during disassembly, so changes there invalidate analysis.
+In compatible mode the regex input omits the build number and time. Exports
+retain diagnostic information. Use strict mode for patterns matching that metadata.
+
+To check an update, run two builds with different version metadata against
+the same isolated cache and compare frame traces and file modification times.
+Repeat with strict mode and confirm the second build creates separate entries.
+The shader statistics distinguish unavailable files, invalid file contents and
+DXBC assembly revision mismatches. An unavailable file can mean a new shader,
+a changed key, eviction or an I/O error.
+
 ## Timing
 
 To profile shader work on D3D11, D3D12 or Vulkan, set `shader_cache_stats = 1`

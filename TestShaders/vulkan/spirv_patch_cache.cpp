@@ -7,7 +7,6 @@
 
 static CacheTestGlobals settings = {};
 CacheTestGlobals *G = &settings;
-HINSTANCE migoto_handle;
 const char *const dx12_stage_names[DX12_STAGE_COUNT] = { "vs", "ps", "gs", "hs", "ds", "cs" };
 
 uint64_t SpirvToolsIdentity() { return 0x12345678; }
@@ -109,8 +108,7 @@ int wmain(int argc, wchar_t **argv)
 	require(wcscpy_s(settings.SHADER_CACHE_PATH, argv[1]) == 0, "copy cache directory");
 	settings.vk_cache_patched_shaders = true;
 	settings.IniParamsReg = 120;
-	migoto_handle = GetModuleHandleW(NULL);
-	require(migoto_handle != NULL && SpirvPatchCacheEnabled(), "initialize isolated settings");
+	require(SpirvPatchCacheEnabled(), "initialize isolated settings");
 
 	SpirvPatchCacheKey key = {};
 	key.shader = 0x123456789abcdef0;

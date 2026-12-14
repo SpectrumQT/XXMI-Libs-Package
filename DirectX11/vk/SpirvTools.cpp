@@ -1,4 +1,5 @@
 #include "SpirvTools.h"
+#include "../ShaderCache.h"
 
 #include <windows.h>
 
@@ -30,7 +31,7 @@ static struct {
 
 static SRWLOCK lock = SRWLOCK_INIT;
 static bool tried, loaded;
-static uint64_t tools_identity;
+static HMODULE tools_module;
 // By spv_target_env, made when first needed and kept
 static spv_context contexts[SPV_ENV_MAX];
 static spv_validator_options validator_options[SPIRV_LAYOUT_COUNT];
@@ -68,11 +69,7 @@ static bool load()
 	api.spvValidatorOptionsSetScalarBlockLayout(validator_options[SPIRV_LAYOUT_SCALAR], true);
 	api.spvValidatorOptionsSetSkipBlockLayout(validator_options[SPIRV_LAYOUT_SKIP], true);
 
-	WIN32_FILE_ATTRIBUTE_DATA file;
-	if (GetFileAttributesExW(path, GetFileExInfoStandard, &file)) {
-		tools_identity = ((uint64_t)file.ftLastWriteTime.dwHighDateTime << 32 | file.ftLastWriteTime.dwLowDateTime)
-			^ ((uint64_t)file.nFileSizeHigh << 32 | file.nFileSizeLow);
-	}
+	tools_module = dll;
 
 	LogInfo("Loaded %S\n", path);
 	VkDumpNote("Loaded %S\n", path);
@@ -97,12 +94,8 @@ bool SpirvToolsAvailable()
 
 uint64_t SpirvToolsIdentity()
 {
-	uint64_t found;
-
-	AcquireSRWLockExclusive(&lock);
-	found = load() ? tools_identity : 0;
-	ReleaseSRWLockExclusive(&lock);
-	return found;
+	static const uint64_t identity = SpirvToolsAvailable() ? ShaderCache::module_identity(tools_module) : 0;
+	return identity;
 }
 
 static spv_context context(spv_target_env env)

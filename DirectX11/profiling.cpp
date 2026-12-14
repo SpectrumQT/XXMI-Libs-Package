@@ -17,6 +17,8 @@ void ShaderStats::report(unsigned frame)
 	QueryPerformanceFrequency(&frequency);
 	LogInfo("Shader cache at frame %u: memory hits %llu, disk hits %llu, pending draws %llu\n",
 		frame, memory_hits.count.load(), disk_hits.count.load(), pending_draws.count.load());
+	LogInfo("  Shader cache misses: unavailable %llu, invalid file %llu, DXBC assembly mismatch %llu\n",
+		unavailable.count.load(), invalid_files.count.load(), assembly_mismatch.count.load());
 	LogInfo("  Shader cache bytes: retained %llu, peak %llu, queued peak %llu, merged %llu, dropped %llu, evicted %llu\n",
 		ShaderCache::retained_bytes.load(), ShaderCache::peak_retained.load(), ShaderCache::peak_queued.load(),
 		ShaderCache::merged.load(), ShaderCache::dropped.load(), ShaderCache::evicted.load());

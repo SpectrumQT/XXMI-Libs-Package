@@ -83,7 +83,8 @@ struct ShaderBindings
 
 struct OriginalShaderInfo;
 
-bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, std::string *shader_model,
+std::string disassemble_shader_regex(const void *data, size_t size);
+bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, const std::string &shader_model,
 		UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out = nullptr);
 bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash);
 // For the shader of a D3D12 game, which there is no assembly text of for a
@@ -241,6 +242,7 @@ public:
 
 	// Section contents, including subsections, for the SPIR-V and DXIL patch caches.
 	uint32_t text_hash;
+	uint64_t dx11_hash = 0;
 
 	CommandList command_list;
 	CommandList post_command_list;
@@ -271,7 +273,7 @@ extern ShaderRegexGroups shader_regex_groups;
 // subsections are not
 extern bool shader_regex_d3d_groups;
 extern bool shader_regex_dxil_groups;
-extern std::vector<ShaderRegexGroup*> shader_regex_group_index;
+void index_shader_regex_groups(uint32_t settings);
 
 // This hash is of all ShaderRegex sections and is used to determine if a
 // cached shader is still valid and to avoid discarding regex patched shaders:

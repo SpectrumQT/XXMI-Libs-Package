@@ -18,6 +18,7 @@ New-Item -ItemType Directory -Path $vk | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $fixture 'DirectX11/dx12') | Out-Null
 Copy-Item -LiteralPath $cacheSourcePath -Destination (Join-Path $vk 'SpirvPatchCache.cpp')
 Copy-Item -LiteralPath (Join-Path $root 'LongPath.h') -Destination $fixture
+& (Join-Path $root 'tools/generate-shader-compatibility.ps1') -OutputFile (Join-Path $fixture 'DirectX11/ShaderCompatibility.generated.h')
 foreach ($header in @('ShaderCache.cpp', 'ShaderCache.h', 'ShaderStats.h')) {
     Copy-Item -LiteralPath (Join-Path $root "DirectX11/$header") -Destination (Join-Path $fixture 'DirectX11')
 }

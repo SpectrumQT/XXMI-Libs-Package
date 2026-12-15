@@ -40,11 +40,11 @@ REFERENCES = {
     "physical": ("automatic", "expression", "migrated", "retained", "migrated_discard", "migrated_layout",
                  "migrated_alias", "migrated_profile", "profile_refresh", "migrated_role", "migrated_forward",
                  "migrated_optional", "migrated_helper", "profile_role", "compat_direct", "compat_forward", "compat_role",
-                 "compat_helper", "migrated_branch"),
+                 "compat_helper", "migrated_branch", "compat_wwmi_pass", "migrated_wwmi_pass", "migrated_split_pass"),
     "skip": ("cutout", "combined", "threshold_high", "bloom_missing_cutout", "profile_effect", "signal_cutout", "compat_combined"),
     "emission": ("scaled", "migrated_effect", "tint", "hue", "migrated_hsv", "migrated_slot", "bloom_primary",
                  "signal_rgb", "signal_restore", "signal_shift", "signal_buffer", "migrated_signal", "compat_effect", "compat_hsv", "compat_mask_empty",
-                 "compat_wwmi_reset", "migrated_conditional_mask", "migrated_effect_branch"),
+                 "compat_wwmi_reset", "migrated_conditional_mask", "migrated_effect_branch", "migrated_effect_nested"),
     "maximum": ("migrated_blend", "compat_blend"),
     "yellow": ("signal_max",),
     "bias_reference": ("bias_layout", "migrated_bias", "bias_reset", "bias_inactive"),
@@ -245,7 +245,7 @@ def main():
             profile = "auto"
             if case.startswith("compat_"):
                 profile = {"compat_efmi": "EFMI", "compat_efmi_compound": "EFMI", "compat_wwmi_eye": "auto", "compat_wwmi_reset": "WWMI",
-                           "compat_helper": "EFMI" if api == "vk" else "WWMI"}.get(case, "generic")
+                           "compat_wwmi_pass": "WWMI", "compat_helper": "EFMI" if api == "vk" else "WWMI"}.get(case, "generic")
             bias = "bias" in case
             color = "color" in case
             sample = 31 if case == "color_missing" else int(case.startswith("color_second"))
@@ -546,6 +546,19 @@ diffuse = ResourceRed
 run = CommandList\RabbitFX\SetTextures
 """)
             forward = "run = CommandListChoose\n" + r"run = CommandList\RabbitFX\SetTextures"
+            if case == "migrated_forward":
+                text(mods / "a.ini", "namespace = Sample\n; run = CommandList\\RabbitFX\\SetTextures\n")
+            if case == "migrated_effect_nested":
+                text(mods / "child.ini", r"""namespace = Sample
+[CommandListChild]
+run = CommandList\RabbitFX\Run
+""")
+            if case == "migrated_split_pass":
+                text(mods / "child.ini", r"""namespace = Sample
+[CommandListChild]
+Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+run = CommandList\RabbitFX\SetTextures
+""")
             if fixture.startswith("migrated_forward"):
                 text(mods / "select.ini", r"""namespace = Sample
 [CommandListChoose]
@@ -555,6 +568,13 @@ if $gain < 0
 endif
 """)
             helper = "SetTexturesVulkan" if api == "vk" else "SetTexturesDX12"
+            if fixture in ("migrated_wwmi_pass", "migrated_split_pass"):
+                text(mods / "profile.ini", f"""namespace = WWMI_Materials
+[TextureLayoutCharacter]
+match = ps-t{slot}->width <= 0
+filter_index = 1718.1
+ps-t{slot} = diffuse
+""")
             if case == "compat_wwmi_reset":
                 text(mods / "profile.ini", f"""namespace = WWMI_Materials
 [TextureLayoutCharacter]
@@ -575,6 +595,23 @@ ps-t{slot} = diffuse
                 text(mods / "provider.ini", "namespace = RabbitFX\n[ResourceDiffuse]\n[CommandListSetTextures]\nResourceDiffuse = null\n")
             draw = "drawindexedinstanced = 3, INSTANCE_COUNT, 0, 0, FIRST_INSTANCE" if api == "vk" else "draw = from_caller"
             commands = {
+                "migrated_wwmi_pass": fr"""ps-t{slot} = null
+Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+run = CommandList\RabbitFX\SetTextures
+if ps != $\RabbitFX\RabbitFXID
+    material_textures = null
+endif""",
+                "migrated_split_pass": f"""ps-t{slot} = null
+if ps == 1718.1
+    run = CommandListChild
+endif""",
+                "migrated_effect_nested": r"""run = CommandList\RabbitFX\SetTextures
+$\RabbitFX\brightness = 3
+Resource\RabbitFX\GlowMap = ref ResourceFaint
+if $gain < 0
+    run = CommandList\RabbitFX\Run
+endif
+run = CommandListChild""",
                 "migrated_wwmi_reset": r"""$\RabbitFX\brightness = 0
 Resource\RabbitFX\GlowMap = ref ResourceRed
 run = CommandList\RabbitFX\Run
@@ -1062,6 +1099,8 @@ normal_slot = 128
                 if case == "migrated_wwmi_eye":
                     layout = shutil.copy2(harness.parents[1] / "docs/ini-language-extensions/materials/WWMI.ini", mods)
                     source = ["--layout", layout, "--pass", "RabbitFXID=1718.1"]
+                if case in ("migrated_wwmi_pass", "migrated_split_pass"):
+                    source = ["--layout", mods / "profile.ini", "--pass", "RabbitFXID=1718.1"]
                 if case == "migrated_bias_special":
                     source = ["--layout", mods / "samples.ini"]
                 if case == "migrated_bias":

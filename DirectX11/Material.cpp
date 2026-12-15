@@ -29,6 +29,8 @@ struct TextureLayoutGroup {
 		float filter_index = 0;
 		bool static_slots = false;
 		std::vector<Destination> destinations;
+
+		float pass() const { return filter_index ? filter_index : 1.f; }
 	};
 	CommandListExpression condition;
 	uint32_t condition_hash = 0;
@@ -49,6 +51,12 @@ private:
 struct TextureLayout {
 	std::vector<TextureLayoutGroup> groups;
 	size_t base_count = 0;
+
+	float bound_pass(const CommandListState *state) const
+	{
+		const auto &selection = state->mHackerContext->material_selection;
+		return selection.layout == this && selection.shader == state->material_shader ? selection.pass : 0.f;
+	}
 
 	const TextureLayoutGroup::Rule *select(CommandListState *state, std::span<uint8_t> *slots = nullptr)
 	{
@@ -272,6 +280,7 @@ struct ResolvedMaterial {
 	};
 	Binding destinations[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 	UINT count = 0;
+	float pass = 0;
 	bool active[Count]{};
 
 	void add(unsigned role, UINT slot, int8_t sample = -1)
@@ -506,13 +515,12 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 {
 	if (condition.evaluatable && !condition.evaluate(state))
 		return false;
-	// A separate effect command still belongs to the pass selected before replacing its textures.
-	auto *context = state->mHackerContext;
-	if (layout && (layout != context->material_layout || &bindings != context->material_layout_shader)) {
+	if (layout && !layout->bound_pass(state)) {
 		std::span<uint8_t> slot_cache;
 		const auto *rule = layout->select(state, &slot_cache);
 		if (!rule)
 			return false;
+		result.pass = rule->pass();
 		std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> occupied;
 		std::bitset<2 * PixelMapPatch::sample_limit> selected;
 		auto add_sample = [&](const TextureLayoutGroup::Destination &destination) {
@@ -787,10 +795,8 @@ void MaterialCommand::run(CommandListState *state)
 		}
 		set_texture(context, device, slot, saved.replacement.Get(), true);
 	}
-	if ((part == MaterialPart::Textures || part == MaterialPart::All) && material->layout && !context->material_slots.empty()) {
-		context->material_layout = material->layout;
-		context->material_layout_shader = bindings;
-	}
+	if (resolved.pass && !context->material_slots.empty() && (part == MaterialPart::Textures || part == MaterialPart::All))
+		context->material_selection = {material->layout, bindings, resolved.pass};
 	invalidate_resolved_resources(state);
 }
 }
@@ -852,10 +858,8 @@ void HackerContext::RestoreMaterial(CommandListState *state, MaterialPart part)
 			shim->mState->stages[DX12_STAGE_PS].srv_unbound[slot / 32] &= ~(1u << (slot % 32));
 	}
 	slots.clear();
-	if (part == MaterialPart::Textures) {
-		material_layout = nullptr;
-		material_layout_shader = nullptr;
-	}
+	if (part == MaterialPart::Textures)
+		material_selection = {};
 	if (reset_params) {
 		if (state)
 			state->update_params = true;
@@ -916,9 +920,13 @@ float MaterialPass(TextureLayout *layout, CommandListState *state)
 	const auto *previous = state->material_shader;
 	if (!previous)
 		state->material_shader = ResolvePixelShaderBindings(state);
-	const auto *rule = state->material_shader ? layout->select(state) : nullptr;
+	float pass = layout->bound_pass(state);
+	if (!pass && state->material_shader) {
+		if (const auto *rule = layout->select(state))
+			pass = rule->pass();
+	}
 	state->material_shader = previous;
-	return rule ? (rule->filter_index ? rule->filter_index : 1.f) : 0.f;
+	return pass;
 }
 
 bool ParseTextureLayout(const std::wstring &id)

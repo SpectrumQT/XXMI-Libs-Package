@@ -447,8 +447,11 @@ public:
 	};
 	std::vector<EmissionState> emission_states;
 	uint64_t emission_generation = 0;
-	const struct TextureLayout *material_layout = nullptr;
-	const struct ShaderBindings *material_layout_shader = nullptr;
+	struct {
+		const struct TextureLayout *layout;
+		const struct ShaderBindings *shader;
+		float pass;
+	} material_selection{};
 	void RestoreMaterial(CommandListState *state = nullptr, MaterialPart part = MaterialPart::All);
 	void UpdateMaterialBindings(CommandListState *state, UINT first, UINT count, ID3D11ShaderResourceView *const *views);
 	bool FlushIniParams();

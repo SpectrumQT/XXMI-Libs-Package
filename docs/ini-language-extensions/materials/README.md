@@ -134,10 +134,13 @@ Only roles present in both the rule and the material are bound.
 A rule can specify a positive `filter_index` after `match`. The query
 `ps->material_pass(TextureLayout\Surface\Character)` returns that number
 for the first matching rule, 1 for an unnumbered match and 0 for no match.
-It checks the layout condition and rule predicates against the current draw.
+While material textures are bound for the same layout and pixel shader,
+the query returns the pass selected before the texture replacement.
+Clearing the textures or ending the draw releases that selection.
+Otherwise the query evaluates the layout against the current draw.
 It does not bind textures, change the global shader filter or validate a
 material's resources. Use `ps->material_slot(role)` to inspect an active
-binding. Query the pass before replacing any input textures.
+binding. Query the pass before manually replacing any input textures.
 
 `ps->sample_bias(i)` returns the slot of the zero-based i-th biased
 Texture2D sample in shader instruction order. Repeated samples count
@@ -561,7 +564,11 @@ The converter maps `SetTextures`, `Run` and `ColorShift` separately. It supports
 resource references, conditional resource selection, GlowMap, brightness,
 HSV adjustments, interpolation, BLENDMODE and FXMap alpha cutout.
 When a branch selects only one of GlowMap and FXMap, `Run` applies
-the available effect. Only an executed `SetTextures` consumes the selection.
+the available effect. If a conditional `Run` is skipped, a later `Run` can
+consume the selected maps and parameters in another command list or sibling
+INI in the same namespace. The converter skips groups that combine this
+shared selection with `ERun`. Only an executed `SetTextures` consumes the
+texture selection.
 Direct `SetTexturesDX12` and `SetTexturesVulkan` calls preserve the selected
 resources across calls. The regular `SetTextures` entry point consumes
 and clears the selection. Supply a matching layout or explicit slots for
@@ -608,7 +615,9 @@ python -B tools/migrate_rabbitfx.py --layout docs/ini-language-extensions/materi
 Each `--pass NAME=INDEX` requires an explicit matching `filter_index`
 in the layout. It rewrites leading `if` and `elif` comparisons such as
 `ps == $\RabbitFX\RabbitFXMain` and `ps != 1718.2` to query this layout.
-A following `&&` or `||` condition is preserved. Check numeric comparisons
+A following `&&` or `||` condition is preserved. Numeric comparisons also
+apply to sibling INIs in the same directory and explicit namespace as a
+RabbitFX consumer. Check numeric comparisons
 in the preview since the same index could be used by another shader filter.
 Other numbers are left as written.
 

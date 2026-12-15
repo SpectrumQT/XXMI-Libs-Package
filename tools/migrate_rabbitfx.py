@@ -95,30 +95,50 @@ class TextureLayout:
 
 
 @dataclass(frozen=True)
-class TextureFlow:
+class MaterialFlow:
     calls: set[str]
     shared: dict[str, str]
+    run_inputs: dict[str, str]
     owner: Path
 
     @staticmethod
-    def analyze(group: dict[Path, str]):
+    def analyze(group: dict[Path, str], sources: dict[str, str]):
+        inputs = {RESOURCE + name: role for name, role in EFFECTS.items()}
+        inputs.update({"$\\rabbitfx\\" + name: role for name, role in PARAMETERS.items()})
+        inputs.update(sources)
         calls = set()
         roles = set()
+        carried = set()
+        runs = 0
         split = False
         digest = hashlib.sha256()
         for source in group.values():
             digest.update(source.encode())
             pending = False
+            effects = set()
+            depth = 0
             for line in ini.lines(source, included=True):
                 key = (line.key or "").lower()
                 if line.kind == "section":
                     split |= pending
                     pending = False
-                elif pending and line.text.split(maxsplit=1)[0].lower() in ("if", "elif", "else", "endif"):
-                    # Only the branch that executes SetTextures consumes the selection.
-                    split = True
+                    depth = 0
+                    effects.clear()
+                elif (keyword := line.text.split(maxsplit=1)[0].lower()) in ("if", "elif", "else", "endif"):
+                    split |= pending
+                    if keyword == "if":
+                        depth += 1
+                    elif keyword == "endif":
+                        depth -= 1
                 elif key == "run":
                     call = line.value.lower()
+                    if call == COMMAND + "run":
+                        runs += 1
+                        # A skipped Run leaves its inputs available to another section or file.
+                        if depth:
+                            carried.update(effects)
+                    if call in (COMMAND + "run", COMMAND + "colorshift", COMMAND + "erun"):
+                        effects.clear()
                     if call in DIRECT_TEXTURE_CALLS:
                         # Direct helpers keep the selected resources for subsequent calls.
                         split = True
@@ -132,13 +152,22 @@ class TextureFlow:
                 elif key.startswith(RESOURCE) and (role := TEXTURES.get(key[len(RESOURCE):])):
                     roles.add(role)
                     pending = True
+                elif key in inputs:
+                    effects.add(inputs[key])
             split |= pending
 
+        suffix = digest.hexdigest()[:12]
         shared = {}
         if split and COMMAND + "settextures" in calls:
-            suffix = digest.hexdigest()[:12]
             shared = {role: f"ResourceMaterialShared_{suffix}_{role}" for role in sorted(roles)}
-        return TextureFlow(calls, shared, next(iter(group)))
+        run_inputs = {}
+        if runs > 1 and carried:
+            if COMMAND + "erun" in calls:
+                raise ValueError("cannot share conditional Run inputs with an FX buffer")
+            for role in sorted(carried):
+                prefix = "$material" if role in DEFAULTS else "ResourceMaterial"
+                run_inputs[role] = f"{prefix}Shared_{suffix}_{role}"
+        return MaterialFlow(calls, shared, run_inputs, next(iter(group)))
 
 
 def redirect_assignment(source: str, line: ini.Line, proxy: str, newline: str) -> tuple[int, int, str]:
@@ -148,6 +177,29 @@ def redirect_assignment(source: str, line: ini.Line, proxy: str, newline: str) -
         return start, start + len(line.key), proxy
     indent = source[source.rfind("\n", 0, start) + 1:start]
     return start, line.end, f";{comment}{newline}{indent}{proxy} = {reference.rstrip()}"
+
+
+def pass_edit(line: ini.Line, layout: TextureLayout, passes: dict[str, str]) -> tuple[int, int, str] | None:
+    words = line.text.split(maxsplit=4)
+    if (len(words) < 4 or words[0].lower() not in ("if", "elif") or words[1].lower() != "ps"
+            or words[2] not in ("==", "!=") or words[3].lower() not in passes
+            or (len(words) == 5 and (not words[4].startswith(("&&", "||")) or "\\rabbitfx\\" in words[4].lower()))):
+        return None
+    begin = line.text.index(words[1], len(words[0]))
+    end = line.text.index(words[3], begin + len(words[1]) + 1) + len(words[3])
+    query = f"ps->material_pass({layout.name}) {words[2]} {passes[words[3].lower()]}"
+    offset = line.end - len(line.text)
+    return offset + begin, offset + end, query
+
+
+def apply_edits(source: str, edits: list[tuple[int, int, str]]) -> str:
+    chunks = []
+    at = 0
+    for start, end, replacement in sorted(edits):
+        chunks.extend((source[at:start], replacement))
+        at = end
+    chunks.append(source[at:])
+    return "".join(chunks)
 
 
 @dataclass(frozen=True)
@@ -169,7 +221,7 @@ class FxBuffer:
         return FxBuffer(resource, constant, int(index))
 
 
-def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, str], flow: TextureFlow,
+def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, str], flow: MaterialFlow,
             prepare: str | None = None, condition: str | None = None, aliases: dict[str, str] | None = None,
             layout: TextureLayout | None = None, buffer: FxBuffer | None = None,
             passes: dict[str, str] | None = None) -> str:
@@ -179,13 +231,17 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
     definitions = {}
     names = set()
     pending = {}
-    run_inputs = {}
-    branch_depth = 0
     assignments = []
     indirect = False
     references = set(flow.shared.values()) if path == flow.owner else set()
     calls = flow.calls
     variables = set()
+    if path == flow.owner:
+        for role, proxy in flow.run_inputs.items():
+            if role in DEFAULTS:
+                variables.add((proxy, DEFAULTS[role]))
+            else:
+                references.add(proxy)
     position, number = 0, 1
     legacy_slot = False
     suffix = hashlib.sha256(source.encode()).hexdigest()[:12]
@@ -204,29 +260,12 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
     for line in ini.lines(source, included=True):
         key = (line.key or "").lower()
         value = (line.value or "").lower()
-        if line.kind == "section":
-            run_inputs.clear()
-            branch_depth = 0
-            if line.section:
-                names.add(line.section.lower())
-        elif line.section:
-            keyword = line.text.split(maxsplit=1)[0].lower()
-            if keyword == "if":
-                branch_depth += 1
-            elif keyword == "endif":
-                branch_depth -= 1
-        if passes and layout and line.section and not bound:
-            words = line.text.split(maxsplit=4)
-            if (len(words) >= 4 and words[0].lower() in ("if", "elif") and words[1].lower() == "ps"
-                    and words[2] in ("==", "!=") and words[3].lower() in passes
-                    and (len(words) == 4 or words[4].startswith(("&&", "||")) and "\\rabbitfx\\" not in words[4].lower())):
-                begin = line.text.index(words[1], len(words[0]))
-                end = line.text.index(words[3], begin + len(words[1]) + 1) + len(words[3])
-                query = f"ps->material_pass({layout.name}) {words[2]} {passes[words[3].lower()]}"
-                offset = line.end - len(line.text)
-                edits.append((offset + begin, offset + end, query))
-                indirect |= bool(pending)
-                continue
+        if line.kind == "section" and line.section:
+            names.add(line.section.lower())
+        if passes and layout and line.section and not bound and (edit := pass_edit(line, layout, passes)):
+            edits.append(edit)
+            indirect |= bool(pending)
+            continue
         uav = key.startswith("ps-u") and key[4:].isdecimal()
         if buffer and buffer.resource in line.text.lower() and line.kind != "section":
             start = line.end - len(line.text)
@@ -355,9 +394,8 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
             indirect = True
         if bound and key == "run" and "emission" not in pending:
             raise ValueError(f"line {number}: FX buffer requires an emission map")
-        if key == "run" and value == COMMAND + "run" and run_inputs:
-            # An earlier Run may be in a different branch. Only executed calls reset these proxies.
-            pending = run_inputs | pending
+        if key == "run" and value == COMMAND + "run" and flow.run_inputs:
+            pending.update(flow.run_inputs)
             indirect = True
         if (key == "run" and value == COMMAND + "run" and COMMAND + "settextures" in calls
                 and all(role in TEXTURES.values() for role in pending)):
@@ -383,7 +421,9 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
                     role = "color_mask"
                 if indirect:
                     # Keep branch decisions and assignment timing in the original command list.
-                    if role in DEFAULTS:
+                    if value == COMMAND + "run" and role in flow.run_inputs:
+                        proxy = flow.run_inputs[role]
+                    elif role in DEFAULTS:
                         proxy = f"$material_{suffix}_{role}"
                         variables.add((proxy, DEFAULTS[role]))
                     else:
@@ -398,8 +438,6 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
                     begin = source.rfind("\n", 0, offset) + 1
                     end = source.find("\n", assignment.end)
                     edits.append((begin, end + 1, ""))
-            if value == COMMAND + "run":
-                run_inputs = pending.copy() if branch_depth and indirect and not bound else {}
             predicate = condition
             if direct == COMMAND + "settexturesvulkan" and not layout and not slots:
                 selector = "ps->srv_set(ps->srv_sampled(0)) == 1"
@@ -468,12 +506,7 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
         raise ValueError("unfinished texture assignments")
     if not edits:
         return source
-    chunks = []
-    at = 0
-    for start, end, replacement in sorted(edits):
-        chunks.extend((source[at:start], replacement))
-        at = end
-    chunks.append(source[at:])
+    chunks = [apply_edits(source, edits)]
     if variables:
         chunks.append(f"{newline}[Constants]{newline}")
         for variable, default in sorted(variables):
@@ -599,50 +632,63 @@ def main():
         else:
             parser.error(f"expected an INI file or directory: {path}")
     groups: dict[tuple[Path, str | Path], dict[Path, str]] = defaultdict(dict)
+    guards: dict[tuple[Path, str], list[Change]] = defaultdict(list)
+    indices = {index.lower().encode() for index in passes.values()}
     unreadable = set()
     changed = skipped = 0
     for path in sorted(candidates):
         try:
             data = path.read_bytes()
-            if b"\\rabbitfx\\" not in data.lower():
+            folded = data.lower()
+            if b"\\rabbitfx\\" not in folded and not any(index in folded for index in indices):
                 continue
             source = data.decode("utf-8")
             namespace = None
+            edits = []
             for line in ini.lines(source, included=True):
-                if line.kind != "preamble":
-                    break
-                if line.key.lower() == "namespace":
+                if line.kind == "preamble" and line.key.lower() == "namespace":
                     namespace = line.value.lower()
-            if namespace == "rabbitfx":
-                continue
-            groups[path.parent, namespace or path][path] = source
+                elif "\\rabbitfx\\" in line.text.lower():
+                    if namespace != "rabbitfx":
+                        groups[path.parent, namespace or path][path] = source
+                    break
+                elif namespace and passes and layout and line.section and (edit := pass_edit(line, layout, passes)):
+                    edits.append(edit)
+            else:
+                if edits:
+                    guards[path.parent, namespace].append(Change(path, source, apply_edits(source, edits)))
         except (ValueError, OSError) as error:
             unreadable.add(path.parent)
             print(f"skipped {path}: {error}", file=sys.stderr)
             skipped += 1
-    for (folder, _), group in groups.items():
+    for (folder, namespace), group in groups.items():
+        siblings = guards.get((folder, namespace), ())
+        members = [*group, *(change.path for change in siblings)]
         if folder in unreadable:
             print(f"skipped {folder}: unreadable INI in this folder", file=sys.stderr)
-            skipped += len(group)
+            skipped += len(members)
             continue
-        flow = TextureFlow.analyze(group)
-        variables = aliases.copy()
-        if COMMAND + "settextures" in flow.calls:
-            for old, role in (("vk_diffuse", "diffuse"), ("vk_lightmap", "lightmap"), ("vk_normalmap", "normal")):
-                variables.setdefault("$\\rabbitfx\\" + old, f"ps->material_slot({role})")
         changes = []
+        path = None
         try:
+            flow = MaterialFlow.analyze(group, sources)
+            variables = aliases.copy()
+            if COMMAND + "settextures" in flow.calls:
+                for old, role in (("vk_diffuse", "diffuse"), ("vk_lightmap", "lightmap"), ("vk_normalmap", "normal")):
+                    variables.setdefault("$\\rabbitfx\\" + old, f"ps->material_slot({role})")
             for path, source in group.items():
                 result = convert(path, source, slots, sources, flow, options.prepare, options.condition, variables, layout, options.fx_buffer, passes)
                 if result != source:
                     changes.append(Change(path, source, result))
+            path = None
+            changes.extend(siblings)
             if changes and options.apply:
                 apply(changes)
         except (ValueError, OSError) as error:
-            for member in group:
-                cause = f"{path.name}: " if member != path else ""
+            for member in members:
+                cause = f"{path.name}: " if path and member != path else ""
                 print(f"skipped {member}: {cause}{error}", file=sys.stderr)
-            skipped += len(group)
+            skipped += len(members)
             continue
         for change in changes:
             print("converted" if options.apply else "preview", change.path)
@@ -655,4 +701,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")
     raise SystemExit(main())

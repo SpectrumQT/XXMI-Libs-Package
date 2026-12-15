@@ -1170,7 +1170,9 @@ static const PixelMapPatch *install_patch(ShaderRegexGroup &group, const std::ws
 	if (!output.empty())
 		group.text_hash = crc32c_hw(group.text_hash, output.data(), output.size());
 	if (patch.kind == PixelMapPatch::Kind::Sample) {
-		const auto filter_hash = sample_overrides[patch.sample_key()].filter_hash;
+		const auto key = patch.sample_key();
+		const auto filter_hash = sample_overrides[key].filter_hash;
+		group.text_hash = crc32c_hw(group.text_hash, &key, sizeof(key));
 		group.text_hash = crc32c_hw(group.text_hash, &filter_hash, sizeof(filter_hash));
 	}
 	group.dx11_hash = group.text_hash;

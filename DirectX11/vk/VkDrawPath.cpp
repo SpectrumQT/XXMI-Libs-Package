@@ -410,9 +410,6 @@ static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
 	if (!slots.empty()) {
 		for (const auto &sample : info.samples) {
 			const uint32_t index = sample.binding;
-			const auto &image = info.bindings[index];
-			if (image.dim != 1 || image.arrayed)
-				continue;
 			if (slots[index] == UINT8_MAX) {
 				layout->samples.clear();
 				break;

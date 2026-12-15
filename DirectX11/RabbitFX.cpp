@@ -212,32 +212,47 @@ void redirect_slots(wstring &text)
 		text = result.append(text, copied);
 }
 
-wstring translate_guard(const wstring &expression, const Profile &profile, const wstring &layout)
+bool rewrite_pass_comparisons(CommandListEvaluatable *node, const Profile &profile, const wstring &layout, wstring &expression)
 {
-	if (layout.empty() || expression.empty() || !wcschr(L"iIeE", expression.front()))
-		return {};
-	std::wistringstream words(expression);
-	wstring keyword, target, op, pass;
-	if (!(words >> keyword >> target >> op >> pass) || !iequals(target, L"ps") ||
-		(op != L"==" && op != L"!=") || (!iequals(keyword, L"if") && !iequals(keyword, L"elif")))
-		return {};
-	const wchar_t *index = nullptr;
-	if (iequals(pass, wstring(variable_prefix) + profile.pass) || pass == profile.index)
-		index = profile.index;
-	else if (&profile == &efmi && (iequals(pass, L"$\\rabbitfx\\rabbitfxshadow") || pass == L"1718.2"))
-		index = L"1718.2";
-	if (!index)
-		return {};
-	wstring tail;
-	std::getline(words, tail);
-	if (mentions_rabbitfx(tail)) {
-		const auto rest = lower(tail);
-		if (rest.find(L"$\\rabbitfx\\rabbitfx") != rest.npos)
-			return {};
+	auto *op = dynamic_cast<CommandListOperator *>(node);
+	if (!op)
+		return true;
+	auto *left = op->lhs ? op->lhs->as_operand : nullptr;
+	auto *right = op->rhs->as_operand;
+	if (left && right && (left->token == L"ps" || right->token == L"ps")) {
+		auto *shader = left->token == L"ps" ? left : right;
+		auto *pass = shader == left ? right : left;
+		const wchar_t *index = nullptr;
+		if (pass->token == wstring(variable_prefix) + profile.pass ||
+			(pass->type == ParamOverrideType::VALUE && pass->val == wcstof(profile.index, nullptr)))
+			index = &profile == &zzmi ? L"1" : profile.index;
+		else if (&profile == &efmi && (pass->token == L"$\\rabbitfx\\rabbitfxshadow" || pass->val == 1718.2f))
+			index = L"1718.2";
+		if (index) {
+			if (op->token != L"==" && op->token != L"!=")
+				return false;
+			const auto query = L"ps->material_pass(" + layout + L")";
+			for (auto *operand : {right, left})
+				expression.replace(operand->token_pos, operand->token.size(), operand == shader ? query : index);
+			return true;
+		}
 	}
-	if (&profile == &zzmi)
-		index = L"1";
-	return keyword + L" ps->material_pass(" + layout + L") " + op + L" " + index + tail;
+	// Edit the right subtree first so the original token offsets stay valid.
+	return rewrite_pass_comparisons(op->rhs.get(), profile, layout, expression) &&
+		(!op->lhs || rewrite_pass_comparisons(op->lhs.get(), profile, layout, expression));
+}
+
+bool translate_guard(wstring &line, const Profile &profile, const wstring &layout)
+{
+	const size_t start = line.starts_with(L"if ") ? 3 : line.starts_with(L"elif ") ? 5 : line.starts_with(L"else if ") ? 8 : 0;
+	if (start) {
+		auto expression = line.substr(start);
+		auto tree = CommandListExpression::parse_unbound(expression);
+		if (!tree || !rewrite_pass_comparisons(tree.get(), profile, layout, expression))
+			return false;
+		line.replace(start, wstring::npos, expression);
+	}
+	return !line.contains(L"$\\rabbitfx\\rabbitfx");
 }
 
 std::wstring read_profile(const Profile &profile)
@@ -533,19 +548,19 @@ void ConfigureRabbitFX(IniSections &sections, std::optional<uint64_t> provider)
 		for (auto &line : section.kv_vec) {
 			if (!usage.consumers.contains(line.ini_namespace))
 				continue;
-			const bool named = mentions_rabbitfx(line.raw_line) &&
-				lower(line.raw_line).find(L"$\\rabbitfx\\rabbitfx") != wstring::npos;
-			if (!named && (layout.empty() || (line.raw_line.find(profile->index) == wstring::npos &&
-				(profile != &efmi || line.raw_line.find(L"1718.2") == wstring::npos))))
+			const bool numeric = line.raw_line.contains(profile->index) || (profile == &efmi && line.raw_line.contains(L"1718.2"));
+			if (layout.empty() || (!numeric && !mentions_rabbitfx(line.raw_line)))
 				continue;
-			auto rewritten = translate_guard(line.raw_line, *profile, layout);
-			if (!rewritten.empty())
-				guards.emplace_back(&line, std::move(rewritten));
-			else if (named) {
+			auto rewritten = lower(line.raw_line);
+			if (!numeric && !rewritten.contains(L"$\\rabbitfx\\rabbitfx"))
+				continue;
+			if (!translate_guard(rewritten, *profile, layout)) {
 				LogWarning("RabbitFX: unsupported pass condition in [%S] %S, preserving original commands\n",
 					id.c_str(), line.raw_line.c_str());
 				return;
 			}
+			if (!iequals(rewritten, line.raw_line))
+				guards.emplace_back(&line, std::move(rewritten));
 		}
 	}
 	auto calls = plan_direct(sections, usage, layout);

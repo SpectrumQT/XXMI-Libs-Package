@@ -114,6 +114,9 @@ class TextureFlow:
                 if line.kind == "section":
                     split |= pending
                     pending = False
+                elif pending and line.text.split(maxsplit=1)[0].lower() in ("if", "elif", "else", "endif"):
+                    # Only the branch that executes SetTextures consumes the selection.
+                    split = True
                 elif key == "run":
                     call = line.value.lower()
                     if call in DIRECT_TEXTURE_CALLS:
@@ -186,6 +189,13 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
     uses_buffer = False
     consumes_buffer = False
     unmapped_uavs = set()
+
+    def material(fields: list[str]) -> str:
+        body = newline.join(fields)
+        name = "Material_" + hashlib.sha256((suffix + body).encode()).hexdigest()[:16]
+        definitions[name] = body
+        return name
+
     for line in ini.lines(source, included=True):
         key = (line.key or "").lower()
         value = (line.value or "").lower()
@@ -373,9 +383,11 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
             if direct == COMMAND + "settexturesvulkan" and not layout and not slots:
                 selector = "ps->srv_set(ps->srv_sampled(0)) == 1"
                 predicate = f"({condition}) && {selector}" if condition else selector
-            fields = [f"condition = {predicate}"] if predicate else []
+            common = [f"condition = {predicate}"] if predicate else []
             if layout:
-                fields.append(f"layout = {layout.name}")
+                common.append(f"layout = {layout.name}")
+            fields = common.copy()
+            separate_mask = indirect and "cutout" in pending and "emission" in pending
             if bound:
                 fields.append(f"emission_source = {signal}")
                 consumes_buffer = True
@@ -384,20 +396,30 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
                 if resource is None:
                     continue
                 optional = " optional" if indirect and not effects else ""
-                fields.append(f"{role} = {resource}{optional}")
+                if not separate_mask or role != "cutout":
+                    fields.append(f"{role} = {resource}{optional}")
                 if indirect and not direct:
                     reset.append(f"{resource} = {DEFAULTS.get(role, 'null')}")
                 if role in slots:
                     fields.append(f"{role}_slot = {slots[role]}")
-            body = newline.join(fields)
-            name = "null"
-            if any(pending.values()):
-                name = "Material_" + hashlib.sha256((suffix + body).encode()).hexdigest()[:16]
-                definitions[name] = body
             indent = source[source.rfind("\n", 0, start) + 1:start]
             command = "material_color" if color else "material_effects" if effects else "material_textures"
             commands = [f"run = {prepare}"] if prepare and not effects else []
-            replacement = (newline + indent).join([*commands, f"{command} = {name}", *reset])
+            if separate_mask:
+                mask = f"cutout = {pending['cutout']}"
+                commands.extend([
+                    f"if {pending['emission']} !== null && {pending['cutout']} !== null",
+                    f"    material_effects = {material([*fields, mask])}",
+                    f"elif {pending['emission']} !== null",
+                    f"    material_effects = {material(fields)}",
+                    "else",
+                    f"    material_effects = {material([*common, mask])}",
+                    "endif",
+                ])
+            else:
+                name = material(fields) if any(pending.values()) else "null"
+                commands.append(f"{command} = {name}")
+            replacement = (newline + indent).join([*commands, *reset])
             pending.clear()
             assignments.clear()
             indirect = False

@@ -517,9 +517,10 @@ followed by ordinary SetTextures calls, the loader can bind the materials
 directly. Conditional selection, shared command lists and cross-file references
 use the same resources until SetTextures consumes them. The API-specific
 helpers retain the selection. Reads of `vk_diffuse`, `vk_lightmap` and
-`vk_normalmap` refer to the current material binding. Leading
-`if ps == $\RabbitFX\RabbitFXMain` and similar `elif` or `!=` checks
-use the selected layout. The corresponding numeric filters are translated
+`vk_normalmap` refer to the current material binding. Comparisons such as
+`ps == $\RabbitFX\RabbitFXMain` and `ps != $\RabbitFX\RabbitFXShadow`
+use the selected layout, including inside compound `if` and `elif`
+conditions. The corresponding numeric filters are translated
 only within consumer namespaces. Avoid reusing those filter values for
 unrelated comparisons there.
 
@@ -557,6 +558,8 @@ A skipped file gives exit status 1, even if other files were converted.
 The converter maps `SetTextures`, `Run` and `ColorShift` separately. It supports direct
 resource references, conditional resource selection, GlowMap, brightness,
 HSV adjustments, interpolation, BLENDMODE and FXMap alpha cutout.
+When a branch selects only one of GlowMap and FXMap, `Run` applies
+the available effect. Only an executed `SetTextures` consumes the selection.
 Direct `SetTexturesDX12` and `SetTexturesVulkan` calls preserve the selected
 resources across calls. The regular `SetTextures` entry point consumes
 and clears the selection. Supply a matching layout or explicit slots for

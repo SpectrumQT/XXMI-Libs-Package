@@ -207,7 +207,7 @@ int main(int argc, char **argv)
 	// --lowmip: the texture is filled by vkCmdCopyImage from the second level
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
-	bool lowmip = false, bc5_fixture = false, bc7_fixture = false;
+	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
 	// --wide: with --lowmip, that one is 4x1 and the texture 2x1, a side of
@@ -340,6 +340,8 @@ int main(int argc, char **argv)
 			bc7_fixture = true;
 		else if (!strcmp(argv[i], "--lowmip"))
 			lowmip = true;
+		else if (!strcmp(argv[i], "--material-array"))
+			material_array = true;
 		else if (!strcmp(argv[i], "--wide"))
 			wide = true;
 		else if (!strcmp(argv[i], "--upload") && i + 1 < argc && (!strcmp(argv[i + 1], "late")
@@ -830,7 +832,7 @@ int main(int argc, char **argv)
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layout));
 
 	// What the fragment shader samples, in a set of its own
-	VkDescriptorSetLayoutBinding texture_bindings[2] = {};
+	VkDescriptorSetLayoutBinding texture_bindings[3] = {};
 	VkDescriptorSetLayout set_layouts[2];
 	texture_bindings[0].binding = 2;
 	texture_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -840,13 +842,17 @@ int main(int argc, char **argv)
 	texture_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	texture_bindings[1].descriptorCount = 1;
 	texture_bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	texture_bindings[2] = texture_bindings[0];
+	texture_bindings[2].binding = 5;
+	const uint32_t texture_count = material_array ? 3 : 2;
+	set_layout_info.bindingCount = texture_count;
 	set_layout_info.pBindings = texture_bindings;
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layouts[1]));
 	set_layouts[0] = set_layout;
 
 	const uint32_t extra_sets = reset_sets > 0 ? (uint32_t)reset_sets : 0;
 	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 + extra_sets },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count - 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
 	VkDescriptorPoolCreateInfo descriptor_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorPool descriptor_pool;
 	descriptor_pool_info.maxSets = 2 + extra_sets;
@@ -1239,7 +1245,7 @@ int main(int argc, char **argv)
 
 	VkDescriptorImageInfo texture_image = { VK_NULL_HANDLE, texture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorImageInfo texture_sampler = { sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
-	VkWriteDescriptorSet texture_writes[2] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }, { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET } };
+	VkWriteDescriptorSet texture_writes[3] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }, { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET } };
 	texture_writes[0].dstSet = descriptor_sets[1];
 	texture_writes[0].dstBinding = 2;
 	texture_writes[0].descriptorCount = 1;
@@ -1250,7 +1256,16 @@ int main(int argc, char **argv)
 	texture_writes[1].descriptorCount = 1;
 	texture_writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	texture_writes[1].pImageInfo = &texture_sampler;
-	vk.UpdateDescriptorSets(device, 2, texture_writes, 0, NULL);
+	VkDescriptorImageInfo array_image = texture_image;
+	if (material_array) {
+		auto array_view = texture_view_info;
+		array_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+		CHECK(vk.CreateImageView(device, &array_view, NULL, &array_image.imageView));
+		texture_writes[2] = texture_writes[0];
+		texture_writes[2].dstBinding = 5;
+		texture_writes[2].pImageInfo = &array_image;
+	}
+	vk.UpdateDescriptorSets(device, texture_count, texture_writes, 0, NULL);
 
 	CHECK(vk.MapMemory(device, pool_memory, 0, VK_WHOLE_SIZE, 0, &pool_mapped));
 	memset(pool_mapped, 0xcd, 65536);
@@ -1688,9 +1703,10 @@ int main(int argc, char **argv)
 		if (reset_sets >= 0) {
 			CHECK(vk.ResetDescriptorPool(device, descriptor_pool, 0));
 			CHECK(vk.AllocateDescriptorSets(device, &set_info, descriptor_sets));
-			texture_writes[0].dstSet = texture_writes[1].dstSet = descriptor_sets[1];
+			for (uint32_t n = 0; n < texture_count; ++n)
+				texture_writes[n].dstSet = descriptor_sets[1];
 			bones_write.dstSet = constants_write.dstSet = descriptor_sets[0];
-			vk.UpdateDescriptorSets(device, 2, texture_writes, 0, NULL);
+			vk.UpdateDescriptorSets(device, texture_count, texture_writes, 0, NULL);
 			vk.UpdateDescriptorSets(device, 1, &bones_write, 0, NULL);
 			vk.UpdateDescriptorSets(device, 1, &constants_write, 0, NULL);
 			if (extra_sets) {

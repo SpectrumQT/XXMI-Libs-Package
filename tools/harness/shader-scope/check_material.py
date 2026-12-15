@@ -40,11 +40,11 @@ REFERENCES = {
     "physical": ("automatic", "expression", "migrated", "retained", "migrated_discard", "migrated_layout",
                  "migrated_alias", "migrated_profile", "profile_refresh", "migrated_role", "migrated_forward",
                  "migrated_optional", "migrated_helper", "profile_role", "compat_direct", "compat_forward", "compat_role",
-                 "compat_helper"),
+                 "compat_helper", "migrated_branch"),
     "skip": ("cutout", "combined", "threshold_high", "bloom_missing_cutout", "profile_effect", "signal_cutout", "compat_combined"),
     "emission": ("scaled", "migrated_effect", "tint", "hue", "migrated_hsv", "migrated_slot", "bloom_primary",
                  "signal_rgb", "signal_restore", "signal_shift", "signal_buffer", "migrated_signal", "compat_effect", "compat_hsv", "compat_mask_empty",
-                 "compat_wwmi_reset"),
+                 "compat_wwmi_reset", "migrated_conditional_mask"),
     "maximum": ("migrated_blend", "compat_blend"),
     "yellow": ("signal_max",),
     "bias_reference": ("bias_layout", "migrated_bias", "bias_reset", "bias_inactive"),
@@ -231,7 +231,7 @@ def main():
             comparisons["color_second_green"] = ("color_second_shift",)
         if api == "dx11":
             comparisons["physical"] += ("migrated_efmi", "migrated_efmi_clipped", "migrated_wwmi_eye", "branch_pair",
-                                        "compat_efmi", "compat_wwmi_eye")
+                                        "compat_efmi", "compat_efmi_compound", "compat_wwmi_eye")
             comparisons["emission"] += ("signal_retained",)
         cases = [*comparisons, *(name for group in comparisons.values() for name in group)]
         if api == "dx11":
@@ -240,7 +240,7 @@ def main():
             fixture = case.replace("compat_", "migrated_", 1)
             profile = "auto"
             if case.startswith("compat_"):
-                profile = {"compat_efmi": "EFMI", "compat_wwmi_eye": "auto", "compat_wwmi_reset": "WWMI",
+                profile = {"compat_efmi": "EFMI", "compat_efmi_compound": "EFMI", "compat_wwmi_eye": "auto", "compat_wwmi_reset": "WWMI",
                            "compat_helper": "EFMI" if api == "vk" else "WWMI"}.get(case, "generic")
             bias = "bias" in case
             color = "color" in case
@@ -318,6 +318,8 @@ dcl_resource_texture2d (float,float,float,float) t127
                     shutil.copy2(harness / "vk/bin/ps_bias.spv", directory / "ps.spv")
                 # Vulkan compiles patched pipelines asynchronously after the first draw.
                 options = ["--pool", "--frames", "60", "--min-seconds", "0.5"]
+                if bias:
+                    options.append("--material-array")
                 for name in ("tri_vb.buf", "tri_ib.buf"):
                     shutil.copy2(harness / "vk/case/Mods" / name, mods)
                 trigger = VK_TRIGGER
@@ -527,6 +529,11 @@ run = CommandList\RabbitFX\SetTextures""",
                 "migrated_combined": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
 Resource\RabbitFX\FXMap = ref ResourceMask
 run = CommandList\RabbitFX\Run""",
+                "migrated_conditional_mask": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
+if $gain < 0
+    Resource\RabbitFX\FXMap = ref ResourceMask
+endif
+run = CommandList\RabbitFX\Run""",
                 "migrated_mask_empty": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
 Resource\RabbitFX\FXMap = null
 run = CommandList\RabbitFX\Run""",
@@ -539,6 +546,12 @@ if $\RabbitFX\vk_diffuse >= 0
     ps-t[$\RabbitFX\vk_diffuse] = ref ResourceAlbedo
 endif""",
                 "migrated_forward": forward,
+                "migrated_branch": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+if $gain < 0
+    run = CommandList\RabbitFX\SetTextures
+else
+    run = CommandList\RabbitFX\SetTextures
+endif""",
                 "migrated_forward_clear": forward + "\n" + r"run = CommandList\RabbitFX\SetTextures",
                 "migrated_optional": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 if $gain < 0
@@ -617,6 +630,10 @@ endif""",
 endif""",
                 "migrated_efmi_clipped": r"""if ps == $\RabbitFX\RabbitFXMain
     Resource\RabbitFX\Diffuse = ref ResourceGreen
+    run = CommandList\RabbitFX\SetTextures
+endif""",
+                "migrated_efmi_compound": r"""if (ps==$\RabbitFX\RabbitFXMain) || (ps==1718.2 && $gain > 0)
+    Resource\RabbitFX\DiscardMap = ref ResourceGreen
     run = CommandList\RabbitFX\SetTextures
 endif""",
                 "migrated_efmi": r"""if ps == 1718.2

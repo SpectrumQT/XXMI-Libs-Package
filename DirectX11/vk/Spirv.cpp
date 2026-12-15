@@ -426,6 +426,10 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 				// Type, result id, what it is of
 				if (count >= 4 && ins[2] < ids.size() && ins[3] < ids.size())
 					origins[ins[2]] = ids[ins[3]].op == OpVariable ? ins[3] : origins[ins[3]];
+				if (op == OpSampledImage && count >= 5 && ins[2] < ids.size()) {
+					result = ins[2];
+					first = 3;
+				}
 				break;
 			case OpKill:
 			case OpTerminateInvocation:
@@ -437,8 +441,12 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 				if (op < OpImageSampleImplicitLod || op > OpImageDrefGather || count < 4 || ins[3] >= ids.size())
 					break;
 				first = ids[ins[3]].op == OpVariable ? ins[3] : origins[ins[3]];
-				if (op == OpImageSampleImplicitLod || op == OpImageSampleExplicitLod)
-					info->samples.push_back({first, info->discard_count, op == OpImageSampleImplicitLod && count >= 7 && (ins[5] & 1u)});
+				if (op == OpImageSampleImplicitLod || op == OpImageSampleExplicitLod) {
+					const auto &image = ids[ins[3]];
+					const uint32_t sampler = image.op == OpSampledImage ? image.operands[1] : 0;
+					info->samples.push_back({first, info->discard_count, ins[2], sampler,
+						op == OpImageSampleImplicitLod && count >= 7 && (ins[5] & 1u)});
+				}
 				if (first != NONE && std::find(sampled.begin(), sampled.end(), first) == sampled.end())
 					sampled.push_back(first);
 				first = 0;
@@ -507,5 +515,9 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 		}
 		variable = ids[variable].described;
 	}
+	std::erase_if(info->samples, [&](const auto &sample) {
+		const auto &image = info->bindings[sample.binding];
+		return image.dim != 1 || image.arrayed;
+	});
 	info->valid = true;
 }

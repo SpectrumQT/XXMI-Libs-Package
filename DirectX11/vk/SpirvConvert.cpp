@@ -505,7 +505,7 @@ bool same_path(const std::wstring &a, const std::wstring &b)
 
 // The groups of the ini lines a recipe wrote, the way IniHandler.cpp reads
 // them, under that prefix. Adds none if any fails.
-bool build_groups(const SpirvConverted &converted, ShaderRegexGroups *groups, std::string *why, std::optional<unsigned> material_slot = {})
+bool build_groups(const SpirvConverted &converted, ShaderRegexGroups *groups, std::string *why, const PixelMapPatch *material = nullptr)
 {
 	struct Written {
 		std::map<std::wstring, std::string> main;
@@ -589,7 +589,11 @@ bool build_groups(const SpirvConverted &converted, ShaderRegexGroups *groups, st
 
 		made.ini_section = entry.first;
 		made.text_hash = text_hash;
-		made.spirv_material_slot = material_slot;
+		if (material) {
+			made.spirv_material_slot = material->mask;
+			if (material->kind == PixelMapPatch::Kind::Sample)
+				made.spirv_sample_key = material->sample_key();
+		}
 		made.shader_models = words(entry.second.main[L"shader_model"]);
 		made.temp_regs = words(entry.second.main[L"temps"]);
 		for (const std::string &line : entry.second.declarations) {
@@ -1017,16 +1021,6 @@ bool RegisterSpirvMaterialMap(const PixelMapPatch &patch, ShaderRegexGroups *gro
 	const unsigned location = patch.automatic_uv() ? 0 : patch.input - 1;
 	if (patch.kind == PixelMapPatch::Kind::Sample) {
 		const auto name = std::format("[ShaderRegexBuiltinMaterialTexture{:02}", 2 * PixelMapPatch::sample_limit - 1 - patch.sample_key());
-		const std::string op = patch.bias_only ? "OpImageSampleImplicitLod" : "OpImageSample(?:Implicit|Explicit)Lod";
-		const std::string tail = patch.bias_only ? R"( [^\n]*\hBias[^\n]*)" : R"( [^\n]*)";
-		// Only numeric sampled-image IDs belong to the original program.
-		const auto read = R"(^%\w+ = )" + op + R"( %zz_v4float %\d+)" + tail;
-		std::string sample = R"(\A(?<head>)";
-		for (unsigned i = 0; i < patch.sample_index; ++i)
-			sample += R"((?>[\s\S]*?)" + read + R"(\n))";
-		const auto gap = "(?:(?!" + read + R"()[^\n]*\n)*?)";
-		sample += gap + R"(^(?<pair>%\d+) = OpSampledImage %zz_sampled_image2d_float %\w+ (?<sampler>%\w+)\n)"
-			+ gap + R"()(?<result>%\w+) = (?<op>)" + op + R"( %zz_v4float )\k<pair>(?<tail>)" + tail + ")$";
 		converted.lines = {
 			name + "]",
 			"shader_model = ps_5_0",
@@ -1034,10 +1028,10 @@ bool RegisterSpirvMaterialMap(const PixelMapPatch &patch, ShaderRegexGroups *gro
 			name + ".InsertDeclarations]",
 			std::format("dcl_resource_texture1d (float,float,float,float) t{}", patch.ini),
 			std::format("dcl_resource_texture2d (float,float,float,float) t{}", patch.mask),
-			name + ".SpirvPatternA]",
-			sample,
-			name + ".SpirvPatternA.Replace]",
-			"${head}${original} = ${op}${pair}${tail}\\n",
+			name + ".SpirvPatternSample]",
+			R"(^(?<result>%\d+) = (?<op>OpImageSample(?:Implicit|Explicit)Lod %zz_v4float )(?<pair>%\d+)(?<tail> [^\n]*)$)",
+			name + ".SpirvPatternSample.Replace]",
+			"${original} = ${op}${pair}${tail}\\n",
 			"${ptr} = OpAccessChain %zz_ptr_Uniform_v4float %IniParams ${zero} ${index}\\n",
 			"${row} = OpLoad %zz_v4float ${ptr}\\n",
 			"${flag} = OpCompositeExtract %zz_float ${row} 0\\n",
@@ -1063,7 +1057,7 @@ bool RegisterSpirvMaterialMap(const PixelMapPatch &patch, ShaderRegexGroups *gro
 			std::to_string(patch.mask), std::to_string(location), std::to_string(patch.channel),
 			std::format("{}", patch.threshold), "24" }, { "material" });
 	std::string why;
-	if (build_groups(converted, groups, &why, patch.mask))
+	if (build_groups(converted, groups, &why, &patch))
 		return true;
 	LogInfo("Material: %s\n", why.c_str());
 	return false;

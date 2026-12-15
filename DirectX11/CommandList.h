@@ -2482,6 +2482,7 @@ public:
 	std::vector<ExpressionStep> steps;
 
 	bool parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope);
+	static std::shared_ptr<CommandListEvaluatable> parse_unbound(const wstring &expression);
 	float evaluate(CommandListState *state, HackerDevice *device=NULL);
 	bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT);
 	bool optimise(HackerDevice *device);

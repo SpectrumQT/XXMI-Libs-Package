@@ -71,6 +71,7 @@ struct SpirvInfo {
 	std::vector<uint32_t> sampled;
 	struct Sample {
 		uint32_t binding, discards;
+		uint32_t result, sampler;
 		bool biased;
 	};
 	std::vector<Sample> samples;

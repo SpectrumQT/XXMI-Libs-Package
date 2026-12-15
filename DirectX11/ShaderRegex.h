@@ -268,6 +268,7 @@ public:
 	ShaderRegexPatterns spirv_patterns;
 	std::vector<SpirvDeclaration> spirv_declarations;
 	std::optional<unsigned> spirv_material_slot;
+	std::optional<unsigned> spirv_sample_key;
 
 	// DxilPattern* subsections rewrite the DXC disassembly of a D3D12 game's
 	// DXIL shader. InsertDeclarations may add shader resources in space 0.

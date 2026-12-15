@@ -23,8 +23,10 @@ and cover red-channel masking, independent cleanup, missing samples and
 D3D12 sample selection. Shared layout checks cover nested shader queries,
 computed slots, duplicate and missing destinations, active slot lookup,
 property changes and separate texture and effect commands. Conditional and
-cross-file selection checks verify missing optional inputs and the reset
-after consuming a texture. Direct helper calls reuse the selected texture
+cross-file selection checks verify missing optional inputs, selection
+before mutually exclusive calls, and the reset after consuming a texture.
+The conditional FXMap case checks that a missing mask preserves emission.
+Direct helper calls reuse the selected texture
 twice. The Vulkan helper also leaves textures outside set 1 unchanged
 when its automatic selection is used on a D3D shader.
 File checks exercise preview, backup
@@ -49,6 +51,8 @@ cases use two biased reads and an explicit LOD read of the same texture.
 They compare a partial override, a two-map discard and restoration with
 direct bindings. The D3D11 case inserts a legacy sample before the game's
 lookups to check that the two overrides retain their original indices.
+The Vulkan case samples a 2D array between the biased reads to check
+that only non-array 2D reads count toward either sample index.
 The mixed fixture addresses the same texture by absolute and bias index.
 A converted SpecialMap replaces only the final explicit LOD sample.
 A disabled supplement leaves the base map intact. The D3D11 branch

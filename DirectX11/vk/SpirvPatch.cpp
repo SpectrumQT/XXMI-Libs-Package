@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <expected>
 #include <fstream>
 #include <set>
@@ -10,6 +11,7 @@
 #include <utility>
 #include <unordered_map>
 
+#include "Spirv.h"
 #include "SpirvConvert.h"
 #include "SpirvPatchCache.h"
 #include "SpirvTools.h"
@@ -557,6 +559,24 @@ struct Candidate {
 	const ShaderRegexGroup *group;
 };
 
+bool patch_sample(std::string &text, const SpirvInfo::Sample *sample, const ShaderRegexPattern &pattern,
+		std::string &replacement, ShaderRegexScratch &scratch)
+{
+	if (!sample || !sample->sampler)
+		return false;
+	auto pos = text.find("\n%" + std::to_string(sample->result) + " = ");
+	if (pos == text.npos)
+		return false;
+	++pos;
+	const auto length = text.find('\n', pos) - pos;
+	auto instruction = text.substr(pos, length);
+	substitute_shader_regex_temp(replacement, "sampler", "%" + std::to_string(sample->sampler));
+	if (!pattern.patch_with(&instruction, replacement, scratch))
+		return false;
+	text.replace(pos, length, instruction);
+	return true;
+}
+
 SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const char *entry,
 		const std::vector<Candidate> &candidates, unsigned ini_params, bool keep_text, SpirvPatched *patched, std::string *why)
 {
@@ -605,6 +625,21 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 	if (keep_text)
 		patched->before = text;
 
+	// Select original instruction IDs before any group inserts additional samples.
+	SpirvInfo info;
+	constexpr auto limit = PixelMapPatch::sample_limit;
+	std::array<const SpirvInfo::Sample *, 2 * limit> samples{};
+	if (std::ranges::any_of(candidates, [](const auto &item) { return item.group->spirv_sample_key.has_value(); })) {
+		SpirvReflect(code.data(), code.size(), &info);
+		unsigned biased = 0, index = 0;
+		for (const auto &sample : info.samples) {
+			if (sample.biased && biased < limit)
+				samples[biased++] = &sample;
+			if (index < limit)
+				samples[limit + index++] = &sample;
+		}
+	}
+
 	ShaderRegexScratch scratch;
 	for (const Candidate &candidate : candidates) {
 		std::string saved = text, replace;
@@ -617,7 +652,10 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 				replace = pattern.replace;
 				for (const std::string &temp : candidate.group->temp_regs)
 					substitute_shader_regex_temp(replace, temp, "%zz" + std::to_string(candidate.ordinal) + "_" + temp);
-				applied = pattern.patch_with(&text, replace, scratch);
+				if (candidate.group->spirv_sample_key && entry.first == L"SpirvPatternSample")
+					applied = patch_sample(text, samples[*candidate.group->spirv_sample_key], pattern, replace, scratch);
+				else
+					applied = pattern.patch_with(&text, replace, scratch);
 			} else {
 				applied = pattern.matches(text, scratch);
 			}

@@ -215,7 +215,7 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
                 branch_depth += 1
             elif keyword == "endif":
                 branch_depth -= 1
-        if passes and layout and line.section and not pending and not bound:
+        if passes and layout and line.section and not bound:
             words = line.text.split(maxsplit=4)
             if (len(words) >= 4 and words[0].lower() in ("if", "elif") and words[1].lower() == "ps"
                     and words[2] in ("==", "!=") and words[3].lower() in passes
@@ -225,6 +225,7 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
                 query = f"ps->material_pass({layout.name}) {words[2]} {passes[words[3].lower()]}"
                 offset = line.end - len(line.text)
                 edits.append((offset + begin, offset + end, query))
+                indirect |= bool(pending)
                 continue
         uav = key.startswith("ps-u") and key[4:].isdecimal()
         if buffer and buffer.resource in line.text.lower() and line.kind != "section":

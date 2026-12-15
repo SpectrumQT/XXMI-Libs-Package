@@ -39,6 +39,8 @@ enum : uint32_t {
 	OP_FUNCTION_PARAMETER = 55,
 	OP_VARIABLE = 59,
 	OP_DECORATE = 71,
+	OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87,
+	OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88,
 	OP_LINE = 8,
 	OP_NO_LINE = 317,
 	OP_LABEL = 248,
@@ -559,12 +561,10 @@ struct Candidate {
 	const ShaderRegexGroup *group;
 };
 
-bool patch_sample(std::string &text, const SpirvInfo::Sample *sample, const ShaderRegexPattern &pattern,
-		std::string &replacement, ShaderRegexScratch &scratch)
+bool patch_sample(std::string &text, uint32_t result_id, const ShaderRegexPattern &pattern,
+		const std::string &replacement, ShaderRegexScratch &scratch)
 {
-	if (!sample || !sample->sampler)
-		return false;
-	const auto result = std::to_string(sample->result);
+	const auto result = std::to_string(result_id);
 	const auto definition = "\n%" + result + " = ";
 	auto pos = text.find(definition);
 	if (pos != text.npos && std::string_view(text).substr(pos + definition.size()).starts_with("OpFunctionCall "))
@@ -574,7 +574,6 @@ bool patch_sample(std::string &text, const SpirvInfo::Sample *sample, const Shad
 	++pos;
 	const auto length = text.find('\n', pos) - pos;
 	auto instruction = text.substr(pos, length);
-	substitute_shader_regex_temp(replacement, "sampler", "%" + std::to_string(sample->sampler));
 	if (!pattern.patch_with(&instruction, replacement, scratch))
 		return false;
 	text.replace(pos, length, instruction);
@@ -685,9 +684,24 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 				replace = pattern.replace;
 				for (const std::string &temp : candidate.group->temp_regs)
 					substitute_shader_regex_temp(replace, temp, "%zz" + std::to_string(candidate.ordinal) + "_" + temp);
-				if (candidate.group->spirv_sample_key && entry.first == L"SpirvPatternSample")
-					applied = patch_sample(text, samples[*candidate.group->spirv_sample_key], pattern, replace, scratch);
-				else if (candidate.group->spirv_material_slot && entry.first.starts_with(L"SpirvPatternOutput"))
+				if (candidate.group->spirv_sample_key && entry.first == L"SpirvPatternSample") {
+					const auto *sample = samples[*candidate.group->spirv_sample_key];
+					applied = sample && sample->sampler;
+					if (applied) {
+						substitute_shader_regex_temp(replace, "sampler", "%" + std::to_string(sample->sampler));
+						applied = patch_sample(text, sample->result, pattern, replace, scratch);
+					}
+				} else if (candidate.group->spirv_color_sample && entry.first == L"SpirvPatternB") {
+					unsigned index = 0;
+					applied = false;
+					for (const auto &instruction : module.instructions) {
+						if ((instruction.opcode == OP_IMAGE_SAMPLE_IMPLICIT_LOD || instruction.opcode == OP_IMAGE_SAMPLE_EXPLICIT_LOD) &&
+						    index++ == *candidate.group->spirv_color_sample) {
+							applied = instruction.words >= 5 && patch_sample(text, module.operands(instruction)[1], pattern, replace, scratch);
+							break;
+						}
+					}
+				} else if (candidate.group->spirv_material_slot && entry.first.starts_with(L"SpirvPatternOutput"))
 					applied = patch_output_stores(text, pattern, replace, scratch);
 				else
 					applied = pattern.patch_with(&text, replace, scratch);

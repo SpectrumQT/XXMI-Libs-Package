@@ -447,8 +447,8 @@ static std::vector<std::string> texture_instructions(std::string_view text)
 		if (end == text.npos)
 			break;
 		const auto line = text.substr(pos, end + 1 - pos);
-		if (line.starts_with("sample_indexable(texture2d)") || line.starts_with("sample_b_indexable(texture2d)") ||
-		    line.starts_with("sample_l_indexable(texture2d)") || line.starts_with("sample_d_indexable(texture2d)"))
+		if (line.starts_with("sample_indexable(") || line.starts_with("sample_b_indexable(") ||
+		    line.starts_with("sample_l_indexable(") || line.starts_with("sample_d_indexable("))
 			samples.emplace_back(line);
 		pos = end + 1;
 	}
@@ -459,10 +459,11 @@ static bool patch_sample(std::string &text, const ShaderRegexPattern &pattern, c
 		ShaderRegexScratch &scratch, std::span<const std::string> samples, const PixelMapPatch &patch)
 {
 	auto index = patch.sample_index;
-	if (patch.bias_only) {
-		unsigned bias = 0;
+	if (patch.kind == PixelMapPatch::Kind::Sample) {
+		unsigned ordinal = 0;
 		for (index = 0; index < samples.size(); ++index)
-			if (samples[index].starts_with("sample_b_") && bias++ == patch.sample_index)
+			if (samples[index].contains("_indexable(texture2d)") &&
+			    (!patch.bias_only || samples[index].starts_with("sample_b_")) && ordinal++ == patch.sample_index)
 				break;
 	}
 	if (index >= samples.size())
@@ -519,7 +520,7 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 			substitute_temp_regs(replacement, &temp_regs, dcl_temps);
 			if (automatic_uv)
 				substitute_shader_regex_temp(replacement, "texcoord", "v" + std::to_string(texcoord));
-			*match = *patch = pixel_map && pixel_map->kind == PixelMapPatch::Kind::Sample
+			*match = *patch = pixel_map && pixel_map->targets_sample()
 				? patch_sample(*asm_text, *pattern, replacement, scratch, samples, *pixel_map)
 				: pattern->patch_with(asm_text, replacement, scratch);
 		}
@@ -755,6 +756,7 @@ struct ShaderRegexCandidates {
 	uint64_t configuration = 0;
 	bool needs_text = false;
 	bool needs_samples = false;
+	bool color_shift = false;
 	std::vector<ShaderRegexGroup*> groups;
 };
 
@@ -783,6 +785,7 @@ void index_shader_regex_groups(uint32_t settings)
 			candidates.configuration = fnv_64_buf(&key, sizeof(key), candidates.configuration);
 			candidates.needs_text |= !group.patterns.empty();
 			candidates.needs_samples |= group.pixel_map && group.pixel_map->kind == PixelMapPatch::Kind::Sample;
+			candidates.color_shift |= group.pixel_map && group.pixel_map->kind == PixelMapPatch::Kind::ColorShift;
 			candidates.groups.push_back(&group);
 		}
 	}
@@ -956,7 +959,7 @@ bool PatchMaterialDxbc(const Dx12ShaderInfo &shader, std::vector<const ShaderReg
 		ShaderRegexScratch scratch;
 		const auto texcoord = material_texcoord({static_cast<const BYTE*>(shader.bytecode), shader.size});
 		const auto samples = std::ranges::any_of(groups, [](const auto *g) {
-			return g->pixel_map && g->pixel_map->kind == PixelMapPatch::Kind::Sample;
+			return g->pixel_map && g->pixel_map->targets_sample();
 		}) ? texture_instructions(text) : std::vector<std::string>{};
 		std::erase_if(groups, [&](const ShaderRegexGroup *group) {
 			bool matched, patched;
@@ -987,12 +990,11 @@ bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type
 	std::bitset<2 * PixelMapPatch::sample_limit> matched_samples;
 	if (candidates.needs_samples) {
 		ShaderBindings bindings;
-		if (get_shader_bindings_from_bytecode(bytecode.data(), bytecode.size(), &bindings)) {
+		if (get_shader_bindings_from_bytecode(bytecode.data(), bytecode.size(), &bindings))
 			matched_samples = MaterialSampleMask(bindings);
-			if (matched_samples.any())
-				samples = texture_instructions(*asm_text);
-		}
 	}
+	if (candidates.color_shift || matched_samples.any())
+		samples = texture_instructions(*asm_text);
 	const auto texcoord = material_effects && shader_model.starts_with("ps_") ? material_texcoord(bytecode) : UINT_MAX;
 	for (uint32_t j = 0; j < groups.size(); j++) {
 		auto *group = groups[j];

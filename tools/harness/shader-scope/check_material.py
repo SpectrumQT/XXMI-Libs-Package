@@ -230,7 +230,10 @@ def main():
             comparisons["original"] += ("migrated_other_set",)
         if api in ("dxil", "dxbc"):
             comparisons["color_second_green"] = ("color_second_shift",)
+        if api != "dxbc":
+            comparisons["color_green"] += ("color_preceding",)
         if api == "dx11":
+            comparisons["skip"] += ("migrated_efmi_pending",)
             comparisons["physical"] += ("migrated_efmi", "migrated_efmi_clipped", "migrated_wwmi_eye", "branch_pair", "branch_direct",
                                         "compat_efmi", "compat_efmi_compound", "compat_wwmi_eye")
             comparisons["emission"] += ("signal_retained",)
@@ -303,6 +306,9 @@ shader_model = ps_5_0
 dcl_output
 
 [ShaderRegexLegacyResources.InsertDeclarations]
+dcl_resource_texture2d (float,float,float,float) t89
+dcl_resource_texture2darray (float,float,float,float) t88
+dcl_resource_buffer (float,float,float,float) t87
 dcl_resource_texture2d (float,float,float,float) t126
 dcl_resource_texture2d (float,float,float,float) t127
 """)
@@ -485,6 +491,45 @@ color_mask = ResourceRed
 hue = 120
 interpolate = 0
 """)
+            if case == "color_preceding":
+                if api == "dx11":
+                    text(mods / "legacy.ini", r"""[ShaderRegexPreceding]
+shader_model = ps_5_0
+temps = other
+
+[ShaderRegexPreceding.Pattern]
+(?<base>^sample_l_indexable\(texture2d\)[^\n]*\n)
+
+[ShaderRegexPreceding.Pattern.Replace]
+sample_l_indexable(texture2d)(float,float,float,float) ${other}.xyzw, v0.xyxx, t125.xyzw, s0, l(0.0)\n
+${base}
+
+[ShaderRegexPreceding.InsertDeclarations]
+dcl_resource_texture2d (float,float,float,float) t125
+""")
+                elif api == "dxil":
+                    text(mods / "legacy.ini", r"""[ShaderRegexPreceding]
+shader_model = ps_6_0
+dx12_match_registers = t0 t1
+
+[ShaderRegexPreceding.DxilPattern]
+(?<base>^  %\d+(?<sample> = call %dx\.types\.ResRet\.f32 @dx\.op\.sample[^\n]*\n))
+
+[ShaderRegexPreceding.DxilPattern.Replace]
+%zz_unused${sample}${base}
+""")
+                else:
+                    with (directory / "d3dx.ini").open("a", encoding="utf-8") as config:
+                        config.write(r"""
+[ShaderRegexAhead]
+shader_model = ps_5_0
+
+[ShaderRegexAhead.SpirvPattern]
+(?<base>^%\d+(?<sample> = OpImageSampleImplicitLod [^\n]*\n))
+
+[ShaderRegexAhead.SpirvPattern.Replace]
+%zz_unused${sample}${base}
+""")
             if case == "color_replacement":
                 text(mods / "replacement.ini", """namespace = Sample
 [TextureLayoutReplacement]
@@ -599,6 +644,7 @@ endif""",
                 "color_green": f"ps-t{slot} = ref ResourceGreen",
                 "color_red": red,
                 "color_shift": shift,
+                "color_preceding": shift,
                 "color_replacement": f"""ps-t{slot} = ref ResourceBlue
 material_textures = MaterialReplacement
 material_color = MaterialColor""",
@@ -669,6 +715,12 @@ endif""",
                 "migrated_efmi_compound": r"""if (ps==$\RabbitFX\RabbitFXMain) || (ps==1718.2 && $gain > 0)
     Resource\RabbitFX\DiscardMap = ref ResourceGreen
     run = CommandList\RabbitFX\SetTextures
+endif""",
+                "migrated_efmi_pending": r"""ps-t0 = ref ResourceGreen
+Resource\RabbitFX\GlowMap = ref ResourceGreen
+if ps == 1718.2
+    run = CommandList\RabbitFX\Run
+    handling = skip
 endif""",
                 "migrated_efmi": r"""if ps == 1718.2
     Resource\RabbitFX\DiscardMap = ref ResourceGreen

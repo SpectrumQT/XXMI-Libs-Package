@@ -244,6 +244,7 @@ struct PixelMapPatch {
 	bool bias_only = false;
 	static constexpr unsigned sample_limit = 32;
 	unsigned sample_key() const { return sample_index + (bias_only ? 0 : sample_limit); }
+	bool targets_sample() const { return kind == Kind::Sample || kind == Kind::ColorShift; }
 	bool signal = false;
 	unsigned bloom_index() const { return index + 1 + hsv; }
 	unsigned signal_index() const { return bloom_index() + (bloom_target >= 0); }
@@ -269,6 +270,7 @@ public:
 	std::vector<SpirvDeclaration> spirv_declarations;
 	std::optional<unsigned> spirv_material_slot;
 	std::optional<unsigned> spirv_sample_key;
+	std::optional<unsigned> spirv_color_sample;
 
 	// DxilPattern* subsections rewrite the DXC disassembly of a D3D12 game's
 	// DXIL shader. InsertDeclarations may add shader resources in space 0.

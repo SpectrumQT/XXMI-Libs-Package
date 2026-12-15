@@ -1183,6 +1183,8 @@ static const PixelMapPatch *install_patch(ShaderRegexGroup &group, const std::ws
 	group.text_hash = crc32c_hw(crc32c_hw(0, match.data(), match.size()), pattern.replace.data(), pattern.replace.size());
 	if (!output.empty())
 		group.text_hash = crc32c_hw(group.text_hash, output.data(), output.size());
+	if (patch.kind == PixelMapPatch::Kind::ColorShift)
+		group.text_hash = crc32c_hw(group.text_hash, &patch.sample_index, sizeof(patch.sample_index));
 	if (patch.kind == PixelMapPatch::Kind::Sample) {
 		// DX11 caches negative matches as well as patches, including branch_pair predicates.
 		constexpr uint32_t sample_analysis_version = 2;
@@ -1256,16 +1258,14 @@ static void register_material_map(Role role, unsigned mask, unsigned input, unsi
 	std::string match = std::format(
 		R"(\A(?![\s\S]*?dcl_resource(?!_texture1d \(float,float,float,float\) t{0}\n)[^\n]*\ht({0}|{1})\b)(?<head>[\s\S]*?dcl_input_ps\hlinear(?:\h(?:sample|centroid))?\hv{2}\.xyz?w?\n(?:dcl_[^\n]*\n)*?dcl_temps\h\d+\n(?:dcl_[^\n]*\n)*))",
 		ini, mask, patch.automatic_uv() ? R"(\d+)" : std::to_string(input));
-	std::string output = R"(\A)";
-	if (bloom_target >= 0)
-		output += std::format(R"((?=[\s\S]*?dcl_output\ho{}\.xyzw\n))", bloom_target);
-	output += std::format(R"((?<body>[\s\S]*?dcl_output\ho{}\.xyzw\n(?:(?!\bret(?:c_\w+)?\b)[\s\S])*)^ret$)", target);
-	if (color) {
-		output = R"(\A(?<body>)";
-		for (unsigned i = 0; i < color_sample; ++i)
-			output += R"((?>[\s\S]*?^\h*sample(?:_[bld])?_indexable\([^\n]*\n))";
-		output += R"((?>[\s\S]*?^\h*sample(?:_[bld])?_indexable\()texture2d\)\(float,float,float,float\)\h+(?<source>r\d+)\.xyzw?,[^\n]*\ht\d+\.xyz[xyzw],[^\n]*\n))";
-	}
+	std::string output;
+	if (emission) {
+		output = R"(\A)";
+		if (bloom_target >= 0)
+			output += std::format(R"((?=[\s\S]*?dcl_output\ho{}\.xyzw\n))", bloom_target);
+		output += std::format(R"((?<body>[\s\S]*?dcl_output\ho{}\.xyzw\n(?:(?!\bret(?:c_\w+)?\b)[\s\S])*)^ret$)", target);
+	} else if (color)
+		output = R"((?<body>^sample(?:_[bld])?_indexable\(texture2d\)\(float,float,float,float\)\h+(?<source>r\d+)\.xyzw?,[^\n]*\ht\d+\.xyz[xyzw],[^\n]*\n))";
 	if (!header.compile(&match) || ((emission || color) && !group.patterns[L"Sample"].compile(&output)) ||
 	    !RegisterSpirvMaterialMap(patch, &shader_regex_groups)) {
 		shader_regex_groups.erase(it);
@@ -1381,7 +1381,7 @@ static void register_material_map(Role role, unsigned mask, unsigned input, unsi
 		pattern.replace +=
 			"lt ${gate}.x, ${size}.w, ${gate}.y\n"
 			"discard_nz ${gate}.x\nendif\nendif\n";
-	effects[role] = install_patch(group, id, patch, match, pattern, emission || color ? output : std::string_view{}, hash);
+	effects[role] = install_patch(group, id, patch, match, pattern, output, hash);
 }
 
 static bool MaterialSampleMatches(const PixelMapPatch &patch, const ShaderBindings &bindings)
@@ -1418,18 +1418,44 @@ void RegisterMaterialEffects(uint32_t *hash)
 		return;
 	}
 	const int color_sample = GetIniInt(L"Rendering", L"material_color_sample", 0, nullptr);
+	std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> reserved;
+	reserved.set(G->IniParamsReg);
+	for (const auto &[id, group] : shader_regex_groups) {
+		if (std::ranges::none_of(group.shader_models, [](const auto &model) { return model.starts_with("ps_"); }))
+			continue;
+		for (const auto &line : group.declarations) {
+			unsigned reg;
+			if ((sscanf_s(line.c_str(), "dcl_resource_%*s (%*[^)]) t%u", &reg) == 1 ||
+			     sscanf_s(line.c_str(), "dcl_resource_%*s t%u", &reg) == 1) && reg < reserved.size())
+				reserved.set(reg);
+		}
+		for (const auto &declaration : group.dxil_declarations)
+			if (!declaration.sampler && !declaration.uav)
+				reserved.set(declaration.reg);
+		for (const auto &declaration : group.spirv_declarations)
+			if (declaration.kind == SpirvDeclarationKind::TEXTURE2D)
+				reserved.set(declaration.reg);
+	}
+	auto next_slot = [&] {
+		while (slot >= 0 && reserved[slot])
+			--slot;
+		return slot--;
+	};
 	for (auto role : { Cutout, Emission, ColorMask }) {
 		if (std::ranges::none_of(materials, [role](const auto &entry) {
 			return entry.second.textures[role].source != nullptr;
 		}))
 			continue;
-		if (slot == G->IniParamsReg)
-			--slot;
-		if (slot < 0 || (role == ColorMask && (color_sample < 0 || color_sample > 31))) {
-			LogInfo("Material: unavailable slot or invalid material_color_sample=%d\n", color_sample);
+		if (role == ColorMask && static_cast<unsigned>(color_sample) >= PixelMapPatch::sample_limit) {
+			LogInfo("Material: invalid material_color_sample=%d\n", color_sample);
 			continue;
 		}
-		register_material_map(role, slot--, uv + 1, target, role == Emission ? bloom : -1, color_sample, hash);
+		const int mask = next_slot();
+		if (mask < 0) {
+			LogInfo("Material: no texture slot for material map\n");
+			continue;
+		}
+		register_material_map(role, mask, uv + 1, target, role == Emission ? bloom : -1, color_sample, hash);
 	}
 	std::unordered_map<TextureLayout*, std::bitset<Count>> roles;
 	for (auto &[name, material] : materials) {
@@ -1458,27 +1484,15 @@ void RegisterMaterialEffects(uint32_t *hash)
 			}
 		}
 	}
-	if (std::ranges::none_of(sample_overrides, [](const auto &sample) { return !sample.filters.empty(); }))
-		return;
-	std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> reserved;
-	reserved.set(G->IniParamsReg);
-	for (const auto &[id, group] : shader_regex_groups) {
-		for (const auto &line : group.declarations) {
-			DxilDeclaration declaration{};
-			if (parse_dxil_declaration(line, &declaration) && !declaration.sampler && !declaration.uav && declaration.reg < reserved.size())
-				reserved.set(declaration.reg);
-		}
-	}
 	for (unsigned sample = 0; sample < std::size(sample_overrides); ++sample) {
 		if (sample_overrides[sample].filters.empty())
 			continue;
-		while (slot >= 0 && reserved[slot])
-			--slot;
-		if (slot < 0) {
+		const int mask = next_slot();
+		if (mask < 0) {
 			LogInfo("Material: no texture slot for sample override %u\n", sample);
 			break;
 		}
-		register_sample_override(sample, slot--, hash);
+		register_sample_override(sample, mask, hash);
 	}
 }
 

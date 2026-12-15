@@ -538,7 +538,8 @@ static bool patch_texture_sample(std::string &text, const Dx12ShaderInfo &shader
 	return false;
 }
 
-static bool patch_pixel_map(std::string &text, const Dx12ShaderInfo &shader, const PixelMapPatch &patch, size_t ordinal)
+static bool patch_pixel_map(std::string &text, const std::string &original_shader, const Dx12ShaderInfo &shader,
+		const PixelMapPatch &patch, size_t ordinal)
 {
 	if (patch.kind == PixelMapPatch::Kind::Sample)
 		return patch_texture_sample(text, shader, patch);
@@ -576,13 +577,15 @@ static bool patch_pixel_map(std::string &text, const Dx12ShaderInfo &shader, con
 	size_t end = text.npos;
 	if (color) {
 		end = text.find("\n}", at);
-		if (end == text.npos)
+		auto cursor = shader_entry(original_shader);
+		const auto original_end = original_shader.find("\n}", cursor);
+		if (end == text.npos || original_end == text.npos)
 			return false;
 		unsigned index = 0;
-		while (at < end) {
-			const auto next = text.find('\n', at);
-			const auto line = std::string_view(text).substr(at, next - at);
-			at = next + 1;
+		while (cursor < original_end) {
+			const auto next = original_shader.find('\n', cursor);
+			const auto line = std::string_view(original_shader).substr(cursor, next - cursor);
+			cursor = next + 1;
 			constexpr std::string_view call = " = call %dx.types.ResRet.f32 @dx.op.sample";
 			const auto op = line.find(call);
 			if (op == line.npos)
@@ -595,6 +598,10 @@ static bool patch_pixel_map(std::string &text, const Dx12ShaderInfo &shader, con
 				continue;
 			if (!line.starts_with("  %") || line.find_first_not_of("0123456789", 3) != op)
 				return false;
+			const auto instruction = text.find(line, at);
+			if (instruction >= end)
+				return false;
+			at = text.find('\n', instruction) + 1;
 			sample = line.substr(2, op - 2);
 			break;
 		}
@@ -971,7 +978,7 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std:
 		if (!match)
 			continue;
 
-		if (group->pixel_map && !patch_pixel_map(text, *shader, *group->pixel_map, patched->groups.size())) {
+		if (group->pixel_map && !patch_pixel_map(text, original, *shader, *group->pixel_map, patched->groups.size())) {
 			text = saved;
 			continue;
 		}

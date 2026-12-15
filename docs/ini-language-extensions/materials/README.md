@@ -331,7 +331,8 @@ D3D input register v(N+1) or Vulkan location N. Check the input register
 or location in the shader. The register can differ from the TEXCOORD index.
 Vulkan accepts float2 and float4 inputs.
 `material_slot` accepts 2–127. The DLL allocates pixel SRVs downwards from
-this slot for the enabled effects, skipping the IniParams register.
+this slot for the enabled effects, skipping the IniParams register and
+texture slots declared by pixel ShaderRegex groups.
 IniParams must be enabled. A conflict with a declared game texture or
 an existing command-list binding prevents that material from applying.
 `material_target` selects the primary color output from 0 to 7. Select the
@@ -363,8 +364,9 @@ sample unchanged. A single material containing both `color_mask` and
 `material_effects` commands for independent settings.
 
 `material_color_sample` selects a zero-based ordinary floating-point sample
-instruction (0–31, default 0) in shader order. This counts repeated samples
-and excludes texture loads. The index is independent of the texture slot.
+instruction (0–31, default 0) in the original shader. Repeated samples count
+separately. Texture loads and samples inserted by ShaderRegex groups do not
+count. The index is independent of the texture slot.
 Check the shader for the intended diffuse sample before enabling this effect.
 DXBC requires a Texture2D sample writing RGB to a temporary register.
 DXIL requires separate extractions of all three RGB channels. Vulkan supports

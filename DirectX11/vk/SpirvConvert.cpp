@@ -593,6 +593,10 @@ bool build_groups(const SpirvConverted &converted, ShaderRegexGroups *groups, st
 			made.spirv_material_slot = material->mask;
 			if (material->kind == PixelMapPatch::Kind::Sample)
 				made.spirv_sample_key = material->sample_key();
+			if (material->kind == PixelMapPatch::Kind::ColorShift) {
+				made.spirv_color_sample = material->sample_index;
+				made.text_hash = crc32c_hw(text_hash, &material->sample_index, sizeof(material->sample_index));
+			}
 		}
 		made.shader_models = words(entry.second.main[L"shader_model"]);
 		made.temp_regs = words(entry.second.main[L"temps"]);
@@ -773,15 +777,11 @@ static void material_color_groups(const PixelMapPatch &patch, unsigned location,
 			group + ".SpirvPatternB]",
 		});
 		if (color) {
-			std::string sample = R"(\A(?<head>)";
-			for (unsigned i = 0; i < patch.sample_index; ++i)
-				sample += R"((?>[\s\S]*?^%\w+ = OpImageSample(?:Implicit|Explicit)Lod [^\n]*\n))";
-			sample += R"([\s\S]*?)%(?<result>\w+) = (?<instruction>OpImageSample(?:Implicit|Explicit)Lod %zz_v4float [^\n]+)$)";
 			const auto input = SpirvColorInput("${result}");
 			lines.insert(lines.end(), {
-				sample,
+				R"(^%(?<result>\w+) = (?<instruction>OpImageSample(?:Implicit|Explicit)Lod %zz_v4float [^\n]+)$)",
 				group + ".SpirvPatternB.Replace]",
-				"${head}" + input + " = ${instruction}\\n",
+				input + " = ${instruction}\\n",
 				"%${result} = OpFunctionCall %zz_v4float ${m}_apply_color " + input,
 			});
 		} else {

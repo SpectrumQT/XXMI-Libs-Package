@@ -22,6 +22,8 @@ scene. Masked color checks compare a hue
 rotation against a physically substituted texture, including when the
 rotation targets a replaced sample. They also cover red-channel masking,
 independent cleanup, missing samples and D3D12 sample selection.
+On D3D11, DXIL and Vulkan, a ShaderRegex group inserts an unused lookup
+to check that the hue rotation still targets the game's original sample.
 Shared layout checks cover nested shader queries,
 computed slots, duplicate and missing destinations, active slot lookup,
 property changes and separate texture and effect commands. Conditional and
@@ -39,19 +41,22 @@ refusal, unmapped roles and split INIs that share a namespace.
 
 The D3D11 material test reads both 16×16 RGBA attachments after the same
 draw and checks the brightness curve and alpha separately. It also checks
-bloom when a legacy shader regex reserves t126 and t127. The D3D12 and
-Vulkan cases compile a two-output shader and route either emission or bloom
-to the visible attachment for comparison with a single-output reference.
+bloom when legacy texture, array and buffer declarations reserve t87–t89,
+t126 and t127. The D3D12 and Vulkan cases compile a two-output shader and
+route either emission or bloom to the visible attachment for comparison
+with a single-output reference.
 The missing-output case checks that an unsupported emission layout leaves
 the independent cutout active. Rebuild the Vulkan fixtures to generate
 `ps_mrt.spv`, `ps_signal.spv`, `ps_bias.spv` and `ps_branch.spv`. The branch
 fixture writes to the same color output from two branches and checks
 emission across the image. The bias fixture compares
 repeated biased samples, an explicit LOD lookup after the discard and a
-migrated pass guard with a direct texture binding. The D3D11 shadow fixture converts a numeric pass
-check against the supplied EFMI profile and compares the discard mask with
-a direct binding. A second EFMI fixture checks the diffuse slot after two
-discards with earlier mask samples and a later detail texture. The WWMI
+migrated pass guard with a direct texture binding. The D3D11 shadow fixture
+converts a numeric pass check against the supplied EFMI profile and compares
+the discard mask with a direct binding. A skipped draw checks that migration
+preserves the EFMI pass condition after a GlowMap selection. A second EFMI
+fixture checks the diffuse slot after two discards with earlier mask samples
+and a later detail texture. The WWMI
 eye fixture checks that repeated mask samples select the iris texture
 through the migrated RabbitFXID guard and the shared profile. Split sample
 cases use two biased reads and an explicit LOD read of the same texture.

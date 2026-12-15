@@ -207,7 +207,8 @@ int main(int argc, char **argv)
 	// --lowmip: the texture is filled by vkCmdCopyImage from the second level
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
-	bool lowmip = false, bc5_fixture = false, bc7_fixture = false;
+	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false;
+	bool material_secondary = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
 	bool aux_queue = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
@@ -345,6 +346,10 @@ int main(int argc, char **argv)
 			bc7_fixture = true;
 		else if (!strcmp(argv[i], "--lowmip"))
 			lowmip = true;
+		else if (!strcmp(argv[i], "--material-array"))
+			material_array = true;
+		else if (!strcmp(argv[i], "--material-secondary"))
+			material_secondary = true;
 		else if (!strcmp(argv[i], "--wide"))
 			wide = true;
 		else if (!strcmp(argv[i], "--upload") && i + 1 < argc && (!strcmp(argv[i + 1], "late")
@@ -753,7 +758,10 @@ int main(int argc, char **argv)
 	CHECK(vk.GetSwapchainImagesKHR(device, swapchain, &image_count, images));
 
 	VkAttachmentDescription attachment = {};
-	VkAttachmentReference reference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+	VkAttachmentReference references[] = {
+		{ material_secondary ? VK_ATTACHMENT_UNUSED : 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+		{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+	};
 	VkSubpassDescription subpass = {};
 	VkRenderPassCreateInfo pass_info = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
 	VkRenderPass pass;
@@ -766,8 +774,8 @@ int main(int argc, char **argv)
 	attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-	subpass.colorAttachmentCount = 1;
-	subpass.pColorAttachments = &reference;
+	subpass.colorAttachmentCount = material_secondary ? 2 : 1;
+	subpass.pColorAttachments = references;
 	pass_info.attachmentCount = 1;
 	pass_info.pAttachments = &attachment;
 	pass_info.subpassCount = 1;
@@ -844,7 +852,7 @@ int main(int argc, char **argv)
 	set_bindings[0].binding = 1;
 	set_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 	set_bindings[0].descriptorCount = 1;
-	set_bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+	set_bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	set_bindings[1].binding = 2;
 	set_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	set_bindings[1].descriptorCount = 1;
@@ -854,7 +862,7 @@ int main(int argc, char **argv)
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layout));
 
 	// What the fragment shader samples, in a set of its own
-	VkDescriptorSetLayoutBinding texture_bindings[2] = {};
+	VkDescriptorSetLayoutBinding texture_bindings[3] = {};
 	VkDescriptorSetLayout set_layouts[2];
 	texture_bindings[0].binding = 2;
 	texture_bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -864,13 +872,17 @@ int main(int argc, char **argv)
 	texture_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	texture_bindings[1].descriptorCount = 1;
 	texture_bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	texture_bindings[2] = texture_bindings[0];
+	texture_bindings[2].binding = 5;
+	const uint32_t texture_count = material_array ? 3 : 2;
+	set_layout_info.bindingCount = texture_count;
 	set_layout_info.pBindings = texture_bindings;
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layouts[1]));
 	set_layouts[0] = set_layout;
 
 	const uint32_t extra_sets = reset_sets > 0 ? (uint32_t)reset_sets : 0;
 	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 + extra_sets },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count - 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
 	VkDescriptorPoolCreateInfo descriptor_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorPool descriptor_pool;
 	descriptor_pool_info.maxSets = 2 + extra_sets;
@@ -912,7 +924,7 @@ int main(int argc, char **argv)
 	VkPipelineViewportStateCreateInfo viewport_state = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	VkPipelineRasterizationStateCreateInfo raster = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
 	VkPipelineMultisampleStateCreateInfo multisample = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
-	VkPipelineColorBlendAttachmentState blend_attachment = {};
+	VkPipelineColorBlendAttachmentState blend_attachments[2] = {};
 	VkPipelineColorBlendStateCreateInfo blend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
 	VkDynamicState dynamic_states[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
 	VkPipelineDynamicStateCreateInfo dynamic = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
@@ -929,9 +941,9 @@ int main(int argc, char **argv)
 	raster.cullMode = VK_CULL_MODE_NONE;
 	raster.lineWidth = 1;
 	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	blend_attachment.colorWriteMask = 0xf;
-	blend.attachmentCount = 1;
-	blend.pAttachments = &blend_attachment;
+	blend_attachments[0].colorWriteMask = blend_attachments[1].colorWriteMask = 0xf;
+	blend.attachmentCount = subpass.colorAttachmentCount;
+	blend.pAttachments = blend_attachments;
 	dynamic.dynamicStateCount = 2;
 	dynamic.pDynamicStates = dynamic_states;
 	pipeline_info.stageCount = 2;
@@ -1263,7 +1275,7 @@ int main(int argc, char **argv)
 
 	VkDescriptorImageInfo texture_image = { VK_NULL_HANDLE, texture_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorImageInfo texture_sampler = { sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
-	VkWriteDescriptorSet texture_writes[2] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }, { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET } };
+	VkWriteDescriptorSet texture_writes[3] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET }, { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET } };
 	texture_writes[0].dstSet = descriptor_sets[1];
 	texture_writes[0].dstBinding = 2;
 	texture_writes[0].descriptorCount = 1;
@@ -1274,7 +1286,16 @@ int main(int argc, char **argv)
 	texture_writes[1].descriptorCount = 1;
 	texture_writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	texture_writes[1].pImageInfo = &texture_sampler;
-	vk.UpdateDescriptorSets(device, 2, texture_writes, 0, NULL);
+	VkDescriptorImageInfo array_image = texture_image;
+	if (material_array) {
+		auto array_view = texture_view_info;
+		array_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+		CHECK(vk.CreateImageView(device, &array_view, NULL, &array_image.imageView));
+		texture_writes[2] = texture_writes[0];
+		texture_writes[2].dstBinding = 5;
+		texture_writes[2].pImageInfo = &array_image;
+	}
+	vk.UpdateDescriptorSets(device, texture_count, texture_writes, 0, NULL);
 
 	CHECK(vk.MapMemory(device, pool_memory, 0, VK_WHOLE_SIZE, 0, &pool_mapped));
 	memset(pool_mapped, 0xcd, 65536);
@@ -1731,9 +1752,10 @@ int main(int argc, char **argv)
 		if (reset_sets >= 0) {
 			CHECK(vk.ResetDescriptorPool(device, descriptor_pool, 0));
 			CHECK(vk.AllocateDescriptorSets(device, &set_info, descriptor_sets));
-			texture_writes[0].dstSet = texture_writes[1].dstSet = descriptor_sets[1];
+			for (uint32_t n = 0; n < texture_count; ++n)
+				texture_writes[n].dstSet = descriptor_sets[1];
 			bones_write.dstSet = constants_write.dstSet = descriptor_sets[0];
-			vk.UpdateDescriptorSets(device, 2, texture_writes, 0, NULL);
+			vk.UpdateDescriptorSets(device, texture_count, texture_writes, 0, NULL);
 			vk.UpdateDescriptorSets(device, 1, &bones_write, 0, NULL);
 			vk.UpdateDescriptorSets(device, 1, &constants_write, 0, NULL);
 			if (extra_sets) {

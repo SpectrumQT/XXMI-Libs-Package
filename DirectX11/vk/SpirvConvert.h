@@ -20,6 +20,8 @@ extern ShaderRegexGroups vk_converted_regex_groups;
 // Makes them again from the loaded config and notes in vk_report.txt what was
 // converted and what was not. Call on the thread that reloads the config.
 void VkConvertShaderRegexGroups();
+bool RegisterSpirvMaterialMap(const PixelMapPatch &patch, ShaderRegexGroups *groups);
+std::string SpirvColorInput(const std::string &result);
 
 // What a conversion of the D3D11 groups of those sources makes, as ini lines
 // with each file's group prefix before them, and why groups were not

@@ -8,6 +8,7 @@
 * [Expressions](expressions/README.md) — new operators and functions
 * [Variables](variables/README.md) — extended variable declarations and read-only mode
 * [Resources](resources/README.md) — resource metadata, buffer region and slot range support
+* [Materials](materials/README.md) — draw-scoped textures, cutout, emission and [RabbitFX migration](materials/rabbitfx-migration.md)
 * [Sampler States](resources/sampler-states.md) — sampler state resources and `ps-s0` style sampler slot bindings
 * [Video Textures](resources/video-textures.md) — video files played into texture resources
 * [Filters](filters/README.md) — reusable resource-matching criteria, currently focused on dHash-based texture identification and filtering

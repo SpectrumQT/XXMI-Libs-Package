@@ -7,7 +7,7 @@
 DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<const ShaderRegexGroup*> &groups)
 	: candidates(groups)
 {
-	if (!G->dx12_cache_patched_shaders || !G->SHADER_CACHE_PATH[0])
+	if (!shader.dxil || !G->dx12_cache_patched_shaders || !G->SHADER_CACHE_PATH[0])
 		return;
 	auto environment = Dx12DxcCacheIdentity();
 	if (!environment)
@@ -16,6 +16,11 @@ DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<c
 	for (const auto *group : groups) {
 		configuration = crc32c_hw(configuration, group->ini_section.c_str(), (group->ini_section.size() + 1) * sizeof(wchar_t));
 		configuration = crc32c_hw(configuration, &group->text_hash, sizeof(group->text_hash));
+		if (group->pixel_map) {
+			// The group's source hash covers the DXBC template, not DXIL control flow.
+			constexpr uint32_t material_version = 5;
+			configuration = crc32c_hw(configuration, &material_version, sizeof(material_version));
+		}
 	}
 	file.emplace(G->SHADER_CACHE_PATH, ShaderCache::Kind::DX12, ShaderCache::Key{
 		shader.hash, environment, configuration, uint32_t(G->IniParamsReg), uint32_t(shader.stage), shader.size});

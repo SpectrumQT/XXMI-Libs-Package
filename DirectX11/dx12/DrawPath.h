@@ -164,11 +164,11 @@ bool Dx12InDrawScope();
 Dx12GraphicsCommandList *Dx12DHashCommandList();
 bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage);
 
-// Four bytes of the game's constant buffer at the register, read on the CPU
+// A range of the game's constant buffer at the register, read on the CPU
 // while the call is recorded. False unless the buffer is in upload memory, the
 // bytes lie within the size the shader declares for it, and `bound` (what the
 // shim context has at the slot) is null or the buffer published for it.
-bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, UINT *bits);
+bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, void *data, UINT bytes);
 // Whether the game's pipeline has a shader for the stage
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
@@ -214,6 +214,8 @@ public:
 };
 ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot);
 ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT slot);
+DXGI_FORMAT Dx12ScopePixelFormat(UINT slot);
+bool Dx12MaterialDescriptorsCurrent(UINT slots);
 ID3D11Resource* Dx12ScopePixelResource(UINT slot);
 ID3D11UnorderedAccessView* Dx12ScopeUnorderedAccess(UINT slot);
 // For a compute shader of a mod that writes what the game has at the

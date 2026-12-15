@@ -23,9 +23,9 @@ static std::vector<char> read(const fs::path &p) { std::ifstream f(p, std::ios::
 static void write(const fs::path &p, const void *v, size_t n) { std::ofstream f(p, std::ios::binary); f.write((const char *)v, n); if (!f) throw std::runtime_error("write"); }
 static const char *vs_source = "float4 main(uint id:SV_VertexID):SV_Position { float2 p[3]={float2(-1,-1),float2(-1,3),float2(3,-1)}; return float4(p[id],0.5,1); }";
 static const char *ps_source = "float4 main():SV_Target { return float4(1,0,0,1); }";
-static void compile(const char *s, const char *model, const fs::path &out) {
+static void compile(const char *s, const char *model, const fs::path &out, UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3) {
     ComPtr<ID3DBlob> b, error;
-    HRESULT hr = D3DCompile(s, strlen(s), "synthetic", nullptr, nullptr, "main", model, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b, &error);
+    HRESULT hr = D3DCompile(s, strlen(s), "synthetic", nullptr, nullptr, "main", model, flags, 0, &b, &error);
     if (FAILED(hr) && error) std::cerr << (char *)error->GetBufferPointer();
     check(hr); write(out, b->GetBufferPointer(), b->GetBufferSize());
 }
@@ -177,24 +177,180 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants = false) {
     void *mapped; D3D12_RANGE range = {0, (SIZE_T)bytes}; check(rb->Map(0, &range, &mapped)); Pixels result = pixels((unsigned char *)mapped + foot.Offset, foot.Footprint.RowPitch); D3D12_RANGE empty = {}; rb->Unmap(0, &empty);
     check(swap->Present(0, 0)); wait(q.Get(), fence.Get(), ++tick, event.get()); return result;
 }
-static Pixels dx11(HWND w, const fs::path &dir) {
+static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bool signal) {
+    const bool mrt = secondary_format != DXGI_FORMAT_UNKNOWN;
     DXGI_SWAP_CHAIN_DESC sd = {}; sd.BufferDesc.Width = sd.BufferDesc.Height = 32; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.OutputWindow = w; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     ComPtr<IDXGISwapChain> swap; ComPtr<ID3D11Device> d; ComPtr<ID3D11DeviceContext> c;
     check(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &swap, &d, nullptr, &c)); check(swap->Present(0, 0));
     auto vb = read(dir / "vs.bin"), pb = read(dir / "ps.bin"); ComPtr<ID3D11VertexShader> vs; ComPtr<ID3D11PixelShader> ps; check(d->CreateVertexShader(vb.data(), vb.size(), nullptr, &vs)); check(d->CreatePixelShader(pb.data(), pb.size(), nullptr, &ps));
     D3D11_TEXTURE2D_DESC td = {}; td.Width = td.Height = 16; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1; td.BindFlags = D3D11_BIND_RENDER_TARGET;
     ComPtr<ID3D11Texture2D> target; check(d->CreateTexture2D(&td, nullptr, &target)); ComPtr<ID3D11RenderTargetView> rtv; check(d->CreateRenderTargetView(target.Get(), nullptr, &rtv));
+    ComPtr<ID3D11Texture2D> second;
+    ComPtr<ID3D11RenderTargetView> auxiliary;
+    if (mrt) {
+        td.Format = secondary_format;
+        check(d->CreateTexture2D(&td, nullptr, &second));
+        check(d->CreateRenderTargetView(second.Get(), nullptr, &auxiliary));
+    }
     td.BindFlags = 0; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; ComPtr<ID3D11Texture2D> rb; check(d->CreateTexture2D(&td, nullptr, &rb));
     unsigned original[] = {0, 0, 0, 0, 1, 2}; D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = sizeof(original); bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_INDEX_BUFFER; D3D11_SUBRESOURCE_DATA initial = {original, 0, 0}; ComPtr<ID3D11Buffer> ib; check(d->CreateBuffer(&bd, &initial, &ib));
     D3D11_RASTERIZER_DESC rs = {}; rs.FillMode = D3D11_FILL_SOLID; rs.CullMode = D3D11_CULL_NONE; rs.DepthClipEnable = TRUE; ComPtr<ID3D11RasterizerState> raster; check(d->CreateRasterizerState(&rs, &raster)); c->RSSetState(raster.Get());
-    D3D11_VIEWPORT vp = {0, 0, 16, 16, 0, 1}; c->RSSetViewports(1, &vp); ID3D11RenderTargetView *rtvs[] = {rtv.Get()}; c->OMSetRenderTargets(1, rtvs, nullptr); float clear[] = {0, 0, 0, 1}; c->ClearRenderTargetView(rtv.Get(), clear);
-    c->VSSetShader(vs.Get(), nullptr, 0); c->PSSetShader(ps.Get(), nullptr, 0); c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0); c->DrawIndexedInstanced(3, 1, 3, 0, 0);
-    c->CopyResource(rb.Get(), target.Get()); D3D11_MAPPED_SUBRESOURCE mapped = {}; check(c->Map(rb.Get(), 0, D3D11_MAP_READ, 0, &mapped)); Pixels result = pixels((unsigned char *)mapped.pData, mapped.RowPitch); c->Unmap(rb.Get(), 0); check(swap->Present(0, 0)); check(d->GetDeviceRemovedReason()); return result;
+    D3D11_VIEWPORT vp = {0, 0, 16, 16, 0, 1}; c->RSSetViewports(1, &vp);
+    ID3D11RenderTargetView *rtvs[] = {rtv.Get(), auxiliary.Get()};
+    c->OMSetRenderTargets(mrt ? 2 : 1, rtvs, nullptr);
+    float clear[] = {0, 0, 0, 1}; c->ClearRenderTargetView(rtv.Get(), clear);
+    if (mrt) c->ClearRenderTargetView(auxiliary.Get(), clear);
+    c->VSSetShader(vs.Get(), nullptr, 0); c->PSSetShader(ps.Get(), nullptr, 0); c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+    if (signal) {
+        const float values[] = {0, 0, 0, 0, 1, 1, 1, 1};
+        D3D11_BUFFER_DESC desc = {sizeof(values), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+        D3D11_SUBRESOURCE_DATA data = {values};
+        ComPtr<ID3D11Buffer> buffer;
+        check(d->CreateBuffer(&desc, &data, &buffer));
+        c->PSSetConstantBuffers(0, 1, buffer.GetAddressOf());
+        c->DrawIndexedInstanced(3, 1, 3, 0, 0);
+        c->CopyResource(rb.Get(), target.Get());
+        D3D11_MAPPED_SUBRESOURCE completed;
+        check(c->Map(rb.Get(), 0, D3D11_MAP_READ, 0, &completed));
+        c->Unmap(rb.Get(), 0);
+        check(swap->Present(0, 0));
+        ID3D11Buffer *empty = nullptr;
+        c->PSSetConstantBuffers(0, 1, &empty);
+        c->ClearRenderTargetView(rtv.Get(), clear);
+    }
+    c->DrawIndexedInstanced(3, 1, 3, 0, 0);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    Pixels result;
+    for (UINT index = 0; index < (mrt ? 2u : 1u); ++index) {
+        c->CopyResource(rb.Get(), index ? second.Get() : target.Get());
+        check(c->Map(rb.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+        if (!index) result = pixels(static_cast<unsigned char *>(mapped.pData), mapped.RowPitch);
+        if (mrt) {
+            std::ofstream file(index ? "secondary.rgba" : "primary.rgba", std::ios::binary);
+            for (UINT row = 0; row < td.Height; ++row)
+                file.write(static_cast<const char *>(mapped.pData) + row * mapped.RowPitch, td.Width * 4);
+            if (!file) throw std::runtime_error("failed to write color attachment");
+        }
+        c->Unmap(rb.Get(), 0);
+    }
+    check(swap->Present(0, 0)); check(d->GetDeviceRemovedReason()); return result;
 }
 #include "shim.inc"
 
 int wmain(int argc, wchar_t **argv) { try {
-    if (argc == 3 && !wcscmp(argv[1], L"compile")) { fs::path out = argv[2]; compile(vs_source, "vs_5_0", out / "vs.bin"); compile(ps_source, "ps_5_0", out / "ps.bin"); return 0; }
+    if (argc == 3 && !wcscmp(argv[1], L"compile")) {
+        fs::path out = argv[2];
+        compile(vs_source, "vs_5_0", out / "vs.bin");
+        compile(ps_source, "ps_5_0", out / "ps.bin");
+        compile("struct V { float2 uv:TEXCOORD0; float4 pos:SV_Position; }; V main(uint id:SV_VertexID) { float2 p[3]={float2(-1,-1),float2(-1,3),float2(3,-1)}; V v; v.uv=p[id]; v.pos=float4(v.uv,0.5,1); return v; }",
+                "vs_5_0", out / "material-vs.bin");
+        compile("Texture2D t:register(t3); SamplerState s:register(s0); float4 main(sample float2 uv:TEXCOORD0, out float4 second:SV_Target1):SV_Target0 { second=float4(1,0,0,1); return t.SampleLevel(s,frac(uv),0)*float4(0.75,0.5,0.25,1); }",
+                "ps_5_0", out / "material-color.bin");
+        compile("Texture2D t:register(t3); SamplerState s:register(s0); float4 main(sample float2 uv:TEXCOORD0):SV_Target0 {"
+                "float4 a=t.SampleLevel(s,uv,0,int2(1,0)); float4 b=t.SampleLevel(s,uv+a.xy,0); return float4(b.g,a.g,0,1); }",
+                "ps_5_0", out / "material-offset.bin");
+        compile("Texture2D t:register(t3); SamplerState s:register(s0); float4 main(sample float2 uv:TEXCOORD0):SV_Target0 {"
+                "return t.SampleLevel(s,uv,0); }", "ps_5_0", out / "material-output.bin");
+        compile("Texture2D t:register(t3); SamplerState s:register(s0); float4 main(sample float2 uv:TEXCOORD0):SV_Target0 { float4 a=t.SampleBias(s,uv,-1), b=t.SampleBias(s,uv,1); if(a.r+b.b>1.25) discard; return (a+b+t.SampleLevel(s,uv+a.xy,0))/3; }",
+                "ps_5_0", out / "material-bias.bin");
+        compile(R"(
+Texture2D sharedMap : register(t3);
+SamplerState sam : register(s0);
+float4 main(float2 uv : TEXCOORD0, out float4 aux : SV_Target3) : SV_Target0 {
+    aux = uv.xyxy;
+    float4 base = sharedMap.SampleLevel(sam, uv, 0);
+    float4 result = 0;
+    [branch] if (uv.x > -4) {
+        float4 a = sharedMap.SampleLevel(sam, uv + 1, 0);
+        float4 b = sharedMap.SampleLevel(sam, uv + 2, 0);
+        result = float4(0, a.r * b.r * base.g, 0, 1);
+    }
+    return result;
+})", "ps_5_0", out / "material-branch.bin", D3DCOMPILE_SKIP_OPTIMIZATION);
+        compile(R"(
+Texture2D sharedMap : register(t3);
+SamplerState sam : register(s0);
+float4 main(float2 uv : TEXCOORD0, out float4 aux : SV_Target3) : SV_Target0 {
+    aux = sharedMap.SampleLevel(sam, uv, 0);
+    float4 result = 0;
+    [branch] if (uv.x > -4) {
+        float4 a = sharedMap.SampleLevel(sam, uv + 1, 0);
+        float4 b = sharedMap.SampleLevel(sam, uv + 2, 0);
+        result = float4(0, a.r * b.r, 0, 1);
+    }
+    return result;
+})", "ps_5_0", out / "material-branch-direct.bin");
+        compile("cbuffer A:register(b0){float4 a[27];}; cbuffer B:register(b1){float4 b[13];}; "
+                "Texture2D t:register(t0); SamplerState s:register(s0); float4 main(float2 uv:TEXCOORD0):SV_Target0 {"
+                "float4 mask=t.SampleBias(s,uv,1); if(mask.a+a[26].x+b[12].x<0.5) discard; return mask; }",
+                "ps_5_0", out / "material-shadow.bin");
+        compile(R"(
+cbuffer A:register(b0){float4 a[45];};
+cbuffer B:register(b1){float4 b[141];};
+cbuffer C:register(b2){float4 c[4094];};
+cbuffer D:register(b3){float4 d[2054];};
+cbuffer E:register(b4){float4 e[4];};
+cbuffer F:register(b5){float4 f[66];};
+cbuffer G:register(b6){float4 g[23];};
+Texture2D first:register(t14), second:register(t15), diffuse:register(t11), detail:register(t17);
+SamplerState s:register(s0);
+float4 main(float2 uv:TEXCOORD0, out float4 other:SV_Target1):SV_Target0 {
+    other=a[44]+b[140]+c[4093]+d[2053]+e[3]+f[65]+g[22];
+    float4 mask=first.SampleBias(s,uv,1);
+    if(mask.g>0.5) discard;
+    float4 edge=second.SampleBias(s,uv+mask.xy,-1);
+    if(edge.r>0.5) discard;
+    float4 color=diffuse.SampleLevel(s,uv+edge.xy,0);
+    other+=detail.SampleLevel(s,uv+color.xy,0);
+    return color;
+})", "ps_5_0", out / "material-clipped.bin");
+        compile(R"(
+cbuffer A:register(b0){float4 a[286];};
+cbuffer B:register(b1){float4 b[4];};
+cbuffer C:register(b2){float4 c[43];};
+cbuffer D:register(b3){float4 d[43];};
+cbuffer E:register(b4){float4 e[5];};
+cbuffer F:register(b5){float4 f[136];};
+Texture2D base:register(t0), mask:register(t1), iris:register(t2), detail:register(t3);
+SamplerState s:register(s0);
+float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Target2,
+            out float4 o3:SV_Target3, out float4 o4:SV_Target4, out float4 o5:SV_Target5,
+            out float4 o6:SV_Target6):SV_Target0 {
+    o1=a[285]+b[3]+c[42]+d[42]+e[4]+f[135];
+    o2=base.SampleBias(s,uv,1);
+    o3=mask.SampleBias(s,uv+o2.xy,-1);
+    o4=mask.SampleBias(s,uv+o3.xy,1);
+    float4 color=iris.SampleBias(s,uv+o4.xy,1);
+    o5=iris.SampleBias(s,uv+color.xy,-1);
+    o6=detail.Sample(s,uv+o5.xy);
+    return color;
+})", "ps_5_0", out / "material-eye.bin");
+        compile(R"(
+cbuffer A:register(b0){float4 a[204];};
+cbuffer B:register(b1){float4 b[29];};
+cbuffer C:register(b2){float4 c[41];};
+cbuffer D:register(b3){float4 d[132];};
+struct Entity { float4 data[8]; };
+StructuredBuffer<Entity> entities:register(t1);
+Texture2D shadow:register(t0), lookup:register(t2), base:register(t3), normal:register(t4),
+          light:register(t5), material:register(t6);
+SamplerState s:register(s0);
+float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Target2,
+            out float4 o3:SV_Target3):SV_Target0 {
+    float4 color=base.SampleBias(s,uv,1);
+    float4 n=normal.SampleBias(s,uv+color.xy,1);
+    float4 l=light.SampleBias(s,uv+n.xy,1);
+    o2=material.SampleBias(s,uv+l.xy,1);
+    o3=lookup.SampleBias(s,uv+o2.xy,1);
+    o1=shadow.Sample(s,uv+o3.xy)+entities[0].data[0]+a[203]+b[28]+c[40]+d[131];
+    return float4(color.rgb,1);
+})", "ps_5_0", out / "material-toon.bin");
+        compile("Texture2D t:register(t3); float4 main(sample float2 uv:TEXCOORD0, out uint4 second:SV_Target1):SV_Target0 { second = uint4(11,22,33,44); return float4(t.Load(int3(int2(abs(uv)),0)).rgb,1); }",
+                "ps_5_0", out / "material-integer.bin");
+        compile("Texture2D t:register(t3); float4 main(sample float2 uv:TEXCOORD0, out float4 second:SV_Target1):SV_Target0 { second = float4(1,0,0,1); return t.Load(int3(int2(abs(uv)),0)).a > 0 ? float4(0,1,0,1) : float4(1,0,0,1); }",
+                "ps_5_0", out / "material.bin");
+        return 0;
+    }
     if (argc != 4) throw std::runtime_error("usage: scope_repro <dx11|dx12> <DLL|none> <shader-directory>");
     if (!wcscmp(argv[1], L"compile-shim")) {
         auto source = read(argv[2]);
@@ -207,8 +363,12 @@ int wmain(int argc, wchar_t **argv) { try {
         return 0;
     }
     const bool constants = !wcscmp(argv[1], L"dx12-cb");
-    if (!constants && wcscmp(argv[1], L"dx11") && wcscmp(argv[1], L"dx12")) throw std::runtime_error("API must be dx11 or dx12");
+    const bool signal = !wcscmp(argv[1], L"dx11-signal");
+    DXGI_FORMAT secondary = DXGI_FORMAT_UNKNOWN;
+    if (signal || !wcscmp(argv[1], L"dx11-mrt")) secondary = DXGI_FORMAT_R8G8B8A8_UNORM;
+    else if (!wcscmp(argv[1], L"dx11-mrt-uint")) secondary = DXGI_FORMAT_R8G8B8A8_UINT;
+    else if (!constants && wcscmp(argv[1], L"dx11") && wcscmp(argv[1], L"dx12")) throw std::runtime_error("API must be dx11 or dx12");
     if (wcscmp(argv[2], L"none") && !LoadLibraryExW(argv[2], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) throw std::runtime_error("DLL load");
-    HWND w = window(); Pixels p = constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants) : dx11(w, argv[3]); DestroyWindow(w);
+    HWND w = window(); Pixels p = constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants) : dx11(w, argv[3], secondary, signal); DestroyWindow(w);
     std::cout << "{\"red\":" << p.red << ",\"green\":" << p.green << ",\"black\":" << p.black << ",\"other\":" << p.other << "}\n"; return 0;
 } catch (const std::exception &e) { std::cerr << e.what() << "\n"; return 1; } }

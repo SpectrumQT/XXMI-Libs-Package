@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <expected>
 #include <fstream>
 #include <set>
@@ -10,6 +11,7 @@
 #include <utility>
 #include <unordered_map>
 
+#include "Spirv.h"
 #include "SpirvConvert.h"
 #include "SpirvPatchCache.h"
 #include "SpirvTools.h"
@@ -37,6 +39,8 @@ enum : uint32_t {
 	OP_FUNCTION_PARAMETER = 55,
 	OP_VARIABLE = 59,
 	OP_DECORATE = 71,
+	OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87,
+	OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88,
 	OP_LINE = 8,
 	OP_NO_LINE = 317,
 	OP_LABEL = 248,
@@ -557,6 +561,54 @@ struct Candidate {
 	const ShaderRegexGroup *group;
 };
 
+bool patch_sample(std::string &text, uint32_t result_id, const ShaderRegexPattern &pattern,
+		const std::string &replacement, ShaderRegexScratch &scratch)
+{
+	const auto result = std::to_string(result_id);
+	const auto definition = "\n%" + result + " = ";
+	auto pos = text.find(definition);
+	if (pos != text.npos && std::string_view(text).substr(pos + definition.size()).starts_with("OpFunctionCall "))
+		pos = text.find("\n" + SpirvColorInput(result) + " = ");
+	if (pos == text.npos)
+		return false;
+	++pos;
+	const auto length = text.find('\n', pos) - pos;
+	auto instruction = text.substr(pos, length);
+	if (!pattern.patch_with(&instruction, replacement, scratch))
+		return false;
+	text.replace(pos, length, instruction);
+	return true;
+}
+
+bool patch_output_stores(std::string &text, const ShaderRegexPattern &pattern, const std::string &replacement,
+		ShaderRegexScratch &scratch)
+{
+	// The shared emission values dominate only the entry point. Each store needs its own SSA IDs.
+	const auto entry = text.find("\n@zz_entry\n");
+	const auto end = text.find("\nOpFunctionEnd", entry);
+	if (end == text.npos)
+		return false;
+	std::string patched;
+	size_t copied = 0;
+	for (auto pos = entry; (pos = text.find("\nOpStore %zz_out_loc", pos)) < end; ) {
+		const auto start = pos + 1;
+		pos = text.find('\n', start);
+		auto instruction = text.substr(start, pos - start);
+		auto replace = replacement;
+		substitute_shader_regex_temp(replace, "store", std::to_string(start));
+		if (!pattern.patch_with(&instruction, replace, scratch))
+			continue;
+		patched.append(text, copied, start - copied);
+		patched += instruction;
+		copied = pos;
+	}
+	if (!copied)
+		return false;
+	patched.append(text, copied);
+	text.swap(patched);
+	return true;
+}
+
 SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const char *entry,
 		const std::vector<Candidate> &candidates, unsigned ini_params, bool keep_text, SpirvPatched *patched, std::string *why)
 {
@@ -605,8 +657,27 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 	if (keep_text)
 		patched->before = text;
 
+	// Select original instruction IDs before any group inserts additional samples.
+	SpirvInfo info;
+	constexpr auto limit = PixelMapPatch::sample_limit;
+	std::array<const SpirvInfo::Sample *, 2 * limit> samples{};
+	if (std::ranges::any_of(candidates, [](const auto &item) { return item.group->spirv_sample_key.has_value(); })) {
+		SpirvReflect(code.data(), code.size(), &info);
+		unsigned biased = 0, index = 0;
+		for (const auto &sample : info.samples) {
+			if (sample.biased && biased < limit)
+				samples[biased++] = &sample;
+			if (index < limit)
+				samples[limit + index++] = &sample;
+		}
+	}
+
 	ShaderRegexScratch scratch;
+	MaterialSlots applied_slots;
 	for (const Candidate &candidate : candidates) {
+		const auto slot = candidate.group->spirv_material_slot;
+		if (slot && applied_slots.contains(*slot))
+			continue;
 		std::string saved = text, replace;
 		bool applied = true;
 
@@ -617,16 +688,38 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 				replace = pattern.replace;
 				for (const std::string &temp : candidate.group->temp_regs)
 					substitute_shader_regex_temp(replace, temp, "%zz" + std::to_string(candidate.ordinal) + "_" + temp);
-				applied = pattern.patch_with(&text, replace, scratch);
+				if (candidate.group->spirv_sample_key && entry.first == L"SpirvPatternSample") {
+					const auto *sample = samples[*candidate.group->spirv_sample_key];
+					applied = sample && sample->sampler;
+					if (applied) {
+						substitute_shader_regex_temp(replace, "sampler", "%" + std::to_string(sample->sampler));
+						applied = patch_sample(text, sample->result, pattern, replace, scratch);
+					}
+				} else if (candidate.group->spirv_color_sample && entry.first == L"SpirvPatternB") {
+					unsigned index = 0;
+					applied = false;
+					for (const auto &instruction : module.instructions) {
+						if ((instruction.opcode == OP_IMAGE_SAMPLE_IMPLICIT_LOD || instruction.opcode == OP_IMAGE_SAMPLE_EXPLICIT_LOD) &&
+						    index++ == *candidate.group->spirv_color_sample) {
+							applied = instruction.words >= 5 && patch_sample(text, module.operands(instruction)[1], pattern, replace, scratch);
+							break;
+						}
+					}
+				} else if (candidate.group->spirv_material_slot && entry.first.starts_with(L"SpirvPatternOutput"))
+					applied = patch_output_stores(text, pattern, replace, scratch);
+				else
+					applied = pattern.patch_with(&text, replace, scratch);
 			} else {
 				applied = pattern.matches(text, scratch);
 			}
 			if (!applied)
 				break;
 		}
-		if (applied)
+		if (applied) {
 			patched->groups.push_back(candidate.group);
-		else
+			if (slot)
+				applied_slots.include(*slot);
+		} else
 			text = saved;
 	}
 	// Patterns that matched without changing anything are still a match:
@@ -695,7 +788,7 @@ uint32_t SpirvPatchBinding(const SpirvDeclaration &declaration)
 	return 1 + D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT + declaration.reg;
 }
 
-static std::vector<Candidate> candidates_for(const char *stage, const std::string *declarations)
+static std::vector<Candidate> candidates_for(const char *stage, const std::string *declarations, MaterialSlots materials)
 {
 	std::vector<Candidate> candidates;
 	ShaderRegexScratch scratch;
@@ -705,7 +798,8 @@ static std::vector<Candidate> candidates_for(const char *stage, const std::strin
 		for (auto &entry : *groups) {
 			if (!entry.second.spirv())
 				continue;
-			if (group_wants(entry.second, stage, declarations, scratch))
+			if ((!entry.second.spirv_material_slot || materials.contains(*entry.second.spirv_material_slot)) &&
+			    group_wants(entry.second, stage, declarations, scratch))
 				candidates.push_back({ ordinal, &entry.second });
 			ordinal++;
 		}
@@ -713,11 +807,11 @@ static std::vector<Candidate> candidates_for(const char *stage, const std::strin
 	return candidates;
 }
 
-uint64_t SpirvPatchGroupsKey(const char *stage, const std::string *declarations)
+uint64_t SpirvPatchGroupsKey(const char *stage, const std::string *declarations, MaterialSlots materials)
 {
 	uint64_t key = 0xcbf29ce484222325;
 
-	std::vector<Candidate> candidates = candidates_for(stage, declarations);
+	std::vector<Candidate> candidates = candidates_for(stage, declarations, materials);
 	if (candidates.empty())
 		return 0;
 	for (const Candidate &candidate : candidates) {
@@ -730,10 +824,10 @@ uint64_t SpirvPatchGroupsKey(const char *stage, const std::string *declarations)
 }
 
 SpirvPatchOutcome SpirvPatchShader(const uint32_t *code, size_t words, const char *stage, const char *entry,
-		const std::string *declarations, unsigned ini_params, bool keep_text,
+		const std::string *declarations, MaterialSlots materials, unsigned ini_params, bool keep_text,
 		SpirvPatched *patched, std::string *why)
 {
-	std::vector<Candidate> candidates = candidates_for(stage, declarations);
+	std::vector<Candidate> candidates = candidates_for(stage, declarations, materials);
 
 	if (candidates.empty()) {
 		*patched = SpirvPatched();

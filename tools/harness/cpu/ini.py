@@ -8,7 +8,7 @@ import os
 # any repeated section of d3dx.ini. The other sections are global: repeats of
 # them in included files add to them, and their values override earlier ones.
 PREFIXES = ('textureoverride', 'commandlist', 'shaderoverride', 'customshader', 'shaderregex',
-            'builtincommandlist', 'builtincustomshader', 'pool', 'resource', 'key', 'include', 'preset')
+            'builtincommandlist', 'builtincustomshader', 'pool', 'resource', 'key', 'include', 'preset', 'material', 'texturelayout', 'emissionsource', 'rabbitfxprofile')
 # Sections that keep their lines without '=' (DoesSectionAllowLinesWithoutEquals)
 LINE_PREFIXES = PREFIXES[:7]
 LINE_SECTIONS = ('constants', 'present', 'clearrendertargetview', 'cleardepthstencilview',

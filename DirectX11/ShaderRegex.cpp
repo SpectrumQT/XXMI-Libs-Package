@@ -12,6 +12,7 @@
 #include "ByteCodeReader.h"
 
 #include <algorithm>
+#include <bitset>
 #include <string_view>
 #include <condition_variable>
 #include <deque>
@@ -19,6 +20,30 @@
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
+
+void ShaderBindings::index_texture_ranges()
+{
+	if (sampled.empty())
+		return;
+	// FXC can schedule samples in reverse order. Vulkan ranges must also
+	// follow sampling order and stay within the same descriptor set.
+	std::array<uint8_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> order{};
+	for (size_t i = 0; i < sampled.size(); ++i)
+		if (resources[sampled[i]].dimension == D3D_SRV_DIMENSION_TEXTURE2D)
+			order[sampled[i]] = static_cast<uint8_t>(i + 1);
+	texture_ranges.reserve(sampled.size());
+	uint8_t length = 0;
+	for (size_t i = order.size(); i-- > 0;) {
+		if (!order[i]) {
+			length = 0;
+			continue;
+		}
+		if (length && (resources[i].set != resources[i + 1].set ||
+		    (resources[i].set >= 0 && order[i] + 1 != order[i + 1])))
+			length = 0;
+		texture_ranges.push_back({static_cast<uint8_t>(i), ++length});
+	}
+}
 
 ShaderRegexGroups shader_regex_groups;
 bool shader_regex_d3d_groups;
@@ -91,9 +116,9 @@ static bool find_dcl_end(std::string *asm_text, size_t *dcl_end_pos)
 	return true;
 }
 
-static bool insert_declarations(std::string *asm_text, ShaderRegexDeclarations *declarations)
+static bool insert_declarations(std::string *asm_text, const ShaderRegexDeclarations *declarations)
 {
-	ShaderRegexDeclarations::iterator i;
+	ShaderRegexDeclarations::const_iterator i;
 	std::string insert_str;
 	size_t dcl_end;
 	bool patch = false;
@@ -275,22 +300,13 @@ void substitute_shader_regex_temp(std::string &replacement, const std::string &t
 	replacement_search_and_replace(replacement, &search_str, &with);
 }
 
-static void substitute_temp_regs(std::string &replacement, ShaderRegexTemps *temp_regs, unsigned dcl_temps)
+static void substitute_temp_regs(std::string &replacement, const ShaderRegexTemps *temp_regs, unsigned dcl_temps)
 {
-	ShaderRegexTemps::iterator i;
+	ShaderRegexTemps::const_iterator i;
 	unsigned tmp_reg = dcl_temps;
 
 	for (i = temp_regs->begin(); i != temp_regs->end(); i++, tmp_reg++)
 		substitute_shader_regex_temp(replacement, *i, std::string("r") + std::to_string(tmp_reg));
-}
-
-bool ShaderRegexPattern::patch(std::string *asm_text, ShaderRegexTemps *temp_regs, unsigned dcl_temps, ShaderRegexScratch &scratch)
-{
-	if (temp_regs->empty())
-		return patch_with(asm_text, replace, scratch);
-	auto replace_copy = replace;
-	substitute_temp_regs(replace_copy, temp_regs, dcl_temps);
-	return patch_with(asm_text, replace_copy, scratch);
 }
 
 bool ShaderRegexPattern::patch_with(std::string *asm_text, const std::string &replacement, ShaderRegexScratch &scratch) const
@@ -422,10 +438,57 @@ bool parse_dxil_declaration(const std::string &line, DxilDeclaration *declaratio
 	return true;
 }
 
-void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, bool *patch, ShaderRegexScratch &scratch)
+// Earlier regex groups can add their own lookups. Keep ordinals tied to the game's instructions.
+static std::vector<std::string> texture_instructions(std::string_view text)
 {
-	ShaderRegexPatterns::iterator i;
-	ShaderRegexPattern *pattern;
+	std::vector<std::string> samples;
+	for (auto pos = text.find("sample"); pos != text.npos; pos = text.find("sample", pos)) {
+		const auto end = text.find('\n', pos);
+		if (end == text.npos)
+			break;
+		const auto line = text.substr(pos, end + 1 - pos);
+		auto suffix = line.substr(6);
+		if (suffix.starts_with("_b") || suffix.starts_with("_l") || suffix.starts_with("_d"))
+			suffix.remove_prefix(2);
+		if (suffix.starts_with("_indexable(") || suffix.starts_with("_aoffimmi_indexable("))
+			samples.emplace_back(line);
+		pos = end + 1;
+	}
+	return samples;
+}
+
+static bool patch_sample(std::string &text, const ShaderRegexPattern &pattern, const std::string &replacement,
+		ShaderRegexScratch &scratch, std::span<const std::string> samples, const PixelMapPatch &patch)
+{
+	auto index = patch.sample_index;
+	if (patch.kind == PixelMapPatch::Kind::Sample) {
+		unsigned ordinal = 0;
+		for (index = 0; index < samples.size(); ++index)
+			if (samples[index].contains("(texture2d)") &&
+			    (!patch.bias_only || samples[index].starts_with("sample_b_")) && ordinal++ == patch.sample_index)
+				break;
+	}
+	if (index >= samples.size())
+		return false;
+	const auto &original = samples[index];
+	auto occurrence = std::ranges::count(samples.first(index), original);
+	auto pos = text.find(original);
+	while (pos != text.npos && occurrence-- > 0)
+		pos = text.find(original, pos + original.size());
+	if (pos == text.npos)
+		return false;
+	auto instruction = original;
+	if (!pattern.patch_with(&instruction, replacement, scratch))
+		return false;
+	text.replace(pos, original.size(), instruction);
+	return true;
+}
+
+void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, bool *patch, ShaderRegexScratch &scratch, UINT texcoord,
+		std::span<const std::string> samples) const
+{
+	ShaderRegexPatterns::const_iterator i;
+	const ShaderRegexPattern *pattern;
 	unsigned dcl_temps = 0;
 
 	// Match defaults to true so that if there are no patterns we can still
@@ -433,6 +496,16 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 	// want to waste time re-assembling the shader if we didn't change it.
 	*match = true;
 	*patch = false;
+	const bool automatic_uv = pixel_map && pixel_map->automatic_uv();
+	if (automatic_uv) {
+		const auto uv = " v" + std::to_string(texcoord) + ".xy";
+		if (texcoord == UINT_MAX || (!asm_text->contains("\ndcl_input_ps linear" + uv) &&
+		    !asm_text->contains("\ndcl_input_ps linear sample" + uv) &&
+		    !asm_text->contains("\ndcl_input_ps linear centroid" + uv))) {
+			*match = false;
+			return;
+		}
+	}
 
 	if (!temp_regs.empty())
 		dcl_temps = get_dcl_temps(asm_text);
@@ -440,14 +513,39 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 	for (i = patterns.begin(); i != patterns.end(); i++) {
 		pattern = &i->second;
 
-		if (pattern->do_replace)
-			*match = *patch = pattern->patch(asm_text, &temp_regs, dcl_temps, scratch);
-		else
+		if (!pattern->do_replace) {
 			*match = pattern->matches(*asm_text, scratch);
+		} else if (temp_regs.empty()) {
+			*match = *patch = pattern->patch_with(asm_text, pattern->replace, scratch);
+		} else {
+			auto replacement = pattern->replace;
+			substitute_temp_regs(replacement, &temp_regs, dcl_temps);
+			if (automatic_uv)
+				substitute_shader_regex_temp(replacement, "texcoord", "v" + std::to_string(texcoord));
+			*match = *patch = pixel_map && pixel_map->targets_sample()
+				? patch_sample(*asm_text, *pattern, replacement, scratch, samples, *pixel_map)
+				: pattern->patch_with(asm_text, replacement, scratch);
+		}
 
 		if (!*match) {
 			*patch = false;
 			return;
+		}
+	}
+
+	if (*patch && pixel_map && pixel_map->blend) {
+		// DXBC outputs are write-only. Retain all partial writes until the final export.
+		size_t body;
+		find_dcl_end(asm_text, &body);
+		for (int slot : {static_cast<int>(pixel_map->target), pixel_map->bloom_target}) {
+			if (slot < 0)
+				continue;
+			const auto reg = temp_regs.find(slot == pixel_map->bloom_target ? "bloom_base" : "base");
+			const auto base = "r" + std::to_string(dcl_temps + std::distance(temp_regs.begin(), reg));
+			const auto output = " o" + std::to_string(slot) + ".";
+			auto pos = asm_text->rfind(output);
+			while ((pos = asm_text->rfind(output, pos - 1)) != std::string::npos && pos > body)
+				asm_text->replace(pos + 1, 2, base);
 		}
 	}
 
@@ -659,10 +757,21 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 struct ShaderRegexCandidates {
 	uint64_t configuration = 0;
 	bool needs_text = false;
+	bool needs_samples = false;
+	bool color_shift = false;
 	std::vector<ShaderRegexGroup*> groups;
 };
 
 static std::map<std::string, ShaderRegexCandidates> shader_regex_candidates;
+
+// Blending redirects writes to oN, including samples that write directly to the output.
+// Keep their original destinations until all instruction matches are complete.
+static void order_dxbc_patches(auto &groups)
+{
+	std::ranges::stable_partition(groups, [](const ShaderRegexGroup *group) {
+		return !group->pixel_map || !group->pixel_map->blend;
+	});
+}
 
 void index_shader_regex_groups(uint32_t settings)
 {
@@ -670,7 +779,7 @@ void index_shader_regex_groups(uint32_t settings)
 	for (auto &[name, group] : shader_regex_groups) {
 		if (group.spirv() || (group.dxil() && group.patterns.empty()))
 			continue;
-		const bool needs_access = group.cutout || (!group.dxil() && group.declaration_only());
+		const bool needs_access = group.pixel_map || (!group.dxil() && group.declaration_only());
 		uint64_t key = fnv_64_buf(name.c_str(), (name.size() + 1) * sizeof(wchar_t), group.dx11_hash);
 		for (const auto &temp : group.temp_regs)
 			key = fnv_64_buf(temp.c_str(), temp.size() + 1, key);
@@ -686,9 +795,14 @@ void index_shader_regex_groups(uint32_t settings)
 				candidates.configuration = fnv_64_buf(model.c_str(), model.size() + 1, settings);
 			candidates.configuration = fnv_64_buf(&key, sizeof(key), candidates.configuration);
 			candidates.needs_text |= !group.patterns.empty();
+			candidates.needs_samples |= group.pixel_map && group.pixel_map->kind == PixelMapPatch::Kind::Sample;
+			candidates.color_shift |= group.pixel_map && group.pixel_map->kind == PixelMapPatch::Kind::ColorShift;
 			candidates.groups.push_back(&group);
 		}
 	}
+	for (auto &[model, candidates] : shader_regex_candidates)
+		if (candidates.needs_samples)
+			order_dxbc_patches(candidates.groups);
 }
 
 static const ShaderRegexCandidates &candidates_for(const std::string &model)
@@ -843,21 +957,90 @@ std::string disassemble_shader_regex(const void *data, size_t size)
 			0, true, G->strict_shader_cache);
 }
 
+bool PixelMapPatch::supports_outputs(const void *bytecode, size_t size, bool dxil) const
+{
+	// DXIL matches the primary RGB stores by type. DXBC declarations only give the write mask.
+	if (kind != Kind::Emission || (dxil && bloom_target < 0))
+		return true;
+	std::vector<Dx12SignatureElement> outputs;
+	if (!Dx12ReadSignature(bytecode, size, true, &outputs))
+		return false;
+	auto float4_target = [&](UINT index) {
+		return std::ranges::any_of(outputs, [index](const auto &output) {
+			return output.index == index && !_stricmp(output.name, "SV_Target") &&
+				output.component_type == D3D_REGISTER_COMPONENT_FLOAT32 && output.mask == 0xf;
+		});
+	};
+	return (dxil || float4_target(target)) && (bloom_target < 0 || float4_target(bloom_target));
+}
+
+static UINT material_texcoord(std::span<const BYTE> bytecode)
+{
+	std::vector<Dx12SignatureElement> inputs;
+	if (!Dx12ReadSignature(bytecode.data(), bytecode.size(), false, &inputs))
+		return UINT_MAX;
+	return Dx12TexcoordRegister(inputs, 0);
+}
+
+bool PatchMaterialDxbc(const Dx12ShaderInfo &shader, std::vector<const ShaderRegexGroup*> &groups, std::vector<BYTE> &bytecode)
+{
+	std::lock_guard guard(shader_regex_analysis_lock);
+	try {
+		auto text = disassemble_shader_regex(shader.bytecode, shader.size);
+		ShaderRegexScratch scratch;
+		const auto texcoord = material_texcoord({static_cast<const BYTE*>(shader.bytecode), shader.size});
+		const auto samples = std::ranges::any_of(groups, [](const auto *g) {
+			return g->pixel_map && g->pixel_map->targets_sample();
+		}) ? texture_instructions(text) : std::vector<std::string>{};
+		order_dxbc_patches(groups);
+		std::erase_if(groups, [&](const ShaderRegexGroup *group) {
+			bool matched, patched;
+			group->apply_regex_patterns(&text, &matched, &patched, scratch, texcoord, samples);
+			return !matched || !patched;
+		});
+		if (groups.empty())
+			return true;
+		std::vector<char> assembly(text.begin(), text.end());
+		std::vector<AssemblerParseError> errors;
+		return SUCCEEDED(AssembleFluganWithSignatureParsing(&assembly, &bytecode, &errors)) && errors.empty();
+	} catch (const std::exception &error) {
+		LogInfo("Material: DXBC assembly failed: %s\n", error.what());
+		return false;
+	}
+}
+
 bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, const std::string &shader_model,
-		UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out)
+		std::span<const BYTE> bytecode, UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out)
 {
 	ShaderRegexScratch scratch;
 	bool patched = false;
 	bool match, patch;
 	vector<uint32_t> match_ids;
-	const auto &groups = candidates_for(shader_model).groups;
+	const auto &candidates = candidates_for(shader_model);
+	const auto &groups = candidates.groups;
+	std::vector<std::string> samples;
+	std::bitset<2 * PixelMapPatch::sample_limit> matched_samples;
+	if (candidates.needs_samples) {
+		ShaderBindings bindings;
+		if (get_shader_bindings_from_bytecode(bytecode.data(), bytecode.size(), &bindings))
+			matched_samples = MaterialSampleMask(bindings);
+	}
+	if (candidates.color_shift || matched_samples.any())
+		samples = texture_instructions(*asm_text);
+	const auto texcoord = material_effects && shader_model.starts_with("ps_") ? material_texcoord(bytecode) : UINT_MAX;
 	for (uint32_t j = 0; j < groups.size(); j++) {
 		auto *group = groups[j];
+
+		if (group->pixel_map && !group->pixel_map->supports_outputs(bytecode.data(), bytecode.size(), false))
+			continue;
+		if (group->pixel_map && group->pixel_map->kind == PixelMapPatch::Kind::Sample &&
+		    !matched_samples[group->pixel_map->sample_key()])
+			continue;
 
 		// Match/patch only ShaderRegEx with Pattern.
 		if (!group->patterns.empty()) {
 			// Run patch.
-			group->apply_regex_patterns(asm_text, &match, &patch, scratch);
+			group->apply_regex_patterns(asm_text, &match, &patch, scratch, texcoord, samples);
 			if (!match)
 				continue;
 
@@ -909,7 +1092,8 @@ static bool build_shader_regex_result(UINT64 hash, const wchar_t *shader_type, c
 
 	// Apply patches from ShaderRegex with Patterns (and Templates).
 	try {
-		patch_regex = apply_shader_regex_groups(&asm_text, shader_type, result->model, hash, &result->tagline, &result->match_ids);
+		patch_regex = apply_shader_regex_groups(&asm_text, shader_type, result->model,
+			{static_cast<const BYTE*>(bytecode), bytecode_size}, hash, &result->tagline, &result->match_ids);
 	} catch (...) {
 		LogInfo("    *** Exception while patching shader\n");
 		return false;

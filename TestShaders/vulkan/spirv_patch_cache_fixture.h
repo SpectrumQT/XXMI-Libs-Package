@@ -17,6 +17,7 @@ struct SpirvDeclaration {
 };
 
 class ShaderRegexGroup;
+struct MaterialSlots;
 
 enum Dx12ShaderStage {
 	DX12_STAGE_VS,

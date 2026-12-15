@@ -23,16 +23,22 @@ ID3D11Buffer* VkScopeIndexBuffer(DXGI_FORMAT *format);
 // The constant buffer a D3D11 shader of the stage would have at the register,
 // with what the draw has there for its contents. Not referenced.
 ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot);
+bool VkScopeReadPixelConstant(UINT slot, UINT offset, void *data, UINT bytes);
 // The same for a buffer the shader reads as a whole, which is what it has at
 // a t register. NULL for a texture. Not referenced.
 ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot);
 struct VkBufferBinding;
 std::shared_ptr<VkBufferBinding> VkScopeRetainBuffer(ID3D11Resource *resource);
 DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot);
-void VkScopePrefetchShaderResources(int stage, UINT slots);
+void VkScopePrefetchShaderResources(int stage, UINT slots, bool formats_only = false);
 // What the shader of the stage declares, by the same registers. NULL if it
 // has none.
 struct ShaderBindings;
+struct MaterialMaps {
+	uint32_t resolved = 0;
+	uint8_t slots[32];
+};
+MaterialMaps *VkScopeMaterialMaps(const ShaderBindings &bindings);
 const ShaderBindings* VkScopeShaderBindings(int stage);
 // The vertex input of the draw's pipeline as an input layout would describe
 // it, for the engine to make one of that reads the vertices of a mod. Vulkan

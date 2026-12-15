@@ -1330,6 +1330,8 @@ void HackerContext::AfterDraw(DrawContext &data)
 	}
 
 	// The bindings are the game's to change again from here:
+	if (!material_slots.empty() || !effect_slots.empty() || !color_slots.empty())
+		RestoreMaterial();
 	mCheckTextureOverrideResultCount = 0;
 	mCheckTextureOverrideResultsDraw = NULL;
 	ForgetDrawOutputViews();

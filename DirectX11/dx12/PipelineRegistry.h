@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "Dx12Common.h"
+#include "DxilMetadata.h"
 
 // What a pipeline state or root signature was created from cannot be read
 // back from the object, so it is recorded when the device proxy creates one:
@@ -78,6 +79,8 @@ struct Dx12ShaderInfo {
 	UINT32 cb_bytes[DX12_CB_SIZES];
 	// How many render targets a pixel shader writes
 	UINT32 targets;
+	DxilInputRows input_rows;
+	DxilTargetIds target_ids;
 	// A copy of the shader as the game gave it, size bytes. Only kept
 	// with hunting on, for marking a shader to write it to ShaderFixes,
 	// or with dx12_keep_shader_bytecode.
@@ -302,10 +305,12 @@ struct Dx12SignatureElement {
 	UINT read_write_mask;
 	UINT reg;
 	UINT system_value;
+	UINT component_type;
 };
 // The input (ISGN/ISG1) or output (OSGN/OSG1) signature of DXBC or DXIL.
 // False if there is none that can be read.
 bool Dx12ReadSignature(const void *bytecode, size_t size, bool output, std::vector<Dx12SignatureElement> *elements);
+UINT Dx12TexcoordRegister(const std::vector<Dx12SignatureElement> &inputs, UINT index);
 // Whether any shader the game has made a graphics pipeline of so far is DXIL,
 // which a shader of a mod drawn with that pipeline has to be as well
 bool Dx12GameHasDxilShaders();

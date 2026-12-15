@@ -22,14 +22,19 @@ enum {
 	OpConstant = 43,
 	OpVariable = 59,
 	OpLoad = 61,
+	OpStore = 62,
 	OpAccessChain = 65,
 	OpInBoundsAccessChain = 66,
 	OpSampledImage = 86,
 	OpImageSampleImplicitLod = 87,
+	OpImageSampleExplicitLod = 88,
 	OpImageDrefGather = 97,
 	OpImage = 100,
 	OpDecorate = 71,
 	OpMemberDecorate = 72,
+	OpKill = 252,
+	OpTerminateInvocation = 4416,
+	OpDemoteToHelperInvocation = 5380,
 	OpTypeAccelerationStructureKHR = 5341,
 };
 
@@ -326,6 +331,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 	// The variable an id was loaded from or made of
 	std::vector<uint32_t> origins;
 	std::vector<uint32_t> sampled;
+	uint32_t output_values[8]{};
 	size_t pos;
 	char text[32];
 
@@ -422,12 +428,38 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 				// Type, result id, what it is of
 				if (count >= 4 && ins[2] < ids.size() && ins[3] < ids.size())
 					origins[ins[2]] = ids[ins[3]].op == OpVariable ? ins[3] : origins[ins[3]];
+				if (op == OpSampledImage && count >= 5 && ins[2] < ids.size()) {
+					result = ins[2];
+					first = 3;
+				}
+				break;
+			case OpStore:
+				if (count >= 3 && ins[1] < ids.size()) {
+					const auto pointer = ins[1];
+					const auto variable = ids[pointer].op == OpVariable ? pointer : origins[pointer];
+					if (variable < ids.size() && ids[variable].location < ARRAYSIZE(output_values) &&
+					    ids[variable].count >= 3 && ids[variable].operands[2] == StorageOutput) {
+						auto &value = output_values[ids[variable].location];
+						value = value || pointer != variable ? NONE : ins[2];
+					}
+				}
+				break;
+			case OpKill:
+			case OpTerminateInvocation:
+			case OpDemoteToHelperInvocation:
+				++info->discard_count;
 				break;
 			default:
 				// Type, result id, the image, the coordinate
 				if (op < OpImageSampleImplicitLod || op > OpImageDrefGather || count < 4 || ins[3] >= ids.size())
 					break;
 				first = ids[ins[3]].op == OpVariable ? ins[3] : origins[ins[3]];
+				if (op == OpImageSampleImplicitLod || op == OpImageSampleExplicitLod) {
+					const auto &image = ids[ins[3]];
+					const uint32_t sampler = image.op == OpSampledImage ? image.operands[1] : 0;
+					info->samples.push_back({first, info->discard_count, ins[2], sampler,
+						op == OpImageSampleImplicitLod && count >= 7 && (ins[5] & 1u)});
+				}
 				if (first != NONE && std::find(sampled.begin(), sampled.end(), first) == sampled.end())
 					sampled.push_back(first);
 				first = 0;
@@ -488,5 +520,20 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 			info->sampled.push_back(ids[variable].described);
 	}
 
+	for (auto &sample : info->samples) {
+		auto &variable = sample.binding;
+		if (variable == NONE || ids[variable].described == NONE) {
+			info->samples.clear();
+			break;
+		}
+		variable = ids[variable].described;
+		for (const auto &output : info->out)
+			if (output.components == 4 && output.location < ARRAYSIZE(output_values) && output_values[output.location] == sample.result)
+				sample.direct_outputs |= static_cast<uint8_t>(1u << output.location);
+	}
+	std::erase_if(info->samples, [&](const auto &sample) {
+		const auto &image = info->bindings[sample.binding];
+		return image.dim != 1 || image.arrayed;
+	});
 	info->valid = true;
 }

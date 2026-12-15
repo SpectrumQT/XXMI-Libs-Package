@@ -76,6 +76,19 @@ static void check_hash_results(ID3D11Buffer *marker)
 	ctx->CSSetConstantBuffers(8, 6, empty);
 }
 
+static Microsoft::WRL::ComPtr<ID3DBlob> compile_shader(const char *source, const char *profile)
+{
+	static HMODULE compiler = LoadLibraryA("d3dcompiler_47.dll");
+	static auto compile = compiler ? reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
+	if (!compile) {
+		printf("cannot load D3DCompile from d3dcompiler_47.dll\n");
+		exit(1);
+	}
+	Microsoft::WRL::ComPtr<ID3DBlob> code;
+	CHECK(compile(source, strlen(source), nullptr, nullptr, nullptr, "main", profile, 0, 0, &code, nullptr));
+	return code;
+}
+
 static void check_partial_copy(ID3D11RenderTargetView *rtv, bool warm)
 {
 	using Microsoft::WRL::ComPtr;
@@ -150,6 +163,60 @@ static void check_partial_copy(ID3D11RenderTargetView *rtv, bool warm)
 	for (auto *view : view_results)
 		if (view) view->Release();
 	ctx->CSSetShaderResources(9, 1, &empty);
+}
+
+static void check_gpu_buffer_write(ID3D11RenderTargetView *rtv)
+{
+	using Microsoft::WRL::ComPtr;
+	auto code = compile_shader("RWBuffer<uint> data : register(u0); [numthreads(1,1,1)] void main() { data[0] = 0; }", "cs_5_0");
+	ComPtr<ID3D11ComputeShader> shader;
+	CHECK(dev->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader));
+	UINT expected[128] = {1};
+	D3D11_BUFFER_DESC desc = {};
+	desc.ByteWidth = sizeof(expected);
+	desc.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
+	uav_desc.Format = DXGI_FORMAT_R32_UINT;
+	uav_desc.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+	uav_desc.Buffer.NumElements = ARRAYSIZE(expected);
+	D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+	srv_desc.Format = DXGI_FORMAT_R32_UINT;
+	srv_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	srv_desc.Buffer.NumElements = ARRAYSIZE(expected);
+	D3D11_SUBRESOURCE_DATA initial = {expected};
+	ComPtr<ID3D11Buffer> target;
+	ComPtr<ID3D11ShaderResourceView> srv;
+	ComPtr<ID3D11UnorderedAccessView> uav;
+	CHECK(dev->CreateBuffer(&desc, &initial, &target));
+	CHECK(dev->CreateShaderResourceView(target.Get(), &srv_desc, &srv));
+	CHECK(dev->CreateUnorderedAccessView(target.Get(), &uav_desc, &uav));
+	desc.BindFlags &= ~D3D11_BIND_UNORDERED_ACCESS;
+	auto verify = [&](const char *label) {
+		ComPtr<ID3D11Buffer> reference;
+		ComPtr<ID3D11ShaderResourceView> view, result;
+		CHECK(dev->CreateBuffer(&desc, &initial, &reference));
+		CHECK(dev->CreateShaderResourceView(reference.Get(), &srv_desc, &view));
+		ID3D11ShaderResourceView *inputs[] = {srv.Get(), nullptr, view.Get(), nullptr};
+		ctx->CSSetShaderResources(5, ARRAYSIZE(inputs), inputs);
+		const float clear[4] = {};
+		ctx->ClearRenderTargetView(rtv, clear);
+		ctx->CSGetShaderResources(8, 1, &result);
+		expect(label, result == view);
+		ID3D11ShaderResourceView *empty[4] = {};
+		ctx->CSSetShaderResources(5, ARRAYSIZE(empty), empty);
+	};
+	verify("initial HashRegion of a GPU-writable buffer");
+	ctx->CSSetShader(shader.Get(), nullptr, 0);
+	ctx->CSSetUnorderedAccessViews(0, 1, uav.GetAddressOf(), nullptr);
+	ctx->Dispatch(1, 1, 1);
+	ID3D11UnorderedAccessView *unbound = nullptr;
+	ctx->CSSetUnorderedAccessViews(0, 1, &unbound, nullptr);
+	ctx->CSSetShader(nullptr, nullptr, 0);
+	expected[0] = 0;
+	expected[32] = 77;
+	D3D11_BOX update = {128, 0, 0, 132, 1, 1};
+	ctx->UpdateSubresource(target.Get(), 0, &update, expected + 32, 0, 0);
+	verify("HashRegion includes the GPU write outside the partial CPU upload");
 }
 
 static void write_bytes(ID3D11DeviceContext *context, ID3D11Buffer *buffer, D3D11_MAP mode,
@@ -388,6 +455,7 @@ static void check_mapped_hashes(IDXGISwapChain *swap)
 	check_hash_results(buffers[2]);
 	check_partial_copy(rtv, false);
 	check_partial_copy(rtv, true);
+	check_gpu_buffer_write(rtv);
 	check_buffer_history(rtv);
 	check_command_list_values(rtv);
 	for (auto *buffer : buffers)
@@ -418,9 +486,6 @@ static unsigned long long filter_dhash(unsigned char texels[8][9][4])
 	return hash;
 }
 
-typedef HRESULT (WINAPI *CompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR,
-		UINT, UINT, ID3DBlob**, ID3DBlob**);
-
 // The game's pixel shader of the filter checks, declaring t2 and t3
 static ID3D11PixelShader *filter_game_shader()
 {
@@ -428,18 +493,9 @@ static ID3D11PixelShader *filter_game_shader()
 		"Texture2D<float4> a : register(t2);\n"
 		"Texture2D<float4> b : register(t3);\n"
 		"float4 main(float4 pos : SV_Position) : SV_Target0 { return a.Load(int3(0, 0, 0)) + b.Load(int3(0, 0, 0)); }\n";
-	HMODULE compiler = LoadLibraryA("d3dcompiler_47.dll");
-	CompileFn compile = compiler ? (CompileFn)GetProcAddress(compiler, "D3DCompile") : NULL;
-	ID3DBlob *code = NULL, *errors = NULL;
+	auto code = compile_shader(source, "ps_5_0");
 	ID3D11PixelShader *shader;
-
-	if (!compile) {
-		printf("cannot load D3DCompile from d3dcompiler_47.dll\n");
-		exit(1);
-	}
-	CHECK(compile(source, sizeof(source) - 1, "filter_game", NULL, NULL, "main", "ps_5_0", 0, 0, &code, &errors));
 	CHECK(dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), NULL, &shader));
-	code->Release();
 	return shader;
 }
 

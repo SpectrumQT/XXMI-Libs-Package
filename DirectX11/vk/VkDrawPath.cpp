@@ -6,6 +6,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <bitset>
 #include <deque>
@@ -1082,8 +1083,17 @@ static volatile bool any_published;
 
 static void forget_uploads(VkBuffer buffer);
 
+// A handle may be allocated again with the same value. Collisions can
+// cause an extra lookup, but cannot make an older allocation current.
+static std::atomic_uint &resource_stamp(uintptr_t handle)
+{
+	static std::atomic_uint stamps[4096];
+	return stamps[(handle * 0x9e3779b97f4a7c15ull) >> 52];
+}
+
 void VkModsBufferCreated(VkBuffer buffer, const VkBufferCreateInfo *info)
 {
+	++resource_stamp((uintptr_t)buffer);
 	Buffer created = {};
 
 	created.size = info->size;
@@ -4244,11 +4254,17 @@ struct DescriptorLayout {
 struct SetBuffer {
 	VkBuffer buffer;
 	VkDeviceSize offset, range;
+	unsigned stamp{};
+
+	bool operator==(const SetBuffer &) const = default;
 };
 
 struct SetImage {
 	VkImageView view{};
 	VkImageLayout layout{};
+	unsigned stamp{};
+
+	bool operator==(const SetImage &) const = default;
 };
 
 struct DescriptorPool {
@@ -4264,8 +4280,9 @@ struct DescriptorSet {
 	VkDescriptorSetLayout layout_handle;
 	std::vector<SetBuffer> buffers;
 	std::vector<SetImage> images;
-	// Unique to each allocation and write of any set
 	UINT64 generation;
+	// Copies and templates may include descriptors we could not observe.
+	bool compare_writes = true;
 };
 
 // With descriptor_lock held: the image a shader samples at the binding
@@ -4402,6 +4419,7 @@ void VkModsSetsAllocated(VkDevice device, const VkDescriptorSetAllocateInfo *inf
 		set.layout = layout != set_layouts.end() ? layout->second : nullptr;
 		set.layout_handle = info->pSetLayouts[i];
 		set.generation = ++descriptor_set_generation;
+		set.compare_writes = true;
 		set.buffers.assign(set.layout ? set.layout->buffers : 0, SetBuffer{});
 		set.images.assign(set.layout ? set.layout->images : 0, SetImage{});
 	}
@@ -4498,17 +4516,35 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 
 		if (!(set = find_set(write->dstSet)))
 			continue;
-		set->generation = ++descriptor_set_generation;
-		if (!buffers && !images)
+		if (!buffers && !images) {
+			set->generation = ++descriptor_set_generation;
 			continue;
+		}
+		if (write->pNext)
+			set->compare_writes = false;
+		const bool compare = set->compare_writes && (buffers || write->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+		bool changed = !compare;
 		binding = write->dstBinding;
 		element = write->dstArrayElement;
 		for (j = 0; j < write->descriptorCount && next_descriptor(set, &binding, &element, &buffer, &image); j++) {
-			if (buffer && buffers)
-				*buffer = { write->pBufferInfo[j].buffer, write->pBufferInfo[j].offset, write->pBufferInfo[j].range };
-			if (image && images)
-				*image = {write->pImageInfo[j].imageView, write->pImageInfo[j].imageLayout};
+			if (buffer && buffers) {
+				const auto &info = write->pBufferInfo[j];
+				const auto stamp = compare ? resource_stamp((uintptr_t)info.buffer).load(std::memory_order_acquire) : 0;
+				const SetBuffer next{info.buffer, info.offset, info.range, stamp};
+				changed = changed || !info.buffer || *buffer != next;
+				*buffer = next;
+			} else if (image && images) {
+				const auto &info = write->pImageInfo[j];
+				const auto stamp = compare ? resource_stamp((uintptr_t)info.imageView).load(std::memory_order_acquire) : 0;
+				const SetImage next{info.imageView, info.imageLayout, stamp};
+				changed = changed || !info.imageView || *image != next;
+				*image = next;
+			} else {
+				changed = true;
+			}
 		}
+		if (changed || j != write->descriptorCount)
+			set->generation = ++descriptor_set_generation;
 	}
 
 	for (i = 0; i < copy_count; i++) {
@@ -4517,6 +4553,7 @@ void VkModsSetsUpdated(uint32_t write_count, const VkWriteDescriptorSet *writes,
 		if (!(set = find_set(copy->dstSet)))
 			continue;
 		set->generation = ++descriptor_set_generation;
+		set->compare_writes = false;
 		if (!(src = find_set(copy->srcSet)))
 			continue;
 		binding = copy->dstBinding;
@@ -4602,8 +4639,10 @@ void VkModsSetUpdatedWithTemplate(VkDescriptorSet handle, VkDescriptorUpdateTemp
 	AcquireSRWLockExclusive(&descriptor_lock);
 	auto found = descriptor_templates.find(update_template);
 	set = find_set(handle);
-	if (set)
+	if (set) {
 		set->generation = ++descriptor_set_generation;
+		set->compare_writes = false;
+	}
 	if (found != descriptor_templates.end() && !found->second.entries.empty() && set) {
 		sets_written_by_template++;
 		for (const VkDescriptorUpdateTemplateEntry &entry : found->second.entries) {
@@ -4671,12 +4710,10 @@ struct GameImage {
 	uint32_t level;
 	bool hashed;
 	uint32_t hash, data_hash;
-	// What the engine is shown for it, once it asked, and the hash that
-	// has. With the lock of dx12/Bridge.h held.
+	// Publishing is serialized by the bridge lock. Uploads invalidate metadata under image_lock.
 	ShimTexture2D *object;
 	ShimShaderResourceView *srv;
-	uint32_t shown_hash;
-	LONG shown_epoch;
+	bool published;
 	bool used_by_format;
 };
 
@@ -4693,12 +4730,9 @@ struct MappedHere {
 	volatile LONG64 bytes, ticks, longest;
 };
 static MappedHere images_mapped_here;
-// Odd while game_images or game_views is being changed, and one more each
-// time after, see shown_textures:
+// Odd during changes to the bindings reported by note_game_views.
 static volatile LONG image_epoch;
 
-// With image_lock held exclusively, around a change of what find_game_image()
-// would find:
 static void images_changing()
 {
 	InterlockedIncrement(&image_epoch);
@@ -4736,6 +4770,7 @@ void VkModsImageCreated(VkImage image, const VkImageCreateInfo *info)
 
 	AcquireSRWLockExclusive(&image_lock);
 	images_changing();
+	++resource_stamp((uintptr_t)image);
 	auto &entry = game_images[image];
 	retire_image(entry);
 	entry = std::make_unique<GameImage>(created);
@@ -4749,6 +4784,7 @@ void VkModsForgetImage(VkImage image)
 	auto found = game_images.find(image);
 	if (found != game_images.end()) {
 		images_changing();
+		++resource_stamp((uintptr_t)image);
 		retire_image(found->second);
 		game_images.erase(found);
 		images_changed();
@@ -4759,6 +4795,7 @@ void VkModsForgetImage(VkImage image)
 void VkModsImageView(VkImageView view, const VkImageViewCreateInfo *info)
 {
 	AcquireSRWLockExclusive(&image_lock);
+	++resource_stamp((uintptr_t)view);
 	if (game_images.count(info->image)) {
 		images_changing();
 		game_views[view] = info->image;
@@ -4775,9 +4812,13 @@ void VkModsImageView(VkImageView view, const VkImageViewCreateInfo *info)
 void VkModsForgetImageView(VkImageView view)
 {
 	AcquireSRWLockExclusive(&image_lock);
-	images_changing();
-	game_views.erase(view);
-	images_changed();
+	auto found = game_views.find(view);
+	if (found != game_views.end()) {
+		images_changing();
+		++resource_stamp((uintptr_t)view);
+		game_views.erase(found);
+		images_changed();
+	}
 	ReleaseSRWLockExclusive(&image_lock);
 }
 
@@ -4997,6 +5038,7 @@ void VkModsCopyBufferToImage(VkBuffer src, VkImage dst, uint32_t count, const Vk
 		update = !found->second->hashed || level < found->second->level;
 		if (update) {
 			images_changing();
+			std::atomic_ref(found->second->published).store(false, std::memory_order_release);
 			found->second->level = level;
 			found->second->hashed = true;
 			found->second->data_hash = data_hash;
@@ -5070,6 +5112,7 @@ void VkModsCopyImage(VkImage src, VkImage dst, uint32_t count, const VkImageCopy
 		desc.MiscFlags = to->second->cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
 
 		images_changing();
+		std::atomic_ref(to->second->published).store(false, std::memory_order_release);
 		to->second->level = 0;
 		to->second->hashed = from->second->hashed;
 		to->second->data_hash = from->second->hashed ? from->second->data_hash : 0;
@@ -6918,10 +6961,10 @@ static void note_view(int stage, UINT slot, const SpirvBinding *view, VkDeviceSi
 		VkDumpNote("%s\n", text);
 }
 
-// The image behind a view, cached for the current image_epoch under the bridge lock.
 struct ShownTexture {
 	VkImageView view;
-	LONG epoch;
+	unsigned view_stamp, image_stamp;
+	const std::atomic_uint *image_generation;
 	GameImage *image;
 };
 static ShownTexture shown_textures[1024];
@@ -6933,22 +6976,29 @@ static ShownTexture* shown_texture_slot(VkImageView view)
 
 static bool shown_texture_current(const ShownTexture &memo, VkImageView view)
 {
-	const LONG epoch = image_epoch;
-	return !(epoch & 1) && memo.view == view && memo.epoch == epoch;
+	return memo.view == view && memo.view_stamp == resource_stamp((uintptr_t)view).load(std::memory_order_acquire)
+		&& (!memo.image_generation || memo.image_stamp == memo.image_generation->load(std::memory_order_acquire));
 }
 
-static GameImage* find_game_image(VkImageView bound)
+static GameImage* find_game_image(ShownTexture *memo, VkImageView bound)
 {
+	*memo = { bound, resource_stamp((uintptr_t)bound).load(std::memory_order_relaxed) };
 	auto view = game_views.find(bound);
-	auto image = view != game_views.end() ? game_images.find(view->second) : game_images.end();
-	return image != game_images.end() ? image->second.get() : NULL;
+	if (view == game_views.end())
+		return nullptr;
+	memo->image_generation = &resource_stamp((uintptr_t)view->second);
+	memo->image_stamp = memo->image_generation->load(std::memory_order_relaxed);
+	auto image = game_images.find(view->second);
+	if (image != game_images.end())
+		memo->image = image->second.get();
+	return memo->image;
 }
 
 // With the bridge and image locks held, publish metadata for texture matching.
 static void publish_game_texture(GameImage *image)
 {
 	D3D11_TEXTURE2D_DESC desc = {};
-	if (!image->object || image->shown_hash != image->hash) {
+	if (!std::atomic_ref(image->published).load(std::memory_order_relaxed)) {
 		desc.Width = max(image->width >> image->level, 1u);
 		desc.Height = max(image->height >> image->level, 1u);
 		desc.MipLevels = image->mips - image->level;
@@ -6995,17 +7045,15 @@ static void publish_game_texture(GameImage *image)
 		handle->desc2D = desc;
 		LeaveCriticalSection(&G->mResourcesLock);
 		ForgetTextureOverrideMiss(image->object);
-		image->shown_hash = image->hash;
 	}
-	image->shown_epoch = image_epoch;
+	std::atomic_ref(image->published).store(true, std::memory_order_release);
 }
 
 static ID3D11ShaderResourceView* shown_texture(GameImage *image)
 {
 	if (!image)
 		return NULL;
-	const LONG epoch = image_epoch;
-	if (!(epoch & 1) && image->srv && image->shown_epoch == epoch)
+	if (std::atomic_ref(image->published).load(std::memory_order_acquire))
 		return image->srv;
 
 	AcquireSRWLockExclusive(&image_lock);
@@ -7023,10 +7071,9 @@ static ID3D11ShaderResourceView* shown_texture(VkImageView bound)
 		return shown_texture(remembered->image);
 
 	AcquireSRWLockExclusive(&image_lock);
-	GameImage *image = find_game_image(bound);
+	GameImage *image = find_game_image(remembered, bound);
 	if (image)
 		publish_game_texture(image);
-	*remembered = { bound, image_epoch, image };
 	ReleaseSRWLockExclusive(&image_lock);
 	return image ? image->srv : NULL;
 }
@@ -7081,10 +7128,9 @@ static GameImage* original_texture(VkImageView bound)
 	ShownTexture *remembered = shown_texture_slot(bound);
 	if (!shown_texture_current(*remembered, bound)) {
 		AcquireSRWLockExclusive(&image_lock);
-		GameImage *image = find_game_image(bound);
+		GameImage *image = find_game_image(remembered, bound);
 		if (image)
 			image->used_by_format = true;
-		*remembered = { bound, image_epoch, image };
 		ReleaseSRWLockExclusive(&image_lock);
 	}
 	return remembered->image;

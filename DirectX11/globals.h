@@ -695,9 +695,12 @@ struct Globals
 	// Bumped whenever an entry is added to or taken out of mShaders or
 	// mReloadedShaders, see HackerContext::LookupShaderHandle():
 	unsigned shader_handle_generation;
-	// Bumped under mResourcesLock right before an entry is taken out of
-	// mResources, see GetResourceHandleInfo():
-	std::atomic_uint resource_erase_generation;
+	static constexpr unsigned resource_cache_size = 1u << 11;
+	static unsigned ResourceCacheIndex(ID3D11Resource *resource)
+	{
+		return ((uint64_t)(uintptr_t)resource * 0x9E3779B97F4A7C15ull) >> 53;
+	}
+	std::atomic_uint resource_erase_generation[resource_cache_size]{};
 
 	std::set<UINT64> mVisitedComputeShaders;
 	UINT64 mSelectedComputeShader;
@@ -818,7 +821,6 @@ struct Globals
 		deferred_shader_generation(0),
 		shader_override_generation(1), // 0 marks unused cache entries
 		shader_handle_generation(1), // likewise
-		resource_erase_generation(1), // likewise
 
 		hunting(HUNTING_MODE_DISABLED),
 		overlay_buffer_hash_lifetime(-1),
@@ -992,15 +994,14 @@ struct TLS
 	// erased, which G->resource_erase_generation tells. Part of this
 	// structure because it is freed without its destructor running. A set
 	// keeps the last two entries made in it, the newer one first.
-	static const unsigned RESOURCE_HANDLE_CACHE_BITS = 11;
 	ID3D11Buffer *region_buffer = nullptr;
 	ResourceHandleInfo *region_info = nullptr;
-	unsigned region_generation = 0;
+	uint64_t region_generation = 0;
 	struct ResourceHandleCacheSet {
 		ID3D11Resource *resource[2];
 		struct ResourceHandleInfo *info[2];
 		unsigned generation[2];
-	} resource_handle_cache[1 << RESOURCE_HANDLE_CACHE_BITS];
+	} resource_handle_cache[Globals::resource_cache_size];
 
 	TLS() :
 		hooking_quirk_protection(false),

@@ -46,6 +46,30 @@ static void check_snapshots()
 	printf("PASS: snapshot renewal, shared views, resize and clear\n");
 }
 
+static void check_partial_writes()
+{
+	ResourceHandleInfo buffer;
+	buffer.SetDataCache(calloc(1, 1024), 1024);
+	for (UINT i = 0; i < 64; ++i)
+		buffer.CacheRegionHash({i * 16, 16}, i + 1);
+	buffer.CacheRegionHash({24, 32}, 100);
+	buffer.region_hashes_cache->Invalidate(32, 48);
+	require(buffer.GetCachedRegionHash({16, 16}) == 2 && buffer.GetCachedRegionHash({48, 16}) == 4,
+		"NO_OVERWRITE must retain both adjacent regions");
+	require(!buffer.GetCachedRegionHash({32, 16}) && !buffer.GetCachedRegionHash({24, 32}),
+		"NO_OVERWRITE must invalidate all overlapping ranges");
+	buffer.CacheRegionHash({32, 16}, 3);
+	auto previous = buffer.cached_data;
+	unsigned char value = 77;
+	buffer.SetDataCacheRegion(&value, 1, 1023);
+	require(previous[1023] == 0 && buffer.GetCachedData()[1023] == value, "shared snapshot must keep its original bytes");
+	for (UINT i = 0; i < 64; ++i)
+		require(buffer.GetCachedRegionHash({i * 16, 16}) == (i == 63 ? 0 : i + 1), "partial copy must only invalidate its range");
+	buffer.SetDataCacheRegion(&value, 1, 15);
+	require(!buffer.region_hashes_cache->GetFirst({0, 16}), "partial copy must invalidate the fast lookup");
+	printf("PASS: partial writes, overlapping regions and shared snapshots\n");
+}
+
 static void check_reads(bool bounded, bool coalesced)
 {
 	std::vector<uint8_t> input(65539);
@@ -113,6 +137,7 @@ int main(int argc, char **argv)
 		bool bounded = argc > 1 && !strcmp(argv[1], "--bounded");
 		bool coalesced = bounded || (argc > 1 && !strcmp(argv[1], "--coalesced"));
 		check_snapshots();
+		check_partial_writes();
 		check_reads(bounded, coalesced);
 		benchmark(false);
 		benchmark(true);

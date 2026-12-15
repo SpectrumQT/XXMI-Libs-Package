@@ -189,8 +189,24 @@ public:
 			idx = (idx + 1) & mask;
 		}
 
-		// Remove and compact the cluster
-		size_t hole = idx;
+		erase_at(idx);
+		return true;
+	}
+
+	template<typename Predicate>
+	void erase_if(Predicate matches)
+	{
+		for (size_t i = 0; i < table.size() && count; ) {
+			if (table[i].generation == current_generation && matches(table[i].key))
+				erase_at(i); // The next entry may have shifted into this slot.
+			else
+				++i;
+		}
+	}
+
+private:
+	void erase_at(size_t hole)
+	{
 		size_t next = (hole + 1) & mask;
 
 		while (true)
@@ -234,9 +250,9 @@ public:
 		}
 
 		--count;
-		return true;
 	}
 
+public:
 	// Clears the hash map.
 	// Behavior:
 	// - Instead of touching memory, we just bump generation
@@ -337,7 +353,8 @@ struct RegionHashKeyHasherL2
 {
 	size_t operator()(const RegionHashKeyL2& k) const
 	{
-		return (static_cast<uint64_t>(k.offset) << 32) | k.size;
+		const uint64_t key = (uint64_t(k.offset) << 32) | k.size;
+		return ((key ^ (key >> 32)) * 0x9E3779B97F4A7C15ull) >> 32;
 	}
 };
 
@@ -360,7 +377,8 @@ private:
 	// Published once. The value may be invalidated while the key stays immutable.
 	RegionHashKeyL2 first_key = {};
 	std::atomic<uint32_t> first_hash{0};
-	std::unique_ptr<FlatHashMap<RegionHashKeyL2, uint32_t, RegionHashKeyHasherL2>> cache;
+	using RegionMap = FlatHashMap<RegionHashKeyL2, uint32_t, RegionHashKeyHasherL2>;
+	std::unique_ptr<RegionMap> cache;
 	size_t data_size = 0;
 };
 
@@ -647,6 +665,7 @@ uint32_t CalcTexture3DDataHash(const D3D11_TEXTURE3D_DESC *pDesc, const D3D11_SU
 ResourceHandleInfo* GetResourceHandleInfo(ID3D11Resource *resource);
 ResourceHandleInfo *GetBufferHashInfo(ID3D11Resource *resource, bool create = false);
 unsigned GetUntrackedCommandGeneration();
+uint64_t BufferCacheGeneration(ID3D11Resource *resource);
 bool DeferredBufferHashesWanted();
 void InvalidateUntrackedCommandList();
 uint32_t GetOrigResourceHash(ID3D11Resource *resource);

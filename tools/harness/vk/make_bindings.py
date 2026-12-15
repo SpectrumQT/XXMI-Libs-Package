@@ -24,16 +24,25 @@ if start >= 0:
     if scoped_images:
         memo += draw[draw.index("static ID3D11ShaderResourceView* shown_texture(GameImage *"):
                      draw.index("static ID3D11ShaderResourceView* shown_texture(VkImageView")]
-    formats = "#define ORIGINAL_FORMATS 1\n" + memo + draw[start:prefetch_start]
+    formats = "#define ORIGINAL_FORMATS 1\n" + memo + draw[start:draw.index("bool VkDHashBindingMatches(")]
+    formats += draw[draw.index("static GameImage* original_texture("):draw.index("MaterialMaps *VkScopeMaterialMaps(")]
+    formats += draw[draw.index("DXGI_FORMAT VkScopeOriginalPixelFormat("):prefetch_start]
 else:
     start = draw.index("static ID3D11ShaderResourceView* game_texture(")
     end = prefetch_start if prefetch_start >= 0 else srv_start
     formats = draw[start:end]
-lifetime = draw[draw.index("static void images_changing()"):draw.index("void VkModsImageCreated(")]
+lifetime = ""
+if "static std::atomic_uint &resource_stamp(" in draw:
+    lifetime = draw[draw.index("static std::atomic_uint &resource_stamp("):draw.index("void VkModsBufferCreated(")]
+    types = "#define RESOURCE_STAMPS 1\n" + types
+lifetime += draw[draw.index("static void images_changing()"):draw.index("void VkModsImageCreated(")]
 lifetime += draw[draw.index("void VkModsForgetImage("):draw.index("// With vk_dump_hashes, for the report: once for each image")]
+updates = draw[draw.index("static bool is_buffer_descriptor("):draw.index("void VkModsSetLayout(")]
+updates += draw[draw.index("static bool next_descriptor("):draw.index("static DescriptorSet* find_set(")]
+updates += draw[draw.index("void VkModsSetsUpdated("):draw.index("// Of a template for updating a set")]
 bindings = context[context.index("void ShimContext::SetShaderResources("):context.index("void ShimContext::SetSamplers(")]
-references = context[context.index("template <class Slot, class Object>"):context.index("ShimContext::ShimContext(")]
+references = context[context.index("template <class Slot, class Object>"):context.index("static void assign_uav(")]
 timed_start = draw.index("struct Timed {")
 timed = draw[timed_start:draw.index("\n};", timed_start) + 3]
 Path(sys.argv[3]).write_text(types, encoding="utf-8")
-Path(sys.argv[4]).write_text(timed + "\n" + lifetime + formats + prefetch + pixel_srv + references + bindings, encoding="utf-8")
+Path(sys.argv[4]).write_text(timed + "\n" + lifetime + updates + formats + prefetch + pixel_srv + references + bindings, encoding="utf-8")

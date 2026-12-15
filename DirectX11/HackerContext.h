@@ -202,9 +202,11 @@ private:
 	std::unordered_map<ID3D11Resource*, DeferredBufferData> mDeferredBufferData;
 	bool mUntrackedDeferredWrites = false;
 	void InvalidateBufferWrite(ID3D11Resource *resource);
+	void UpdateBufferCache(ID3D11Resource *dst, const D3D11_BOX *box, const void *src, UINT flags);
+	void CopyBufferCache(ID3D11Resource *src, ID3D11Resource *dst, UINT offset, const D3D11_BOX *box, UINT flags);
 	ID3D11Resource *mLastNoOverwriteResource = nullptr;
 	ResourceHandleInfo *mLastNoOverwriteInfo = nullptr;
-	unsigned mLastNoOverwriteGeneration = 0;
+	uint64_t mLastNoOverwriteGeneration = 0;
 	void TrackNoOverwrite(ID3D11Resource *resource, D3D11_MAPPED_SUBRESOURCE *mapped);
 
 	// Used for deny_cpu_read, track_texture_updates and constant buffer matching

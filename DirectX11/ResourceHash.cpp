@@ -890,11 +890,11 @@ ResourceHandleInfo* GetResourceHandleInfo(ID3D11Resource *resource)
 {
 	std::unordered_map<ID3D11Resource *, ResourceHandleInfo>::iterator j;
 	ResourceHandleInfo* ret = NULL;
-	TLS::ResourceHandleCacheSet *set = &get_tls()->resource_handle_cache[
-		((uint64_t)(uintptr_t)resource * 0x9E3779B97F4A7C15ull) >> (64 - TLS::RESOURCE_HANDLE_CACHE_BITS)];
+	const unsigned index = Globals::ResourceCacheIndex(resource);
+	TLS::ResourceHandleCacheSet *set = &get_tls()->resource_handle_cache[index];
 	// Read before the lookup: an erase bumps it under the lock first, so
 	// an entry found before the erase is cached as stale already
-	unsigned generation = G->resource_erase_generation;
+	unsigned generation = G->resource_erase_generation[index].load(std::memory_order_acquire);
 
 	for (int way = 0; way < 2; way++) {
 		if (set->resource[way] == resource && set->generation[way] == generation) {
@@ -940,7 +940,8 @@ void note_deferred_buffer_hash()
 
 struct BufferHashData : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
 	ResourceHandleInfo info;
-	~BufferHashData() { ++G->resource_erase_generation; }
+	unsigned cache_index;
+	~BufferHashData() { ++G->resource_erase_generation[cache_index]; }
 };
 }
 
@@ -981,7 +982,10 @@ ResourceHandleInfo *GetBufferHashInfo(ID3D11Resource *resource, bool create)
 	if (!create)
 		return nullptr;
 	auto saved = Microsoft::WRL::Make<BufferHashData>();
-	if (!saved || FAILED(resource->SetPrivateDataInterface(buffer_hash_guid, saved.Get())))
+	if (!saved)
+		return nullptr;
+	saved->cache_index = Globals::ResourceCacheIndex(resource);
+	if (FAILED(resource->SetPrivateDataInterface(buffer_hash_guid, saved.Get())))
 		return nullptr;
 	saved->info.type = D3D11_RESOURCE_DIMENSION_BUFFER;
 	saved->info.untracked_generation = generation;
@@ -993,7 +997,13 @@ void InvalidateUntrackedCommandList()
 {
 	CriticalSectionGuard(&G->mCriticalSection);
 	untracked_command_generation.fetch_add(1, std::memory_order_relaxed);
-	++G->resource_erase_generation;
+}
+
+uint64_t BufferCacheGeneration(ID3D11Resource *resource)
+{
+	const auto index = Globals::ResourceCacheIndex(resource);
+	return (uint64_t(GetUntrackedCommandGeneration()) << 32)
+		| G->resource_erase_generation[index].load(std::memory_order_acquire);
 }
 
 // Must be called with the critical section held to protect mResources against
@@ -1930,7 +1940,7 @@ ULONG STDMETHODCALLTYPE ResourceReleaseTracker::Release(void)
 		//                                                        //
 		////////////////////////////////////////////////////////////
 		EnterCriticalSectionPretty(&G->mResourcesLock);
-		G->resource_erase_generation++;
+		++G->resource_erase_generation[Globals::ResourceCacheIndex(resource)];
 		G->mResources.erase(resource);
 		LeaveCriticalSection(&G->mResourcesLock);
 		delete this;
@@ -2895,7 +2905,7 @@ void RegionHashesCache::Add(const RegionHashKeyL2& key, uint32_t hash)
 		return;
 	}
 	if (!cache)
-		cache = std::make_unique<FlatHashMap<RegionHashKeyL2, uint32_t, RegionHashKeyHasherL2>>(data_size / 32768);
+		cache = std::make_unique<RegionMap>(4);
 	cache->insert(key, hash);
 }
 
@@ -2914,10 +2924,25 @@ size_t RegionHashesCache::GetSize()
 
 void RegionHashesCache::Invalidate(size_t first, size_t end)
 {
-	if (first_key.offset < end && uint64_t(first_key.offset) + first_key.size > first)
+	if (!first && end >= data_size) {
+		Clear();
+		return;
+	}
+	auto overlaps = [first, end](const RegionHashKeyL2 &key) {
+		return key.offset < end && uint64_t(key.offset) + key.size > first;
+	};
+	if (overlaps(first_key))
 		first_hash.store(0, std::memory_order_release);
-	if (cache)
+	if (!cache || !cache->size())
+		return;
+
+	// A refresh retains capacity. Scan at most 4 KiB of slots and skip
+	// sparse tables where each remaining entry would cost over four probes.
+	constexpr size_t max_slots = 4096 / sizeof(RegionMap::Entry);
+	if (cache->capacity() > max_slots || cache->size() * 4 < cache->capacity())
 		cache->clear();
+	else
+		cache->erase_if(overlaps);
 }
 
 void RegionHashesCache::Clear()
@@ -2999,14 +3024,14 @@ void ResourceHandleInfo::SetDataCacheRegion(const void* src, size_t region_size,
 			ClearDataCache();
 			return;
 		}
-		if (cached_data)
+		if (cached_data && region_size != cached_data_size)
 			memcpy(copy.get(), GetCachedData(0, cached_data_size), cached_data_size);
 		cached_data = std::move(copy);
 		cached_data_offset = 0;
 		cached_data_block_size = cached_data_size;
 	}
 	memmove(GetCachedData() + offset, src, region_size);
-	region_hashes_cache->Clear();
+	region_hashes_cache->Invalidate(offset, offset + region_size);
 
 	//cached_data_hash = crc32c_hw(0, cached_data, cached_data_size);
 }
@@ -3462,7 +3487,7 @@ uint32_t GetRegionHash(HackerContext* context, ID3D11Buffer* buffer, UINT offset
 		return vk_hash;
 
 	TLS *tls = custom_resource ? nullptr : get_tls();
-	const unsigned generation = G->resource_erase_generation.load(std::memory_order_acquire);
+	const uint64_t generation = tls ? BufferCacheGeneration(buffer) : 0;
 	if (tls && buffer == tls->region_buffer && generation == tls->region_generation) {
 		if (uint32_t hash = tls->region_info->region_hashes_cache->GetFirst(level_2_cache_key)) {
 			tls->region_info->hash_frame.store(G->frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);

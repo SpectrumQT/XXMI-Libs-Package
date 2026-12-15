@@ -50,6 +50,8 @@ jobs:
         python tools/harness/cpu/dx11/desktop/vectors.py tools/harness/cpu/dx11/bin/vectors.exe testdata/desktop-channel/v1
         & ./tools/harness/cache/build.bat
         & ./tools/harness/cache/bin/cache.exe --bounded
+        & ./tools/harness/vk/build_bindings.bat
+        & ./tools/harness/vk/bin/bindings.exe --batched --timed --srv-changes --original-formats
         python tools/harness/dx12/check_hash_stamps.py
         python -m unittest discover -s tools/harness/shader-scope -p test_check.py
         python -m unittest discover -s tools -p test_package_materials.py

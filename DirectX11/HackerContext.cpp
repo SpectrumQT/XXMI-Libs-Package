@@ -1630,7 +1630,7 @@ bool HackerContext::MapDenyCPURead(
 
 void HackerContext::TrackNoOverwrite(ID3D11Resource *resource, D3D11_MAPPED_SUBRESOURCE *mapped)
 {
-	unsigned generation = G->resource_erase_generation;
+	const uint64_t generation = BufferCacheGeneration(resource);
 	ResourceHandleInfo *info = mLastNoOverwriteInfo;
 	if (resource != mLastNoOverwriteResource || generation != mLastNoOverwriteGeneration) {
 		CriticalSectionGuard(&G->mCriticalSection);
@@ -2478,69 +2478,73 @@ bool HackerContext::ExpandRegionCopy(ID3D11Resource *pDstResource, UINT DstX,
 	return true;
 }
 
-// Replicate current region copy on cached data for region hash tracking system.
-// Useful when game constructs semi-static buffer out of multiple resources that are set via Map().
-void CopySubresourceRegionCache(ID3D11Resource* pSrcResource, ID3D11Resource* pDstResource, UINT DstX, const D3D11_BOX* pSrcBox)
+static bool IsEmptyDstBox(const D3D11_BOX* box)
 {
-	D3D11_RESOURCE_DIMENSION dim;
-	pDstResource->GetType(&dim);
-	if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
+	return box && (box->left >= box->right || box->top >= box->bottom || box->front >= box->back);
+}
+
+// GPU writes outside the updated range aren't reflected in the CPU snapshot.
+static bool HasCpuOnlyBufferSnapshot(const ResourceHandleInfo *info)
+{
+	return info && info->cached_data && info->cached_data_size == info->buffer_desc.ByteWidth
+		&& !(info->buffer_desc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_RENDER_TARGET));
+}
+
+void HackerContext::UpdateBufferCache(ID3D11Resource *dst, const D3D11_BOX *box, const void *src, UINT flags)
+{
+	if (!box || !mImmediateContext || (flags & D3D11_COPY_DISCARD)) {
+		InvalidateBufferWrite(dst);
+		return;
+	}
+	D3D11_RESOURCE_DIMENSION dimension;
+	dst->GetType(&dimension);
+	if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
 		return;
 
-	D3D11_BUFFER_DESC dst_desc;
-	((ID3D11Buffer*)pDstResource)->GetDesc(&dst_desc);
-
-	// Cache the destination buffer only if at least one of its bind flags is selected for resource data caching.
-	if ((dst_desc.BindFlags & (D3D11_BIND_FLAG)G->cache_resource_data) == 0)
+	CriticalSectionGuard(&G->mCriticalSection);
+	auto *info = GetBufferHashInfo(dst);
+	if (!info || !info->cached_data_size)
 		return;
 
-	UINT src_offset = 0;
-	UINT region_size = 0;
+	if (!HasCpuOnlyBufferSnapshot(info) || box->right > info->cached_data_size
+			|| box->right - box->left == info->cached_data_size
+			|| (info->buffer_desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) {
+		info->ClearDataCache();
+		return;
+	}
+	info->SetDataCacheRegion(src, box->right - box->left, box->left);
+}
 
-	// Calculate src data copy range.
-	if (pSrcBox) {
-		if (pSrcBox->left >= pSrcBox->right || pSrcBox->top >= pSrcBox->bottom || pSrcBox->front >= pSrcBox->back)
-			return;
-		// Use range from D3D11_BOX.
-		src_offset = pSrcBox->left;
-		region_size = pSrcBox->right - pSrcBox->left;
+void HackerContext::CopyBufferCache(ID3D11Resource *src, ID3D11Resource *dst, UINT offset, const D3D11_BOX *box, UINT flags)
+{
+	if (G->cache_resource_data == DataCacheBindFlags::INVALID || IsEmptyDstBox(box))
+		return;
+	if (!mImmediateContext || (flags & D3D11_COPY_DISCARD)) {
+		InvalidateBufferWrite(dst);
+		return;
+	}
+	D3D11_RESOURCE_DIMENSION dimension;
+	dst->GetType(&dimension);
+	if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+		return;
+	CriticalSectionGuard(&G->mCriticalSection);
+	auto *target = GetBufferHashInfo(dst);
+	if (!target || !target->cached_data_size)
+		return;
+	auto *source = HasCpuOnlyBufferSnapshot(target) ? GetBufferHashInfo(src) : nullptr;
+	if (!HasCpuOnlyBufferSnapshot(source)) {
+		target->ClearDataCache();
+		return;
+	}
+	const UINT first = box ? box->left : 0;
+	const UINT end = box ? box->right : source->buffer_desc.ByteWidth;
+	const UINT bytes = end - first;
+	if (end > source->cached_data_size || offset > target->cached_data_size || bytes > target->cached_data_size - offset) {
+		target->ClearDataCache();
+		return;
 	}
 
-	{
-		CriticalSectionGuard(&G->mCriticalSection);
-
-		ResourceHandleInfo* src_info = GetBufferHashInfo(pSrcResource);
-		if (src_info)
-			src_info->hash_frame.store(G->frame_no.load(std::memory_order_relaxed), std::memory_order_relaxed);
-		ResourceHandleInfo* dst_info = GetBufferHashInfo(pDstResource);
-
-		if (!dst_info)
-			return;
-
-		if (!src_info || !src_info->cached_data || src_offset > src_info->cached_data_size || region_size > src_info->cached_data_size - src_offset) {
-			// Copy is happening from uncached data -> reset dst cache and leave it to slow fallback path.
-			dst_info->ClearDataCache();
-			return;
-		}
-
-		// If range is not specified, we must copy the entire src buffer.
-		if (!region_size)
-			region_size = (UINT)src_info->cached_data_size;
-
-		// Initialize new cache of dst size.
-		if (!dst_info->cached_data_size) {
-			if (DstX || region_size != dst_desc.ByteWidth)
-				return;
-			dst_info->InitializeDataCache(dst_desc.ByteWidth);
-		}
-
-		dst_info->SetDataCacheRegion(src_info->GetCachedData(src_offset, region_size) + src_offset, region_size, DstX);
-
-		//dst_info->cached_data_hash = crc32c_hw(0, dst_info->cached_data, dst_desc.ByteWidth);
-	}
-
-	//LogInfo("CopySubresourceRegion CacheBufferData region_size=%d, src_offset=%d, dst_offset=%d, src_hash=%08lx, src_data_hash=%08lx, dst_hash=%08lx, dst_data_hash=%08lx, srcResource=0x%p, dstResource=0x%p\n",
-	//	region_size, src_offset, DstX, src_info->hash, src_info->cached_data_hash, dst_info->hash, dst_info->cached_data_hash, pSrcResource, pDstResource);
+	target->SetDataCacheRegion(source->GetCachedData(first, bytes) + first, bytes, offset);
 }
 
 STDMETHODIMP_(void) HackerContext::CopySubresourceRegion(THIS_
@@ -2586,12 +2590,7 @@ STDMETHODIMP_(void) HackerContext::CopySubresourceRegion(THIS_
 	if (G->track_texture_updates == 1 && DstSubresource == 0 && DstX == 0 && DstY == 0 && DstZ == 0 && pSrcBox == NULL)
 		PropagateResourceHash(pDstResource, pSrcResource);
 
-	if (G->cache_resource_data != DataCacheBindFlags::INVALID) {
-		if (mImmediateContext)
-			CopySubresourceRegionCache(pSrcResource, pDstResource, replaceDstX, pSrcBox);
-		else
-			RecordCommandListBufferWrite(pDstResource);
-	}
+	CopyBufferCache(pSrcResource, pDstResource, replaceDstX, pSrcBox, 0);
 }
 
 STDMETHODIMP_(void) HackerContext::CopyResource(THIS_
@@ -2655,11 +2654,6 @@ STDMETHODIMP_(void) HackerContext::CopyResource(THIS_
 		PropagateResourceHash(pDstResource, pSrcResource);
 }
 
-static bool IsEmptyDstBox(const D3D11_BOX* box)
-{
-	return box && (box->left >= box->right || box->top >= box->bottom || box->front >= box->back);
-}
-
 STDMETHODIMP_(void) HackerContext::UpdateSubresource(THIS_
 	/* [annotation] */
 	__in  ID3D11Resource *pDstResource,
@@ -2678,14 +2672,15 @@ STDMETHODIMP_(void) HackerContext::UpdateSubresource(THIS_
 		MarkResourceHashContaminated(pDstResource, DstSubresource, NULL, 0, 'U', 0, 0, 0, NULL);
 	}
 
-	if (G->cache_resource_data != DataCacheBindFlags::INVALID)
-		InvalidateBufferWrite(pDstResource);
+	const bool writes = pSrcData && !IsEmptyDstBox(pDstBox);
+	if (writes && G->cache_resource_data != DataCacheBindFlags::INVALID)
+		UpdateBufferCache(pDstResource, pDstBox, pSrcData, 0);
 
 	 mOrigContext1->UpdateSubresource(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch,
 		SrcDepthPitch);
 
 	 // Handle full subresource upload.
-	 if (pSrcData && !IsEmptyDstBox(pDstBox))
+	 if (writes)
 		 UpdateTextureSubresourceState(pDstResource, DstSubresource, pDstBox == nullptr, false);
 
 	// We only update the destination resource hash when the entire
@@ -4140,8 +4135,7 @@ void STDMETHODCALLTYPE HackerContext::CopySubresourceRegion1(
 			MarkResourceHashContaminated(pDstResource, DstSubresource, pSrcResource, SrcSubresource, 'S', DstX, DstY, DstZ, pSrcBox);
 		if (ExpandRegionCopy(pDstResource, DstX, DstY, pSrcResource, pSrcBox, &actualDstX, &expandedBox))
 			pSrcBox = &expandedBox;
-		if (G->cache_resource_data != DataCacheBindFlags::INVALID)
-			InvalidateBufferWrite(pDstResource);
+		CopyBufferCache(pSrcResource, pDstResource, actualDstX, pSrcBox, CopyFlags);
 	}
 
 	mOrigContext1->CopySubresourceRegion1(pDstResource, DstSubresource, actualDstX, DstY, DstZ, pSrcResource, SrcSubresource, pSrcBox, CopyFlags);
@@ -4175,7 +4169,7 @@ void STDMETHODCALLTYPE HackerContext::UpdateSubresource1(
 		if (G->hunting && G->track_texture_updates != 2)
 			MarkResourceHashContaminated(pDstResource, DstSubresource, nullptr, 0, 'U', 0, 0, 0, nullptr);
 		if (G->cache_resource_data != DataCacheBindFlags::INVALID)
-			InvalidateBufferWrite(pDstResource);
+			UpdateBufferCache(pDstResource, pDstBox, pSrcData, CopyFlags);
 	}
 
 	mOrigContext1->UpdateSubresource1(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);

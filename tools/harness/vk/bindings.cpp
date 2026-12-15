@@ -2,12 +2,18 @@
 #include <Windows.h>
 #include <dxgiformat.h>
 #include <intrin.h>
+#include <algorithm>
+#include <atomic>
+#include <bit>
 #include <memory>
 #include <stdio.h>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#include "DirectX11/CommandSimd.h"
 #include "DirectX11/vk/Spirv.h"
+
+using std::min;
 
 const UINT MAX_SETS = 8, SCOPE_SRVS = 32, SHIM_SRV_SLOTS = 128;
 enum Dx12ShaderStage { DX12_STAGE_VS, DX12_STAGE_PS, DX12_STAGE_GS, DX12_STAGE_HS, DX12_STAGE_DS, DX12_STAGE_CS, DX12_STAGE_COUNT };
@@ -27,7 +33,7 @@ struct Scope { explicit Scope(Category) {} };
 } }
 #include "bin/bindings_types.inc"
 
-struct ShaderLayout { std::vector<SpirvBinding> views; };
+struct ShaderLayout { std::vector<SpirvBinding> views; UINT texture_sets = 0, textures_by_set[MAX_SETS] = {}; };
 struct Pipeline { const ShaderLayout *layouts[DX12_STAGE_COUNT] = {}; };
 struct CmdState { const Pipeline *pipeline; VkDescriptorSet sets[MAX_SETS] = {}; };
 struct GameImage;
@@ -46,21 +52,30 @@ struct Scope {
 static Scope *scope;
 enum { TIMED_ANSWERS, TIMED_PARTS };
 static struct { unsigned textures_shown = 0; UINT64 part_ticks[TIMED_PARTS] = {}; } stats;
-static struct { bool vk_dump_hashes = false; } settings;
+static struct { bool vk_dump_hashes = false, track_texture_subresources = false; } settings;
 static auto *G = &settings;
 static UINT64 fixture_ticks = 1;
 static UINT64 ticks() { return fixture_ticks; }
 static SRWLOCK descriptor_lock = SRWLOCK_INIT;
 static SRWLOCK image_lock = SRWLOCK_INIT;
 static volatile LONG image_epoch;
-struct GameFormat { DXGI_FORMAT dxgi; };
+struct GameFormat { DXGI_FORMAT dxgi; VkFormat vk{}; };
+static const GameFormat game_formats[] = {{DXGI_FORMAT_UNKNOWN, VK_FORMAT_UNDEFINED}};
+static void VkDHashViewCreated(VkImageView, const VkImageViewCreateInfo&, DXGI_FORMAT) {}
+static void VkDHashPublishViews(UINT, VkImageView*, ID3D11ShaderResourceView**) {}
+static ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot);
+static void VkScopePrefetchShaderResources(int stage, UINT slots, bool formats_only = false);
 struct GameImage {
 	const GameFormat *format;
 	ID3D11ShaderResourceView *srv = nullptr;
 	ID3D11ShaderResourceView *object = nullptr;
 #ifdef SCOPED_GAME_IMAGES
 	ID3D11ShaderResourceView *fixture_view = nullptr;
+#ifdef RESOURCE_STAMPS
+	bool published = false;
+#else
 	LONG shown_epoch = 0;
+#endif
 	bool used_by_format = false;
 #endif
 };
@@ -72,7 +87,23 @@ static std::vector<std::unique_ptr<GameImage>> retired_images;
 static std::unordered_map<VkImage, GameImage> game_images;
 static std::vector<IUnknownFixture*> retired_images;
 #endif
-static unsigned locks, lookups, held;
+static unsigned locks, lookups, held, sets_written, image_locks;
+static UINT64 descriptor_set_generation;
+static bool writing;
+static void acquire_exclusive(SRWLOCK *lock)
+{
+	AcquireSRWLockExclusive(lock);
+	if (lock == &image_lock)
+		image_locks++;
+	if (lock == &descriptor_lock)
+		writing = true;
+}
+static void release_exclusive(SRWLOCK *lock)
+{
+	if (lock == &descriptor_lock)
+		writing = false;
+	ReleaseSRWLockExclusive(lock);
+}
 static std::unordered_map<VkDescriptorSet, DescriptorSet> sets;
 static std::unordered_map<VkImageView, ID3D11ShaderResourceView*> images;
 
@@ -97,9 +128,11 @@ static void release(SRWLOCK *lock)
 }
 static DescriptorSet* find_set(VkDescriptorSet handle)
 {
-	require(held == 1, "descriptor access requires the shared lock");
-	lookups++;
-	fixture_ticks += 10;
+	if (!writing) {
+		require(held == 1, "descriptor access requires the shared lock");
+		lookups++;
+		fixture_ticks += 10;
+	}
 	auto found = sets.find(handle);
 	return found != sets.end() && found->second.layout ? &found->second : nullptr;
 }
@@ -122,7 +155,11 @@ static void publish_game_texture(GameImage *image)
 		image->srv = image->fixture_view;
 		image->srv->AddRef();
 	}
+#ifdef RESOURCE_STAMPS
+	image->published = true;
+#else
 	image->shown_epoch = image_epoch;
+#endif
 }
 #endif
 struct ShimStageState {
@@ -145,11 +182,15 @@ static ID3D11ShaderResourceView* ShimViewOf(ID3D11ShaderResourceView *view)
 }
 
 // The production bindings operate on per-test descriptors and COM references.
+#define AcquireSRWLockExclusive acquire_exclusive
+#define ReleaseSRWLockExclusive release_exclusive
 #define AcquireSRWLockShared acquire
 #define ReleaseSRWLockShared release
 #define IUnknown IUnknownFixture
 #include "bin/bindings_impl.inc"
 #undef IUnknown
+#undef AcquireSRWLockExclusive
+#undef ReleaseSRWLockExclusive
 #undef AcquireSRWLockShared
 #undef ReleaseSRWLockShared
 
@@ -235,18 +276,26 @@ int main(int argc, char **argv)
 		images[image_b] = &b;
 		auto layout = std::make_shared<DescriptorLayout>();
 		layout->bindings.resize(4);
+		layout->bindings[2].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 		layout->bindings[2].image = true;
 		layout->bindings[2].count = 1;
 		layout->bindings[2].first_image = 0;
 		sets[first].layout = sets[second].layout = layout;
-		sets[first].images = { image_a };
-		sets[second].images = { image_b };
+		sets[first].images = { {image_a} };
+		sets[second].images = { {image_b} };
 		ShaderLayout shader;
 		shader.views.resize(32, SpirvBinding{});
 		for (UINT slot : { 0u, 1u, 3u, 4u, 5u, 31u })
 			shader.views[slot] = { slot == 5 || slot == 31 ? 2u : 1u, 2, SPIRV_TEXTURE };
 		shader.views[1].kind = SPIRV_TEXTURE_SAMPLER;
 		shader.views[3].binding = 255;
+		for (UINT slot = 0; slot < shader.views.size(); ++slot) {
+			const auto &view = shader.views[slot];
+			if (view.kind == SPIRV_TEXTURE || view.kind == SPIRV_TEXTURE_SAMPLER) {
+				shader.texture_sets |= 1u << view.set;
+				shader.textures_by_set[view.set] |= 1u << slot;
+			}
+		}
 		Pipeline pipeline;
 		pipeline.layouts[DX12_STAGE_PS] = &shader;
 		Scope opened;
@@ -256,6 +305,7 @@ int main(int argc, char **argv)
 		scope = &opened;
 		ShimState state;
 		state.stages[DX12_STAGE_PS].srvs[1] = &override_view;
+		state.stages[DX12_STAGE_PS].srv_mask[0] = 1u << 1;
 		state.stages[DX12_STAGE_PS].srv_unbound[0] = 1u << 4;
 		ShimContext context = { &state };
 		ID3D11ShaderResourceView *out[6];
@@ -291,6 +341,7 @@ int main(int argc, char **argv)
 		fetch();
 		require(!locks && !lookups, "repeated getter must reuse the draw's answers");
 		state.stages[DX12_STAGE_PS].srvs[1] = nullptr;
+		state.stages[DX12_STAGE_PS].srv_mask[0] = 0;
 		state.stages[DX12_STAGE_PS].srv_unbound[0] = 0;
 		ID3D11ShaderResourceView *restored[4];
 		context.GetShaderResources(DX12_STAGE_PS, 1, 4, restored);
@@ -299,8 +350,9 @@ int main(int argc, char **argv)
 		restored[0]->Release();
 		restored[3]->Release();
 		state.stages[DX12_STAGE_PS].srvs[1] = &override_view;
+		state.stages[DX12_STAGE_PS].srv_mask[0] = 1u << 1;
 		state.stages[DX12_STAGE_PS].srv_unbound[0] = 1u << 4;
-		sets[first].images[0] = image_b;
+		sets[first].images[0].view = image_b;
 		sets[first].generation++;
 		opened.srvs_asked[DX12_STAGE_PS] = 0;
 		context.GetShaderResources(DX12_STAGE_PS, 0, 6, out);
@@ -309,7 +361,7 @@ int main(int argc, char **argv)
 			if (view) view->Release();
 		sets[first] = DescriptorSet{};
 		sets[first].layout = layout;
-		sets[first].images = { image_a };
+		sets[first].images = { {image_a} };
 		opened.srvs_asked[DX12_STAGE_PS] = 0;
 		fetch();
 		ID3D11ShaderResourceView *edge[2];
@@ -337,12 +389,60 @@ int main(int argc, char **argv)
 				"repeated format query must reuse the original answer");
 			require(VkScopeOriginalPixelFormat(4) == rgba.dxgi, "third slot must see the original texture before reuse");
 
-			sets[first].images[0] = image_b;
-			sets[first].generation++;
+			auto &buffers = layout->bindings[0];
+			buffers.buffer = true;
+			buffers.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+			buffers.count = 2;
+			sets[first].buffers.resize(2);
+			VkDescriptorBufferInfo ranges[] = {
+				{(VkBuffer)(uintptr_t)31, 0, 64}, {(VkBuffer)(uintptr_t)32, 0, 128}
+			};
+			VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+			write.dstSet = first;
+			write.descriptorType = buffers.type;
+			write.descriptorCount = 2;
+			write.pBufferInfo = ranges;
+			VkModsSetsUpdated(1, &write, 0, nullptr);
+			auto revision = sets[first].generation;
+			VkModsSetsUpdated(1, &write, 0, nullptr);
+			require(sets[first].generation == revision, "repeating a buffer array write must reuse the descriptor set");
+			ranges[1].offset = 256;
+			VkModsSetsUpdated(1, &write, 0, nullptr);
+			require(sets[first].generation != revision, "an offset change in a later element must invalidate the descriptor set");
+
+			VkModsForgetImageView((VkImageView)(uintptr_t)99);
+			auto before = image_locks;
+			require(original_texture(image_a) == opened.original_images[0] && image_locks == before,
+				"untracked views must not force another lookup");
+			VkModsForgetImageView(image_b);
+			before = image_locks;
+			require(original_texture(image_a) == opened.original_images[0] && image_locks == before,
+				"unrelated views must not force another lookup");
+			VkDescriptorImageInfo data = {VK_NULL_HANDLE, image_a, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+			write.pBufferInfo = nullptr;
+			write.dstBinding = 2;
+			write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+			write.descriptorCount = 1;
+			write.pImageInfo = &data;
+			VkModsSetsUpdated(1, &write, 0, nullptr);
+			revision = sets[first].generation;
+			VkModsSetsUpdated(1, &write, 0, nullptr);
+			require(sets[first].generation == revision, "repeating a sampled image write must reuse the descriptor set");
+			data.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			VkModsSetsUpdated(1, &write, 0, nullptr);
+			require(sets[first].generation != revision, "an image layout change must invalidate the descriptor set");
+			revision = sets[first].generation;
+			VkImageViewCreateInfo recreated{};
+			recreated.image = replacement_handle;
+			VkModsImageView(image_b, &recreated);
 			VkModsForgetImageView(image_a);
 			VkModsForgetImage(handle);
 			track_fixture_image(handle, image_a, &bc7, &recycled);
 
+			VkModsSetsUpdated(1, &write, 0, nullptr);
+			require(sets[first].generation != revision, "a recycled view must invalidate the descriptor set");
+			data.imageView = image_b;
+			VkModsSetsUpdated(1, &write, 0, nullptr);
 			auto single = Dx12ScopeShaderResource(DX12_STAGE_PS, 4);
 			VkScopePrefetchShaderResources(DX12_STAGE_PS, 3);
 			const bool batch_matches = opened.srvs[DX12_STAGE_PS][0] == &a && opened.srvs[DX12_STAGE_PS][1] == &a;
@@ -356,7 +456,7 @@ int main(int argc, char **argv)
 			require(a.refs == 1, "retiring the original image must release its published SRV");
 			opened.srvs_asked[DX12_STAGE_PS] = 0;
 			opened.original_formats_asked = 0;
-			sets[second].images[0] = image_a;
+			sets[second].images[0].view = image_a;
 			scope = &opened;
 			require(VkScopeOriginalPixelFormat(0) == bc5.dxgi && VkScopeOriginalPixelFormat(5) == bc7.dxgi,
 				"the next draw must see the updated descriptor and recycled handles");

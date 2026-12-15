@@ -486,9 +486,14 @@ struct VertexReach {
 };
 
 static std::map<ReachKey, VertexReach> reaches;
-// Counts the times entries of reaches or published were erased, after which
-// what publish_buffer remembers about them is not to be looked at
-static UINT buffer_cache_generation = 1;
+// A cached buffer borrows both its Published and its VertexReach from the
+// same vertex resource. Retire both pointers before erasing either record.
+static UINT &buffer_cache_generation(ID3D12Resource *resource)
+{
+	static UINT generations[4096];
+	return generations[((UINT64)(uintptr_t)resource * 0x9e3779b97f4a7c15ull) >> 52];
+}
+
 struct PendingReach {
 	ReachKey key;
 	bool in_ring;
@@ -675,8 +680,8 @@ static const Dx12BufferHash* vertex_reach(ID3D12Resource *vb, UINT64 vb_offset, 
 			lookup->reach = reach;
 			return reach->state == REACH_KNOWN ? &reach->hash : NULL;
 		}
+		++buffer_cache_generation(key.vb);
 		reaches.erase(found);
-		buffer_cache_generation++;
 	}
 
 	// From here on it depends on when it is asked
@@ -1002,27 +1007,24 @@ static void update_reaches()
 			readback->Release();
 		spare_readbacks.clear();
 	}
-	const size_t count = reaches.size();
-	kept = count <= REACH_KEPT;
+	kept = reaches.size() <= REACH_KEPT;
 	for (auto j = reaches.begin(); j != reaches.end();) {
 		if (j->second.state != REACH_PENDING && !(kept && j->second.state == REACH_KNOWN)
-		    && dx12_frame - j->second.frame > 600)
+		    && dx12_frame - j->second.frame > 600) {
+			++buffer_cache_generation(j->first.vb);
 			j = reaches.erase(j);
-		else
+		} else
 			++j;
 	}
-	if (reaches.size() != count)
-		buffer_cache_generation++;
 }
 
 // What publish_resource and remember_texture came to for a resource, which a
 // mod's draw asks for every texture it has: good while the stamp of what is
-// known of the resource is the one taken before asking, and for the pointer
-// while buffer_cache_generation is the same.
+// known of the resource is the one taken before asking. Erasure drops the memo.
 struct PublishedMemo {
 	ID3D12Resource *resource;
 	UINT64 stamp;
-	UINT config, generation;
+	UINT config;
 	Published *entry;
 	// remember_texture left its word in one of the two here, or found no
 	// use for one with boring NULL
@@ -1039,8 +1041,7 @@ static PublishedMemo* published_memo(ID3D12Resource *resource)
 
 static bool published_memo_holds(const PublishedMemo *memo, ID3D12Resource *resource, UINT64 stamp)
 {
-	return memo->resource == resource && memo->stamp == stamp && memo->config == config_generation
-		&& memo->generation == buffer_cache_generation;
+	return memo->resource == resource && memo->stamp == stamp && memo->config == config_generation;
 }
 
 static Published* publish_resource(ID3D12Resource *resource)
@@ -1066,7 +1067,6 @@ static Published* publish_resource(ID3D12Resource *resource)
 	memo->resource = resource;
 	memo->stamp = stamp;
 	memo->config = config_generation;
-	memo->generation = buffer_cache_generation;
 	memo->entry = entry;
 	memo->remembered = false;
 
@@ -1313,7 +1313,7 @@ static void remember_buffer(BufferCacheEntry *cached, bool has_hash, const Dx12B
 	if (!buffer_as_remembered(cached))
 		return;
 
-	cached->generation = buffer_cache_generation;
+	cached->generation = buffer_cache_generation(cached->resource) + 1;
 }
 
 static Published* look_up_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride, const D3D12_INDEX_BUFFER_VIEW *indices);
@@ -1335,7 +1335,8 @@ static Published* publish_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride
 	cached = slot ? &slot->data : NULL;
 
 	// In this order: the pointers are only good with the generation
-	if (cached && cached->generation == buffer_cache_generation && cached->config == config_generation
+	if (cached && cached->config == config_generation && cached->generation
+	    && cached->generation == buffer_cache_generation(cached->resource) + 1
 	    && cached->entry->version == cached->entry_version && !list_wrote(scope_writes(), cached)
 	    && buffer_cache_stamp(cached, &stamp) && stamp == cached->stamp) {
 		stats.buffers_remembered++;
@@ -1732,18 +1733,21 @@ static View* new_game_view(Published *entry)
 
 static void forget_unused_published()
 {
-	const size_t count = published.size();
-
 	for (auto i = published.begin(); i != published.end();) {
 		if (dx12_frame - i->second.frame > 600) {
+			if (i->first.kind == PUBLISHED_RESOURCE) {
+				auto *memo = published_memo(i->first.resource);
+				if (memo->entry == &i->second)
+					*memo = {};
+			} else {
+				++buffer_cache_generation(i->first.resource);
+			}
 			release_published(&i->second);
 			i = published.erase(i);
 		} else {
 			++i;
 		}
 	}
-	if (published.size() != count)
-		buffer_cache_generation++;
 }
 
 // -----------------------------------------------------------------------------
@@ -7701,7 +7705,6 @@ void Dx12DrawPathConfigReloaded()
 	// Which part of a vertex buffer counts depended on what the mods
 	// ask for, as does all that was worked out from their sections
 	config_generation++;
-	buffer_cache_generation++;
 	guard_count = 0;
 	InterlockedExchange64(&guard_bits, 0);
 	for (auto i = reaches.begin(); i != reaches.end();) {

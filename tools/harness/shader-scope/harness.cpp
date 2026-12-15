@@ -250,7 +250,7 @@ int wmain(int argc, wchar_t **argv) { try {
                 "float4 a=t.SampleLevel(s,uv,0,int2(1,0)); float4 b=t.SampleLevel(s,uv+a.xy,0); return float4(b.g,a.g,0,1); }",
                 "ps_5_0", out / "material-offset.bin");
         compile("Texture2D t:register(t3); SamplerState s:register(s0); float4 main(sample float2 uv:TEXCOORD0):SV_Target0 {"
-                "return t.SampleLevel(s,frac(uv),0); }", "ps_5_0", out / "material-output.bin");
+                "return t.SampleLevel(s,uv,0); }", "ps_5_0", out / "material-output.bin");
         compile("Texture2D t:register(t3); SamplerState s:register(s0); float4 main(sample float2 uv:TEXCOORD0):SV_Target0 { float4 a=t.SampleBias(s,uv,-1), b=t.SampleBias(s,uv,1); if(a.r+b.b>1.25) discard; return (a+b+t.SampleLevel(s,uv+a.xy,0))/3; }",
                 "ps_5_0", out / "material-bias.bin");
         compile(R"(

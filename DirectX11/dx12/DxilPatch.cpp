@@ -553,7 +553,8 @@ static bool patch_pixel_map(std::string &text, const std::string &original_shade
 	const auto reg = patch.automatic_uv() ? Dx12TexcoordRegister(inputs, 0) : patch.input;
 	const auto uv = std::ranges::find(inputs, reg, &Dx12SignatureElement::reg);
 	if (uv == inputs.end() || (uv->mask & 3) != 3 || uv->system_value != D3D_NAME_UNDEFINED ||
-	    reg == UINT_MAX || std::ranges::count(inputs, reg, &Dx12SignatureElement::reg) != 1)
+	    uv->component_type != D3D_REGISTER_COMPONENT_FLOAT32 || reg >= shader.input_rows.size() ||
+	    shader.input_rows[reg].id == UINT8_MAX || std::ranges::count(inputs, reg, &Dx12SignatureElement::reg) != 1)
 		return false;
 	const auto entry = shader_entry(text);
 	if (entry == text.npos)
@@ -613,7 +614,7 @@ static bool patch_pixel_map(std::string &text, const std::string &original_shade
 			return false;
 	}
 	const auto prefix = std::format("%zz_map{}_", ordinal);
-	const auto input = uv - inputs.begin();
+	const auto input = shader.input_rows[reg];
 	auto literal = [](float value) { return std::format("0x{:016X}", std::bit_cast<uint64_t>(double(value))); };
 	std::string code = std::format(
 		"  {0}ini = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %zz_d3dmigoto_t{1}, i32 0, i32 {2}, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\n"
@@ -633,12 +634,12 @@ static bool patch_pixel_map(std::string &text, const std::string &original_shade
 		merge = std::format("  br label {}end\n{}end:\n", prefix, label);
 	for (int axis : {0, 1})
 		code += std::format(
-			"  {0}uv{1} = call float @dx.op.loadInput.f32(i32 4, i32 {2}, i32 0, i8 {1}, i32 undef)\n"
+			"  {0}uv{1} = call float @dx.op.loadInput.f32(i32 4, i32 {2}, i32 {3}, i8 {1}, i32 undef)\n"
 			"  {0}frac{1} = call float @dx.op.unary.f32(i32 22, float {0}uv{1})\n"
 			"  {0}n{1} = extractvalue %dx.types.Dimensions {0}size, {1}\n"
 			"  {0}dim{1} = uitofp i32 {0}n{1} to float\n"
 			"  {0}f{1} = fmul float {0}dim{1}, {0}frac{1}\n"
-			"  {0}i{1} = fptoui float {0}f{1} to i32\n", prefix, axis, input);
+			"  {0}i{1} = fptoui float {0}f{1} to i32\n", prefix, axis, input.id, input.row);
 	code += std::format(
 		"  {0}mask = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %zz_d3dmigoto_t{1}, i32 0, i32 {0}i0, i32 {0}i1, i32 undef, i32 undef, i32 undef, i32 undef)\n"
 		"  {0}value = extractvalue %dx.types.ResRet.f32 {0}mask, {2}\n"
@@ -1173,7 +1174,7 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 				if (!shader->declarations || !group->patterns.begin()->second.matches(*shader->declarations, scratch) ||
 				    (shader->srv[patch.ini / 64] & (1ull << (patch.ini % 64))) ||
 				    (shader->srv[patch.mask / 64] & (1ull << (patch.mask % 64))) ||
-				    (patch.bloom_target >= 0 && !patch.supports_bloom(shader->bytecode, shader->size)))
+				    !patch.supports_outputs(shader->bytecode, shader->size, shader->dxil))
 					continue;
 			} else if (group->dxil_atlas ? !DxilAtlasMatches(*group->dxil_atlas, *shader)
 			    : group->dx12_match ? !group->dx12_matches(shader) : !group->patterns.empty())

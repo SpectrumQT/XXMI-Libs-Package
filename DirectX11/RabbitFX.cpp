@@ -264,7 +264,10 @@ void redirect_slots(wstring &text, const Profile &profile)
 		if (slot == profile.slots.end())
 			continue;
 		result.append(text, copied, start - copied);
-		result.append(L"ps->material_slot(").append(slot->second).append(L")");
+		if (MaterialTextureRole(slot->second) < 0)
+			result.append(L"(-1)");
+		else
+			result.append(L"ps->material_slot(").append(slot->second).append(L")");
 		copied = end;
 	}
 	if (copied)

@@ -184,6 +184,7 @@ def main():
         if api == "dxil":
             comparisons["direct_reference"] += ("direct_reordered",)
             comparisons["emission"] += ("direct_reordered_glow",)
+            comparisons["direct_gradient"] = ("direct_reordered_gradient",)
         if api != "dxbc":
             comparisons["color_green"] += ("color_preceding",)
         if api == "dx11":
@@ -195,10 +196,11 @@ def main():
                                         "sample_offset", "sample_output", "compat_clear_wwmi", "automatic_no_params",
                                         "invalid_roles", "compat_numeric", "compat_package", "policy_role",
                                         "compat_provider", "explicit_no_policy")
-            comparisons["emission"] += ("signal_retained", "compat_zzmi_toon", "compat_zzmi_invalid", "compat_zzmi_empty")
+            comparisons["emission"] += ("signal_retained", "compat_zzmi_toon", "compat_zzmi_invalid", "compat_zzmi_empty",
+                                        "direct_glow")
         cases = [*comparisons, *(name for group in comparisons.values() for name in group)]
         if api == "dx11":
-            cases.extend(("secondary", "secondary_preserved", "faint_bloom", "sample_cache"))
+            cases.extend(("secondary", "secondary_preserved", "faint_bloom", "sample_cache", "integer_target"))
         if api == "vk":
             cases.append("compat_zzmi_disabled")
         for case in cases:
@@ -217,7 +219,7 @@ def main():
             color = "color" in case
             sample = 31 if case == "color_missing" else int(case.startswith("color_second"))
             bloom = case.startswith("bloom_") or case in ("faint_bloom", "compat_zzmi_explicit")
-            target = {"unavailable_target": 7, "secondary": 1, "bloom_secondary": 1}.get(case, 0)
+            target = {"unavailable_target": 7, "secondary": 1, "bloom_secondary": 1, "integer_target": 1}.get(case, 0)
             auxiliary = 7 if case.startswith("bloom_missing") else 1 - target if bloom else -1
             if zzmi:
                 auxiliary = {"compat_zzmi_explicit": 1, "compat_zzmi_disabled": -1,
@@ -268,7 +270,7 @@ fabric = ResourceGreen
                     shader = "eye"
                 elif case in ("compat_zzmi_toon", "compat_zzmi_invalid", "compat_zzmi_empty"):
                     shader = "toon"
-                elif case == "compat_zzmi_integer":
+                elif case in ("compat_zzmi_integer", "integer_target"):
                     shader = "integer"
                 elif case == "sample_cache":
                     shader = "offset"
@@ -503,6 +505,10 @@ ps-t78 = diffuse
                                 ("partial", [85, 170, 0, 255]), ("magenta", [255, 0, 255, 255])):
                 mask[128:] = bytes(pixel) * ((len(mask) - 128) // 4)
                 (mods / f"{name}.dds").write_bytes(mask)
+            if case.endswith("_gradient"):
+                # A uniform texture hides reads from the wrong input signature element.
+                mask[128:128 + 64 * 4] = bytes(channel for i in range(64) for channel in (4 * i, 255 - 4 * i, 64, 255))
+                (mods / "green.dds").write_bytes(mask)
             if case.startswith("color_second"):
                 slot = 1 - slot
             red = f"ps-t{slot} = ref ResourceRed\n"
@@ -672,6 +678,8 @@ core = {"WWMIv1" if case == "compat_package" else "Surface"}
 layout = TextureLayout\Surface\Fabric
 texture.weave = fabric_mask
 slot.woven = fabric_mask
+texture.trim = trim_mask
+slot.trim_slot = trim_mask
 pass.surface = 42.0
 filter.surface = 7
 {"bloom_scale = $undefined" if case == "compat_bad_material" else ""}
@@ -732,7 +740,11 @@ base_color = ResourceGreen
                 "direct_reference": f"ps-t{slot} = ref ResourceGreen",
                 "direct_sample": "material_textures = MaterialDirect",
                 "direct_reordered": "material_textures = MaterialDirect",
+                "direct_glow": red + "material = MaterialGreen",
                 "direct_reordered_glow": "material = MaterialGreen",
+                "direct_gradient": "material = MaterialGreen",
+                "direct_reordered_gradient": "material = MaterialGreen",
+                "integer_target": "material = MaterialGreen",
                 "indirect_output": "material_textures = MaterialDirect",
                 "no_policy": "material = MaterialBody",
                 "explicit_no_policy": "material = MaterialSelected",
@@ -799,7 +811,7 @@ if ps == 42
 endif""",
                 "compat_custom": fr"""Resource\RabbitFX\Weave = ref ResourceAlbedo
 run = CommandList\RabbitFX\SetTextures
-if ps != $\RabbitFX\surface || $\RabbitFX\woven != {slot}
+if ps != $\RabbitFX\surface || $\RabbitFX\woven != {slot} || $\RabbitFX\trim_slot != -1
     material_textures = null
 endif""",
                 "compat_package": r"""if ps == 42
@@ -1380,8 +1392,8 @@ normal_slot = 128
                 if case == "compat_zzmi_toon":
                     if secondary != bytes([0, round(85 * (1 + 2 ** (-0.138346 * 3))), 0, 255]) * 256:
                         raise AssertionError("DX11: ZZMI toon pass lost RabbitFX bloom")
-                if case == "compat_zzmi_integer" and secondary != bytes([11, 22, 33, 44]) * 256:
-                    raise AssertionError("DX11: ZZMI bloom overwrote an integer output")
+                if case in ("compat_zzmi_integer", "integer_target") and secondary != bytes([11, 22, 33, 44]) * 256:
+                    raise AssertionError(f"DX11: {case} overwrote an integer output")
                 if case in ("compat_zzmi_invalid", "compat_zzmi_empty") and secondary != bytes(16 * 16 * 4):
                     raise AssertionError(f"DX11: {case} enabled ZZMI bloom")
                 if case == "bloom_primary" and secondary != bytes([0, 128, 0, 255]) * 256:

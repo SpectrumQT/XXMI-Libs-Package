@@ -23,11 +23,18 @@ struct Dx12DxilStructuredBuffer {
 
 using DxilTargetIds = std::array<std::optional<BYTE>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT>;
 
+struct DxilInputRow {
+	BYTE id = UINT8_MAX;
+	BYTE row = 0;
+};
+using DxilInputRows = std::array<DxilInputRow, D3D12_PS_INPUT_REGISTER_COUNT>;
+
 struct Dx12DxilResources {
 	std::vector<Dx12DxilCBuffer> cbuffers;
 	std::vector<Dx12DxilStructuredBuffer> structured;
 	std::array<BYTE, 128> srv_dimensions{};
 	ShaderSamplers samplers;
+	DxilInputRows input_rows;
 	DxilTargetIds target_ids;
 };
 

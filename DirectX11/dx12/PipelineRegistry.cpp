@@ -412,6 +412,7 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 		info->reflected = reflect_psv0(part, info);
 		Dx12DxilResources resources;
 		if (find_part(container, "DXIL", &part) && Dx12ReadDxilResources({ part.data, part.size }, &resources, no_heap_handles)) {
+			info->input_rows = resources.input_rows;
 			info->target_ids = resources.target_ids;
 			if (samplers)
 				*samplers = resources.samplers;

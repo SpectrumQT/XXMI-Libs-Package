@@ -79,6 +79,7 @@ struct Dx12ShaderInfo {
 	UINT32 cb_bytes[DX12_CB_SIZES];
 	// How many render targets a pixel shader writes
 	UINT32 targets;
+	DxilInputRows input_rows;
 	DxilTargetIds target_ids;
 	// A copy of the shader as the game gave it, size bytes. Only kept
 	// with hunting on, for marking a shader to write it to ShaderFixes,

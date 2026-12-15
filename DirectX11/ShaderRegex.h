@@ -250,7 +250,7 @@ struct PixelMapPatch {
 	bool signal = false;
 	unsigned bloom_index() const { return index + 1 + hsv; }
 	unsigned signal_index() const { return bloom_index() + (bloom_target >= 0); }
-	bool supports_bloom(const void *bytecode, size_t size) const;
+	bool supports_outputs(const void *bytecode, size_t size, bool dxil) const;
 	bool automatic_uv() const { return kind != Kind::LegacyCutout && kind != Kind::Sample && input == 0; }
 };
 std::optional<PixelMapPatch> ParseCutoutPatch(const std::vector<std::string> &pattern,

@@ -957,13 +957,21 @@ std::string disassemble_shader_regex(const void *data, size_t size)
 			0, true, G->strict_shader_cache);
 }
 
-bool PixelMapPatch::supports_bloom(const void *bytecode, size_t size) const
+bool PixelMapPatch::supports_outputs(const void *bytecode, size_t size, bool dxil) const
 {
+	// DXIL matches the primary RGB stores by type. DXBC declarations only give the write mask.
+	if (kind != Kind::Emission || (dxil && bloom_target < 0))
+		return true;
 	std::vector<Dx12SignatureElement> outputs;
-	return Dx12ReadSignature(bytecode, size, true, &outputs) && std::ranges::any_of(outputs, [&](const auto &output) {
-		return output.index == static_cast<UINT>(bloom_target) && !_stricmp(output.name, "SV_Target") &&
-			output.component_type == D3D_REGISTER_COMPONENT_FLOAT32 && output.mask == 0xf;
-	});
+	if (!Dx12ReadSignature(bytecode, size, true, &outputs))
+		return false;
+	auto float4_target = [&](UINT index) {
+		return std::ranges::any_of(outputs, [index](const auto &output) {
+			return output.index == index && !_stricmp(output.name, "SV_Target") &&
+				output.component_type == D3D_REGISTER_COMPONENT_FLOAT32 && output.mask == 0xf;
+		});
+	};
+	return (dxil || float4_target(target)) && (bloom_target < 0 || float4_target(bloom_target));
 }
 
 static UINT material_texcoord(std::span<const BYTE> bytecode)
@@ -1023,8 +1031,7 @@ bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type
 	for (uint32_t j = 0; j < groups.size(); j++) {
 		auto *group = groups[j];
 
-		if (group->pixel_map && group->pixel_map->bloom_target >= 0 &&
-		    !group->pixel_map->supports_bloom(bytecode.data(), bytecode.size()))
+		if (group->pixel_map && !group->pixel_map->supports_outputs(bytecode.data(), bytecode.size(), false))
 			continue;
 		if (group->pixel_map && group->pixel_map->kind == PixelMapPatch::Kind::Sample &&
 		    !matched_samples[group->pixel_map->sample_key()])

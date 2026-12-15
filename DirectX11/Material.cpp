@@ -1476,7 +1476,7 @@ static const PixelMapPatch *register_material_map(Role role, unsigned mask, unsi
 	if (bloom_target >= 0)
 		match += std::format(R"((?=[\s\S]*?dcl_output\ho{}\.xyzw\n))", bloom_target);
 	match += std::format(
-		R"((?![\s\S]*?dcl_resource(?!_texture1d \(float,float,float,float\) t{0}\n)[^\n]*\ht({0}|{1})\b)(?<head>[\s\S]*?dcl_input_ps\hlinear(?:\h(?:sample|centroid))?\hv{2}\.xyz?w?\n(?:dcl_[^\n]*\n)*?dcl_temps\h\d+\n(?:dcl_[^\n]*\n)*))",
+		R"((?![\s\S]*?dcl_resource(?!_texture1d \(float,float,float,float\) t{0}\n)[^\n]*\ht({0}|{1})\b)(?<head>[\s\S]*?dcl_input_ps\hlinear(?:\h(?:sample|centroid))?\hv{2}\.xyz?w?\n(?:dcl_[^\n]*\n)*))",
 		ini, mask, patch.automatic_uv() ? R"(\d+)" : std::to_string(input));
 	std::string output;
 	if (emission)

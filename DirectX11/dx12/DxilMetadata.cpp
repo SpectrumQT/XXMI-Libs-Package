@@ -8,7 +8,7 @@
 #include <string_view>
 
 // DXIL is LLVM 3.7 bitcode. This reads as much of the bitstream as it takes
-// to read output IDs from dx.entryPoints and buffer sizes and strides from
+// to read signature IDs from dx.entryPoints and buffer sizes and strides from
 // dx.resources:
 //
 //   !dx.resources = !{ !{ SRVs, UAVs, CBuffers, Samplers } }
@@ -384,20 +384,43 @@ struct Reader {
 		return true;
 	}
 
-	// storeOutput uses the entry point's signature ID. OSG1 may list the
-	// same outputs in register order instead.
-	DxilTargetIds target_ids()
+	// ISG1 and OSG1 list registers. DXIL instructions address a signature element
+	// by ID and a row within it, so an array can occupy several registers.
+	const MetadataEntry *signature()
 	{
 		auto entries = named.find("dx.entryPoints");
 		if (entries == named.end() || entries->second.size() != 1)
-			return {};
+			return nullptr;
 		const auto *entry = node(entries->second.front() + 1);
 		if (!entry || entry->operands.size() < 3)
-			return {};
-		const auto *signature = node(entry->operands[2]);
-		if (!signature || signature->operands.size() < 2)
-			return {};
-		const auto *outputs = node(signature->operands[1]);
+			return nullptr;
+		return node(entry->operands[2]);
+	}
+
+	DxilInputRows input_rows(const MetadataEntry *inputs)
+	{
+		DxilInputRows result{};
+		if (!inputs)
+			return result;
+		for (auto operand : inputs->operands) {
+			const auto *element = node(operand);
+			UINT id, rows, start, column;
+			if (!element || element->operands.size() < 10 || !integer(element->operands[0], &id) ||
+			    !integer(element->operands[6], &rows) || !integer(element->operands[8], &start) ||
+			    !integer(element->operands[9], &column))
+				return {};
+			if (column || start >= result.size())
+				continue;
+			if (id >= UINT8_MAX || rows > result.size() - start)
+				return {};
+			for (UINT row = 0; row < rows; ++row)
+				result[start + row] = {static_cast<BYTE>(id), static_cast<BYTE>(row)};
+		}
+		return result;
+	}
+
+	DxilTargetIds target_ids(const MetadataEntry *outputs)
+	{
 		if (!outputs)
 			return {};
 		DxilTargetIds result{};
@@ -456,7 +479,10 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 	if (no_heap_handles)
 		*no_heap_handles = reader.inspect_symbols && reader.saw_function && reader.unnamed_functions.empty();
 
-	found.target_ids = reader.target_ids();
+	if (const auto *signature = reader.signature(); signature && signature->operands.size() >= 2) {
+		found.input_rows = reader.input_rows(reader.node(signature->operands[0]));
+		found.target_ids = reader.target_ids(reader.node(signature->operands[1]));
+	}
 	auto named = reader.named.find("dx.resources");
 	if (named == reader.named.end()) {
 		// A shader without any resources

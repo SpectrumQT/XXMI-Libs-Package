@@ -94,13 +94,14 @@ struct VkShimApi {
 struct VkShimFeatures {
 	uint32_t api_version;
 	bool geometry, independent_blend, depth_clamp, non_solid, fragment_stores, bias_clamp, multi_viewport, draw_parameters, dual_source;
-	bool scalar_layout, storage_read, storage_write, null_descriptor, anisotropy, cube_array, mirror_clamp;
+	bool scalar_layout, storage_read, storage_write, null_descriptor, anisotropy, cube_array, mirror_clamp, timeline;
 };
 
 void VkShimDevice(VkDevice device, VkPhysicalDevice physical, const VkShimApi *api, const VkShimFeatures &features);
 void VkShimForgetDevice(VkDevice device);
 void VkShimQueue(VkDevice device, VkQueue queue, uint32_t family);
-void VkShimBeforeSubmit(VkQueue queue);
+UINT64 VkShimDrawValue();
+void VkShimBeforeSubmit(VkQueue queue, UINT64 needed);
 VkResult VkShimPresent(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueuePresentKHR next);
 VkResult VkShimCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR *info,
 		const VkAllocationCallbacks *allocator, VkSwapchainKHR *out, PFN_vkCreateSwapchainKHR next);

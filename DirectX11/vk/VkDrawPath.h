@@ -241,8 +241,8 @@ VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 
 // indirect ones, at most as many as the call may make
 void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws);
 // How many draws of the command buffer the engine was shown. render_draws is
-// given all draws recorded to it, shim_fence the D3D12 fence value of the
-// copies its draws read if that is higher.
+// given all draws recorded to it, shim_fence the highest required native
+// submission or D3D12 copy fence.
 unsigned VkModsCommandsShown(VkCommandBuffer cmd, unsigned &render_draws, UINT64 &shim_fence);
 // After a submission with draws was handed to the queue: draws is all of
 // them, signals whether it signals a semaphore, shown whether the engine was

@@ -208,6 +208,7 @@ struct VkShimRuntime {
 	VkSampler default_sampler{};
 	struct VkShimGraphicsCache *graphics{};
 	std::deque<VkShimSubmission> submissions;
+	VkSemaphore timeline{};
 	VkCommandBuffer cmd{};
 	UINT64 submitted{}, completed{};
 	bool lost{};

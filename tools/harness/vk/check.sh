@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [tests] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
+# check.sh [tests] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [queues] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
@@ -52,6 +52,8 @@
 #          reading a copy handed to the D3D12 device before it (not on the
 #          native backend, which has no such copies). How often it had to
 #          wait for that copy depends on the GPU and is only printed.
+#   queues test_texture must retain the current frame's colour when a second
+#          graphics queue submits unrelated work via vkQueueSubmit or vkQueueSubmit2.
 #   native-present  [Present] back-buffer draws, dependent clears, resize and native frame counts
 #   native-overlay  the overlay's notice drawn on the native backend has to
 #          cover the same pixels as on the D3D12 one
@@ -426,6 +428,26 @@ run_submits() {
 	cp ../case/tests/test_texture.ini Mods/test.ini
 }
 
+run_queues() {
+	local want got variant background
+	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
+	want=$(picture --pool --frames 32 --min-seconds 0)
+	background=$(picture --pool --frames 32 --min-seconds 0 --nodll)
+	if [[ "$want" != middle:*"exit 0" || "$background" != middle:*"exit 0" || "$want" = "$background" ]]; then
+		echo "queues: invalid reference [$want] without the DLL [$background]"
+		return 1
+	fi
+	for variant in --aux-queue --aux-queue2; do
+		got=$(picture --pool --frames 32 --min-seconds 0 "$variant")
+		if [ "$want" != "$got" ]; then
+			echo "DIFF queues $variant: want [$want] got [$got]"
+			ok=0
+		else
+			echo "same queues $variant: $got"
+		fi
+	done
+}
+
 run_native() {
 	local fixture=${1:-resources} group=resource-check backend dir
 	[ "$fixture" = draw ] && group=draw-check
@@ -616,7 +638,7 @@ PY
 	done
 }
 
-for what in ${@:-tests rounding postdraw fg upload lowmip filter bind2 resetsets submits native native-draw native-present native-overlay native-fg}; do
+for what in ${@:-tests rounding postdraw fg upload lowmip filter bind2 resetsets submits queues native native-draw native-present native-overlay native-fg}; do
 	case $what in
 	tests) run_tests ;;
 	rounding) run_rounding || ok=0 ;;
@@ -628,6 +650,7 @@ for what in ${@:-tests rounding postdraw fg upload lowmip filter bind2 resetsets
 	bind2) run_bind2 ;;
 	resetsets) run_resetsets ;;
 	submits) run_submits ;;
+	queues) run_queues || ok=0 ;;
 	video) run_video ;;
 	native) run_native || ok=0 ;;
 	native-draw) run_native draw || ok=0 ;;

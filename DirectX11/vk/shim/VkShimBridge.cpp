@@ -1,4 +1,5 @@
 #include "VkShimInternal.h"
+#include "../VkDump.h"
 #include "../../IniHandler.h"
 #include <algorithm>
 #include <memory>
@@ -90,6 +91,11 @@ static void dispose(VkShimObject *object)
 UINT64 VkShimPendingValue()
 {
 	return vkshim->submitted + 1;
+}
+
+UINT64 VkShimDrawValue()
+{
+	return vkshim->submitted + (vkshim->cmd || !vkshim->pending.passes.empty());
 }
 
 void VkShimRetire(VkShimObject *object)
@@ -316,8 +322,16 @@ static void submit_batch(VkSemaphore signal)
 		submit.pWaitSemaphores = phase->info.pWaitSemaphores;
 		submit.pWaitDstStageMask = phase->stages.data();
 	}
-	submit.signalSemaphoreCount = signal ? 1 : 0;
-	submit.pSignalSemaphores = &signal;
+	VkSemaphore signals[] = {r.timeline, signal};
+	submit.signalSemaphoreCount = (signal != VK_NULL_HANDLE) + (r.timeline != VK_NULL_HANDLE);
+	submit.pSignalSemaphores = r.timeline ? signals : &signal;
+	VkTimelineSemaphoreSubmitInfo timeline{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+	uint64_t values[] = {r.submitted + 1, 0};
+	if (r.timeline) {
+		timeline.signalSemaphoreValueCount = submit.signalSemaphoreCount;
+		timeline.pSignalSemaphoreValues = values;
+		submit.pNext = &timeline;
+	}
 	submit.commandBufferCount = r.cmd ? 1 : 0;
 	submit.pCommandBuffers = &r.cmd;
 	if (!success(r.api.QueueSubmit(current_queue, 1, &submit, fence), "QueueSubmit")) {
@@ -374,15 +388,36 @@ HRESULT VkShimSubmitAndWait(bool wait_indefinitely)
 	return r.lost ? DXGI_ERROR_DEVICE_REMOVED : r.failure != VK_SUCCESS ? E_FAIL : S_OK;
 }
 
-static bool queue_ready(VkQueue queue)
+static bool queue_ready(VkQueue queue, UINT64 value)
 {
 	auto &r = *vkshim;
-	if ((!r.cmd && r.pending.passes.empty()) || r.submissions.empty() || r.submissions.back().queue == queue)
+	if (value <= r.completed)
 		return true;
+	// Submissions are numbered consecutively and reclaimed from the front.
+	const auto &producer = r.submissions[value - r.completed - 1];
+	if (producer.queue == queue)
+		return true;
+	if (r.timeline) {
+		// A wait-only submit orders the following game commands without
+		// rewriting the game's semaphore arrays or its pNext chain.
+		VkTimelineSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+		wait.waitSemaphoreValueCount = 1;
+		wait.pWaitSemaphoreValues = &value;
+		VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, &wait};
+		submit.waitSemaphoreCount = 1;
+		submit.pWaitSemaphores = &r.timeline;
+		submit.pWaitDstStageMask = &stages;
+		return success(r.api.QueueSubmit(queue, 1, &submit, VK_NULL_HANDLE), "QueueSubmit wait");
+	}
 	// The pending commands may consume writes from the previous queue.
 	// Its fence can be behind a signal the game is about to submit here.
-	VkResult status = r.api.WaitForFences(r.device, 1, &r.submissions.back().fence, VK_TRUE, 100000000ull);
-	return status != VK_TIMEOUT && success(status, "WaitForFences");
+	VkResult status = r.api.WaitForFences(r.device, 1, &producer.fence, VK_TRUE, 100000000ull);
+	if (status == VK_TIMEOUT) {
+		VkDumpNote("*** Native Vulkan queue %p timed out waiting for submission %llu on %p\n", queue, value, producer.queue);
+		return false;
+	}
+	return success(status, "WaitForFences");
 }
 
 bool VkShimEnterQueue(VkQueue queue, bool present)
@@ -395,11 +430,18 @@ bool VkShimEnterQueue(VkQueue queue, bool present)
 	if (vkshim->failure != VK_SUCCESS)
 		return false;
 	reclaim();
-	if (vkshim->failure != VK_SUCCESS || !queue_ready(queue))
+	if (vkshim->failure != VK_SUCCESS || !queue_ready(queue, vkshim->submitted))
 		return false;
 	current_queue = queue;
 	current_family = found->second.second;
 	if (!dx12_shim && present) {
+		if (vkshim->features.timeline && !vkshim->timeline) {
+			VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+			type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+			VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+			if (vkshim->api.CreateSemaphore(vkshim->device, &ci, nullptr, &vkshim->timeline) != VK_SUCCESS)
+				vkshim->timeline = VK_NULL_HANDLE;
+		}
 		LoadSkippedIncludes();
 		ShimCreateNativeHost(vkshim->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU);
 		if (vkshim->failure != VK_SUCCESS) {
@@ -416,12 +458,18 @@ void VkShimLeaveQueue()
 	current_queue = VK_NULL_HANDLE;
 }
 
-void VkShimBeforeSubmit(VkQueue queue)
+void VkShimBeforeSubmit(VkQueue queue, UINT64 needed)
 {
 	Dx12ShimLock();
-	if (VkShimEnterQueue(queue, false)) {
+	if (vkshim && needed > vkshim->submitted && VkShimEnterQueue(queue, false)) {
 		VkShimSubmit();
 		VkShimLeaveQueue();
+	} else if (vkshim && needed > vkshim->completed && needed <= vkshim->submitted) {
+		// A recorded-ahead draw can share a batch already submitted
+		// by another draw. Do not flush a later batch for this one.
+		auto found = queues.find(queue);
+		if (found != queues.end() && found->second.first == vkshim)
+			queue_ready(queue, needed);
 	}
 	VkScopeFinishRefresh();
 	Dx12ShimUnlock();
@@ -445,6 +493,7 @@ void VkShimForgetDevice(VkDevice device)
 				CloseThreadpoolWork(r.worker);
 			}
 			r.api.DeviceWaitIdle(device);
+			r.api.DestroySemaphore(device, r.timeline, nullptr);
 			r.pending = {};
 			VkShimForgetGraphics(r);
 			for (auto &pool : r.descriptor_pools)

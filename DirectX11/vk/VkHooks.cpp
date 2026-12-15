@@ -1333,8 +1333,6 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 	VkResult result;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_SUBMIT);
 
-	if (VkShimDeviceActive())
-		VkShimBeforeSubmit(queue);
 	shown_cmds.clear();
 	if (draw_path(queue)) {
 		for (i = 0; i < count; i++) {
@@ -1402,8 +1400,6 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	VkResult result;
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_GAME_SUBMIT);
 
-	if (VkShimDeviceActive())
-		VkShimBeforeSubmit(queue);
 	shown_cmds.clear();
 	if (draw_path(queue)) {
 		for (i = 0; i < count; i++) {
@@ -2372,6 +2368,7 @@ static VkResult create_native_device(VkPhysicalDevice physical, const VkDeviceCr
 	bool version12 = api_version >= VK_API_VERSION_1_2;
 	ReleaseSRWLockShared(&dispatch_lock);
 	bool mirror_clamp = false;
+	bool timeline = false;
 	for (uint32_t i = 0; i < info->enabledExtensionCount; ++i)
 		mirror_clamp |= !strcmp(info->ppEnabledExtensionNames[i], VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
 	for (auto *p = (VkBaseOutStructure*)info->pNext; p; p = p->pNext) {
@@ -2383,9 +2380,12 @@ static VkResult create_native_device(VkPhysicalDevice physical, const VkDeviceCr
 			draw_bit = &((VkPhysicalDeviceShaderDrawParametersFeatures*)p)->shaderDrawParameters;
 		if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
 			scalar_bit = &((VkPhysicalDeviceVulkan12Features*)p)->scalarBlockLayout;
+			timeline = !!((VkPhysicalDeviceVulkan12Features*)p)->timelineSemaphore;
 			version12 = true;
 			mirror_clamp |= !!((VkPhysicalDeviceVulkan12Features*)p)->samplerMirrorClampToEdge;
 		}
+		if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES)
+			timeline = !!((VkPhysicalDeviceTimelineSemaphoreFeatures*)p)->timelineSemaphore;
 		if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES)
 			scalar_bit = &((VkPhysicalDeviceScalarBlockLayoutFeatures*)p)->scalarBlockLayout;
 	}
@@ -2473,7 +2473,8 @@ static VkResult create_native_device(VkPhysicalDevice physical, const VkDeviceCr
 		!!features.fillModeNonSolid, !!features.fragmentStoresAndAtomics, !!features.depthBiasClamp, !!features.multiViewport, draw_enabled, !!features.dualSrcBlend,
 		scalar_enabled, !!features.shaderStorageImageReadWithoutFormat,
 		!!features.shaderStorageImageWriteWithoutFormat, *null_descriptor, !!features.samplerAnisotropy,
-		!!features.imageCubeArray, mirror_clamp};
+		!!features.imageCubeArray, mirror_clamp, timeline && (info->queueCreateInfoCount > 1 ||
+			(info->queueCreateInfoCount && info->pQueueCreateInfos[0].queueCount > 1))};
 	if (result == VK_SUCCESS)
 		VkLogInfo("Native shim features: scalarBlockLayout %u, storage image read/write without format %u/%u, nullDescriptor %u, geometryShader %u/%u\n",
 			enabled.scalar_layout, enabled.storage_read, enabled.storage_write, enabled.null_descriptor, enabled.geometry, supported.features.geometryShader);

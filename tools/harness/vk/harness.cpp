@@ -8,7 +8,7 @@
 //               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
-//               [--markers] [--reload 1|2|3] [--switch-ini] [--profile] [--reset-sets N]
+//               [--markers] [--aux-queue | --aux-queue2] [--reload 1|2|3] [--switch-ini] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail]
 //               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
@@ -209,6 +209,7 @@ int main(int argc, char **argv)
 	// texture without its top level
 	bool lowmip = false, bc5_fixture = false, bc7_fixture = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
+	bool aux_queue = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
 	// --wide: with --lowmip, that one is 4x1 and the texture 2x1, a side of
 	// 1 being that of the level above it too
@@ -318,6 +319,10 @@ int main(int argc, char **argv)
 			bc5_fixture = block_copy = true;
 		else if (!strcmp(argv[i], "--bc5-mip-order"))
 			bc5_fixture = mip_order = true;
+		else if (!strcmp(argv[i], "--aux-queue"))
+			aux_queue = true;
+		else if (!strcmp(argv[i], "--aux-queue2"))
+			aux_queue = submit2_fixture = true;
 		else if (!strcmp(argv[i], "--bc5-submit2"))
 			bc5_fixture = submit2_fixture = true;
 		else if (!strcmp(argv[i], "--bc5-stage"))
@@ -515,7 +520,7 @@ int main(int argc, char **argv)
 	VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
 	VkInstanceCreateInfo instance_info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
 	VkInstance instance;
-	app.apiVersion = vb2 || submit2_fixture ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
+	app.apiVersion = vb2 || submit2_fixture || aux_queue ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1;
 	instance_info.pApplicationInfo = &app;
 	instance_info.enabledExtensionCount = ARRAYSIZE(instance_extensions);
 	instance_info.ppEnabledExtensionNames = instance_extensions;
@@ -626,12 +631,16 @@ int main(int argc, char **argv)
 			device_extensions.push_back(name);
 		}
 	}
-	float priority = 1;
+	if (aux_queue && families[family].queueCount < 2) {
+		printf("FAILED the fixture requires two graphics queues\n");
+		return 1;
+	}
+	float priorities[] = {1, 1};
 	VkDeviceQueueCreateInfo queue_info = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
 	VkDeviceCreateInfo device_info = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 	queue_info.queueFamilyIndex = family;
-	queue_info.queueCount = 1;
-	queue_info.pQueuePriorities = &priority;
+	queue_info.queueCount = aux_queue ? 2 : 1;
+	queue_info.pQueuePriorities = priorities;
 	VkPhysicalDeviceFeatures features{};
 	features.textureCompressionBC = bc5_fixture || bc7_fixture;
 	device_info.pEnabledFeatures = &features;
@@ -646,6 +655,12 @@ int main(int argc, char **argv)
 		sync2.synchronization2 = VK_TRUE;
 		sync2.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext = &sync2;
+	}
+	VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+	if (aux_queue) {
+		timeline.timelineSemaphore = VK_TRUE;
+		timeline.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext = &timeline;
 	}
 	CHECK(vk.CreateDevice(physical, &device_info, NULL, &device));
 
@@ -688,6 +703,15 @@ int main(int argc, char **argv)
 	}
 	VkQueue queue;
 	vk.GetDeviceQueue(device, family, 0, &queue);
+	VkQueue auxiliary{};
+	VkSemaphore gate{};
+	if (aux_queue) {
+		vk.GetDeviceQueue(device, family, 1, &auxiliary);
+		VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+		type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+		VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+		CHECK(vk.CreateSemaphore(device, &info, nullptr, &gate));
+	}
 
 	VkSurfaceCapabilitiesKHR capabilities;
 	VkSurfaceFormatKHR formats[64];
@@ -1659,6 +1683,25 @@ int main(int argc, char **argv)
 			rewrite = false;
 			printf("rewritten at frame %u\n", frames);
 		}
+		if (aux_queue) {
+			// Only the final draw has the expected colour. Reading a recycled
+			// buffer before the mod's compute pass completes gives black.
+			memcpy((char*)pool_mapped + 16384, bones, sizeof(bones));
+			if (!last) {
+				memset((char*)pool_mapped + 16384, 0, 3 * sizeof(float));
+			} else {
+				uint64_t value = 1;
+				VkTimelineSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+				wait.waitSemaphoreValueCount = 1;
+				wait.pWaitSemaphoreValues = &value;
+				VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+				VkSubmitInfo block{VK_STRUCTURE_TYPE_SUBMIT_INFO, &wait};
+				block.waitSemaphoreCount = 1;
+				block.pWaitSemaphores = &gate;
+				block.pWaitDstStageMask = &all;
+				CHECK(vk.QueueSubmit(auxiliary, 1, &block, VK_NULL_HANDLE));
+			}
+		}
 		if (bonetick && pool_path) {
 			((float*)((char*)pool_mapped + 16384))[0] = (float)(frames % 200 + 20) / 255.0f;
 			range_bone[1] = (float)(235 - frames % 200) / 255.0f;
@@ -1714,6 +1757,7 @@ int main(int argc, char **argv)
 		profiling = profile && frames >= 120;
 		if (appear)
 			profiling = profile && (getenv("STEADY") ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1);
+		std::jthread release_gate;
 		for (int submission = 0; submission < submits; submission++) {
 			VkCommandBuffer part_cmd = frame_cmds[submission];
 			bool first_part = submission == 0, last_part = submission == submits - 1;
@@ -1823,6 +1867,25 @@ int main(int argc, char **argv)
 				part_submit.pSignalSemaphores = part == submits - 1 ? &rendered : &chain[part];
 				LARGE_INTEGER submit_start, submit_end;
 				QueryPerformanceCounter(&submit_start);
+				if (aux_queue && last && !part) {
+					// An unrelated submit between recording and submitting the game draw
+					// must not take its pending GPU work onto the blocked queue.
+					auto signal = (PFN_vkSignalSemaphore)vk.GetDeviceProcAddr(device, "vkSignalSemaphore");
+					release_gate = std::jthread([=] {
+						Sleep(150);
+						VkSemaphoreSignalInfo go{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+						go.semaphore = gate;
+						go.value = 1;
+						CHECK(signal(device, &go));
+					});
+					if (submit2_fixture) {
+						VkSubmitInfo2 empty{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+						CHECK(queue_submit2(auxiliary, 1, &empty, VK_NULL_HANDLE));
+					} else {
+						VkSubmitInfo empty{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+						CHECK(vk.QueueSubmit(auxiliary, 1, &empty, VK_NULL_HANDLE));
+					}
+				}
 				if (submit2_fixture) {
 					VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
 					wait.semaphore = *part_submit.pWaitSemaphores;
@@ -2027,6 +2090,8 @@ int main(int argc, char **argv)
 	vk.DestroySemaphore(device, spare, NULL);
 	if (early_signal)
 		vk.DestroySemaphore(device, early_signal, nullptr);
+	if (gate)
+		vk.DestroySemaphore(device, gate, nullptr);
 	for (VkSemaphore semaphore : chain)
 		vk.DestroySemaphore(device, semaphore, NULL);
 	destroy_framebuffers();

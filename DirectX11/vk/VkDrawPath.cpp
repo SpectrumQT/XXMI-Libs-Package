@@ -3314,8 +3314,11 @@ VkSemaphore VkModsBeforeSubmit(VkQueue queue, UINT64 *value, bool shown, UINT64 
 	VkSemaphore semaphore;
 	UINT64 signalled;
 
-	// The native backend's commands go to the queue first, see VkShimBeforeSubmit
-	if (ShimNative() || (!transfers_pending && needed <= copies_reached))
+	if (ShimNative()) {
+		VkShimBeforeSubmit(queue, needed);
+		return VK_NULL_HANDLE;
+	}
+	if (!transfers_pending && needed <= copies_reached)
 		return VK_NULL_HANDLE;
 	// Frame generation submits work of its own while the game records, to
 	// a queue of its own: the wait would be that submission's, and the
@@ -5080,8 +5083,7 @@ struct CmdState {
 	// engine
 	unsigned shown;
 	unsigned draws;
-	// The D3D12 fence value of the copies to shared buffers its draws read,
-	// 0 for none
+	// Highest native submission or D3D12 copy fence its draws depend on.
 	UINT64 shim_fence;
 	// From the first such draw on, what mods were given may be read when
 	// it is executed, which is of first_frame or later. See VkModsSubmitted.
@@ -6640,8 +6642,6 @@ static Checkpoint* checkpoint(VkCommandBuffer cmd, const char *what)
 
 static Scope *scope;
 
-// What the command buffer of the draw reads was copied there by the D3D12
-// device up to the fence value
 static void reads_shim(UINT64 fence)
 {
 	scope->recorded->shim_fence = max(scope->recorded->shim_fence, fence);
@@ -9199,6 +9199,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	dx12_shim->hacker_context->Dx12AfterDraw(c);
 	const bool recorded_remaining_draws = record_mod_draws();
+	if ((recorded_pre_draws || recorded_remaining_draws) && ShimNative())
+		reads_shim(VkShimDrawValue());
 	if (!game_drawn && opened.mod_draws_failed)
 		draw_game();
 	stats.idle_draws += game_drawn && stats.mod_draws == mod_draws_before;

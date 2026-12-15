@@ -208,6 +208,7 @@ int main(int argc, char **argv)
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
 	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false;
+	bool material_secondary = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
 	// --wide: with --lowmip, that one is 4x1 and the texture 2x1, a side of
@@ -342,6 +343,8 @@ int main(int argc, char **argv)
 			lowmip = true;
 		else if (!strcmp(argv[i], "--material-array"))
 			material_array = true;
+		else if (!strcmp(argv[i], "--material-secondary"))
+			material_secondary = true;
 		else if (!strcmp(argv[i], "--wide"))
 			wide = true;
 		else if (!strcmp(argv[i], "--upload") && i + 1 < argc && (!strcmp(argv[i + 1], "late")
@@ -731,7 +734,10 @@ int main(int argc, char **argv)
 	CHECK(vk.GetSwapchainImagesKHR(device, swapchain, &image_count, images));
 
 	VkAttachmentDescription attachment = {};
-	VkAttachmentReference reference = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+	VkAttachmentReference references[] = {
+		{ material_secondary ? VK_ATTACHMENT_UNUSED : 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+		{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+	};
 	VkSubpassDescription subpass = {};
 	VkRenderPassCreateInfo pass_info = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
 	VkRenderPass pass;
@@ -744,8 +750,8 @@ int main(int argc, char **argv)
 	attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-	subpass.colorAttachmentCount = 1;
-	subpass.pColorAttachments = &reference;
+	subpass.colorAttachmentCount = material_secondary ? 2 : 1;
+	subpass.pColorAttachments = references;
 	pass_info.attachmentCount = 1;
 	pass_info.pAttachments = &attachment;
 	pass_info.subpassCount = 1;
@@ -894,7 +900,7 @@ int main(int argc, char **argv)
 	VkPipelineViewportStateCreateInfo viewport_state = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	VkPipelineRasterizationStateCreateInfo raster = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
 	VkPipelineMultisampleStateCreateInfo multisample = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
-	VkPipelineColorBlendAttachmentState blend_attachment = {};
+	VkPipelineColorBlendAttachmentState blend_attachments[2] = {};
 	VkPipelineColorBlendStateCreateInfo blend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
 	VkDynamicState dynamic_states[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
 	VkPipelineDynamicStateCreateInfo dynamic = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
@@ -911,9 +917,9 @@ int main(int argc, char **argv)
 	raster.cullMode = VK_CULL_MODE_NONE;
 	raster.lineWidth = 1;
 	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	blend_attachment.colorWriteMask = 0xf;
-	blend.attachmentCount = 1;
-	blend.pAttachments = &blend_attachment;
+	blend_attachments[0].colorWriteMask = blend_attachments[1].colorWriteMask = 0xf;
+	blend.attachmentCount = subpass.colorAttachmentCount;
+	blend.pAttachments = blend_attachments;
 	dynamic.dynamicStateCount = 2;
 	dynamic.pDynamicStates = dynamic_states;
 	pipeline_info.stageCount = 2;

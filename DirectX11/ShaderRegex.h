@@ -226,6 +226,7 @@ struct MaterialSlots {
 	std::array<uint64_t, 2> words{};
 	auto operator<=>(const MaterialSlots &) const = default;
 	bool any() const { return words[0] || words[1]; }
+	void include(unsigned slot) { words[slot / 64] |= 1ull << (slot % 64); }
 	bool contains(unsigned slot) const { return words[slot / 64] & (1ull << (slot % 64)); }
 };
 
@@ -248,6 +249,7 @@ struct PixelMapPatch {
 	bool signal = false;
 	unsigned bloom_index() const { return index + 1 + hsv; }
 	unsigned signal_index() const { return bloom_index() + (bloom_target >= 0); }
+	bool supports_bloom(const void *bytecode, size_t size) const;
 	bool automatic_uv() const { return kind != Kind::LegacyCutout && kind != Kind::Sample && input == 0; }
 };
 std::optional<PixelMapPatch> ParseCutoutPatch(const std::vector<std::string> &pattern,

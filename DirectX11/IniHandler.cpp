@@ -559,6 +559,9 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 			val = wline->substr(first);
 		else {
 			IniWarningW(L"No value found for: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
+			// Retain explicit empty settings for automatic material selection without overriding valid values.
+			if (!_wcsicmp(section->c_str(), L"Rendering"))
+				section_entry->kv_vec.emplace_back(key, val, *wline, *ini_namespace, ini_path);
 			return;
 		}
 

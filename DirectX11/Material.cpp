@@ -13,6 +13,7 @@
 #include <bitset>
 #include <cmath>
 #include <format>
+#include <ranges>
 
 bool material_effects = false;
 
@@ -344,6 +345,7 @@ private:
 
 struct Material {
 	EmissionSource *emission_source = nullptr;
+	int bloom_target = -1;
 	CommandListExpression sync_brightness_only;
 	MaterialTexture textures[Count];
 	std::bitset<32> texture_roles;
@@ -892,7 +894,7 @@ MaterialSlots ActiveMaterialSlots(const ShimStageState &pixel)
 			if (saved.param_index == UINT_MAX)
 				continue;
 			if (pixel.srvs[saved.slot] == saved.replacement.Get())
-				active.words[saved.slot / 64] |= 1ull << (saved.slot % 64);
+				active.include(saved.slot);
 		}
 	}
 	return active;
@@ -1109,6 +1111,12 @@ bool ParseMaterial(const std::wstring &id)
 				return false;
 			continue;
 		}
+		if (key == L"bloom_target") {
+			if (material.bloom_target >= 0 || value.size() != 1 || value[0] < L'0' || value[0] > L'7')
+				return false;
+			material.bloom_target = value[0] - L'0';
+			continue;
+		}
 		CommandListExpression *expression = nullptr;
 		if (key == L"condition") expression = &material.condition;
 		if (key == L"brightness") expression = &material.brightness;
@@ -1180,7 +1188,7 @@ bool ParseMaterial(const std::wstring &id)
 	    (material.threshold.evaluatable && !material.textures[Cutout].source) ||
 	    ((material.adjusts_hsv() || material.interpolate.evaluatable) && !material.textures[Emission].source && !material.textures[ColorMask].source) ||
 	    (material.sync_brightness_only.evaluatable && !material.emission_source) ||
-	    ((material.emission_source || material.brightness.evaluatable ||
+	    ((material.emission_source || material.bloom_target >= 0 || material.brightness.evaluatable ||
 	      material.blend.evaluatable || material.bloom_scale.evaluatable || material.red.evaluatable || material.green.evaluatable ||
 	      material.blue.evaluatable) && !material.textures[Emission].source))
 		return false;
@@ -1219,7 +1227,7 @@ static const PixelMapPatch *install_patch(ShaderRegexGroup &group, const std::ws
 	*hash = crc32c_hw(*hash, &group.text_hash, sizeof(group.text_hash));
 	shader_regex_d3d_groups = shader_regex_dxil_groups = true;
 	dx12_keep_shader_bytecode = true;
-	G->iniParamsReserved += 1 + patch.hsv + (patch.bloom_target >= 0) + patch.signal;
+	G->iniParamsReserved = (std::max)(G->iniParamsReserved, static_cast<int>(patch.signal_index() + patch.signal));
 	material_effects = true;
 	return &*group.pixel_map;
 }
@@ -1258,12 +1266,13 @@ static void register_sample_override(unsigned sample, unsigned mask, uint32_t *h
 	sample_overrides[sample].patch = install_patch(group, id, patch, header, pattern, match, hash);
 }
 
-static void register_material_map(Role role, unsigned mask, unsigned input, unsigned target, int bloom_target, unsigned color_sample, uint32_t *hash)
+static void register_material_map(Role role, unsigned mask, unsigned input, unsigned target, int bloom_target, unsigned color_sample, uint32_t *hash,
+		bool fallback = false)
 {
 	const bool emission = role == Emission;
 	const bool color = role == ColorMask;
 	const unsigned ini = G->IniParamsReg;
-	const unsigned index = G->iniParamsReserved;
+	const unsigned index = fallback ? effects[Emission]->index : G->iniParamsReserved;
 	const bool hsv = emission && std::ranges::any_of(materials, [](const auto &entry) { return entry.second.textures[Emission].source && entry.second.adjusts_hsv(); });
 	const bool blend = emission && std::ranges::any_of(materials, [](const auto &entry) { return entry.second.blend.evaluatable != nullptr; });
 	const bool signal = emission && std::ranges::any_of(materials, [](const auto &entry) { return entry.second.emission_source != nullptr; });
@@ -1273,22 +1282,22 @@ static void register_material_map(Role role, unsigned mask, unsigned input, unsi
 		.hsv = hsv, .blend = blend, .target = target, .bloom_target = bloom_target, .sample_index = color_sample, .signal = signal
 	};
 	// User patterns match the game's original declarations before the built-ins extend them.
-	const std::wstring id = color ? L"~MaterialShift" : emission ? L"~MaterialEmission" : L"~MaterialCutout";
+	const std::wstring id = fallback ? L"~MaterialEmissionSingle" : color ? L"~MaterialShift" : emission ? L"~MaterialEmission" : L"~MaterialCutout";
 	auto [it, inserted] = shader_regex_groups.try_emplace(id);
 	if (!inserted)
 		return;
 	auto &group = it->second;
 	auto &header = group.patterns[L"Pattern"];
-	std::string match = std::format(
-		R"(\A(?![\s\S]*?dcl_resource(?!_texture1d \(float,float,float,float\) t{0}\n)[^\n]*\ht({0}|{1})\b)(?<head>[\s\S]*?dcl_input_ps\hlinear(?:\h(?:sample|centroid))?\hv{2}\.xyz?w?\n(?:dcl_[^\n]*\n)*?dcl_temps\h\d+\n(?:dcl_[^\n]*\n)*))",
+	std::string match = R"(\A)";
+	if (bloom_target >= 0)
+		match += std::format(R"((?=[\s\S]*?dcl_output\ho{}\.xyzw\n))", bloom_target);
+	match += std::format(
+		R"((?![\s\S]*?dcl_resource(?!_texture1d \(float,float,float,float\) t{0}\n)[^\n]*\ht({0}|{1})\b)(?<head>[\s\S]*?dcl_input_ps\hlinear(?:\h(?:sample|centroid))?\hv{2}\.xyz?w?\n(?:dcl_[^\n]*\n)*?dcl_temps\h\d+\n(?:dcl_[^\n]*\n)*))",
 		ini, mask, patch.automatic_uv() ? R"(\d+)" : std::to_string(input));
 	std::string output;
-	if (emission) {
-		output = R"(\A)";
-		if (bloom_target >= 0)
-			output += std::format(R"((?=[\s\S]*?dcl_output\ho{}\.xyzw\n))", bloom_target);
-		output += std::format(R"((?<body>[\s\S]*?dcl_output\ho{}\.xyzw\n(?:(?!\bret(?:c_\w+)?\b)[\s\S])*)^ret$)", target);
-	} else if (color)
+	if (emission)
+		output = std::format(R"(\A(?<body>[\s\S]*?dcl_output\ho{}\.xyzw\n(?:(?!\bret(?:c_\w+)?\b)[\s\S])*)^ret$)", target);
+	else if (color)
 		output = std::format(R"((?<body>{}(?<source>r\d+)\.xyzw?,[^\n]*\ht\d+\.xyz[xyzw],[^\n]*\n))", texture_sample);
 	if (!header.compile(&match) || ((emission || color) && !group.patterns[L"Sample"].compile(&output)) ||
 	    !RegisterSpirvMaterialMap(patch, &shader_regex_groups)) {
@@ -1405,7 +1414,9 @@ static void register_material_map(Role role, unsigned mask, unsigned input, unsi
 		pattern.replace +=
 			"lt ${gate}.x, ${size}.w, ${gate}.y\n"
 			"discard_nz ${gate}.x\nendif\nendif\n";
-	effects[role] = install_patch(group, id, patch, match, pattern, output, hash);
+	const auto *installed = install_patch(group, id, patch, match, pattern, output, hash);
+	if (!fallback)
+		effects[role] = installed;
 }
 
 static bool MaterialSampleMatches(const PixelMapPatch &patch, const ShaderBindings &bindings)
@@ -1435,6 +1446,11 @@ void RegisterMaterialEffects(uint32_t *hash)
 	const int uv = GetIniInt(L"Rendering", L"material_uv", -1, nullptr);
 	const int target = GetIniInt(L"Rendering", L"material_target", 0, nullptr);
 	const int bloom = GetIniInt(L"Rendering", L"material_bloom_target", -1, nullptr);
+	IniSectionVector *rendering;
+	GetIniSection(&rendering, L"Rendering");
+	const bool bloom_configured = std::ranges::any_of(*rendering, [](const IniLine &line) {
+		return !_wcsicmp(line.first.c_str(), L"material_bloom_target");
+	});
 	int slot = GetIniInt(L"Rendering", L"material_slot", 90, nullptr);
 	if (uv < -1 || uv > 30 || target < 0 || target >= D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT ||
 	    bloom < -1 || bloom >= static_cast<int>(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) || bloom == target ||
@@ -1479,6 +1495,19 @@ void RegisterMaterialEffects(uint32_t *hash)
 		if (mask < 0) {
 			LogInfo("Material: no texture slot for material map\n");
 			continue;
+		}
+		if (role == Emission && !bloom_configured) {
+			// All emission draws share one shader patch and parameter block.
+			auto emitters = materials | std::views::values | std::views::filter([](const Material &m) { return m.textures[Emission].source != nullptr; });
+			const int output = emitters.front().bloom_target;
+			if (output >= 0 && output != target && std::ranges::all_of(emitters, [output](const Material &m) {
+				return m.bloom_target == output && !m.emission_source;
+			})) {
+				register_material_map(role, mask, uv + 1, target, output, color_sample, hash);
+				if (effects[role])
+					register_material_map(role, mask, uv + 1, target, -1, color_sample, hash, true);
+				continue;
+			}
 		}
 		register_material_map(role, mask, uv + 1, target, role == Emission ? bloom : -1, color_sample, hash);
 	}

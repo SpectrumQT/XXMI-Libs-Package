@@ -540,7 +540,7 @@ static bool strip_dxbc_reflection;
 // Pixel shaders without SRVs, for testing added shader resources.
 static bool no_srv;
 static bool early_depth;
-static bool material_mrt, material_bias;
+static bool material_mrt, material_integer, material_bias;
 // rootconst: the pixel shaders scale their colour by root constants (b1) set
 // once a list, which the engine has to set again after switching the root
 // signature for a draw of a mod
@@ -649,7 +649,7 @@ static const char shader_source[] =
 	"#endif\n"
 	"#endif\n"
 	"SamplerState smp : register(s0);\n"
-	"#ifdef MATERIAL_MRT\n"
+	"#if defined(MATERIAL_MRT) || defined(MATERIAL_INTEGER)\n"
 	"struct VSOut { float2 uv : TEXCOORD0; float4 pos : SV_Position; float4 color : COLOR0; };\n"
 	"#else\n"
 	"struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 color : COLOR0; };\n"
@@ -667,7 +667,10 @@ static const char shader_source[] =
 	"#if EARLY_DEPTH\n"
 	"[earlydepthstencil]\n"
 	"#endif\n"
-	"#ifdef MATERIAL_MRT\n"
+	"#ifdef MATERIAL_INTEGER\n"
+	"float4 ps(VSOut i, out uint4 second : SV_Target1) : SV_Target0 {\n"
+	"    second = uint4(11, 22, 33, 44);\n"
+	"#elif defined(MATERIAL_MRT)\n"
 	"float4 ps(VSOut i, out float4 second : SV_Target1) : SV_Target0 {\n"
 	"    second = float4(1, 0, 0, 1);\n"
 	"#else\n"
@@ -1066,6 +1069,7 @@ static void create_pipelines()
 	};
 
 	const std::string source = material_mrt ? std::string("#define MATERIAL_MRT\n") + shader_source :
+		material_integer ? std::string("#define MATERIAL_INTEGER\n") + shader_source :
 		material_bias ? std::string("#define MATERIAL_BIAS\n") + shader_source : shader_source;
 	for (i = 0; i < PIPELINES; i++) {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
@@ -1685,6 +1689,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "no-srv")) no_srv = true;
 		else if (!strcmp(argv[a], "early-depth")) early_depth = true;
 		else if (!strcmp(argv[a], "material-mrt")) material_mrt = true;
+		else if (!strcmp(argv[a], "material-mrt-uint")) material_integer = true;
 		else if (!strcmp(argv[a], "material-bias")) material_bias = true;
 		else if (!strcmp(argv[a], "stream")) stream_pipelines = true;
 		else if (!strcmp(argv[a], "rootconst")) root_constants = true;

@@ -168,9 +168,11 @@ def main():
         if api != "dx11":
             comparisons["emission"] += ("switch_effect",)
         if api == "vk":
-            comparisons["emission"] += ("branch_emission",)
+            comparisons["emission"] += ("branch_emission", "compat_zzmi_single", "compat_zzmi_primary")
+            comparisons["compat_zzmi_explicit"] = ("compat_zzmi_secondary",)
         if api != "vk":
             comparisons["original"] += ("other_set",)
+            comparisons["emission"] += ("compat_zzmi_integer",)
         if api in ("dxil", "dxbc"):
             comparisons["color_second_green"] = ("color_second_shift",)
         if api != "dxbc":
@@ -181,22 +183,29 @@ def main():
             comparisons["physical"] += ("efmi_shadow", "efmi_clipped", "wwmi_eye", "branch_pair", "branch_direct",
                                         "compat_efmi", "compat_efmi_compound", "compat_wwmi_eye",
                                         "sample_offset", "sample_output", "compat_clear_wwmi")
-            comparisons["emission"] += ("signal_retained",)
+            comparisons["emission"] += ("signal_retained", "compat_zzmi_toon", "compat_zzmi_invalid", "compat_zzmi_empty")
         cases = [*comparisons, *(name for group in comparisons.values() for name in group)]
         if api == "dx11":
             cases.extend(("secondary", "secondary_preserved", "faint_bloom"))
+        if api == "vk":
+            cases.append("compat_zzmi_disabled")
         for case in cases:
+            zzmi = case.startswith("compat_zzmi_")
+            read_secondary = case in ("compat_zzmi_secondary", "compat_zzmi_explicit", "compat_zzmi_disabled")
             profile = {
                 "compat_efmi": "EFMI", "compat_efmi_compound": "EFMI", "compat_clear_efmi": "EFMI",
                 "compat_wwmi_eye": "auto", "compat_wwmi_reset": "WWMI", "compat_clear_wwmi": "WWMI",
                 "compat_wwmi_pass": "WWMI", "compat_helper": "EFMI" if api == "vk" else "WWMI",
-            }.get(case, "generic" if case.startswith("compat_") else "auto")
+            }.get(case, "ZZMI" if zzmi else "generic" if case.startswith("compat_") else "auto")
             bias = "bias" in case
             color = "color" in case
             sample = 31 if case == "color_missing" else int(case.startswith("color_second"))
-            bloom = case.startswith("bloom_") or case == "faint_bloom"
+            bloom = case.startswith("bloom_") or case in ("faint_bloom", "compat_zzmi_explicit")
             target = {"unavailable_target": 7, "secondary": 1, "bloom_secondary": 1}.get(case, 0)
             auxiliary = 7 if case.startswith("bloom_missing") else 1 - target if bloom else -1
+            if zzmi:
+                auxiliary = {"compat_zzmi_explicit": 1, "compat_zzmi_disabled": -1,
+                             "compat_zzmi_invalid": "invalid", "compat_zzmi_empty": ""}.get(case)
             directory = out / f"{api}-{case}"
             mods = directory / "Mods"
             mods.mkdir(parents=True)
@@ -209,7 +218,8 @@ def main():
                             "Rendering.track_region_hashes=1", "Hunting.vk_dump_hashes=1", "Hunting.dx12_dump_hashes=1",
                             "Rendering.material_uv=30" if case == "unavailable_uv" else "Rendering.material_uv=-1",
                             f"Rendering.material_color_sample={sample}", f"Rendering.material_profile={profile}",
-                            f"Rendering.material_target={target}", f"Rendering.material_bloom_target={auxiliary}",
+                            f"Rendering.material_target={target}",
+                            *([] if auxiliary is None else [f"Rendering.material_bloom_target={auxiliary}"]),
                             "Logging.unbuffered=1", "Logging.log_level=info",
                             "System.config_initialization_delay=0"], check=True)
             if api == "dx11":
@@ -219,6 +229,10 @@ def main():
                     shader = "clipped" if case.endswith("_clipped") else "shadow"
                 elif case in ("wwmi_eye", "compat_wwmi_eye"):
                     shader = "eye"
+                elif case in ("compat_zzmi_toon", "compat_zzmi_invalid", "compat_zzmi_empty"):
+                    shader = "toon"
+                elif case == "compat_zzmi_integer":
+                    shader = "integer"
                 elif case in ("sample_offset", "sample_output"):
                     shader = case.removeprefix("sample_")
                     text(mods / "samples.ini", """namespace = Sample
@@ -251,7 +265,10 @@ cutout_map = ResourceRed
                 if shader:
                     shutil.copy2(out / "vs.bin", directory)
                     shutil.copy2(out / f"material-{shader}.bin", directory / "ps.bin")
-                options = ["dx11-signal" if case in ("signal_buffer", "signal_expire", "signal_retained") else "dx11-mrt", directory / "d3d11.dll", directory if shader else out]
+                mode = "dx11-mrt-uint" if shader == "integer" else "dx11-mrt"
+                if case in ("signal_buffer", "signal_expire", "signal_retained"):
+                    mode = "dx11-signal"
+                options = [mode, directory / "d3d11.dll", directory if shader else out]
                 vs = fnv64((out / "vs.bin").read_bytes())
                 trigger = f"[ShaderOverrideMaterial]\nhash = {vs}"
                 if case == "bloom_primary":
@@ -273,7 +290,7 @@ dcl_resource_texture2d (float,float,float,float) t127
                 exe = shutil.copy2(harness / "vk/bin/harness.exe", directory)
                 for spv in (harness / "vk/bin").glob("*.spv"):
                     shutil.copy2(spv, directory)
-                if bloom:
+                if bloom or read_secondary or case == "compat_zzmi_primary":
                     shutil.copy2(harness / "vk/bin/ps_mrt.spv", directory / "ps.spv")
                 if case in ("signal_buffer", "signal_expire"):
                     shutil.copy2(harness / "vk/bin/ps_signal.spv", directory / "ps.spv")
@@ -283,6 +300,8 @@ dcl_resource_texture2d (float,float,float,float) t127
                     shutil.copy2(harness / "vk/bin/ps_branch.spv", directory / "ps.spv")
                 # Vulkan compiles patched pipelines asynchronously after the first draw.
                 options = ["--pool", "--frames", "60", "--min-seconds", "0.5"]
+                if read_secondary:
+                    options.append("--material-secondary")
                 if bias:
                     options.append("--material-array")
                 for name in ("tri_vb.buf", "tri_ib.buf"):
@@ -296,6 +315,8 @@ dcl_resource_texture2d (float,float,float,float) t127
                     options += ["dxil", "late-pipelines"]
                 if bloom:
                     options.append("material-mrt")
+                if case == "compat_zzmi_integer":
+                    options.append("material-mrt-uint")
                 if bias:
                     options.append("material-bias")
                 trigger = "[ShaderRegexMaterial]\nshader_model = ps_5_0"
@@ -545,7 +566,7 @@ match = ps-t{slot}->width <= 0
 filter_index = 1718.1
 ps-t{slot} = diffuse
 """)
-            if case in ("compat_wwmi_reset", "compat_clear_efmi", "compat_clear_wwmi"):
+            if case in ("compat_wwmi_reset", "compat_clear_efmi", "compat_clear_wwmi", "compat_zzmi_integer") or (api == "vk" and zzmi):
                 text(mods / "profile.ini", f"""namespace = {profile}_Materials
 [TextureLayoutCharacter]
 match = 1
@@ -976,7 +997,17 @@ diffuse = ResourceAlbedo
 layout = TextureLayout\Surface\Invalid
 diffuse = ResourceAlbedo
 """)
-            text(mods / "case.ini", f"""namespace = Sample
+            if zzmi:
+                text(mods / "case.ini", f"""namespace = Sample
+[ResourceFaint]
+filename = faint.dds
+
+{trigger}
+{commands["compat_effect"]}
+{draw if api == "vk" else ""}
+""")
+            else:
+                text(mods / "case.ini", f"""namespace = Sample
 [Constants]
 global $gain = 3
 global $selected = -1
@@ -1160,6 +1191,13 @@ normal_slot = 128
                 primary = (directory / "primary.rgba").read_bytes()
                 secondary = (directory / "secondary.rgba").read_bytes()
                 images[case] = secondary if case.startswith("secondary") else primary
+                if case == "compat_zzmi_toon":
+                    if secondary != bytes([0, round(85 * (1 + 2 ** (-0.138346 * 3))), 0, 255]) * 256:
+                        raise AssertionError("DX11: ZZMI toon pass lost RabbitFX bloom")
+                if case == "compat_zzmi_integer" and secondary != bytes([11, 22, 33, 44]) * 256:
+                    raise AssertionError("DX11: ZZMI bloom overwrote an integer output")
+                if case in ("compat_zzmi_invalid", "compat_zzmi_empty") and secondary != bytes(16 * 16 * 4):
+                    raise AssertionError(f"DX11: {case} enabled ZZMI bloom")
                 if case == "bloom_primary" and secondary != bytes([0, 128, 0, 255]) * 256:
                     raise AssertionError("DX11: second target did not receive the independently scaled glow")
                 if case == "faint_bloom":
@@ -1185,6 +1223,8 @@ normal_slot = 128
             raise AssertionError(f"{api}: half-intensity reference must differ from the original and full emission")
         if api == "dx11" and images["emission"] != images["physical"]:
             raise AssertionError("DX11: opaque green emission must cover the triangle")
+        if api == "vk" and images["compat_zzmi_explicit"] == images["compat_zzmi_disabled"]:
+            raise AssertionError("Vulkan: enabling ZZMI bloom must change the second output")
         if api == "dx11" and images["maximum"] in (images["original"], images["emission"], images["skip"]):
             raise AssertionError("DX11: maximum blend must combine red and green")
         if api == "dx11" and (images["secondary"] != images["emission"] or images["secondary_preserved"] != images["original"]):

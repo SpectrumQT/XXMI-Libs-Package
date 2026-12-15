@@ -957,6 +957,15 @@ std::string disassemble_shader_regex(const void *data, size_t size)
 			0, true, G->strict_shader_cache);
 }
 
+bool PixelMapPatch::supports_bloom(const void *bytecode, size_t size) const
+{
+	std::vector<Dx12SignatureElement> outputs;
+	return Dx12ReadSignature(bytecode, size, true, &outputs) && std::ranges::any_of(outputs, [&](const auto &output) {
+		return output.index == static_cast<UINT>(bloom_target) && !_stricmp(output.name, "SV_Target") &&
+			output.component_type == D3D_REGISTER_COMPONENT_FLOAT32 && output.mask == 0xf;
+	});
+}
+
 static UINT material_texcoord(std::span<const BYTE> bytecode)
 {
 	std::vector<Dx12SignatureElement> inputs;
@@ -1014,6 +1023,9 @@ bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type
 	for (uint32_t j = 0; j < groups.size(); j++) {
 		auto *group = groups[j];
 
+		if (group->pixel_map && group->pixel_map->bloom_target >= 0 &&
+		    !group->pixel_map->supports_bloom(bytecode.data(), bytecode.size()))
+			continue;
 		if (group->pixel_map && group->pixel_map->kind == PixelMapPatch::Kind::Sample &&
 		    !matched_samples[group->pixel_map->sample_key()])
 			continue;

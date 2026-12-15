@@ -673,7 +673,11 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 	}
 
 	ShaderRegexScratch scratch;
+	MaterialSlots applied_slots;
 	for (const Candidate &candidate : candidates) {
+		const auto slot = candidate.group->spirv_material_slot;
+		if (slot && applied_slots.contains(*slot))
+			continue;
 		std::string saved = text, replace;
 		bool applied = true;
 
@@ -711,9 +715,11 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 			if (!applied)
 				break;
 		}
-		if (applied)
+		if (applied) {
 			patched->groups.push_back(candidate.group);
-		else
+			if (slot)
+				applied_slots.include(*slot);
+		} else
 			text = saved;
 	}
 	// Patterns that matched without changing anything are still a match:

@@ -763,8 +763,10 @@ static void material_color_groups(const PixelMapPatch &patch, unsigned location,
 {
 	const bool color = patch.kind == PixelMapPatch::Kind::ColorShift;
 	const bool hsv = color || patch.hsv;
+	// Groups run in name order. Try both outputs before the primary-only variant of the same slot.
+	const char *effect = color ? "Shift" : patch.bloom_target >= 0 ? "EmissionBloom" : "Emission";
 	for (unsigned width : {2, 4}) {
-		const std::string group = std::format("[ShaderRegexBuiltinMaterial{}V{}", color ? "Shift" : "Emission", width);
+		const std::string group = std::format("[ShaderRegexBuiltinMaterial{}V{}", effect, width);
 		lines.insert(lines.end(), {
 			group + "]",
 			"shader_model = ps_5_0",

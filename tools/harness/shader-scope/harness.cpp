@@ -177,7 +177,8 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants = false) {
     void *mapped; D3D12_RANGE range = {0, (SIZE_T)bytes}; check(rb->Map(0, &range, &mapped)); Pixels result = pixels((unsigned char *)mapped + foot.Offset, foot.Footprint.RowPitch); D3D12_RANGE empty = {}; rb->Unmap(0, &empty);
     check(swap->Present(0, 0)); wait(q.Get(), fence.Get(), ++tick, event.get()); return result;
 }
-static Pixels dx11(HWND w, const fs::path &dir, bool mrt, bool signal) {
+static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, bool signal) {
+    const bool mrt = secondary_format != DXGI_FORMAT_UNKNOWN;
     DXGI_SWAP_CHAIN_DESC sd = {}; sd.BufferDesc.Width = sd.BufferDesc.Height = 32; sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; sd.BufferCount = 2; sd.OutputWindow = w; sd.Windowed = TRUE; sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     ComPtr<IDXGISwapChain> swap; ComPtr<ID3D11Device> d; ComPtr<ID3D11DeviceContext> c;
     check(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &sd, &swap, &d, nullptr, &c)); check(swap->Present(0, 0));
@@ -187,6 +188,7 @@ static Pixels dx11(HWND w, const fs::path &dir, bool mrt, bool signal) {
     ComPtr<ID3D11Texture2D> second;
     ComPtr<ID3D11RenderTargetView> auxiliary;
     if (mrt) {
+        td.Format = secondary_format;
         check(d->CreateTexture2D(&td, nullptr, &second));
         check(d->CreateRenderTargetView(second.Get(), nullptr, &auxiliary));
     }
@@ -323,6 +325,28 @@ float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Targ
     o6=detail.Sample(s,uv+o5.xy);
     return color;
 })", "ps_5_0", out / "material-eye.bin");
+        compile(R"(
+cbuffer A:register(b0){float4 a[204];};
+cbuffer B:register(b1){float4 b[29];};
+cbuffer C:register(b2){float4 c[41];};
+cbuffer D:register(b3){float4 d[132];};
+struct Entity { float4 data[8]; };
+StructuredBuffer<Entity> entities:register(t1);
+Texture2D shadow:register(t0), lookup:register(t2), base:register(t3), normal:register(t4),
+          light:register(t5), material:register(t6);
+SamplerState s:register(s0);
+float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Target2,
+            out float4 o3:SV_Target3):SV_Target0 {
+    float4 color=base.SampleBias(s,uv,1);
+    float4 n=normal.SampleBias(s,uv+color.xy,1);
+    float4 l=light.SampleBias(s,uv+n.xy,1);
+    o2=material.SampleBias(s,uv+l.xy,1);
+    o3=lookup.SampleBias(s,uv+o2.xy,1);
+    o1=shadow.Sample(s,uv+o3.xy)+entities[0].data[0]+a[203]+b[28]+c[40]+d[131];
+    return float4(color.rgb,1);
+})", "ps_5_0", out / "material-toon.bin");
+        compile("Texture2D t:register(t3); float4 main(sample float2 uv:TEXCOORD0, out uint4 second:SV_Target1):SV_Target0 { second = uint4(11,22,33,44); return float4(t.Load(int3(int2(abs(uv)),0)).rgb,1); }",
+                "ps_5_0", out / "material-integer.bin");
         compile("Texture2D t:register(t3); float4 main(sample float2 uv:TEXCOORD0, out float4 second:SV_Target1):SV_Target0 { second = float4(1,0,0,1); return t.Load(int3(int2(abs(uv)),0)).a > 0 ? float4(0,1,0,1) : float4(1,0,0,1); }",
                 "ps_5_0", out / "material.bin");
         return 0;
@@ -340,9 +364,11 @@ float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Targ
     }
     const bool constants = !wcscmp(argv[1], L"dx12-cb");
     const bool signal = !wcscmp(argv[1], L"dx11-signal");
-    const bool mrt = signal || !wcscmp(argv[1], L"dx11-mrt");
-    if (!constants && !mrt && wcscmp(argv[1], L"dx11") && wcscmp(argv[1], L"dx12")) throw std::runtime_error("API must be dx11 or dx12");
+    DXGI_FORMAT secondary = DXGI_FORMAT_UNKNOWN;
+    if (signal || !wcscmp(argv[1], L"dx11-mrt")) secondary = DXGI_FORMAT_R8G8B8A8_UNORM;
+    else if (!wcscmp(argv[1], L"dx11-mrt-uint")) secondary = DXGI_FORMAT_R8G8B8A8_UINT;
+    else if (!constants && wcscmp(argv[1], L"dx11") && wcscmp(argv[1], L"dx12")) throw std::runtime_error("API must be dx11 or dx12");
     if (wcscmp(argv[2], L"none") && !LoadLibraryExW(argv[2], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) throw std::runtime_error("DLL load");
-    HWND w = window(); Pixels p = constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants) : dx11(w, argv[3], mrt, signal); DestroyWindow(w);
+    HWND w = window(); Pixels p = constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants) : dx11(w, argv[3], secondary, signal); DestroyWindow(w);
     std::cout << "{\"red\":" << p.red << ",\"green\":" << p.green << ",\"black\":" << p.black << ",\"other\":" << p.other << "}\n"; return 0;
 } catch (const std::exception &e) { std::cerr << e.what() << "\n"; return 1; } }

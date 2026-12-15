@@ -408,6 +408,7 @@ wstring adapter(const Usage &usage, const Profile &profile, bool installed, bool
 	const auto hsv = L"hue = $h\nsaturation = $s\nvalue = $v\ninterpolate = $interpolate\n";
 	if (run && usage.glow) {
 		const wstring emission = wstring(L"emission = ResourceGlowMap\nbrightness = $brightness\n") +
+			(&profile == &zzmi ? L"bloom_target = 1\n" : L"") +
 			(usage.blend ? L"emission_blend = $blendmode != 0\n" : L"");
 		out << L"[MaterialGlow]\n" << gate << emission << hsv;
 		if (usage.mask)

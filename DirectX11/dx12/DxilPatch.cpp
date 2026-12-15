@@ -964,7 +964,11 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std:
 	std::string declaration_failure, pattern_failure;
 	ShaderRegexScratch scratch;
 	bool atlas_patched = false;
+	bool emission_patched = false;
 	for (const ShaderRegexGroup *group : groups) {
+		const bool emission = group->pixel_map && group->pixel_map->kind == PixelMapPatch::Kind::Emission;
+		if (emission && emission_patched)
+			continue;
 		std::string saved = text;
 		bool match = true;
 
@@ -1000,6 +1004,7 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, const std:
 			continue;
 		}
 		atlas_patched |= bool(group->dxil_atlas);
+		emission_patched |= emission;
 		patched->groups.push_back(group);
 	}
 
@@ -1157,6 +1162,8 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 	const auto start = entry->complete.load(std::memory_order_relaxed) ? 0 : ShaderStats::now();
 	std::call_once(entry->ready, [&] {
 		reused = false;
+		if (!shader->bytecode || !shader->size)
+			return;
 		std::vector<const ShaderRegexGroup*> candidates;
 		ShaderRegexScratch scratch;
 		for (const auto &item : shader_regex_groups) {
@@ -1171,14 +1178,15 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 					continue;
 				if (!shader->declarations || !group->patterns.begin()->second.matches(*shader->declarations, scratch) ||
 				    (shader->srv[patch.ini / 64] & (1ull << (patch.ini % 64))) ||
-				    (shader->srv[patch.mask / 64] & (1ull << (patch.mask % 64))))
+				    (shader->srv[patch.mask / 64] & (1ull << (patch.mask % 64))) ||
+				    (patch.bloom_target >= 0 && !patch.supports_bloom(shader->bytecode, shader->size)))
 					continue;
 			} else if (group->dxil_atlas ? !DxilAtlasMatches(*group->dxil_atlas, *shader)
 			    : group->dx12_match ? !group->dx12_matches(shader) : !group->patterns.empty())
 				continue;
 			candidates.push_back(group);
 		}
-		if (candidates.empty() || !shader->bytecode || !shader->size)
+		if (candidates.empty())
 			return;
 		ShaderStats::Timer first_use(use == DxilPatchUse::Prepare ? ShaderStats::dxil_prepare :
 			use == DxilPatchUse::Link ? ShaderStats::dxil_link : ShaderStats::dxil_draw);

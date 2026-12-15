@@ -259,11 +259,12 @@ command with the same layout and shader uses the pass selected before
 texture replacement. Clearing the textures or ending the draw releases
 that selection.
 
-The [ZZMI profile](ZZMI.ini) covers observed one- and four-output character
-passes. It uses constant buffer shapes and the order of distinct texture
-accesses. The engine pass maps `char_fx0` to two slots and `char_fx1` to
-the detail map. These rules only replace textures. A shared emission source
-requires a separate, verified color input.
+The [ZZMI profile](ZZMI.ini) covers one- and four-output character passes
+with a 2D texture or a texture array at the first register. It checks
+constant buffer sizes, the structured buffer stride and the order of
+distinct texture accesses. The engine pass maps `char_fx0` to two slots
+and `char_fx1` to the detail map. The same pass selection gates RabbitFX
+effects even when ZZMI Core handles the texture replacements.
 
 The [WWMI profile](WWMI.ini) uses filter 1718.1 for supported main,
 eye, textured outline, transparent and single-output passes. It uses
@@ -389,11 +390,20 @@ material_target = 0
 material_bloom_target = 1
 ```
 
-The bloom target must be different from the primary target. The default
-`-1` disables the second output and its extra IniParams row. With bloom
-enabled, the shader must declare both outputs for emission to apply.
+The bloom target must be different from the primary target. An explicit
+`-1` disables the second output and its extra IniParams row. An empty or
+unparseable value also disables bloom. An explicit target requires both
+outputs to be compatible for emission to apply.
 Cutout remains independent. Selecting the wrong attachment can corrupt
 other information in a deferred renderer, such as normals and motion.
+
+When `material_bloom_target` is omitted, the ZZMI RabbitFX adapter requests
+`bloom_target = 1` in its emission materials. D3D11 and D3D12 require a
+`float4` secondary output. Vulkan requires a direct `float4` store in the
+entry point. If the secondary output is missing or incompatible, the
+shader keeps primary emission. This automatic selection applies only when all
+emission materials request the same secondary target and none uses
+`emission_source`. Otherwise only the primary output is used.
 
 Both outputs share one emission sample and one HSV calculation. Let
 `C` be the adjusted RGB multiplied by map alpha and the channel multipliers,

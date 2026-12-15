@@ -564,7 +564,11 @@ bool patch_sample(std::string &text, const SpirvInfo::Sample *sample, const Shad
 {
 	if (!sample || !sample->sampler)
 		return false;
-	auto pos = text.find("\n%" + std::to_string(sample->result) + " = ");
+	const auto result = std::to_string(sample->result);
+	const auto definition = "\n%" + result + " = ";
+	auto pos = text.find(definition);
+	if (pos != text.npos && std::string_view(text).substr(pos + definition.size()).starts_with("OpFunctionCall "))
+		pos = text.find("\n" + SpirvColorInput(result) + " = ");
 	if (pos == text.npos)
 		return false;
 	++pos;

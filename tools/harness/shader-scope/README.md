@@ -18,14 +18,16 @@ output selection, unavailable UVs and occupied effect slots. On D3D12 and
 Vulkan the same pipeline switches from cutout to emission between draws.
 On all four paths, a separate case overwrites the emission view with a
 blue texture before drawing and compares the result with the original
-scene. Masked color
-checks compare a hue rotation against a physically substituted texture
-and cover red-channel masking, independent cleanup, missing samples and
-D3D12 sample selection. Shared layout checks cover nested shader queries,
+scene. Masked color checks compare a hue
+rotation against a physically substituted texture, including when the
+rotation targets a replaced sample. They also cover red-channel masking,
+independent cleanup, missing samples and D3D12 sample selection.
+Shared layout checks cover nested shader queries,
 computed slots, duplicate and missing destinations, active slot lookup,
 property changes and separate texture and effect commands. Conditional and
 cross-file selection checks verify missing optional inputs, selection
-before mutually exclusive calls, and the reset after consuming a texture.
+before mutually exclusive calls, and the reset after a nested command
+list consumes its caller's selection.
 The conditional FXMap case checks that a missing mask preserves emission.
 The conditional Run case selects a glow map and brightness before a branch
 and checks that the second branch consumes both.

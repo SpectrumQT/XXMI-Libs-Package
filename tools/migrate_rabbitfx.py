@@ -126,7 +126,8 @@ class TextureFlow:
                     calls.add(call)
                     if call == COMMAND + "settextures":
                         pending = False
-                    elif pending and call == COMMAND + "run":
+                    elif pending and (call == COMMAND + "run" or not call.startswith(COMMAND)):
+                        # Run consumes only effects. A nested command list may consume the textures.
                         split = True
                 elif key.startswith(RESOURCE) and (role := TEXTURES.get(key[len(RESOURCE):])):
                     roles.add(role)

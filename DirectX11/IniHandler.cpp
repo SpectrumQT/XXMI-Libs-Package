@@ -123,7 +123,9 @@ static bool whitelisted_duplicate_key(const wchar_t *section, const wchar_t *key
 	}
 
 	if (!_wcsnicmp(section, L"TextureLayout", 13))
-		return !_wcsicmp(key, L"match") || !_wcsicmp(key, L"filter_index") || !_wcsnicmp(key, L"ps-t", 4);
+		return !_wcsicmp(key, L"match") || !_wcsicmp(key, L"filter_index") ||
+			!_wcsicmp(key, L"condition") || !_wcsicmp(key, L"supplement") ||
+			!_wcsnicmp(key, L"ps-t", 4) || !_wcsnicmp(key, L"ps-sample", 9) || !_wcsnicmp(key, L"ps-bias", 7);
 
 	if (!_wcsicmp(section, L"include"))
 		return true;

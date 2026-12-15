@@ -749,6 +749,12 @@ void SpirvConvertSources(const std::vector<ShaderRegexSource> &sources, const st
 	}
 }
 
+// The color call keeps the game's result ID. Texture overrides target its input.
+std::string SpirvColorInput(const std::string &result)
+{
+	return "%zz_color_input_" + result;
+}
+
 static void material_color_groups(const PixelMapPatch &patch, unsigned location, std::vector<std::string> &lines)
 {
 	const bool color = patch.kind == PixelMapPatch::Kind::ColorShift;
@@ -770,12 +776,13 @@ static void material_color_groups(const PixelMapPatch &patch, unsigned location,
 			std::string sample = R"(\A(?<head>)";
 			for (unsigned i = 0; i < patch.sample_index; ++i)
 				sample += R"((?>[\s\S]*?^%\w+ = OpImageSample(?:Implicit|Explicit)Lod [^\n]*\n))";
-			sample += R"([\s\S]*?)(?<result>%\w+) = (?<instruction>OpImageSample(?:Implicit|Explicit)Lod %zz_v4float [^\n]+)$)";
+			sample += R"([\s\S]*?)%(?<result>\w+) = (?<instruction>OpImageSample(?:Implicit|Explicit)Lod %zz_v4float [^\n]+)$)";
+			const auto input = SpirvColorInput("${result}");
 			lines.insert(lines.end(), {
 				sample,
 				group + ".SpirvPatternB.Replace]",
-				"${head}${m}_sample = ${instruction}\\n",
-				"${result} = OpFunctionCall %zz_v4float ${m}_apply_color ${m}_sample",
+				"${head}" + input + " = ${instruction}\\n",
+				"%${result} = OpFunctionCall %zz_v4float ${m}_apply_color " + input,
 			});
 		} else {
 			lines.emplace_back(std::format("^%zz_out_loc{} = OpVariable %zz_ptr_Output_v4float Output$", patch.target));
@@ -1029,7 +1036,7 @@ bool RegisterSpirvMaterialMap(const PixelMapPatch &patch, ShaderRegexGroups *gro
 			std::format("dcl_resource_texture1d (float,float,float,float) t{}", patch.ini),
 			std::format("dcl_resource_texture2d (float,float,float,float) t{}", patch.mask),
 			name + ".SpirvPatternSample]",
-			R"(^(?<result>%\d+) = (?<op>OpImageSample(?:Implicit|Explicit)Lod %zz_v4float )(?<pair>%\d+)(?<tail> [^\n]*)$)",
+			R"(^(?<result>%\w+) = (?<op>OpImageSample(?:Implicit|Explicit)Lod %zz_v4float )(?<pair>%\d+)(?<tail> [^\n]*)$)",
 			name + ".SpirvPatternSample.Replace]",
 			"${original} = ${op}${pair}${tail}\\n",
 			"${ptr} = OpAccessChain %zz_ptr_Uniform_v4float %IniParams ${zero} ${index}\\n",

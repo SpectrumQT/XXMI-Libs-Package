@@ -35,7 +35,7 @@ REFERENCES = {
     "original": ("restore", "invalid", "inactive", "opaque", "reset", "zero", "clear", "threshold", "overwritten",
                  "unavailable_uv", "unavailable_target", "occupied", "max_zero", "add_zero", "migrated_inactive",
                  "bloom_missing", "bloom_masked", "bloom_reset", "profile_inactive", "profile_restore", "profile_invalid",
-                 "migrated_forward_clear", "profile_role_clear", "profile_collision", "profile_absent",
+                 "migrated_forward_clear", "migrated_nested_clear", "profile_role_clear", "profile_collision", "profile_absent",
                  "signal_empty", "signal_clear", "signal_missing", "compat_forward_clear", "compat_fork", "compat_slot_clear"),
     "physical": ("automatic", "expression", "migrated", "retained", "migrated_discard", "migrated_layout",
                  "migrated_alias", "migrated_profile", "profile_refresh", "migrated_role", "migrated_forward",
@@ -51,7 +51,7 @@ REFERENCES = {
     "bias_partial": ("bias_first", "migrated_bias_special"),
     "bias_discard": ("bias_pair", "bias_mixed"),
     "half": ("bloom_secondary", "signal_strength", "signal_response"),
-    "color_green": ("color_shift", "migrated_color", "color_keep", "compat_color"),
+    "color_green": ("color_shift", "color_replacement", "migrated_color", "color_keep", "compat_color"),
     "color_red": ("color_masked", "color_zero", "color_reset", "color_missing", "migrated_color_reset"),
 }
 
@@ -485,6 +485,21 @@ color_mask = ResourceRed
 hue = 120
 interpolate = 0
 """)
+            if case == "color_replacement":
+                text(mods / "replacement.ini", """namespace = Sample
+[TextureLayoutReplacement]
+match = 1
+ps-sample0 = diffuse
+
+[MaterialReplacement]
+layout = TextureLayoutReplacement
+diffuse = ResourceRed
+""")
+            if case == "migrated_nested_clear":
+                text(mods / "child.ini", r"""namespace = Sample
+[CommandListChild]
+run = CommandList\RabbitFX\SetTextures
+""")
             forward = "run = CommandListChoose\n" + r"run = CommandList\RabbitFX\SetTextures"
             if fixture.startswith("migrated_forward"):
                 text(mods / "select.ini", r"""namespace = Sample
@@ -549,6 +564,9 @@ if $\RabbitFX\vk_diffuse >= 0
     ps-t[$\RabbitFX\vk_diffuse] = ref ResourceAlbedo
 endif""",
                 "migrated_forward": forward,
+                "migrated_nested_clear": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+run = CommandListChild
+run = CommandList\RabbitFX\SetTextures""",
                 "migrated_branch": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 if $gain < 0
     run = CommandList\RabbitFX\SetTextures
@@ -581,6 +599,9 @@ endif""",
                 "color_green": f"ps-t{slot} = ref ResourceGreen",
                 "color_red": red,
                 "color_shift": shift,
+                "color_replacement": f"""ps-t{slot} = ref ResourceBlue
+material_textures = MaterialReplacement
+material_color = MaterialColor""",
                 "color_missing": shift,
                 "color_second_green": f"ps-t{slot} = ref ResourceGreen",
                 "color_second_shift": shift,

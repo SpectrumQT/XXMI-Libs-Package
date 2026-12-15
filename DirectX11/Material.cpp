@@ -759,8 +759,21 @@ void MaterialCommand::run(CommandListState *state)
 		saved.slot = slot;
 		saved.role = role;
 		if (sample >= 0) {
-			saved.sample_param = sample_overrides[sample].patch->index;
-			G->iniParams[saved.sample_param].x = 1.f;
+			saved.param_index = sample_overrides[sample].patch->index;
+			G->iniParams[saved.param_index].x = saved.activation = 1.f;
+			state->update_params = true;
+		} else if (role >= Cutout) {
+			const auto &patch = *effects[role];
+			saved.param_index = patch.index;
+			auto &params = G->iniParams[patch.index];
+			params = role == ColorMask ? shift : role == Emission ? color : DirectX::XMFLOAT4{patch.id, threshold, 0.f, 0.f};
+			saved.activation = role == ColorMask ? params.w : params.x;
+			if (patch.hsv)
+				G->iniParams[patch.index + 1] = shift;
+			if (patch.bloom_target >= 0)
+				G->iniParams[patch.bloom_index()] = bloom;
+			if (patch.signal)
+				G->iniParams[patch.signal_index()] = signal;
 			state->update_params = true;
 		}
 		saved.replacement = replacements[role];
@@ -778,21 +791,27 @@ void MaterialCommand::run(CommandListState *state)
 		context->material_layout = material->layout;
 		context->material_layout_shader = bindings;
 	}
-	for (auto role : { Cutout, Emission, ColorMask }) {
-		if (!resolved.active[role])
-			continue;
-		const auto &patch = *effects[role];
-		G->iniParams[patch.index] = role == ColorMask ? shift : role == Emission ? color : DirectX::XMFLOAT4{patch.id, threshold, 0.f, 0.f};
-		if (patch.hsv)
-			G->iniParams[patch.index + 1] = shift;
-		if (patch.bloom_target >= 0)
-			G->iniParams[patch.bloom_index()] = bloom;
-		if (patch.signal)
-			G->iniParams[patch.signal_index()] = signal;
-		state->update_params = true;
-	}
 	invalidate_resolved_resources(state);
 }
+}
+
+void HackerContext::UpdateMaterialBindings(CommandListState *state, UINT first, UINT count, View *const *views)
+{
+	// D3D11 keeps the patched shader bound even when a command replaces its private SRV.
+	for (const auto *slots : { &effect_slots, &color_slots, &material_slots }) {
+		for (const auto &saved : *slots) {
+			const UINT offset = saved.slot - first;
+			if (saved.param_index == UINT_MAX || offset >= count)
+				continue;
+			auto &params = G->iniParams[saved.param_index];
+			auto &activation = saved.role == ColorMask ? params.w : params.x;
+			const float value = views[offset] == saved.replacement.Get() ? saved.activation : 0.f;
+			if (activation != value) {
+				activation = value;
+				state->update_params = true;
+			}
+		}
+	}
 }
 
 void HackerContext::RestoreMaterial(CommandListState *state, MaterialPart part)
@@ -814,8 +833,8 @@ void HackerContext::RestoreMaterial(CommandListState *state, MaterialPart part)
 	bool reset_params = false;
 	for (auto &saved : slots) {
 		const UINT slot = saved.slot;
-		if (saved.sample_param != UINT_MAX) {
-			G->iniParams[saved.sample_param] = {};
+		if (saved.param_index != UINT_MAX) {
+			G->iniParams[saved.param_index] = {};
 			reset_params = true;
 		}
 		// A later explicit ps-t assignment owns the slot until the mod restores it.
@@ -836,11 +855,6 @@ void HackerContext::RestoreMaterial(CommandListState *state, MaterialPart part)
 	if (part == MaterialPart::Textures) {
 		material_layout = nullptr;
 		material_layout_shader = nullptr;
-	} else {
-		for (auto role : { Cutout, Emission, ColorMask })
-			if (effects[role] && (role == ColorMask) == (part == MaterialPart::Color))
-				G->iniParams[effects[role]->index] = {};
-		reset_params = true;
 	}
 	if (reset_params) {
 		if (state)
@@ -858,7 +872,7 @@ MaterialSlots ActiveMaterialSlots(const ShimStageState &pixel)
 	const auto *context = dx12_shim->hacker_context;
 	for (const auto *slots : { &context->effect_slots, &context->color_slots, &context->material_slots }) {
 		for (const auto &saved : *slots) {
-			if (saved.sample_param == UINT_MAX && saved.role < Cutout)
+			if (saved.param_index == UINT_MAX)
 				continue;
 			if (pixel.srvs[saved.slot] == saved.replacement.Get())
 				active.words[saved.slot / 64] |= 1ull << (saved.slot % 64);
@@ -1170,8 +1184,11 @@ static const PixelMapPatch *install_patch(ShaderRegexGroup &group, const std::ws
 	if (!output.empty())
 		group.text_hash = crc32c_hw(group.text_hash, output.data(), output.size());
 	if (patch.kind == PixelMapPatch::Kind::Sample) {
+		// DX11 caches negative matches as well as patches, including branch_pair predicates.
+		constexpr uint32_t sample_analysis_version = 2;
 		const auto key = patch.sample_key();
 		const auto filter_hash = sample_overrides[key].filter_hash;
+		group.text_hash = crc32c_hw(group.text_hash, &sample_analysis_version, sizeof(sample_analysis_version));
 		group.text_hash = crc32c_hw(group.text_hash, &key, sizeof(key));
 		group.text_hash = crc32c_hw(group.text_hash, &filter_hash, sizeof(filter_hash));
 	}

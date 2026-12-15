@@ -260,6 +260,19 @@ float4 main(float2 uv : TEXCOORD0, out float4 aux : SV_Target3) : SV_Target0 {
     }
     return result;
 })", "ps_5_0", out / "material-branch.bin", D3DCOMPILE_SKIP_OPTIMIZATION);
+        compile(R"(
+Texture2D sharedMap : register(t3);
+SamplerState sam : register(s0);
+float4 main(float2 uv : TEXCOORD0, out float4 aux : SV_Target3) : SV_Target0 {
+    aux = sharedMap.SampleLevel(sam, uv, 0);
+    float4 result = 0;
+    [branch] if (uv.x > -4) {
+        float4 a = sharedMap.SampleLevel(sam, uv + 1, 0);
+        float4 b = sharedMap.SampleLevel(sam, uv + 2, 0);
+        result = float4(0, a.r * b.r, 0, 1);
+    }
+    return result;
+})", "ps_5_0", out / "material-branch-direct.bin");
         compile("cbuffer A:register(b0){float4 a[27];}; cbuffer B:register(b1){float4 b[13];}; "
                 "Texture2D t:register(t0); SamplerState s:register(s0); float4 main(float2 uv:TEXCOORD0):SV_Target0 {"
                 "float4 mask=t.SampleBias(s,uv,1); if(mask.a+a[26].x+b[12].x<0.5) discard; return mask; }",

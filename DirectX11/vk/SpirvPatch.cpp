@@ -577,6 +577,35 @@ bool patch_sample(std::string &text, const SpirvInfo::Sample *sample, const Shad
 	return true;
 }
 
+bool patch_output_stores(std::string &text, const ShaderRegexPattern &pattern, const std::string &replacement,
+		ShaderRegexScratch &scratch)
+{
+	// The shared emission values dominate only the entry point. Each store needs its own SSA IDs.
+	const auto entry = text.find("\n@zz_entry\n");
+	const auto end = text.find("\nOpFunctionEnd", entry);
+	if (end == text.npos)
+		return false;
+	std::string patched;
+	size_t copied = 0;
+	for (auto pos = entry; (pos = text.find("\nOpStore %zz_out_loc", pos)) < end; ) {
+		const auto start = pos + 1;
+		pos = text.find('\n', start);
+		auto instruction = text.substr(start, pos - start);
+		auto replace = replacement;
+		substitute_shader_regex_temp(replace, "store", std::to_string(start));
+		if (!pattern.patch_with(&instruction, replace, scratch))
+			continue;
+		patched.append(text, copied, start - copied);
+		patched += instruction;
+		copied = pos;
+	}
+	if (!copied)
+		return false;
+	patched.append(text, copied);
+	text.swap(patched);
+	return true;
+}
+
 SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const char *entry,
 		const std::vector<Candidate> &candidates, unsigned ini_params, bool keep_text, SpirvPatched *patched, std::string *why)
 {
@@ -654,6 +683,8 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 					substitute_shader_regex_temp(replace, temp, "%zz" + std::to_string(candidate.ordinal) + "_" + temp);
 				if (candidate.group->spirv_sample_key && entry.first == L"SpirvPatternSample")
 					applied = patch_sample(text, samples[*candidate.group->spirv_sample_key], pattern, replace, scratch);
+				else if (candidate.group->spirv_material_slot && entry.first.starts_with(L"SpirvPatternOutput"))
+					applied = patch_output_stores(text, pattern, replace, scratch);
 				else
 					applied = pattern.patch_with(&text, replace, scratch);
 			} else {

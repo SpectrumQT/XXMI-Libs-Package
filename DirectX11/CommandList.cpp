@@ -17542,9 +17542,11 @@ static void BindCommandListSrvs(CommandListState *state, wchar_t shader_type, UI
 		state->shim->SetShaderResources(stage, first, count, views);
 		return;
 	}
-	if (state->slot_cache)
+	if (state->slot_cache) {
 		state->slot_cache->SetShaderResources(state->mOrigContext1, shader_type, first, count, views);
-	else
+		if (shader_type == L'p' && material_effects)
+			state->mHackerContext->UpdateMaterialBindings(state, first, count, views);
+	} else
 		SetShaderResourcesBatch(state->mOrigContext1, shader_type, first, count, views);
 	for (UINT i = 0; i < count; ++i)
 		if (!assigned || assigned[i])

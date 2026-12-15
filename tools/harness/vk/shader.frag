@@ -20,6 +20,11 @@ void main() {
     vec4 b = texture(sampler2D(_MainTex, sampler_MainTex), vec2(0.5), 1);
     if (a.r + b.b > 1.25 || layer.a < 0) discard;
     SV_Target0 = (a + b + textureLod(sampler2D(_MainTex, sampler_MainTex), a.xy, 0)) / 3;
+#elif defined(MATERIAL_BRANCH)
+    if (gl_FragCoord.x < 32.0)
+        SV_Target0 = vec4(0, 0, 1, 1);
+    else
+        SV_Target0 = vs_COLOR0 * texture(sampler2D(_MainTex, sampler_MainTex), vec2(0.5));
 #else
     SV_Target0 = vs_COLOR0 * texture(sampler2D(_MainTex, sampler_MainTex), vec2(0.5));
 #endif

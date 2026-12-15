@@ -986,15 +986,15 @@ static void material_color_groups(const PixelMapPatch &patch, unsigned location,
 			if (slot < 0)
 				continue;
 			const bool bloom = slot == patch.bloom_target;
-			const auto pattern = group + (bloom ? ".SpirvPatternF" : ".SpirvPatternE");
+			const auto pattern = group + (bloom ? ".SpirvPatternOutputBloom" : ".SpirvPatternOutputColor");
 			const auto output = "%zz_out_loc" + std::to_string(slot);
-			const std::string name = bloom ? "${m}_b" : "${m}_";
+			const std::string name = bloom ? "${m}_bloom_${store}_" : "${m}_color_${store}_";
 			lines.insert(lines.end(), {
 				pattern + "]",
-				"^OpStore " + output + R"( (?<base>%\w+)$)",
+				"^OpStore " + output + R"( (?<base>%\w+)(?<access>[^\n]*)$)",
 				pattern + ".Replace]",
 			});
-			auto value = name + "lit";
+			std::string value = bloom ? "${m}_blit" : "${m}_lit";
 			if (patch.blend) {
 				lines.insert(lines.end(), {
 					name + "max = OpExtInst %zz_v4float %zz_glsl FMax ${base} " + value + "\\n",
@@ -1005,11 +1005,11 @@ static void material_color_groups(const PixelMapPatch &patch, unsigned location,
 				value = name + "mix";
 			}
 			if (!bloom) {
-				lines.emplace_back("${m}_color = OpVectorShuffle %zz_v4float " + value + " ${base} 0 1 2 7\\n");
-				value = "${m}_color";
+				lines.emplace_back(name + "rgba = OpVectorShuffle %zz_v4float " + value + " ${base} 0 1 2 7\\n");
+				value = name + "rgba";
 			}
 			lines.emplace_back(name + "output = OpSelect %zz_v4float ${cond} " + value + " ${base}\\n");
-			lines.emplace_back("OpStore " + output + " " + name + "output");
+			lines.emplace_back("OpStore " + output + " " + name + "output${access}");
 		}
 	}
 }

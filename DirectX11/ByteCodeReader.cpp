@@ -64,20 +64,14 @@ void note_replacement_srv_slots(ID3D11DeviceChild* shader, const void* bytecode,
 
 // Skip only operands with a known extent. A relative index may introduce
 // another operand and cannot identify a unique texture register.
-static bool record_texture_access(const uint8_t *tokens, const uint8_t *end, bool ranged,
+static bool record_texture_access(D3D10_SB_OPCODE_TYPE op, const uint8_t *tokens, const uint8_t *end, bool ranged,
 		const std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> &range_ids, ShaderBindings &bindings)
 {
-	const auto op = DECODE_D3D10_SB_OPCODE_TYPE(read_u32(tokens));
 	const bool feedback = op >= D3DWDDM1_3_SB_OPCODE_GATHER4_FEEDBACK;
 	const bool offset = op == D3D11_SB_OPCODE_GATHER4_PO || op == D3D11_SB_OPCODE_GATHER4_PO_C ||
 		op == D3DWDDM1_3_SB_OPCODE_GATHER4_PO_FEEDBACK || op == D3DWDDM1_3_SB_OPCODE_GATHER4_PO_C_FEEDBACK;
 	unsigned before_resource = 2 + feedback + offset;
-	do {
-		tokens += 4;
-		if (tokens == end)
-			return false;
-	} while (DECODE_IS_D3D10_SB_OPCODE_EXTENDED(read_u32(tokens - 4)));
-	for (;;) {
+	while (tokens != end) {
 		const auto operand = read_u32(tokens);
 		do {
 			tokens += 4;
@@ -120,10 +114,9 @@ static bool record_texture_access(const uint8_t *tokens, const uint8_t *end, boo
 			return true;
 		}
 		tokens += words * 4;
-		if (tokens == end)
-			return false;
 		--before_resource;
 	}
+	return false;
 }
 
 bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBindings* out, ShaderSamplers *samplers)
@@ -207,6 +200,9 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 				return false;
 			
 			const uint8_t* end = tokens + length * sizeof(uint32_t);
+			const uint8_t* first_operand = tokens + 4;
+			while (first_operand < end && DECODE_IS_D3D10_SB_OPCODE_EXTENDED(read_u32(first_operand - 4)))
+				first_operand += 4;
 
 			switch (op)
 			{
@@ -358,25 +354,28 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			case D3DWDDM1_3_SB_OPCODE_SAMPLE_D_CLAMP_FEEDBACK:
 			case D3DWDDM1_3_SB_OPCODE_SAMPLE_C_CLAMP_FEEDBACK:
 			{
+				if (!track_access)
+					break;
 				const auto count = out->samples.size();
-				if (track_access && !record_texture_access(tokens, end, ranged, range_ids, *out)) {
+				if (!record_texture_access(op, first_operand, end, ranged, range_ids, *out)) {
 					out->sampled.clear();
 					out->samples.clear();
 					track_access = false;
 				} else if (branch_depth && out->samples.size() != count)
 					out->samples.back().conditional_outputs = outputs;
-				break;
+				// A sample can write directly to an output. Only later samples see that write.
+				[[fallthrough]];
 			}
 			default:
 				// Only direct pixel output destinations carry a stable render-target index.
-				if (track_access && length >= 3 && !DECODE_IS_D3D10_SB_OPCODE_EXTENDED(token)) {
-					const auto dst = read_u32(tokens + 4);
+				if (track_access && end - first_operand >= 8) {
+					const auto dst = read_u32(first_operand);
 					if (DECODE_D3D10_SB_OPERAND_TYPE(dst) == D3D10_SB_OPERAND_TYPE_OUTPUT &&
 					    !DECODE_IS_D3D10_SB_OPERAND_EXTENDED(dst) &&
 					    DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(dst) == D3D10_SB_OPERAND_INDEX_1D &&
 					    DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, dst) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32 &&
-					    read_u32(tokens + 8) < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)
-						outputs |= static_cast<uint8_t>(1u << read_u32(tokens + 8));
+					    read_u32(first_operand + 4) < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)
+						outputs |= static_cast<uint8_t>(1u << read_u32(first_operand + 4));
 				}
 				break;
 			}

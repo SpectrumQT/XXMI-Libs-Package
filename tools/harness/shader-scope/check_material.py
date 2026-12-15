@@ -32,7 +32,7 @@ ib = ref ResourceIB"""
 
 
 REFERENCES = {
-    "original": ("restore", "invalid", "inactive", "opaque", "reset", "zero", "clear", "threshold",
+    "original": ("restore", "invalid", "inactive", "opaque", "reset", "zero", "clear", "threshold", "overwritten",
                  "unavailable_uv", "unavailable_target", "occupied", "max_zero", "add_zero", "migrated_inactive",
                  "bloom_missing", "bloom_masked", "bloom_reset", "profile_inactive", "profile_restore", "profile_invalid",
                  "migrated_forward_clear", "profile_role_clear", "profile_collision", "profile_absent",
@@ -44,7 +44,7 @@ REFERENCES = {
     "skip": ("cutout", "combined", "threshold_high", "bloom_missing_cutout", "profile_effect", "signal_cutout", "compat_combined"),
     "emission": ("scaled", "migrated_effect", "tint", "hue", "migrated_hsv", "migrated_slot", "bloom_primary",
                  "signal_rgb", "signal_restore", "signal_shift", "signal_buffer", "migrated_signal", "compat_effect", "compat_hsv", "compat_mask_empty",
-                 "compat_wwmi_reset", "migrated_conditional_mask"),
+                 "compat_wwmi_reset", "migrated_conditional_mask", "migrated_effect_branch"),
     "maximum": ("migrated_blend", "compat_blend"),
     "yellow": ("signal_max",),
     "bias_reference": ("bias_layout", "migrated_bias", "bias_reset", "bias_inactive"),
@@ -223,14 +223,15 @@ def main():
         images = {}
         comparisons = REFERENCES.copy()
         if api != "dx11":
-            comparisons["original"] += ("overwritten",)
             comparisons["emission"] += ("switch_effect",)
+        if api == "vk":
+            comparisons["emission"] += ("branch_emission",)
         if api != "vk":
             comparisons["original"] += ("migrated_other_set",)
         if api in ("dxil", "dxbc"):
             comparisons["color_second_green"] = ("color_second_shift",)
         if api == "dx11":
-            comparisons["physical"] += ("migrated_efmi", "migrated_efmi_clipped", "migrated_wwmi_eye", "branch_pair",
+            comparisons["physical"] += ("migrated_efmi", "migrated_efmi_clipped", "migrated_wwmi_eye", "branch_pair", "branch_direct",
                                         "compat_efmi", "compat_efmi_compound", "compat_wwmi_eye")
             comparisons["emission"] += ("signal_retained",)
         cases = [*comparisons, *(name for group in comparisons.values() for name in group)]
@@ -270,8 +271,8 @@ def main():
                     shader = "clipped" if case.endswith("_clipped") else "shadow"
                 elif fixture == "migrated_wwmi_eye":
                     shader = "eye"
-                elif case == "branch_pair":
-                    shader = "branch"
+                elif case in ("branch_pair", "branch_direct"):
+                    shader = "branch" if case == "branch_pair" else "branch-direct"
                     text(mods / "branch.ini", """namespace = Sample
 [TextureLayoutMask]
 match = 1
@@ -316,6 +317,8 @@ dcl_resource_texture2d (float,float,float,float) t127
                     shutil.copy2(harness / "vk/bin/ps_signal.spv", directory / "ps.spv")
                 if bias:
                     shutil.copy2(harness / "vk/bin/ps_bias.spv", directory / "ps.spv")
+                if case == "branch_emission":
+                    shutil.copy2(harness / "vk/bin/ps_branch.spv", directory / "ps.spv")
                 # Vulkan compiles patched pipelines asynchronously after the first draw.
                 options = ["--pool", "--frames", "60", "--min-seconds", "0.5"]
                 if bias:
@@ -552,6 +555,14 @@ if $gain < 0
 else
     run = CommandList\RabbitFX\SetTextures
 endif""",
+                "migrated_effect_branch": r"""run = CommandList\RabbitFX\SetTextures
+$\RabbitFX\brightness = 3
+Resource\RabbitFX\GlowMap = ref ResourceFaint
+if $gain < 0
+    run = CommandList\RabbitFX\Run
+else
+    run = CommandList\RabbitFX\Run
+endif""",
                 "migrated_forward_clear": forward + "\n" + r"run = CommandList\RabbitFX\SetTextures",
                 "migrated_optional": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 if $gain < 0
@@ -605,7 +616,8 @@ material_textures = MaterialRefresh""",
                 "opaque": "material = MaterialOpaque",
                 "reset": "material = MaterialMask\nmaterial = null",
                 "emission": "material = MaterialGreen",
-                "overwritten": "material = MaterialGreen\nps-t89 = ref ResourceRed",
+                "overwritten": "material = MaterialGreen\nps-t89 = ref ResourceBlue",
+                "branch_emission": "material = MaterialGreen",
                 "switch_effect": f"material = MaterialMask\n{draw}\nmaterial = MaterialGreen",
                 "signal_rgb": "capture_emission = EmissionSourceColor\nmaterial = MaterialSignal",
                 "signal_buffer": "capture_emission = EmissionSourceGame\nmaterial = MaterialGame",
@@ -615,6 +627,7 @@ run = CommandList\RabbitFX\SetTextures""",
                 "bias_inactive": "material_textures = MaterialWeather",
                 "bias_mixed": "material_textures = MaterialMixed",
                 "branch_pair": "material_textures = MaterialBranch",
+                "branch_direct": "material_textures = MaterialBranch",
                 "bias_reference": f"ps-t{slot} = ref ResourceGreen",
                 "bias_partial": f"ps-t{slot} = ref ResourcePartial",
                 "bias_discard": f"ps-t{slot} = ref ResourceMagenta",
@@ -699,7 +712,10 @@ run = CommandList\RabbitFX\Run""",
                 "maximum": "material = MaterialMax",
                 "max_zero": "material = MaterialMaxZero",
                 "add_zero": "material = MaterialAddZero",
-                "migrated_discard": r"""Resource\RabbitFX\DiscardMap = ref ResourceAlbedo
+                "migrated_discard": r"""$\RabbitFX\brightness = $gain
+Resource\RabbitFX\GlowMap = ref ResourceFaint
+run = CommandList\RabbitFX\Run
+Resource\RabbitFX\DiscardMap = ref ResourceAlbedo
 run = CommandList\RabbitFX\Run
 run = CommandList\RabbitFX\SetTextures""",
                 "migrated_layout": r"""Resource\RabbitFX\MaterialMap = ref ResourceAlbedo

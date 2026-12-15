@@ -16,8 +16,9 @@ original scene. It checks automatic slot selection, restoration, conditional
 migration, cutout thresholds, emission, alpha, tint, HSV, blend modes,
 output selection, unavailable UVs and occupied effect slots. On D3D12 and
 Vulkan the same pipeline switches from cutout to emission between draws.
-A separate case overwrites the emission view before drawing and compares
-the result with the original scene. Masked color
+On all four paths, a separate case overwrites the emission view with a
+blue texture before drawing and compares the result with the original
+scene. Masked color
 checks compare a hue rotation against a physically substituted texture
 and cover red-channel masking, independent cleanup, missing samples and
 D3D12 sample selection. Shared layout checks cover nested shader queries,
@@ -26,6 +27,8 @@ property changes and separate texture and effect commands. Conditional and
 cross-file selection checks verify missing optional inputs, selection
 before mutually exclusive calls, and the reset after consuming a texture.
 The conditional FXMap case checks that a missing mask preserves emission.
+The conditional Run case selects a glow map and brightness before a branch
+and checks that the second branch consumes both.
 Direct helper calls reuse the selected texture
 twice. The Vulkan helper also leaves textures outside set 1 unchanged
 when its automatic selection is used on a D3D shader.
@@ -39,7 +42,9 @@ Vulkan cases compile a two-output shader and route either emission or bloom
 to the visible attachment for comparison with a single-output reference.
 The missing-output case checks that an unsupported emission layout leaves
 the independent cutout active. Rebuild the Vulkan fixtures to generate
-`ps_mrt.spv`, `ps_signal.spv` and `ps_bias.spv`. The bias fixture compares
+`ps_mrt.spv`, `ps_signal.spv`, `ps_bias.spv` and `ps_branch.spv`. The branch
+fixture writes to the same color output from two branches and checks
+emission across the image. The bias fixture compares
 repeated biased samples, an explicit LOD lookup after the discard and a
 migrated pass guard with a direct texture binding. The D3D11 shadow fixture converts a numeric pass
 check against the supplied EFMI profile and compares the discard mask with
@@ -58,6 +63,8 @@ A converted SpecialMap replaces only the final explicit LOD sample.
 A disabled supplement leaves the base map intact. The D3D11 branch
 fixture checks that the two mask samples between output writes change
 while the preceding read of the same slot keeps the base color.
+An optimized variant writes the first sample directly to the auxiliary
+output before the two mask samples.
 Shared emission tests read actual constant
 buffers, including a dynamic Vulkan offset and a delayed D3D11 read after
 unbinding the buffer. They compare captured RGB, brightness-only sync,

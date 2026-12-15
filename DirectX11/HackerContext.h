@@ -431,7 +431,8 @@ public:
 	struct MaterialSlot {
 		UINT slot;
 		uint8_t role;
-		UINT sample_param = UINT_MAX;
+		UINT param_index = UINT_MAX;
+		float activation;
 		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> previous, replacement;
 		bool inherited;
 		bool command_bound;
@@ -449,6 +450,7 @@ public:
 	const struct TextureLayout *material_layout = nullptr;
 	const struct ShaderBindings *material_layout_shader = nullptr;
 	void RestoreMaterial(CommandListState *state = nullptr, MaterialPart part = MaterialPart::All);
+	void UpdateMaterialBindings(CommandListState *state, UINT first, UINT count, ID3D11ShaderResourceView *const *views);
 	bool FlushIniParams();
 	// Has the input layout of the pipeline of the game's draw set as the
 	// current one, which D3D12 has no call for

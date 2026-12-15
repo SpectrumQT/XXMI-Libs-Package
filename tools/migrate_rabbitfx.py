@@ -126,6 +126,8 @@ class TextureFlow:
                     calls.add(call)
                     if call == COMMAND + "settextures":
                         pending = False
+                    elif pending and call == COMMAND + "run":
+                        split = True
                 elif key.startswith(RESOURCE) and (role := TEXTURES.get(key[len(RESOURCE):])):
                     roles.add(role)
                     pending = True
@@ -176,6 +178,8 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
     definitions = {}
     names = set()
     pending = {}
+    run_inputs = {}
+    branch_depth = 0
     assignments = []
     indirect = False
     references = set(flow.shared.values()) if path == flow.owner else set()
@@ -199,8 +203,17 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
     for line in ini.lines(source, included=True):
         key = (line.key or "").lower()
         value = (line.value or "").lower()
-        if line.kind == "section" and line.section:
-            names.add(line.section.lower())
+        if line.kind == "section":
+            run_inputs.clear()
+            branch_depth = 0
+            if line.section:
+                names.add(line.section.lower())
+        elif line.section:
+            keyword = line.text.split(maxsplit=1)[0].lower()
+            if keyword == "if":
+                branch_depth += 1
+            elif keyword == "endif":
+                branch_depth -= 1
         if passes and layout and line.section and not pending and not bound:
             words = line.text.split(maxsplit=4)
             if (len(words) >= 4 and words[0].lower() in ("if", "elif") and words[1].lower() == "ps"
@@ -340,6 +353,10 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
             indirect = True
         if bound and key == "run" and "emission" not in pending:
             raise ValueError(f"line {number}: FX buffer requires an emission map")
+        if key == "run" and value == COMMAND + "run" and run_inputs:
+            # An earlier Run may be in a different branch. Only executed calls reset these proxies.
+            pending = run_inputs | pending
+            indirect = True
         if (key == "run" and value == COMMAND + "run" and COMMAND + "settextures" in calls
                 and all(role in TEXTURES.values() for role in pending)):
             edits.append((start, line.end, "material_effects = null"))
@@ -379,6 +396,8 @@ def convert(path: Path, source: str, slots: dict[str, str], sources: dict[str, s
                     begin = source.rfind("\n", 0, offset) + 1
                     end = source.find("\n", assignment.end)
                     edits.append((begin, end + 1, ""))
+            if value == COMMAND + "run":
+                run_inputs = pending.copy() if branch_depth and indirect and not bound else {}
             predicate = condition
             if direct == COMMAND + "settexturesvulkan" and not layout and not slots:
                 selector = "ps->srv_set(ps->srv_sampled(0)) == 1"

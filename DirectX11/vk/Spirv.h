@@ -73,6 +73,7 @@ struct SpirvInfo {
 		uint32_t binding, discards;
 		uint32_t result, sampler;
 		bool biased;
+		uint8_t direct_outputs = 0;
 	};
 	std::vector<Sample> samples;
 	uint32_t discard_count;

@@ -18,7 +18,7 @@ DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<c
 		configuration = crc32c_hw(configuration, &group->text_hash, sizeof(group->text_hash));
 		if (group->pixel_map && group->pixel_map->kind != PixelMapPatch::Kind::LegacyCutout) {
 			// The group's source hash covers the DXBC template, not DXIL control flow.
-			constexpr uint32_t material_version = 3;
+			constexpr uint32_t material_version = 4;
 			configuration = crc32c_hw(configuration, &material_version, sizeof(material_version));
 		}
 	}

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -20,11 +21,14 @@ struct Dx12DxilStructuredBuffer {
 	bool uav;
 };
 
+using DxilTargetIds = std::array<std::optional<BYTE>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT>;
+
 struct Dx12DxilResources {
 	std::vector<Dx12DxilCBuffer> cbuffers;
 	std::vector<Dx12DxilStructuredBuffer> structured;
 	std::array<BYTE, 128> srv_dimensions{};
 	ShaderSamplers samplers;
+	DxilTargetIds target_ids;
 };
 
 // Reads sizes and strides from the DXIL part of the container. PSV0 omits them.

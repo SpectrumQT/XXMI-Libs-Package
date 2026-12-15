@@ -22,6 +22,7 @@ enum {
 	OpConstant = 43,
 	OpVariable = 59,
 	OpLoad = 61,
+	OpStore = 62,
 	OpAccessChain = 65,
 	OpInBoundsAccessChain = 66,
 	OpSampledImage = 86,
@@ -330,6 +331,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 	// The variable an id was loaded from or made of
 	std::vector<uint32_t> origins;
 	std::vector<uint32_t> sampled;
+	uint32_t output_values[8]{};
 	size_t pos;
 	char text[32];
 
@@ -431,6 +433,17 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 					first = 3;
 				}
 				break;
+			case OpStore:
+				if (count >= 3 && ins[1] < ids.size()) {
+					const auto pointer = ins[1];
+					const auto variable = ids[pointer].op == OpVariable ? pointer : origins[pointer];
+					if (variable < ids.size() && ids[variable].location < ARRAYSIZE(output_values) &&
+					    ids[variable].count >= 3 && ids[variable].operands[2] == StorageOutput) {
+						auto &value = output_values[ids[variable].location];
+						value = value || pointer != variable ? NONE : ins[2];
+					}
+				}
+				break;
 			case OpKill:
 			case OpTerminateInvocation:
 			case OpDemoteToHelperInvocation:
@@ -514,6 +527,9 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 			break;
 		}
 		variable = ids[variable].described;
+		for (const auto &output : info->out)
+			if (output.components == 4 && output.location < ARRAYSIZE(output_values) && output_values[output.location] == sample.result)
+				sample.direct_outputs |= static_cast<uint8_t>(1u << output.location);
 	}
 	std::erase_if(info->samples, [&](const auto &sample) {
 		const auto &image = info->bindings[sample.binding];

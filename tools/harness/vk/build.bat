@@ -12,6 +12,7 @@ set "glslang=%VULKAN_SDK%\Bin\glslangValidator.exe"
 "%glslang%" -V -S frag -DMATERIAL_MRT -o bin\ps_mrt.spv shader.frag >nul || exit /b 1
 "%glslang%" -V -S frag -DMATERIAL_SIGNAL -o bin\ps_signal.spv shader.frag >nul || exit /b 1
 "%glslang%" -V -S frag -DMATERIAL_BIAS -o bin\ps_bias.spv shader.frag >nul || exit /b 1
+"%glslang%" -V -S frag -DMATERIAL_DIRECT -o bin\ps_direct.spv shader.frag >nul || exit /b 1
 "%glslang%" -V -S frag -DMATERIAL_BRANCH -o bin\ps_branch.spv shader.frag >nul || exit /b 1
 "%glslang%" -V -S comp -o bin\cs.spv shader.comp >nul || exit /b 1
 "%glslang%" -V -S vert -o bin\efmi_vs.spv efmi.vert >nul || exit /b 1

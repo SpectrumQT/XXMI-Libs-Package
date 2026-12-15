@@ -414,7 +414,7 @@ static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
 				layout->samples.clear();
 				break;
 			}
-			layout->samples.push_back({sample.discards, slots[index], sample.biased});
+			layout->samples.push_back({sample.discards, slots[index], sample.biased, -1, 0, sample.direct_outputs});
 		}
 	}
 	layout->declared = NULL;

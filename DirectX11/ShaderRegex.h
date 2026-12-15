@@ -79,6 +79,7 @@ struct ShaderSample
 	bool biased;
 	int8_t identity_swizzle = -1;
 	uint8_t conditional_outputs = 0;
+	uint8_t direct_outputs = 0;
 };
 
 struct ShaderBindings

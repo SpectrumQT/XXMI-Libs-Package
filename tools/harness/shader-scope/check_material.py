@@ -36,11 +36,12 @@ REFERENCES = {
                  "unavailable_uv", "unavailable_target", "occupied", "max_zero", "add_zero", "inactive_glow",
                  "bloom_missing", "bloom_masked", "bloom_reset", "profile_inactive", "profile_restore", "profile_invalid",
                  "forward_clear", "compat_nested_clear", "profile_role_clear", "profile_collision", "profile_absent",
-                 "signal_empty", "signal_clear", "signal_missing", "compat_forward_clear", "compat_fork", "compat_slot_clear"),
+                 "signal_empty", "signal_clear", "signal_missing", "compat_forward_clear", "compat_fork", "compat_slot_clear",
+                 "automatic_disabled", "indirect_output"),
     "physical": ("automatic", "expression", "conditional", "retained", "discard_map", "resolved_slots",
                  "slot_copy", "profile_pair", "profile_refresh", "slot_override", "forward",
                  "compat_optional", "repeated_helper", "profile_role", "compat_direct", "compat_forward", "compat_role",
-                 "compat_helper", "compat_branch", "compat_wwmi_pass", "wwmi_pass", "split_pass"),
+                 "compat_helper", "compat_custom", "compat_branch", "compat_wwmi_pass", "wwmi_pass", "split_pass"),
     "skip": ("cutout", "combined", "threshold_high", "bloom_missing_cutout", "profile_effect", "signal_cutout", "compat_combined"),
     "emission": ("scaled", "scaled_effect", "tint", "hue", "interpolated_hsv", "variable_glow", "bloom_primary",
                  "signal_rgb", "signal_restore", "signal_shift", "signal_buffer", "signal_expire", "compat_effect", "compat_hsv", "compat_mask_empty",
@@ -50,6 +51,7 @@ REFERENCES = {
     "bias_reference": ("bias_layout", "bias_guard", "bias_reset", "bias_inactive"),
     "bias_partial": ("bias_first", "bias_special"),
     "bias_discard": ("bias_pair", "bias_mixed"),
+    "direct_reference": ("direct_sample",),
     "half": ("bloom_secondary", "signal_strength", "signal_response"),
     "color_green": ("color_shift", "color_replacement", "color_variable", "color_keep", "compat_color"),
     "color_red": ("color_masked", "color_zero", "color_reset", "color_missing", "compat_color_reset"),
@@ -175,6 +177,9 @@ def main():
             comparisons["emission"] += ("compat_zzmi_integer",)
         if api in ("dxil", "dxbc"):
             comparisons["color_second_green"] = ("color_second_shift",)
+        if api == "dxil":
+            comparisons["direct_reference"] += ("direct_reordered",)
+            comparisons["emission"] += ("direct_reordered_glow",)
         if api != "dxbc":
             comparisons["color_green"] += ("color_preceding",)
         if api == "dx11":
@@ -182,20 +187,23 @@ def main():
             comparisons["skip"] += ("efmi_pending",)
             comparisons["physical"] += ("efmi_shadow", "efmi_clipped", "wwmi_eye", "branch_pair", "branch_direct",
                                         "compat_efmi", "compat_efmi_compound", "compat_wwmi_eye",
-                                        "sample_offset", "sample_output", "compat_clear_wwmi")
+                                        "sample_offset", "sample_output", "compat_clear_wwmi", "automatic_no_params",
+                                        "invalid_roles", "compat_numeric")
             comparisons["emission"] += ("signal_retained", "compat_zzmi_toon", "compat_zzmi_invalid", "compat_zzmi_empty")
         cases = [*comparisons, *(name for group in comparisons.values() for name in group)]
         if api == "dx11":
-            cases.extend(("secondary", "secondary_preserved", "faint_bloom"))
+            cases.extend(("secondary", "secondary_preserved", "faint_bloom", "sample_cache"))
         if api == "vk":
             cases.append("compat_zzmi_disabled")
         for case in cases:
+            direct_output = case.startswith("direct_")
             zzmi = case.startswith("compat_zzmi_")
             read_secondary = case in ("compat_zzmi_secondary", "compat_zzmi_explicit", "compat_zzmi_disabled")
             profile = {
                 "compat_efmi": "EFMI", "compat_efmi_compound": "EFMI", "compat_clear_efmi": "EFMI",
                 "compat_wwmi_eye": "auto", "compat_wwmi_reset": "WWMI", "compat_clear_wwmi": "WWMI",
-                "compat_wwmi_pass": "WWMI", "compat_helper": "EFMI" if api == "vk" else "WWMI",
+                "compat_custom": "auto", "compat_numeric": "auto", "compat_wwmi_pass": "WWMI",
+                "compat_helper": "EFMI" if api == "vk" else "WWMI",
             }.get(case, "ZZMI" if zzmi else "generic" if case.startswith("compat_") else "auto")
             bias = "bias" in case
             color = "color" in case
@@ -216,6 +224,7 @@ def main():
                             "Loader.target=harness.exe", "Loader.require_admin=false",
                             "System.check_foreground_window=0", "System.skip_early_includes_load=0",
                             "Rendering.track_region_hashes=1", "Hunting.vk_dump_hashes=1", "Hunting.dx12_dump_hashes=1",
+                            *(["Rendering.ini_params=-1"] if case == "automatic_no_params" else []),
                             "Rendering.material_uv=30" if case == "unavailable_uv" else "Rendering.material_uv=-1",
                             f"Rendering.material_color_sample={sample}", f"Rendering.material_profile={profile}",
                             f"Rendering.material_target={target}",
@@ -225,7 +234,9 @@ def main():
             if api == "dx11":
                 exe = scope
                 shader = None
-                if case.startswith(("efmi_", "compat_efmi")):
+                if direct_output:
+                    shader = "output"
+                elif case.startswith(("efmi_", "compat_efmi")):
                     shader = "clipped" if case.endswith("_clipped") else "shadow"
                 elif case in ("wwmi_eye", "compat_wwmi_eye"):
                     shader = "eye"
@@ -233,6 +244,15 @@ def main():
                     shader = "toon"
                 elif case == "compat_zzmi_integer":
                     shader = "integer"
+                elif case == "sample_cache":
+                    shader = "offset"
+                    text(mods / "samples.ini", """namespace = Sample
+[TextureLayoutSplit]
+match = ps->sample_after_discard(0, 0) == 3
+sample_range = 0, 1
+ps-sample[ps->discard_count] = first
+ps-sample[ps->discard_count + 1] = second
+""")
                 elif case in ("sample_offset", "sample_output"):
                     shader = case.removeprefix("sample_")
                     text(mods / "samples.ini", """namespace = Sample
@@ -252,8 +272,9 @@ match = 1
 ps-t3 = diffuse
 supplement = ps->branch_pair(0, 3) < 0
 match = ps->branch_pair(3, 0) == 1
-ps-sample1 = cutout_map
-ps-sample2 = cutout_map
+sample_range = 1, 2
+ps-sample[ps->branch_pair(3, 0)] = cutout_map
+ps-sample[ps->branch_pair(3, 0) + 1] = cutout_map
 
 [MaterialBranch]
 layout = TextureLayoutMask
@@ -296,6 +317,8 @@ dcl_resource_texture2d (float,float,float,float) t127
                     shutil.copy2(harness / "vk/bin/ps_signal.spv", directory / "ps.spv")
                 if bias:
                     shutil.copy2(harness / "vk/bin/ps_bias.spv", directory / "ps.spv")
+                if direct_output:
+                    shutil.copy2(harness / "vk/bin/ps_direct.spv", directory / "ps.spv")
                 if case == "branch_emission":
                     shutil.copy2(harness / "vk/bin/ps_branch.spv", directory / "ps.spv")
                 # Vulkan compiles patched pipelines asynchronously after the first draw.
@@ -313,15 +336,17 @@ dcl_resource_texture2d (float,float,float,float) t127
                 options = ["frames=8", "passes=1", "meshes=70", "dump=picture.bmp"]
                 if api == "dxil":
                     options += ["dxil", "late-pipelines"]
-                if bloom:
+                if bloom or case.startswith("direct_reordered"):
                     options.append("material-mrt")
+                if direct_output:
+                    options.append("material-direct")
                 if case == "compat_zzmi_integer":
                     options.append("material-mrt-uint")
                 if bias:
                     options.append("material-bias")
                 trigger = "[ShaderRegexMaterial]\nshader_model = ps_5_0"
                 # FXC samples t1 first in the harness blend, DXC samples t0 first.
-                slot = 1 if api == "dxbc" and not bias else 0
+                slot = 1 if api == "dxbc" and not (bias or direct_output) else 0
             shutil.copy2(harness / "vk/case/Mods/tex_rgba.dds", mods)
             mask = bytearray((mods / "tex_rgba.dds").read_bytes())
             mask[131::4] = bytes(len(mask[131::4]))
@@ -578,6 +603,22 @@ ps-t{slot} = diffuse
 match = ps->srv_sampled(0) == {slot}
 ps-t{slot} = diffuse
 """)
+            if case in ("compat_custom", "compat_numeric"):
+                text(mods / "profile.ini", fr"""namespace = Surface
+[RabbitFXProfile]
+name = Fabric
+core = Surface
+layout = TextureLayout\Surface\Fabric
+texture.weave = fabric_mask
+slot.woven = fabric_mask
+pass.surface = 42.0
+filter.surface = 7
+
+[TextureLayoutFabric]
+match = ps->srv_sampled(0) == {slot}
+filter_index = 7
+ps-t{slot} = fabric_mask
+""")
             if case == "compat_wwmi_eye":
                 text(directory / "d3dx_user.ini", "[Constants]\n$\\rabbitfx\\censor = 0\n")
                 text(mods / "core.ini", "namespace = WWMIv1\n[CommandListCore]\n")
@@ -608,7 +649,33 @@ Resource\RabbitFX\GlowMap = ref ResourceBlue
 run = CommandList\RabbitFX\Run
 run = CommandList\RabbitFX\Clear"""
             draw = "drawindexedinstanced = 3, INSTANCE_COUNT, 0, 0, FIRST_INSTANCE" if api == "vk" else "draw = from_caller"
+            if case == "automatic_disabled":
+                text(mods / "policy.ini", "[TexturePolicy]\nautomatic_slots = 0\n")
+            if case == "invalid_roles":
+                text(mods / "invalid.ini", "namespace = A\n[TextureLayoutBad]\nmatch = 1\n" +
+                     "".join(f"ps-t{i} = unused{i}\n" for i in range(26)) + "match = 1\n" +
+                     "[MaterialBad]\n" + "".join(f"unused{i} = ResourceEmpty\n" for i in range(26)) +
+                     "[ResourceEmpty]\n")
+            if direct_output or case == "indirect_output":
+                text(mods / "direct.ini", """namespace = Sample
+[TextureLayoutDirect]
+match = ps->output_sample(0) >= 0
+ps-t[ps->sample_after_discard(0, ps->output_sample(0))] = base_color
+
+[MaterialDirect]
+layout = TextureLayoutDirect
+base_color = ResourceGreen
+""")
             commands = {
+                "direct_reference": f"ps-t{slot} = ref ResourceGreen",
+                "direct_sample": "material_textures = MaterialDirect",
+                "direct_reordered": "material_textures = MaterialDirect",
+                "direct_reordered_glow": "material = MaterialGreen",
+                "indirect_output": "material_textures = MaterialDirect",
+                "automatic_disabled": "material = MaterialBody",
+                "automatic_no_params": "material = MaterialBody",
+                "invalid_roles": "run = CommandListLayout\nmaterial_textures = MaterialResolved",
+                "sample_cache": "material_textures = MaterialFirst",
                 "sample_offset": "material_textures = MaterialFirst",
                 "sample_output": "material_textures = MaterialFirst",
                 "compat_effect_consumed": r"""run = CommandList\RabbitFX\SetTextures
@@ -650,6 +717,16 @@ run = CommandList\RabbitFX\SetTextures
 material_textures = null
 if $\RabbitFX\vk_diffuse >= 0
     handling = skip
+endif""",
+                "compat_numeric": r"""Resource\RabbitFX\Weave = ref ResourceAlbedo
+run = CommandList\RabbitFX\SetTextures
+if ps != 42 || 4.2e1 != ps
+    material_textures = null
+endif""",
+                "compat_custom": fr"""Resource\RabbitFX\Weave = ref ResourceAlbedo
+run = CommandList\RabbitFX\SetTextures
+if ps != $\RabbitFX\surface || $\RabbitFX\woven != {slot}
+    material_textures = null
 endif""",
                 "compat_direct": direct,
                 "compat_fork": direct,
@@ -1182,6 +1259,19 @@ normal_slot = 128
 """)
             if case.startswith("compat_"):
                 original = (mods / "case.ini").read_bytes()
+            if case == "sample_cache":
+                selection = "namespace = Sample\n[MaterialFirst]\nlayout = TextureLayoutSplit\n"
+                text(mods / "selection.ini", selection + "first = ResourceGreen\n")
+                shader_hash = fnv64((directory / "ps.bin").read_bytes())
+                for _ in range(3):
+                    execute(exe, options, directory)
+                    if any((directory / "ShaderCache").rglob(f"{shader_hash}-*.bin")):
+                        break
+                else:
+                    raise AssertionError("DX11: no cached pixel shader for the first sample")
+                if (directory / "primary.rgba").read_bytes() != bytes([0, 255, 0, 255]) * 256:
+                    raise AssertionError("DX11: first sample was not replaced")
+                text(mods / "selection.ini", selection + "second = ResourceGreen\n")
             result = execute(exe, options, directory)
             if case.startswith("compat_") and ((mods / "case.ini").read_bytes() != original or list(mods.glob("*.bak"))):
                 raise AssertionError(f"{case}: automatic compatibility changed files")
@@ -1191,6 +1281,8 @@ normal_slot = 128
                 primary = (directory / "primary.rgba").read_bytes()
                 secondary = (directory / "secondary.rgba").read_bytes()
                 images[case] = secondary if case.startswith("secondary") else primary
+                if case == "sample_cache" and primary != bytes([255, 0, 0, 255]) * 256:
+                    raise AssertionError("DX11: switching roles reused the wrong sample patch")
                 if case == "compat_zzmi_toon":
                     if secondary != bytes([0, round(85 * (1 + 2 ** (-0.138346 * 3))), 0, 255]) * 256:
                         raise AssertionError("DX11: ZZMI toon pass lost RabbitFX bloom")

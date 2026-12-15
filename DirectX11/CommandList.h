@@ -208,7 +208,7 @@ public:
 	virtual bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) { return false; }
 };
 
-void ClearMaterials();
+void ResetMaterials();
 int MaterialTextureRole(std::wstring_view name);
 bool ParseTextureLayout(const std::wstring &id);
 struct TextureLayout *FindTextureLayout(const std::wstring &name, const std::wstring *ini_namespace);
@@ -1427,6 +1427,7 @@ enum class ShaderTargetEvaluationMode : uint32_t {
 	SAMPLE_AFTER_DISCARD = 0b00000000100000000000000000000000,
 	SAMPLE_IDENTITY    = 0b00000001000000000000000000000000,
 	BRANCH_PAIR        = 0b00000010000000000000000000000000,
+	OUTPUT_SAMPLE      = 0b00000100000000000000000000000000,
 };
 SENSIBLE_ENUM(ShaderTargetEvaluationMode);
 //static EnumName_t<const wchar_t*, ShaderTargetEvaluationMode> ShaderTargetEvaluationModeNames[] = {

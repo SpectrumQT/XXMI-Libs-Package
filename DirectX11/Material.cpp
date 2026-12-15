@@ -10,10 +10,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <bitset>
 #include <cmath>
 #include <format>
 #include <ranges>
+#include <sstream>
 
 bool material_effects = false;
 
@@ -23,15 +25,35 @@ struct TextureLayoutGroup {
 		uint8_t slot;
 		std::unique_ptr<CommandListExpression> expression;
 		bool sample = false;
+		uint32_t selector_hash = 0;
 	};
 	struct Rule {
 		CommandListExpression match;
 		uint32_t filter_hash = 0;
 		float filter_index = 0;
 		bool static_slots = false;
+		unsigned first_sample = 0, last_sample = PixelMapPatch::sample_limit - 1;
 		std::vector<Destination> destinations;
 
 		float pass() const { return filter_index ? filter_index : 1.f; }
+
+		UINT resolve(const Destination &dest, CommandListState *state, std::span<uint8_t> slots = {}) const
+		{
+			if (!dest.expression)
+				return dest.slot;
+			const size_t i = &dest - destinations.data();
+			if (i < slots.size() && slots[i] != UINT8_MAX)
+				return slots[i];
+			const float value = dest.expression->evaluate(state);
+			const unsigned first = dest.sample ? first_sample : 0;
+			const unsigned last = dest.sample ? last_sample : D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT - 1;
+			if (!(value >= first && value <= last && std::floor(value) == value))
+				return UINT_MAX;
+			const auto slot = static_cast<uint8_t>((dest.sample ? dest.slot : 0) + static_cast<unsigned>(value));
+			if (i < slots.size())
+				slots[i] = slot;
+			return slot;
+		}
 	};
 	CommandListExpression condition;
 	uint32_t condition_hash = 0;
@@ -84,6 +106,7 @@ static bool static_pixel_query(const CommandListOperand &operand)
 	case Query::SAMPLE_BIAS_RUN:
 	case Query::SAMPLE_AFTER_DISCARD:
 	case Query::SAMPLE_IDENTITY:
+	case Query::OUTPUT_SAMPLE:
 	case Query::BRANCH_PAIR:
 	case Query::DCL_SRV_LAST_SLOT:
 	case Query::DCL_SRV_SLOT_COUNT:
@@ -108,8 +131,10 @@ static bool static_pixel_query(const CommandListOperand &operand)
 // Only prefilter expressions whose inputs are fixed for the lifetime of the shader.
 static CommandListExpression *shader_predicate(CommandListExpression &expression)
 {
-	if (expression.steps.empty())
-		return nullptr;
+	if (expression.steps.empty()) {
+		const auto *operand = expression.evaluatable ? expression.evaluatable->as_operand : nullptr;
+		return operand && operand->type == ParamOverrideType::SHADER && static_pixel_query(*operand) ? &expression : nullptr;
+	}
 	for (const auto &step : expression.steps) {
 		if (step.kind == ExpressionStep::Kind::VALUE || step.fast_op)
 			continue;
@@ -184,9 +209,7 @@ void TextureLayoutGroup::compile()
 			rule.static_slots = std::ranges::all_of(rule.destinations, [](const Destination &dest) {
 				if (!dest.expression)
 					return true;
-				const auto *operand = dest.expression->evaluatable->as_operand;
-				return operand ? operand->type == ParamOverrideType::SHADER && static_pixel_query(*operand)
-					: shader_predicate(*dest.expression) != nullptr;
+				return shader_predicate(*dest.expression) != nullptr;
 			});
 	}
 	static std::atomic<uint64_t> next_id{1};
@@ -255,21 +278,51 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using View = ID3D11ShaderResourceView;
 
-enum Role { Diffuse, Lightmap, Normal, MaterialMap, Rain, Special, DiscardMap, CutoutMap, CharFX0, CharFX1, Cutout, Emission, ColorMask, Count };
-constexpr std::wstring_view names[] = { L"diffuse", L"lightmap", L"normal", L"material_map", L"rain", L"special",
-	L"discard_map", L"cutout_map", L"char_fx0", L"char_fx1", L"cutout", L"emission", L"color_mask" };
-static_assert(std::size(names) == Count);
+enum Role { Diffuse, Lightmap, Normal, FirstCustom, Cutout = 29, Emission, ColorMask, Count };
+static_assert(Count == std::numeric_limits<unsigned long>::digits);
+constexpr std::wstring_view effect_names[] = { L"cutout", L"emission", L"color_mask" };
+std::vector<std::wstring> texture_names;
+
+class TextureRegistration {
+	size_t initial_size = texture_names.size();
+public:
+	~TextureRegistration() { texture_names.resize(initial_size); }
+	void commit() { initial_size = texture_names.size(); }
+
+	int add(const std::wstring &name)
+	{
+		const int existing = MaterialTextureRole(name);
+		if (existing >= 0)
+			return existing;
+		if (texture_names.size() == Cutout || name.empty() || name.ends_with(L"_slot") ||
+		    std::ranges::find(effect_names, name) != std::end(effect_names) ||
+		    !std::ranges::all_of(name, [](wchar_t c) { return iswalnum(c) || c == L'_'; }))
+			return -1;
+		texture_names.push_back(name);
+		return static_cast<int>(texture_names.size() - 1);
+	}
+};
+
+struct TexturePolicy {
+	bool automatic, normal_fallback;
+	DXGI_FORMAT lightmap, normal;
+	float bloom_falloff, signal_power;
+};
+TexturePolicy policy;
 const PixelMapPatch *effects[Count]{};
 UINT material_param_start;
 struct SampleOverride {
 	const PixelMapPatch *patch = nullptr;
 	uint32_t filter_hash = 0;
-	struct Filter {
-		CommandListExpression *condition;
-		CommandListExpression *match;
-	};
-	std::vector<Filter> filters;
+	bool used = false;
 };
+
+struct SampleFilter {
+	CommandListExpression *condition, *match;
+	const TextureLayoutGroup::Rule *rule;
+	std::bitset<Count> roles;
+};
+std::vector<SampleFilter> sample_filters;
 SampleOverride sample_overrides[2 * PixelMapPatch::sample_limit];
 
 std::unordered_map<std::wstring, TextureLayout> layouts;
@@ -283,7 +336,7 @@ struct ResolvedMaterial {
 	Binding destinations[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
 	UINT count = 0;
 	float pass = 0;
-	bool active[Count]{};
+	std::bitset<Count> active;
 
 	void add(unsigned role, UINT slot, int8_t sample = -1)
 	{
@@ -348,7 +401,7 @@ struct Material {
 	int bloom_target = -1;
 	CommandListExpression sync_brightness_only;
 	MaterialTexture textures[Count];
-	std::bitset<32> texture_roles;
+	std::bitset<Count> roles;
 	TextureLayout *layout = nullptr;
 	CommandListExpression condition;
 	CommandListExpression brightness, red, green, blue, threshold, blend, bloom_scale;
@@ -499,11 +552,6 @@ void get_texture(HackerContext *context, ID3D11DeviceContext1 *device, UINT slot
 		context->mSlotCache.GetShaderResources(device, L'p', slot, 1, view);
 }
 
-static bool valid_texture_slot(float slot)
-{
-	return slot >= 0 && slot < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT && std::floor(slot) == slot;
-}
-
 static bool available_patch(CommandListState *state, const ShaderBindings &bindings, const PixelMapPatch *patch)
 {
 	if (!patch || bindings.resources[patch->mask].type != ShaderResourceType::NONE ||
@@ -526,10 +574,13 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 		result.pass = rule->pass();
 		std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> occupied;
 		std::bitset<2 * PixelMapPatch::sample_limit> selected;
-		auto add_sample = [&](const TextureLayoutGroup::Destination &destination) {
+		auto add_sample = [&](const TextureLayoutGroup::Rule &selected_rule, const TextureLayoutGroup::Destination &destination) {
 			if (!textures[destination.role].source)
 				return true;
-			const auto *patch = sample_overrides[destination.slot].patch;
+			const auto selector = selected_rule.resolve(destination, state, slot_cache);
+			if (selector == UINT_MAX)
+				return false;
+			const auto *patch = sample_overrides[selector].patch;
 			if (!available_patch(state, bindings, patch))
 				return false;
 			auto index = patch->sample_index;
@@ -545,52 +596,39 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 			if (selected[key])
 				return false;
 			selected.set(key);
-			result.add(destination.role, patch->mask, static_cast<int8_t>(destination.slot));
+			result.add(destination.role, patch->mask, static_cast<int8_t>(selector));
 			return true;
 		};
 		for (const auto &destination : rule->destinations) {
-			UINT slot = destination.slot;
 			if (destination.sample) {
-				if (!add_sample(destination))
+				if (!add_sample(*rule, destination))
 					return false;
 				continue;
 			}
-			if (destination.expression) {
-				const size_t i = &destination - rule->destinations.data();
-				if (i < slot_cache.size() && slot_cache[i] != UINT8_MAX)
-					slot = slot_cache[i];
-				else {
-					const float value = destination.expression->evaluate(state);
-					if (!valid_texture_slot(value))
-						return false;
-					slot = static_cast<UINT>(value);
-					if (i < slot_cache.size())
-						slot_cache[i] = static_cast<uint8_t>(slot);
-				}
-			}
-			if (occupied[slot] || bindings.resources[slot].dimension != D3D_SRV_DIMENSION_TEXTURE2D)
+			const auto slot = rule->resolve(destination, state, slot_cache);
+			if (slot == UINT_MAX || occupied[slot] || bindings.resources[slot].dimension != D3D_SRV_DIMENSION_TEXTURE2D)
 				return false;
 			occupied.set(slot);
 			if (textures[destination.role].source)
 				result.add(destination.role, slot);
 		}
 		for (auto &group : std::span(layout->groups).subspan(layout->base_count)) {
-			if ((texture_roles & group.supplemental_roles).none())
+			if ((roles & group.supplemental_roles).none())
 				continue;
-			if (const auto *extra = group.select(state))
+			slot_cache = {};
+			if (const auto *extra = group.select(state, &slot_cache))
 				for (const auto &destination : extra->destinations)
-					if (!add_sample(destination))
+					if (!add_sample(*extra, destination))
 						return false;
 		}
 	}
 	UINT slots[Count];
 	bool automatic = false;
-	const unsigned first_role = layout ? Cutout : Diffuse;
-	for (unsigned i = first_role; i < Count; ++i) {
+	const auto pending = roles.to_ulong() & (layout ? (~0ul << Cutout) : ~0ul);
+	for (auto remaining = pending; remaining; remaining &= remaining - 1) {
+		const auto i = std::countr_zero(remaining);
 		slots[i] = UINT_MAX;
 		auto &texture = textures[i];
-		if (!texture.source)
-			continue;
 		if (i >= Cutout) {
 			auto *effect = effects[i];
 			if (!available_patch(state, bindings, effect))
@@ -605,18 +643,17 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 		const float value = texture.slot.evaluate(state);
 		if (value == -1.f)
 			continue;
-		if (!valid_texture_slot(value))
+		if (!(value >= 0 && value < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT && std::floor(value) == value))
 			return false;
 		slots[i] = static_cast<UINT>(value);
 	}
-	if (automatic && !bindings.sampled.empty() &&
+	if (automatic && policy.automatic && !bindings.sampled.empty() &&
 	    bindings.resources[bindings.sampled.front()].dimension == D3D_SRV_DIMENSION_TEXTURE2D) {
 		const UINT first = bindings.sampled.front();
 		const auto &resource = bindings.resources[first];
 		if (textures[Diffuse].source && !textures[Diffuse].slot.evaluatable)
 			slots[Diffuse] = first;
 
-		// An earlier override may already have replaced a BC5 normal with a BC7 view.
 		if ((textures[Normal].source && !textures[Normal].slot.evaluatable) ||
 		    (textures[Lightmap].source && !textures[Lightmap].slot.evaluatable)) {
 			auto *cached = VkScopeMaterialMaps(bindings);
@@ -638,9 +675,9 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 						continue;
 					target.slot = slot;
 					const int format = VkInDrawScope() ? static_cast<int>(VkScopeOriginalPixelFormat(slot)) : static_cast<int>(target.GetResourceFormat(state));
-					if (format == DXGI_FORMAT_BC5_UNORM && maps.normal == UINT_MAX)
+					if (format == policy.normal && maps.normal == UINT_MAX)
 						maps.normal = slot;
-					if (format == DXGI_FORMAT_BC7_UNORM) {
+					if (format == policy.lightmap) {
 						if (maps.light == UINT_MAX)
 							maps.light = slot;
 						else if (second == UINT_MAX)
@@ -649,7 +686,7 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 					if (maps.normal != UINT_MAX && maps.light != UINT_MAX)
 						break;
 				}
-				if (maps.normal == UINT_MAX)
+				if (policy.normal_fallback && maps.normal == UINT_MAX)
 					maps.normal = second;
 				maps.resolved = true;
 				if (cached)
@@ -661,13 +698,16 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 				slots[Lightmap] = maps.light;
 		}
 	}
-	for (unsigned i = first_role; i < Count; ++i) {
-		if (!textures[i].source || (slots[i] == UINT_MAX && (textures[i].slot.evaluatable || textures[i].optional)))
+	std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> assigned;
+	for (auto remaining = pending; remaining; remaining &= remaining - 1) {
+		const auto i = std::countr_zero(remaining);
+		if (slots[i] == UINT_MAX && (textures[i].slot.evaluatable || textures[i].optional))
 			continue;
 		const auto slot = slots[i];
 		if (slot == UINT_MAX || (i < Cutout && bindings.resources[slot].dimension != D3D_SRV_DIMENSION_TEXTURE2D) ||
-		    std::find(slots + first_role, slots + i, slot) != slots + i)
+		    assigned[slot])
 			return false;
+		assigned.set(slot);
 		result.add(i, slot);
 	}
 	return true;
@@ -703,7 +743,7 @@ void MaterialCommand::run(CommandListState *state)
 			return;
 		}
 		if (material->emission_source) {
-			const double power = 0.05 * signal.w * signal.w;
+			const double power = static_cast<double>(policy.signal_power) * signal.w * signal.w;
 			brightness = brightness == 1.f || !power ? signal.w :
 				static_cast<float>(signal.w * std::log1p(power * brightness * brightness) / std::log1p(power));
 			const float peak = (std::max)({1.f, signal.x, signal.y, signal.z});
@@ -719,7 +759,7 @@ void MaterialCommand::run(CommandListState *state)
 		color = {1.f + blend, brightness * red, brightness * green, brightness * blue};
 		if (effects[Emission]->bloom_target >= 0) {
 			const float scale = material->bloom_scale.evaluatable ? material->bloom_scale.evaluate(state)
-				: 1.f + std::exp2(-0.138346f * brightness);
+				: 1.f + std::exp2(-policy.bloom_falloff * brightness);
 			bloom = {scale * red, scale * green, scale * blue, scale * brightness};
 		}
 	}
@@ -743,9 +783,8 @@ void MaterialCommand::run(CommandListState *state)
 		return;
 
 	ComPtr<View> replacements[Count];
-	for (unsigned i = 0; i < Count; ++i) {
-		if (!resolved.active[i])
-			continue;
+	for (auto remaining = resolved.active.to_ulong(); remaining; remaining &= remaining - 1) {
+		const auto i = std::countr_zero(remaining);
 		DeferredBinding binding;
 		material->textures[i].source->RunWithBinding(state, &binding);
 		if (!binding.resource && !binding.view && material->textures[i].optional)
@@ -900,22 +939,36 @@ MaterialSlots ActiveMaterialSlots(const ShimStageState &pixel)
 	return active;
 }
 
-void ClearMaterials()
+void ResetMaterials()
 {
 	materials.clear();
+	texture_names = {L"diffuse", L"lightmap", L"normal"};
 	sources.clear();
 	++generation;
+	sample_filters.clear();
 	layouts.clear();
 	std::ranges::fill(effects, nullptr);
 	for (auto &sample : sample_overrides)
 		sample = {};
 	material_effects = false;
+
+	wchar_t format[64];
+	GetIniString(L"TexturePolicy", L"normal_format", L"", format, std::size(format));
+	policy.normal = ParseFormatString(format, true);
+	GetIniString(L"TexturePolicy", L"lightmap_format", L"", format, std::size(format));
+	policy.lightmap = ParseFormatString(format, true);
+	policy.automatic = GetIniBool(L"TexturePolicy", L"automatic_slots", false, nullptr) &&
+		policy.normal != DXGI_FORMAT_UNKNOWN && policy.lightmap != DXGI_FORMAT_UNKNOWN &&
+		policy.normal != DXGI_FORMAT_FORCE_UINT && policy.lightmap != DXGI_FORMAT_FORCE_UINT && policy.normal != policy.lightmap;
+	policy.normal_fallback = GetIniBool(L"TexturePolicy", L"normal_fallback", false, nullptr);
+	policy.bloom_falloff = GetIniFloat(L"TexturePolicy", L"bloom_falloff", 0.f, nullptr);
+	policy.signal_power = GetIniFloat(L"TexturePolicy", L"signal_power", 0.f, nullptr);
 }
 
 int MaterialTextureRole(std::wstring_view name)
 {
-	const auto role = std::ranges::find(names, name) - names;
-	return role < Cutout ? static_cast<int>(role) : -1;
+	const auto found = std::ranges::find(texture_names, name);
+	return found != texture_names.end() ? static_cast<int>(found - texture_names.begin()) : -1;
 }
 
 TextureLayout *FindTextureLayout(const std::wstring &name, const std::wstring *ini_namespace)
@@ -946,6 +999,7 @@ float MaterialPass(TextureLayout *layout, CommandListState *state)
 
 bool ParseTextureLayout(const std::wstring &id)
 {
+	TextureRegistration roles;
 	IniSectionVector *lines;
 	GetIniSection(&lines, id.c_str());
 	TextureLayout layout;
@@ -978,6 +1032,15 @@ bool ParseTextureLayout(const std::wstring &id)
 					return false;
 				rule.filter_hash = crc32c_hw(layout.groups.back().condition_hash, value.data(), value.size() * sizeof(wchar_t));
 			}
+		} else if (key == L"sample_range") {
+			if (rules.empty() || !rules.back().destinations.empty())
+				return false;
+			auto &rule = rules.back();
+			std::wistringstream range(value);
+			wchar_t separator;
+			if (!(range >> rule.first_sample >> separator >> rule.last_sample) || separator != L',' ||
+			    !range.eof() || rule.first_sample > rule.last_sample || rule.last_sample >= PixelMapPatch::sample_limit)
+				return false;
 		} else if (key == L"filter_index") {
 			if (layout.base_count || rules.empty() || rules.back().filter_index)
 				return false;
@@ -986,21 +1049,34 @@ bool ParseTextureLayout(const std::wstring &id)
 				return false;
 		} else {
 			ResourceCopyTarget target;
-			const int role = MaterialTextureRole(value);
+			const int role = roles.add(value);
 			if (rules.empty() || role < 0)
 				return false;
 			auto &destinations = rules.back().destinations;
 			const bool biased = key.starts_with(L"ps-bias");
 			if (biased || key.starts_with(L"ps-sample")) {
-				const auto number = key.c_str() + (biased ? 7 : 9);
-				wchar_t *end;
-				const auto index = wcstoul(number, &end, 10);
-				if (*number < L'0' || *number > L'9' || *end || index >= PixelMapPatch::sample_limit)
-					return false;
-				const auto selector = static_cast<uint8_t>(index + (biased ? 0 : PixelMapPatch::sample_limit));
-				if (std::ranges::any_of(destinations, [&](const auto &d) { return d.sample && d.slot == selector; }))
-					return false;
-				destinations.push_back({ static_cast<uint8_t>(role), selector, nullptr, true });
+				const auto suffix = key.substr(biased ? 7 : 9);
+				unsigned selector = biased ? 0 : PixelMapPatch::sample_limit;
+				auto hash = rules.back().filter_hash;
+				std::unique_ptr<CommandListExpression> expression;
+				if (suffix.starts_with(L"[") && suffix.ends_with(L"]")) {
+					const auto index = suffix.substr(1, suffix.size() - 2);
+					expression = std::make_unique<CommandListExpression>();
+					if (!expression->parse(&index, &line.ini_namespace, &scope) || !shader_predicate(*expression))
+						return false;
+					hash = crc32c_hw(hash, key.data(), key.size() * sizeof(wchar_t));
+					const unsigned range[] = {rules.back().first_sample, rules.back().last_sample};
+					hash = crc32c_hw(hash, range, sizeof(range));
+				} else {
+					wchar_t *end;
+					const auto index = wcstoul(suffix.c_str(), &end, 10);
+					if (suffix.empty() || !iswdigit(suffix.front()) || *end || index >= PixelMapPatch::sample_limit)
+						return false;
+					selector += index;
+					if (std::ranges::any_of(destinations, [&](const auto &d) { return d.sample && !d.expression && d.slot == selector; }))
+						return false;
+				}
+				destinations.push_back({ static_cast<uint8_t>(role), static_cast<uint8_t>(selector), std::move(expression), true, hash });
 				if (layout.base_count)
 					layout.groups.back().supplemental_roles.set(role);
 				continue;
@@ -1029,6 +1105,7 @@ bool ParseTextureLayout(const std::wstring &id)
 	for (auto &group : layout.groups)
 		group.compile();
 	layouts.emplace(std::move(name), std::move(layout));
+	roles.commit();
 	return true;
 }
 
@@ -1090,6 +1167,7 @@ bool ParseEmissionSource(const std::wstring &id)
 
 bool ParseMaterial(const std::wstring &id)
 {
+	TextureRegistration roles;
 	IniSectionVector *lines;
 	GetIniSection(&lines, id.c_str());
 	if (lines->empty())
@@ -1139,10 +1217,12 @@ bool ParseMaterial(const std::wstring &id)
 		const bool slot = key.ends_with(L"_slot");
 		if (slot)
 			key.resize(key.size() - 5);
-		const auto found = std::ranges::find(names, key);
-		if (found == std::end(names))
+		const auto effect = std::ranges::find(effect_names, key);
+		const int role = effect == std::end(effect_names) ? roles.add(key)
+			: Cutout + static_cast<int>(effect - effect_names);
+		if (role < 0)
 			return false;
-		auto &texture = material.textures[found - names];
+		auto &texture = material.textures[role];
 		if (slot) {
 			if (texture.slot.evaluatable || !texture.slot.parse(&value, &line.ini_namespace, &scope))
 				return false;
@@ -1152,7 +1232,7 @@ bool ParseMaterial(const std::wstring &id)
 			return false;
 		constexpr std::wstring_view optional = L" optional";
 		if (value.ends_with(optional)) {
-			if (found - names >= Cutout)
+			if (role >= Cutout)
 				return false;
 			texture.optional = true;
 			value.resize(value.size() - optional.size());
@@ -1174,13 +1254,14 @@ bool ParseMaterial(const std::wstring &id)
 		copy->ini_line = L"[" + id + L"] " + line.raw_line;
 		copy->optimise(nullptr);
 		texture.source = std::move(copy);
+		material.roles.set(role);
 	}
-	if (std::ranges::none_of(material.textures, [](const MaterialTexture &texture) { return texture.source != nullptr; }))
+	if (material.roles.none())
 		return false;
 	for (auto &texture : material.textures)
 		if ((!texture.source || material.layout) && texture.slot.evaluatable)
 			return false;
-	for (unsigned role = MaterialMap; role < Cutout; ++role)
+	for (unsigned role = FirstCustom; role < Cutout; ++role)
 		if (!material.layout && material.textures[role].source && !material.textures[role].slot.evaluatable)
 			return false;
 	if (material.textures[Cutout].slot.evaluatable || material.textures[Emission].slot.evaluatable ||
@@ -1195,6 +1276,7 @@ bool ParseMaterial(const std::wstring &id)
 	auto name = id;
 	std::ranges::transform(name, name.begin(), ::towlower);
 	materials.emplace(std::move(name), std::move(material));
+	roles.commit();
 	G->pending_dxil_access_stages |= 1u << DX12_STAGE_PS;
 	return true;
 }
@@ -1216,7 +1298,7 @@ static const PixelMapPatch *install_patch(ShaderRegexGroup &group, const std::ws
 		group.text_hash = crc32c_hw(group.text_hash, &patch.sample_index, sizeof(patch.sample_index));
 	if (patch.kind == PixelMapPatch::Kind::Sample) {
 		// DX11 caches negative matches as well as patches, including branch_pair predicates.
-		constexpr uint32_t sample_analysis_version = 2;
+		constexpr uint32_t sample_analysis_version = 4;
 		const auto key = patch.sample_key();
 		const auto filter_hash = sample_overrides[key].filter_hash;
 		group.text_hash = crc32c_hw(group.text_hash, &sample_analysis_version, sizeof(sample_analysis_version));
@@ -1419,22 +1501,22 @@ static void register_material_map(Role role, unsigned mask, unsigned input, unsi
 		effects[role] = installed;
 }
 
-static bool MaterialSampleMatches(const PixelMapPatch &patch, const ShaderBindings &bindings)
+uint64_t MaterialSampleMask(const ShaderBindings &bindings)
 {
 	CommandListState state;
 	state.material_shader = &bindings;
-	for (const auto &filter : sample_overrides[patch.sample_key()].filters)
-		if ((!filter.condition || filter.condition->evaluate(&state)) && (!filter.match || filter.match->evaluate(&state)))
-			return true;
-	return false;
-}
-
-uint64_t MaterialSampleMask(const ShaderBindings &bindings)
-{
 	uint64_t mask = 0;
-	for (const auto &sample : sample_overrides)
-		if (sample.patch && MaterialSampleMatches(*sample.patch, bindings))
-			mask |= 1ull << sample.patch->sample_key();
+	for (const auto &filter : sample_filters) {
+		if ((filter.condition && !filter.condition->evaluate(&state)) || (filter.match && !filter.match->evaluate(&state)))
+			continue;
+		for (const auto &dest : filter.rule->destinations) {
+			if (!dest.sample || !filter.roles[dest.role])
+				continue;
+			const auto index = filter.rule->resolve(dest, &state);
+			if (index != UINT_MAX && sample_overrides[index].patch)
+				mask |= 1ull << index;
+		}
+	}
 	return mask;
 }
 
@@ -1515,12 +1597,7 @@ void RegisterMaterialEffects(uint32_t *hash)
 	for (auto &[name, material] : materials) {
 		if (!material.layout)
 			continue;
-		auto &used = roles[material.layout];
-		for (unsigned i = 0; i < Cutout; ++i)
-			if (material.textures[i].source) {
-				used.set(i);
-				material.texture_roles.set(i);
-			}
+		roles[material.layout] |= material.roles;
 	}
 	for (auto &[name, layout] : layouts) {
 		auto used = roles.find(&layout);
@@ -1528,18 +1605,25 @@ void RegisterMaterialEffects(uint32_t *hash)
 			continue;
 		for (auto &group : layout.groups) {
 			for (auto &rule : group.rules) {
+				bool has_samples = false;
 				for (const auto &dest : rule.destinations) {
 					if (!dest.sample || !used->second[dest.role])
 						continue;
-					auto &sample = sample_overrides[dest.slot];
-					sample.filters.push_back({ shader_predicate(group.condition), shader_predicate(rule.match) });
-					sample.filter_hash = crc32c_hw(sample.filter_hash, &rule.filter_hash, sizeof(rule.filter_hash));
+					const auto first = dest.expression ? rule.first_sample : 0;
+					const auto last = dest.expression ? rule.last_sample : 0;
+					for (unsigned i = first; i <= last; ++i) {
+						auto &sample = sample_overrides[dest.slot + i];
+						sample.used = has_samples = true;
+						sample.filter_hash = crc32c_hw(sample.filter_hash, &dest.selector_hash, sizeof(dest.selector_hash));
+					}
 				}
+				if (has_samples)
+					sample_filters.push_back({shader_predicate(group.condition), shader_predicate(rule.match), &rule, used->second});
 			}
 		}
 	}
 	for (unsigned sample = 0; sample < std::size(sample_overrides); ++sample) {
-		if (sample_overrides[sample].filters.empty())
+		if (!sample_overrides[sample].used)
 			continue;
 		const int mask = next_slot();
 		if (mask < 0) {

@@ -172,6 +172,7 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 		std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> range_ids{};
 		unsigned branch_depth = 0;
 		uint8_t outputs = 0;
+		uint8_t repeated_outputs = 0;
 		bool track_access = DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER;
 
 		while (remaining)
@@ -204,6 +205,7 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			while (first_operand < end && DECODE_IS_D3D10_SB_OPCODE_EXTENDED(read_u32(first_operand - 4)))
 				first_operand += 4;
 
+			const auto sample_count = out->samples.size();
 			switch (op)
 			{
 			case D3D10_SB_OPCODE_DCL_OUTPUT:
@@ -356,12 +358,11 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			{
 				if (!track_access)
 					break;
-				const auto count = out->samples.size();
 				if (!record_texture_access(op, first_operand, end, ranged, range_ids, *out)) {
 					out->sampled.clear();
 					out->samples.clear();
 					track_access = false;
-				} else if (branch_depth && out->samples.size() != count)
+				} else if (branch_depth && out->samples.size() != sample_count)
 					out->samples.back().conditional_outputs = outputs;
 				// A sample can write directly to an output. Only later samples see that write.
 				[[fallthrough]];
@@ -374,8 +375,13 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 					    !DECODE_IS_D3D10_SB_OPERAND_EXTENDED(dst) &&
 					    DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(dst) == D3D10_SB_OPERAND_INDEX_1D &&
 					    DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, dst) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32 &&
-					    read_u32(first_operand + 4) < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)
-						outputs |= static_cast<uint8_t>(1u << read_u32(first_operand + 4));
+					    read_u32(first_operand + 4) < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+						const auto bit = static_cast<uint8_t>(1u << read_u32(first_operand + 4));
+						repeated_outputs |= outputs & bit;
+						outputs |= bit;
+						if (out->samples.size() > sample_count && DECODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(dst) == D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL)
+							out->samples.back().direct_outputs = bit;
+					}
 				}
 				break;
 			}
@@ -384,6 +390,9 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			remaining -= length;
 		}
 
+		if (repeated_outputs)
+			for (auto &sample : out->samples)
+				sample.direct_outputs &= ~repeated_outputs;
 		return true;
 	}
 

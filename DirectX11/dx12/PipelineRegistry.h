@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "Dx12Common.h"
+#include "DxilMetadata.h"
 
 // What a pipeline state or root signature was created from cannot be read
 // back from the object, so it is recorded when the device proxy creates one:
@@ -78,6 +79,7 @@ struct Dx12ShaderInfo {
 	UINT32 cb_bytes[DX12_CB_SIZES];
 	// How many render targets a pixel shader writes
 	UINT32 targets;
+	DxilTargetIds target_ids;
 	// A copy of the shader as the game gave it, size bytes. Only kept
 	// with hunting on, for marking a shader to write it to ShaderFixes,
 	// or with dx12_keep_shader_bytecode.

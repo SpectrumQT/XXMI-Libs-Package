@@ -14,8 +14,17 @@ Use `--api dx11 dxbc dxil vk` with any subset to limit the run. This compares
 captured pixels or checksums against direct bindings, a skipped draw and the
 original scene. It checks automatic slot selection, restoration, conditional
 resource selection, cutout thresholds, emission, alpha, tint, HSV, blend modes,
-output selection, unavailable UVs and occupied effect slots. On D3D12 and
-Vulkan the same pipeline switches from cutout to emission between draws.
+output selection, unavailable UVs and occupied effect slots. A custom
+profile maps an additional resource, pass and slot query. The direct
+output fixture compares the inferred slot with an explicit binding.
+The DXIL case also declares target 3 before target 0 to check both the
+sample query and emission routing. D3D11 checks numeric pass aliases,
+automatic slots with IniParams disabled and role registration after
+invalid sections. It reuses a populated shader cache after switching
+between two dynamic sample selectors with the same candidate range.
+Arithmetic outputs and disabled automatic selection must retain the
+original image. On D3D12 and Vulkan the same pipeline switches from
+cutout to emission between draws.
 On all four paths, a separate case overwrites the emission view with a
 blue texture before drawing and compares the result with the original
 scene. Masked color checks compare a hue
@@ -47,7 +56,7 @@ route either emission or bloom to the visible attachment for comparison
 with a single-output reference.
 The missing-output case checks that an unsupported emission layout leaves
 the independent cutout active. Rebuild the Vulkan fixtures to generate
-`ps_mrt.spv`, `ps_signal.spv`, `ps_bias.spv` and `ps_branch.spv`. The branch
+`ps_mrt.spv`, `ps_signal.spv`, `ps_bias.spv`, `ps_direct.spv` and `ps_branch.spv`. The branch
 fixture writes to the same color output from two branches and checks
 emission across the image. The bias fixture compares
 repeated biased samples, an explicit LOD lookup after the discard and a

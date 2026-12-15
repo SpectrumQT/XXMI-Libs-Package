@@ -62,4 +62,11 @@ struct IniSection {
 typedef std::map<wstring, IniSection, WStringInsensitiveLess> IniSections;
 
 void ParseIniExcerpt(std::wstring text);
-void ConfigureRabbitFX(IniSections &sections, std::optional<uint64_t> provider);
+struct RabbitFXProvider {
+	uint64_t file;
+	uint64_t lines;
+};
+
+std::wstring ReadIniResource(const wchar_t *name);
+IniSections ParseIniDefinitions(std::wstring text);
+void ConfigureRabbitFX(IniSections &sections, std::optional<RabbitFXProvider> provider);

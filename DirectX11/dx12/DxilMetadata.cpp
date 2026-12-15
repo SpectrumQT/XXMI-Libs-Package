@@ -8,8 +8,8 @@
 #include <string_view>
 
 // DXIL is LLVM 3.7 bitcode. This reads as much of the bitstream as it takes
-// to follow the named metadata node dx.resources to constant buffer sizes
-// and structured buffer strides:
+// to read output IDs from dx.entryPoints and buffer sizes and strides from
+// dx.resources:
 //
 //   !dx.resources = !{ !{ SRVs, UAVs, CBuffers, Samplers } }
 //   CBuffers = !{ !{ i32 id, T* undef, !"name", i32 space, i32 register,
@@ -34,6 +34,7 @@ const unsigned CST_SETTYPE = 1, CST_NULL = 2, CST_INTEGER = 4;
 const unsigned METADATA_STRING = 1, METADATA_VALUE = 2, METADATA_NODE = 3, METADATA_NAME = 4, METADATA_DISTINCT_NODE = 5,
 	METADATA_KIND = 6, METADATA_NAMED_NODE = 10;
 const UINT DXIL_STRUCTURED_BUFFER = 12, DXIL_ELEMENT_STRIDE_TAG = 1;
+const UINT DXIL_SEMANTIC_TARGET = 16;
 
 const size_t MAX_RECORD = 1 << 20;
 const unsigned MAX_DEPTH = 8;
@@ -382,6 +383,40 @@ struct Reader {
 		*value = (UINT)values[entry->value];
 		return true;
 	}
+
+	// storeOutput uses the entry point's signature ID. OSG1 may list the
+	// same outputs in register order instead.
+	DxilTargetIds target_ids()
+	{
+		auto entries = named.find("dx.entryPoints");
+		if (entries == named.end() || entries->second.size() != 1)
+			return {};
+		const auto *entry = node(entries->second.front() + 1);
+		if (!entry || entry->operands.size() < 3)
+			return {};
+		const auto *signature = node(entry->operands[2]);
+		if (!signature || signature->operands.size() < 2)
+			return {};
+		const auto *outputs = node(signature->operands[1]);
+		if (!outputs)
+			return {};
+		DxilTargetIds result{};
+		for (auto operand : outputs->operands) {
+			const auto *element = node(operand);
+			UINT kind, id, target;
+			if (!element || element->operands.size() < 5 || !integer(element->operands[3], &kind))
+				return {};
+			if (kind != DXIL_SEMANTIC_TARGET)
+				continue;
+			const auto *indices = node(element->operands[4]);
+			if (!indices || indices->operands.size() != 1 || !integer(indices->operands.front(), &target) ||
+			    target >= result.size() || result[target] || !integer(element->operands[0], &id) ||
+			    id > UINT8_MAX || std::ranges::contains(result, id))
+				return {};
+			result[target] = static_cast<BYTE>(id);
+		}
+		return result;
+	}
 };
 
 static UINT32 load32(const BYTE *data)
@@ -421,10 +456,11 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 	if (no_heap_handles)
 		*no_heap_handles = reader.inspect_symbols && reader.saw_function && reader.unnamed_functions.empty();
 
+	found.target_ids = reader.target_ids();
 	auto named = reader.named.find("dx.resources");
 	if (named == reader.named.end()) {
 		// A shader without any resources
-		*result = {};
+		*result = std::move(found);
 		return true;
 	}
 	// A named node lists entries by their number

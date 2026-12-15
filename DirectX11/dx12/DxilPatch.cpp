@@ -674,9 +674,6 @@ static bool patch_pixel_map(std::string &text, const std::string &original_shade
 		}
 		code = original + code + material_hsv(prefix, prefix + "ini");
 	} else if (patch.kind == PixelMapPatch::Kind::Emission) {
-		std::vector<Dx12SignatureElement> outputs;
-		if (!Dx12ReadSignature(shader.bytecode, shader.size, true, &outputs))
-			return false;
 		if (patch.signal)
 			code += std::format(
 				"  {0}signal = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %zz_d3dmigoto_t{1}, i32 0, i32 {2}, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\n"
@@ -701,10 +698,7 @@ static bool patch_pixel_map(std::string &text, const std::string &original_shade
 		for (int slot : {static_cast<int>(patch.target), patch.bloom_target}) {
 			if (slot < 0)
 				continue;
-			auto output = std::ranges::find_if(outputs, [&](const auto &element) {
-				return element.index == static_cast<UINT>(slot) && !_stricmp(element.name, "SV_Target");
-			});
-			if (output == outputs.end())
+			if (static_cast<size_t>(slot) >= shader.target_ids.size() || !shader.target_ids[slot])
 				return false;
 			const bool bloom = slot == patch.bloom_target;
 			const auto name = bloom ? prefix + "bloom_" : prefix;
@@ -713,7 +707,7 @@ static bool patch_pixel_map(std::string &text, const std::string &original_shade
 					"  {0}ini = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %zz_d3dmigoto_t{1}, i32 0, i32 {2}, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\n",
 					name, patch.ini, patch.bloom_index());
 			for (unsigned channel = 0; channel < (bloom ? 4u : 3u); ++channel) {
-				const auto store = std::format("  call void @dx.op.storeOutput.f32(i32 5, i32 {}, i32 0, i8 {}, float ", output - outputs.begin(), channel);
+				const auto store = std::format("  call void @dx.op.storeOutput.f32(i32 5, i32 {}, i32 0, i8 {}, float ", *shader.target_ids[slot], channel);
 				const auto start = text.find(store, at);
 				if (start == text.npos || text.find(store, start + 1) != text.npos)
 					return false;

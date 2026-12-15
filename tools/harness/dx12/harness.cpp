@@ -540,7 +540,7 @@ static bool strip_dxbc_reflection;
 // Pixel shaders without SRVs, for testing added shader resources.
 static bool no_srv;
 static bool early_depth;
-static bool material_mrt, material_integer, material_bias;
+static bool material_mrt, material_integer, material_bias, material_direct;
 // rootconst: the pixel shaders scale their colour by root constants (b1) set
 // once a list, which the engine has to set again after switching the root
 // signature for a draw of a mod
@@ -667,6 +667,10 @@ static const char shader_source[] =
 	"#if EARLY_DEPTH\n"
 	"[earlydepthstencil]\n"
 	"#endif\n"
+	"#ifdef MATERIAL_REORDERED\n"
+	"void ps(VSOut i, out float4 third : SV_Target3, out float4 first : SV_Target0) {\n"
+	"    third = i.uv.xyxy; first = tex0.Sample(smp, i.uv);\n"
+	"#else\n"
 	"#ifdef MATERIAL_INTEGER\n"
 	"float4 ps(VSOut i, out uint4 second : SV_Target1) : SV_Target0 {\n"
 	"    second = uint4(11, 22, 33, 44);\n"
@@ -675,6 +679,9 @@ static const char shader_source[] =
 	"    second = float4(1, 0, 0, 1);\n"
 	"#else\n"
 	"float4 ps(VSOut i) : SV_Target0 {\n"
+	"#endif\n"
+	"#ifdef MATERIAL_DIRECT\n"
+	"    return tex0.Sample(smp, i.uv);\n"
 	"#endif\n"
 	"#ifdef MATERIAL_BIAS\n"
 	"    float4 a=tex0.SampleBias(smp,i.uv,-1), b=tex0.SampleBias(smp,i.uv,1);\n"
@@ -688,6 +695,7 @@ static const char shader_source[] =
 	"	return i.color * tint * scale * (1 + VARIANT * 0.01);\n"
 	"#else\n"
 	"	return (tex0.Sample(smp, i.uv) * 0.5 + tex1.Sample(smp, i.uv) * 0.5) * i.color * tint * scale * (1 + VARIANT * 0.01);\n"
+	"#endif\n"
 	"#endif\n"
 	"}\n";
 
@@ -1068,8 +1076,10 @@ static void create_pipelines()
 		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
 
-	const std::string source = material_mrt ? std::string("#define MATERIAL_MRT\n") + shader_source :
+	const std::string source = material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :
+		material_mrt ? std::string("#define MATERIAL_MRT\n") + shader_source :
 		material_integer ? std::string("#define MATERIAL_INTEGER\n") + shader_source :
+		material_direct ? std::string("#define MATERIAL_DIRECT\n") + shader_source :
 		material_bias ? std::string("#define MATERIAL_BIAS\n") + shader_source : shader_source;
 	for (i = 0; i < PIPELINES; i++) {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
@@ -1690,6 +1700,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "early-depth")) early_depth = true;
 		else if (!strcmp(argv[a], "material-mrt")) material_mrt = true;
 		else if (!strcmp(argv[a], "material-mrt-uint")) material_integer = true;
+		else if (!strcmp(argv[a], "material-direct")) material_direct = true;
 		else if (!strcmp(argv[a], "material-bias")) material_bias = true;
 		else if (!strcmp(argv[a], "stream")) stream_pipelines = true;
 		else if (!strcmp(argv[a], "rootconst")) root_constants = true;

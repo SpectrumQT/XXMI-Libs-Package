@@ -4645,6 +4645,7 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 	                         shader_target.evaluation_mode == ShaderTargetEvaluationMode::SAMPLE_BIAS_RUN ||
 	                         shader_target.evaluation_mode == ShaderTargetEvaluationMode::SAMPLE_AFTER_DISCARD ||
 	                         shader_target.evaluation_mode == ShaderTargetEvaluationMode::SAMPLE_IDENTITY ||
+	                         shader_target.evaluation_mode == ShaderTargetEvaluationMode::OUTPUT_SAMPLE ||
 	                         shader_target.evaluation_mode == ShaderTargetEvaluationMode::BRANCH_PAIR;
 	if (!shader) {
 		UINT64 hash = mHackerContext->Dx12CurrentShader(shader_target.shader_type);
@@ -4659,6 +4660,7 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 			case ShaderTargetEvaluationMode::SAMPLE_BIAS_RUN:
 			case ShaderTargetEvaluationMode::SAMPLE_AFTER_DISCARD:
 			case ShaderTargetEvaluationMode::SAMPLE_IDENTITY:
+			case ShaderTargetEvaluationMode::OUTPUT_SAMPLE:
 			case ShaderTargetEvaluationMode::BRANCH_PAIR:
 			case ShaderTargetEvaluationMode::DCL_CB_FIRST_SLOT:
 			case ShaderTargetEvaluationMode::DCL_CB_LAST_SLOT:
@@ -4707,6 +4709,15 @@ float CommandListOperand::evaluate_shader_bindings(CommandListState *state, cons
 	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::DISCARD_COUNT)
 		return static_cast<float>(bindings.discard_count);
 	const float argument = shader_target.member_args[0].GetValue(state);
+	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::OUTPUT_SAMPLE) {
+		if (!(argument >= 0 && argument < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT && argument == std::floor(argument)))
+			return -1.f;
+		const unsigned mask = 1u << static_cast<unsigned>(argument);
+		for (size_t i = 0; i < bindings.samples.size(); ++i)
+			if (bindings.samples[i].direct_outputs & mask)
+				return static_cast<float>(i);
+		return -1.f;
+	}
 	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::BRANCH_PAIR) {
 		const float before = shader_target.member_args[1].GetValue(state);
 		if (!(argument >= 0 && argument < 8 && argument == std::floor(argument) &&
@@ -8219,7 +8230,7 @@ bool CommandListOperand::parse_shader(const wstring* operand, const wstring* ini
 	     mode == ShaderTargetEvaluationMode::DCL_SRV_SAMPLED || mode == ShaderTargetEvaluationMode::SAMPLE_BIAS ||
 	     mode == ShaderTargetEvaluationMode::SAMPLE_BIAS_RUN || mode == ShaderTargetEvaluationMode::SAMPLE_AFTER_DISCARD ||
 	     mode == ShaderTargetEvaluationMode::SAMPLE_IDENTITY || mode == ShaderTargetEvaluationMode::BRANCH_PAIR ||
-	     mode == ShaderTargetEvaluationMode::DISCARD_COUNT ||
+	     mode == ShaderTargetEvaluationMode::OUTPUT_SAMPLE || mode == ShaderTargetEvaluationMode::DISCARD_COUNT ||
 	     mode == ShaderTargetEvaluationMode::MATERIAL_PASS) && Dx12ShaderStageFromType(shader_target.shader_type, &stage))
 		G->pending_dxil_access_stages |= 1u << stage;
 	return true;
@@ -10813,6 +10824,7 @@ IniParserResult ShaderTarget::ParseTargetMember(
 		{ L"->discard_count",  15, ShaderTargetEvaluationMode::DISCARD_COUNT },
 		{ L"->material_pass",  15, ShaderTargetEvaluationMode::MATERIAL_PASS, {{MemberArg::Type::String}} },
 		{ L"->material_slot",  15, ShaderTargetEvaluationMode::MATERIAL_SLOT, {{MemberArg::Type::String}} },
+		{ L"->output_sample",  15, ShaderTargetEvaluationMode::OUTPUT_SAMPLE, {{MemberArg::Type::Unsigned}} },
 		{ L"->srv_slot_count", 16, ShaderTargetEvaluationMode::DCL_SRV_SLOT_COUNT },
 		{ L"->srv_first_slot", 16, ShaderTargetEvaluationMode::DCL_SRV_FIRST_SLOT },
 		{ L"->sample_bias_run", 17, ShaderTargetEvaluationMode::SAMPLE_BIAS_RUN, {{MemberArg::Type::Unsigned}} },

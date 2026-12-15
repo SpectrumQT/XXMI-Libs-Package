@@ -85,6 +85,8 @@ static Section CommandListSections[] = {
 // and in this list if it is not:
 static Section RegularSections[] = {
 	{L"TextureLayout", true},
+	{L"RabbitFXProfile", true},
+	{L"TexturePolicy", false},
 	{L"Material", true},
 	{L"EmissionSource", true},
 	{L"Pool", true},
@@ -123,7 +125,7 @@ static bool whitelisted_duplicate_key(const wchar_t *section, const wchar_t *key
 	}
 
 	if (!_wcsnicmp(section, L"TextureLayout", 13))
-		return !_wcsicmp(key, L"match") || !_wcsicmp(key, L"filter_index") ||
+		return !_wcsicmp(key, L"sample_range") || !_wcsicmp(key, L"match") || !_wcsicmp(key, L"filter_index") ||
 			!_wcsicmp(key, L"condition") || !_wcsicmp(key, L"supplement") ||
 			!_wcsnicmp(key, L"ps-t", 4) || !_wcsnicmp(key, L"ps-sample", 9) || !_wcsnicmp(key, L"ps-bias", 7);
 
@@ -387,7 +389,7 @@ static bool get_section_path_keyed_name_lower(const wchar_t *section, wstring *r
 	return get_namespaced_section_name_lower(&bare_section, &entry->ini_path, ret);
 }
 
-static void ParseIniSectionLine(wstring *wline, wstring *section,
+static void ParseIniSectionLine(IniSections &sections, wstring *wline, wstring *section,
 		int *warn_duplicates, bool *warn_lines_without_equals,
 		IniSection **section_entry, const wstring *ini_namespace,
 		const wstring *ini_path, bool capture_diagnostics)
@@ -442,7 +444,7 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	// the behaviour of GetPrivateProfileString.
 	if (capture_diagnostics)
 		DesktopChannelSetParseSection(section->c_str());
-	std::pair<IniSections::iterator, bool> result = ini_sections.emplace(*section, IniSection{});
+	std::pair<IniSections::iterator, bool> result = sections.emplace(*section, IniSection{});
 
 	if (!result.second && !allow_duplicate_sections) {
 		IniWarningW(L"Duplicate section found\n - [%ls]\n", section->c_str());
@@ -594,13 +596,13 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 }
 
 static uint32_t loaded_ini_files_count = 0;
-static std::optional<uint64_t> rabbitfx_provider;
+static std::optional<RabbitFXProvider> rabbitfx_provider;
 
 struct DesktopParseContextGuard {
 	~DesktopParseContextGuard() { DesktopChannelSetParseFile(nullptr); }
 };
 
-static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, const wchar_t *source_path = nullptr, std::string_view source = {})
+static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, const wchar_t *source_path = nullptr, std::string_view source = {}, IniSections &sections = ini_sections)
 {
 	DesktopParseContextGuard parse_context_guard;
 	bool capture_diagnostics = DesktopChannelCapturingDiagnostics();
@@ -619,6 +621,8 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, cons
 	bool warn_lines_without_equals = true;
 	wstring ini_namespace;
 	bool preamble = true;
+	uint64_t line_hash = 0;
+	bool provider = false;
 	// Set once the preamble ends if the file overrode its namespace:
 	const wstring *line_ini_path = NULL;
 
@@ -655,18 +659,20 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, cons
 		if (wline[0] == L';')
 			continue;
 
+		if (preamble || provider)
+			line_hash = fnv_64_buf(wline.c_str(), (wline.size() + 1) * sizeof(wchar_t), line_hash);
+
 		// Section?
 		if (wline[0] == L'[') {
 			if (preamble) {
 				preamble = false;
-				if (!source.empty() && !_wcsicmp(ini_namespace.c_str(), L"RabbitFX"))
-					rabbitfx_provider = rabbitfx_provider ? 0 : fnv_64_buf(source.data(), source.size());
+				provider = !source.empty() && !_wcsicmp(ini_namespace.c_str(), L"RabbitFX");
 				// The namespace can only be renamed in the
 				// preamble, so the path override is final now:
 				if (ini_path != ini_namespace)
 					line_ini_path = &*overridden_ini_paths.insert(ini_path).first;
 			}
-			ParseIniSectionLine(&wline, &section, &warn_duplicates,
+			ParseIniSectionLine(sections, &wline, &section, &warn_duplicates,
 					    &warn_lines_without_equals,
 					    &section_entry, &ini_namespace,
 					    &ini_path, capture_diagnostics);
@@ -683,6 +689,29 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, cons
 				   warn_lines_without_equals, section_entry,
 				   &ini_namespace, line_ini_path);
 	}
+	if (provider)
+		rabbitfx_provider = rabbitfx_provider ? RabbitFXProvider{} : RabbitFXProvider{fnv_64_buf(source.data(), source.size()), line_hash};
+}
+
+std::wstring ReadIniResource(const wchar_t *name)
+{
+	auto data = FindResourceW(migoto_handle, name, RT_RCDATA);
+	if (!data)
+		return {};
+	const auto *bytes = static_cast<const char *>(LockResource(LoadResource(migoto_handle, data)));
+	if (!bytes)
+		return {};
+	auto text = utf8_to_wstring(bytes, bytes + SizeofResource(migoto_handle, data));
+	std::erase(text, L'\r');
+	return text;
+}
+
+IniSections ParseIniDefinitions(std::wstring text)
+{
+	IniSections sections;
+	std::wistringstream stream(std::move(text));
+	ParseIniStream(&stream, nullptr, nullptr, {}, sections);
+	return sections;
 }
 
 void ParseIniExcerpt(std::wstring text)
@@ -788,6 +817,9 @@ static void InsertBuiltInIniSections()
 	;
 
 	ParseIniExcerpt(text);
+	auto defaults = ParseIniDefinitions(ReadIniResource(L"TEXTURE_POLICY"));
+	if (auto policy = defaults.find(L"TexturePolicy"); policy != defaults.end())
+		ini_sections[L"TexturePolicy"].kv_map.merge(policy->second.kv_map);
 }
 
 static pcre2_code* glob_to_regex(const wstring &pattern)
@@ -6040,7 +6072,7 @@ void LoadConfigFile()
 		G->track_texture_subresources = true;
 	ParseResourceSections(included_files);
 
-	ClearMaterials();
+	ResetMaterials();
 	for (auto it = ini_sections.lower_bound(L"TextureLayout"), end = prefix_upper_bound(ini_sections, L"TextureLayout"); it != end; ++it) {
 		IniSectionScope scope(it->first);
 		if (!ParseTextureLayout(it->first))

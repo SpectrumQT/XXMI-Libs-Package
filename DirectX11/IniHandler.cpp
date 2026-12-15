@@ -6631,9 +6631,8 @@ bool ReloadConfig(HackerDevice *device)
 	return true;
 }
 
-// With skip_early_includes_load the mods are only loaded by the reload at the
-// first present of a D3D11 swap chain. A game on D3D12 never presents one, so
-// this is that reload without the parts that need a HackerDevice.
+// D3D12 and native Vulkan can load the deferred includes before the
+// rendering host exists. The host runs [Constants] when it is created.
 void LoadSkippedIncludes()
 {
 	CriticalSectionGuard(&G->mCriticalSection);
@@ -6650,5 +6649,8 @@ void LoadSkippedIncludes()
 
 	LoadConfigFile();
 
+	// A temporary D3D11 device may have run only the initial [Constants],
+	// before the mod declarations and saved assignments were loaded.
+	G->constants_run = false;
 	G->current_unknown_settings_hash = HashUnknownSettings();
 }

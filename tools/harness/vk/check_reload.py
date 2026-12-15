@@ -26,11 +26,12 @@ def picture_lines(output):
             if line.startswith(("middle:", "corner:", "picture checksum "))]
 
 
-def run_with_reloads(initial_ini, steps, frames, min_seconds):
+def run_with_reloads(initial_ini, steps, frames, min_seconds, *, d3d11_first=False):
     shutil.copyfile(here / "case/tests" / initial_ini, mod)
-    with subprocess.Popen([folder / "harness.exe", "--pool", "--frames", str(frames),
-                           "--min-seconds", str(min_seconds)],
-                          cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as game:
+    args = [folder / "harness.exe", "--pool", "--frames", str(frames), "--min-seconds", str(min_seconds)]
+    if d3d11_first:
+        args.append("--d3d11-first")
+    with subprocess.Popen(args, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as game:
         timeout = Timer(45, game.kill)
         timeout.start()
         try:
@@ -77,7 +78,30 @@ def run_with_reloads(initial_ini, steps, frames, min_seconds):
 
 
 try:
-    output = run_with_reloads("test_plain.ini", [("test_compute.ini", 0)], frames=80, min_seconds=5)
+    user = folder / "d3dx_user.ini"
+    probe = folder / "Mods/persist.ini"
+    if user.exists() or probe.exists():
+        raise RuntimeError("Use a fresh run folder without d3dx_user.ini or Mods/persist.ini")
+    try:
+        probe.write_text("""namespace = Saved
+[Constants]
+global persist $choice = 0
+global persist $observed = -1
+[Present]
+$observed = $choice
+""")
+        user.write_text("[Constants]\n$\\saved\\choice = 7\n")
+        output = run_with_reloads("test_plain.ini", [("test_compute.ini", 0)], frames=80, min_seconds=5,
+                                  d3d11_first=True)
+        saved = configparser.ConfigParser()
+        saved.read(user, encoding="utf-8")
+        observed = saved.getfloat("Constants", r"$\saved\observed")
+        if observed != 7:
+            raise AssertionError(f"Expected saved choice 7 after D3D11 startup, got {observed}")
+        print("PASS: Vulkan restored persistent settings after a D3D11 device probe")
+    finally:
+        probe.unlink(missing_ok=True)
+        user.unlink(missing_ok=True)
     if "middle: 191 127 64 255" not in output or "corner: 191 127 64 255" not in output:
         raise AssertionError(f"Expected the compute override after reload.\n{output}")
     print("PASS: new compute override on the existing Vulkan pipeline")

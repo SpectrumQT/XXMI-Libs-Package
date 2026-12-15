@@ -8,7 +8,7 @@
 //               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
-//               [--markers] [--aux-queue | --aux-queue2] [--reload 1|2|3] [--switch-ini] [--profile] [--reset-sets N]
+//               [--markers] [--aux-queue | --aux-queue2] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail]
 //               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
@@ -31,6 +31,7 @@
 #define VK_NO_PROTOTYPES
 #include "../common/dhash_fixture.h"
 #include <vulkan/vulkan.h>
+#include <d3d11.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -255,6 +256,7 @@ int main(int argc, char **argv)
 	unsigned frame_limit = 0, resize_frame = 0;
 	double min_seconds = 0;
 	int reload = 0;
+	bool d3d11_first = false;
 	// Each frame the descriptor pool is reset and the sets drawn with are
 	// allocated and written again, with as many more of the first layout
 	int reset_sets = -1;
@@ -370,6 +372,8 @@ int main(int argc, char **argv)
 			record_ahead = true;
 		else if (!strcmp(argv[i], "--reload") && i + 1 < argc)
 			reload = atoi(argv[++i]);
+		else if (!strcmp(argv[i], "--d3d11-first"))
+			d3d11_first = true;
 		else if (!strcmp(argv[i], "--draws") && i + 1 < argc)
 			draws = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--lockstep") && i + 1 < argc) {
@@ -445,7 +449,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	if (reload) {
+	if (reload || d3d11_first) {
 		if (reload == 1 || reload == 2) {
 			const bool inspect_only = reload == 2;
 			HMODULE probe = LoadLibraryExW(L"vulkan-1.dll", NULL, inspect_only ? DONT_RESOLVE_DLL_REFERENCES : 0);
@@ -465,11 +469,20 @@ int main(int argc, char **argv)
 			}
 		}
 		// A D3D11 support check opens the log of the DLL as a game would
-		HRESULT (WINAPI *create_device)(void*, int, HMODULE, UINT, const void*, UINT, UINT, void**, void*, void**) =
-			(HRESULT (WINAPI*)(void*, int, HMODULE, UINT, const void*, UINT, UINT, void**, void*, void**))GetProcAddress(GetModuleHandleA("d3d11.dll"), "D3D11CreateDevice");
+		auto create_device = (PFN_D3D11_CREATE_DEVICE)GetProcAddress(GetModuleHandleA("d3d11.dll"), "D3D11CreateDevice");
 		printf("d3d11.dll %p, D3D11CreateDevice %p\n", GetModuleHandleA("d3d11.dll"), create_device);
-		if (create_device)
-			printf("D3D11CreateDevice %p = 0x%lx\n", create_device, create_device(NULL, 1, NULL, 0, NULL, 0, 7, NULL, NULL, NULL));
+		if (d3d11_first) {
+			ID3D11Device *probe;
+			ID3D11DeviceContext *context;
+			if (!create_device || FAILED(create_device(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+					D3D11_SDK_VERSION, &probe, nullptr, &context))) {
+				printf("FAILED creating the initial D3D11 device\n");
+				return 1;
+			}
+			context->Release();
+			probe->Release();
+		} else if (create_device)
+			printf("D3D11CreateDevice %p = 0x%lx\n", create_device, create_device(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, NULL, NULL, NULL));
 	}
 
 	// --reload 3: the code the DLL patched in vulkan-1.dll put back as it was,

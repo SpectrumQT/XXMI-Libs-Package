@@ -438,6 +438,8 @@ public:
 		bool command_bound;
 	};
 	std::vector<MaterialSlot> material_slots, effect_slots, color_slots;
+	std::vector<DirectX::XMFLOAT4> material_params;
+	DirectX::XMFLOAT4 &MaterialParam(UINT index);
 	struct EmissionState {
 		DirectX::XMFLOAT4 color{};
 		Microsoft::WRL::ComPtr<ID3D11Buffer> staging;

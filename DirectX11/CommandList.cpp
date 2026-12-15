@@ -917,7 +917,10 @@ bool HackerContext::FlushIniParams()
 		LogInfo("CommandListFlushState: Map failed\n");
 		return false;
 	}
-	memcpy(mappedResource.pData, G->iniParams.data(), bytes);
+	const size_t private_bytes = material_params.size() * sizeof(DirectX::XMFLOAT4);
+	memcpy(mappedResource.pData, G->iniParams.data(), bytes - private_bytes);
+	if (private_bytes)
+		memcpy(static_cast<BYTE*>(mappedResource.pData) + (bytes - private_bytes), material_params.data(), private_bytes);
 	context->Unmap(mHackerDevice->mIniTexture, 0);
 	Profiling::iniparams_updates++;
 	return true;

@@ -259,6 +259,7 @@ constexpr std::wstring_view names[] = { L"diffuse", L"lightmap", L"normal", L"ma
 	L"discard_map", L"cutout_map", L"char_fx0", L"char_fx1", L"cutout", L"emission", L"color_mask" };
 static_assert(std::size(names) == Count);
 const PixelMapPatch *effects[Count]{};
+UINT material_param_start;
 struct SampleOverride {
 	const PixelMapPatch *patch = nullptr;
 	uint32_t filter_hash = 0;
@@ -768,20 +769,20 @@ void MaterialCommand::run(CommandListState *state)
 		saved.role = role;
 		if (sample >= 0) {
 			saved.param_index = sample_overrides[sample].patch->index;
-			G->iniParams[saved.param_index].x = saved.activation = 1.f;
+			context->MaterialParam(saved.param_index).x = saved.activation = 1.f;
 			state->update_params = true;
 		} else if (role >= Cutout) {
 			const auto &patch = *effects[role];
 			saved.param_index = patch.index;
-			auto &params = G->iniParams[patch.index];
+			auto &params = context->MaterialParam(patch.index);
 			params = role == ColorMask ? shift : role == Emission ? color : DirectX::XMFLOAT4{patch.id, threshold, 0.f, 0.f};
 			saved.activation = role == ColorMask ? params.w : params.x;
 			if (patch.hsv)
-				G->iniParams[patch.index + 1] = shift;
+				context->MaterialParam(patch.index + 1) = shift;
 			if (patch.bloom_target >= 0)
-				G->iniParams[patch.bloom_index()] = bloom;
+				context->MaterialParam(patch.bloom_index()) = bloom;
 			if (patch.signal)
-				G->iniParams[patch.signal_index()] = signal;
+				context->MaterialParam(patch.signal_index()) = signal;
 			state->update_params = true;
 		}
 		saved.replacement = replacements[role];
@@ -801,6 +802,16 @@ void MaterialCommand::run(CommandListState *state)
 }
 }
 
+DirectX::XMFLOAT4 &HackerContext::MaterialParam(UINT index)
+{
+	// The shim reads IniParams directly. D3D11 contexts can record different draws concurrently.
+	if (IsDx12ShimContext())
+		return G->iniParams[index];
+	if (material_params.empty())
+		material_params.resize(G->iniParams.size() - material_param_start);
+	return material_params[index - material_param_start];
+}
+
 void HackerContext::UpdateMaterialBindings(CommandListState *state, UINT first, UINT count, View *const *views)
 {
 	// D3D11 keeps the patched shader bound even when a command replaces its private SRV.
@@ -809,7 +820,7 @@ void HackerContext::UpdateMaterialBindings(CommandListState *state, UINT first, 
 			const UINT offset = saved.slot - first;
 			if (saved.param_index == UINT_MAX || offset >= count)
 				continue;
-			auto &params = G->iniParams[saved.param_index];
+			auto &params = MaterialParam(saved.param_index);
 			auto &activation = saved.role == ColorMask ? params.w : params.x;
 			const float value = views[offset] == saved.replacement.Get() ? saved.activation : 0.f;
 			if (activation != value) {
@@ -840,7 +851,7 @@ void HackerContext::RestoreMaterial(CommandListState *state, MaterialPart part)
 	for (auto &saved : slots) {
 		const UINT slot = saved.slot;
 		if (saved.param_index != UINT_MAX) {
-			G->iniParams[saved.param_index] = {};
+			MaterialParam(saved.param_index) = {};
 			reset_params = true;
 		}
 		// A later explicit ps-t assignment owns the slot until the mod restores it.
@@ -860,6 +871,8 @@ void HackerContext::RestoreMaterial(CommandListState *state, MaterialPart part)
 	slots.clear();
 	if (part == MaterialPart::Textures)
 		material_selection = {};
+	if (material_slots.empty() && effect_slots.empty() && color_slots.empty())
+		material_params.clear();
 	if (reset_params) {
 		if (state)
 			state->update_params = true;
@@ -1413,6 +1426,7 @@ uint64_t MaterialSampleMask(const ShaderBindings &bindings)
 
 void RegisterMaterialEffects(uint32_t *hash)
 {
+	material_param_start = G->iniParamsReserved;
 	if (G->IniParamsReg < 0 || G->IniParamsReg >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT || materials.empty())
 		return;
 	const int uv = GetIniInt(L"Rendering", L"material_uv", -1, nullptr);

@@ -491,7 +491,7 @@ color_mask = ResourceRed
 hue = 120
 interpolate = 0
 """)
-            if case == "color_preceding":
+            if case == "color_preceding" or (api == "dxil" and case == "color_replacement"):
                 if api == "dx11":
                     text(mods / "legacy.ini", r"""[ShaderRegexPreceding]
 shader_model = ps_5_0

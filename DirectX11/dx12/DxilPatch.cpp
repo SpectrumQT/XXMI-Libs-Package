@@ -463,55 +463,59 @@ static std::string material_hsv(const std::string &prefix, const std::string &sh
 	return code;
 }
 
-static bool patch_texture_sample(std::string &text, const Dx12ShaderInfo &shader, const PixelMapPatch &patch)
+static bool patch_texture_sample(std::string &text, const std::string &original, const Dx12ShaderInfo &shader, const PixelMapPatch &patch)
 {
 	constexpr std::string_view prefix_call = " = call %dx.types.ResRet.f32 @dx.op.sample";
 	constexpr std::string_view handle_type = ", %dx.types.Handle ";
-	auto at = shader_entry(text);
-	if (at == text.npos)
+	auto at = shader_entry(original);
+	if (at == original.npos)
 		return false;
-	const auto end = text.find("\n}", at);
+	const auto end = original.find("\n}", at);
 	unsigned index = 0;
-	while ((at = text.find(prefix_call, at)) < end) {
-		const auto start = text.rfind('\n', at) + 1;
-		const auto id = text.substr(start + 2, at - start - 2);
+	while ((at = original.find(prefix_call, at)) < end) {
+		const auto start = original.rfind('\n', at) + 1;
+		const auto id = std::string_view(original).substr(start + 2, at - start - 2);
 		const auto call_start = at;
 		at += prefix_call.size();
-		const auto suffix = std::string_view(text).substr(at);
+		const auto suffix = std::string_view(original).substr(at);
 		if (!suffix.starts_with("Bias.f32(i32 61,") && (patch.bias_only ||
 		    (!suffix.starts_with(".f32(i32 60,") && !suffix.starts_with("Level.f32(i32 62,") &&
 		     !suffix.starts_with("Grad.f32(i32 63,"))))
 			continue;
-		const auto parameter = text.find(handle_type, at);
-		if (parameter >= text.find('\n', at))
+		const auto parameter = original.find(handle_type, at);
+		const auto newline = original.find('\n', at);
+		if (parameter >= newline)
 			return false;
 		at = parameter + handle_type.size();
-		const auto call = std::string_view(text).substr(call_start, at - call_start);
-		const auto comma = text.find(',', at);
-		if (comma >= end)
+		const auto call = std::string_view(original).substr(call_start, at - call_start);
+		const auto comma = original.find(',', at);
+		if (comma >= newline)
 			return false;
-		const auto handle = text.substr(at, comma - at);
-		if (handle.starts_with("%zz_"))
-			continue;
-		const auto binding = text.find("\n  " + handle + " = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ");
+		const auto handle = original.substr(at, comma - at);
+		const auto binding = original.find("\n  " + handle + " = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 ");
 		if (binding >= start)
 			return false;
 		unsigned slot;
-		if (sscanf_s(text.c_str() + binding, "\n  %*s = call %%dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 %*u, i32 %u,", &slot) != 1 ||
+		if (sscanf_s(original.c_str() + binding, "\n  %*s = call %%dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 %*u, i32 %u,", &slot) != 1 ||
 		    slot >= std::size(shader.srv_dimension))
 			return false;
 		if (shader.srv_dimension[slot] != D3D_SRV_DIMENSION_TEXTURE2D || index++ != patch.sample_index)
 			continue;
 
-		// Keep the game's control flow and its sampler, coordinates, bias and offsets.
+		// Earlier groups can insert lookups using the same game handle.
+		const auto entry = shader_entry(text);
+		const auto line = std::string_view(original).substr(start, newline + 1 - start);
+		const auto instruction = text.find(line, entry);
+		if (instruction >= text.find("\n}", entry))
+			return false;
 		const auto prefix = std::format("%zz_sample{}_", patch.sample_key());
-		const auto insert = text.find('\n', comma) + 1;
+		const auto insert = instruction + line.size();
 		std::string code = std::format(
 			"  {0}params = call %dx.types.ResRet.f32 @dx.op.textureLoad.f32(i32 66, %dx.types.Handle %zz_d3dmigoto_t{1}, i32 0, i32 {2}, i32 undef, i32 undef, i32 undef, i32 undef, i32 undef)\n"
 			"  {0}flag = extractvalue %dx.types.ResRet.f32 {0}params, 0\n"
 			"  {0}active = fcmp one float {0}flag, 0.000000e+00\n"
 			"  {0}sample{3}%zz_d3dmigoto_t{4}{5}",
-			prefix, patch.ini, patch.index, call, patch.mask, text.substr(comma, insert - comma));
+			prefix, patch.ini, patch.index, call, patch.mask, line.substr(comma - start));
 		bool used = false;
 		for (unsigned channel = 0; channel < 4; ++channel) {
 			const auto extract = std::format(" = extractvalue %dx.types.ResRet.f32 {}, {}", id, channel);
@@ -542,7 +546,7 @@ static bool patch_pixel_map(std::string &text, const std::string &original_shade
 		const PixelMapPatch &patch, size_t ordinal)
 {
 	if (patch.kind == PixelMapPatch::Kind::Sample)
-		return patch_texture_sample(text, shader, patch);
+		return patch_texture_sample(text, original_shader, shader, patch);
 	std::vector<Dx12SignatureElement> inputs;
 	if (!Dx12ReadSignature(shader.bytecode, shader.size, false, &inputs))
 		return false;

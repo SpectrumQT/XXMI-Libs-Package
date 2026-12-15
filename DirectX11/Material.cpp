@@ -1224,6 +1224,9 @@ static const PixelMapPatch *install_patch(ShaderRegexGroup &group, const std::ws
 	return &*group.pixel_map;
 }
 
+static constexpr char texture_sample[] =
+	R"(^sample(?:_[bld])?(?:_aoffimmi_indexable\([^)]+\)|_indexable)\(texture2d\)\(float,float,float,float\)\h+)";
+
 static void register_sample_override(unsigned sample, unsigned mask, uint32_t *hash)
 {
 	PixelMapPatch patch{};
@@ -1241,7 +1244,7 @@ static void register_sample_override(unsigned sample, unsigned mask, uint32_t *h
 	auto &pattern = group.patterns[L"Sample"];
 	std::string header = std::format(
 		R"(\A(?![\s\S]*?dcl_resource(?!_texture1d \(float,float,float,float\) t{0}\n)[^\n]*\ht({0}|{1})\b))", patch.ini, mask);
-	std::string match = R"((?<original>(?<start>^sample(?:_[bld])?_indexable\(texture2d\)\(float,float,float,float\)\h+[^\n]*?\h)t\d+(?<tail>\.[xyzw]+,[^\n]*\n)))";
+	std::string match = std::format(R"((?<original>(?<start>{}[^\n]*?\h)t\d+(?<tail>\.[xyzw]+,[^\n]*\n)))", texture_sample);
 	if (!group.patterns[L"Pattern"].compile(&header) || !pattern.compile(&match) ||
 	    !RegisterSpirvMaterialMap(patch, &shader_regex_groups)) {
 		shader_regex_groups.erase(it);
@@ -1286,7 +1289,7 @@ static void register_material_map(Role role, unsigned mask, unsigned input, unsi
 			output += std::format(R"((?=[\s\S]*?dcl_output\ho{}\.xyzw\n))", bloom_target);
 		output += std::format(R"((?<body>[\s\S]*?dcl_output\ho{}\.xyzw\n(?:(?!\bret(?:c_\w+)?\b)[\s\S])*)^ret$)", target);
 	} else if (color)
-		output = R"((?<body>^sample(?:_[bld])?_indexable\(texture2d\)\(float,float,float,float\)\h+(?<source>r\d+)\.xyzw?,[^\n]*\ht\d+\.xyz[xyzw],[^\n]*\n))";
+		output = std::format(R"((?<body>{}(?<source>r\d+)\.xyzw?,[^\n]*\ht\d+\.xyz[xyzw],[^\n]*\n))", texture_sample);
 	if (!header.compile(&match) || ((emission || color) && !group.patterns[L"Sample"].compile(&output)) ||
 	    !RegisterSpirvMaterialMap(patch, &shader_regex_groups)) {
 		shader_regex_groups.erase(it);

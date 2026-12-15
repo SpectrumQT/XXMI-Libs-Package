@@ -63,6 +63,9 @@ cases use two biased reads and an explicit LOD read of the same texture.
 They compare a partial override, a two-map discard and restoration with
 direct bindings. The D3D11 case inserts a legacy sample before the game's
 lookups to check that the two overrides retain their original indices.
+Two further D3D11 cases target a sample with an immediate texel offset
+and a sample that writes directly to a color output when another material
+declares emission blending.
 The Vulkan case samples a 2D array between the biased reads to check
 that only non-array 2D reads count toward either sample index.
 The mixed fixture addresses the same texture by absolute and bias index.

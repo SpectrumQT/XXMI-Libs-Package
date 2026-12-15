@@ -180,7 +180,7 @@ def main():
             comparisons["skip"] += ("efmi_pending",)
             comparisons["physical"] += ("efmi_shadow", "efmi_clipped", "wwmi_eye", "branch_pair", "branch_direct",
                                         "compat_efmi", "compat_efmi_compound", "compat_wwmi_eye",
-                                        "compat_clear_wwmi")
+                                        "sample_offset", "sample_output", "compat_clear_wwmi")
             comparisons["emission"] += ("signal_retained",)
         cases = [*comparisons, *(name for group in comparisons.values() for name in group)]
         if api == "dx11":
@@ -219,6 +219,17 @@ def main():
                     shader = "clipped" if case.endswith("_clipped") else "shadow"
                 elif case in ("wwmi_eye", "compat_wwmi_eye"):
                     shader = "eye"
+                elif case in ("sample_offset", "sample_output"):
+                    shader = case.removeprefix("sample_")
+                    text(mods / "samples.ini", """namespace = Sample
+[TextureLayoutFirst]
+match = ps->sample_after_discard(0, 0) == 3
+ps-sample0 = diffuse
+
+[MaterialFirst]
+layout = TextureLayoutFirst
+diffuse = ResourceGreen
+""")
                 elif case in ("branch_pair", "branch_direct"):
                     shader = "branch" if case == "branch_pair" else "branch-direct"
                     text(mods / "branch.ini", """namespace = Sample
@@ -577,6 +588,8 @@ run = CommandList\RabbitFX\Run
 run = CommandList\RabbitFX\Clear"""
             draw = "drawindexedinstanced = 3, INSTANCE_COUNT, 0, 0, FIRST_INSTANCE" if api == "vk" else "draw = from_caller"
             commands = {
+                "sample_offset": "material_textures = MaterialFirst",
+                "sample_output": "material_textures = MaterialFirst",
                 "compat_effect_consumed": r"""run = CommandList\RabbitFX\SetTextures
 Resource\RabbitFX\GlowMap = ref ResourceGreen
 run = CommandListChild
@@ -1176,10 +1189,10 @@ normal_slot = 128
             raise AssertionError("DX11: maximum blend must combine red and green")
         if api == "dx11" and (images["secondary"] != images["emission"] or images["secondary_preserved"] != images["original"]):
             raise AssertionError("DX11: only the selected output should receive emission")
-        for expected, cases in comparisons.items():
-            for case in cases:
-                if images[case] != images[expected]:
-                    raise AssertionError(f"{api}: {case} differs from {expected}")
+        differences = [f"{case} differs from {expected}" for expected, cases in comparisons.items()
+                       for case in cases if images[case] != images[expected]]
+        if differences:
+            raise AssertionError(f"{api}: {', '.join(differences)}")
         print(f"{api}: texture selection, restoration, cutout, emission, color and compatibility passed")
     for api, reference in references.items():
         if reference:

@@ -447,8 +447,10 @@ static std::vector<std::string> texture_instructions(std::string_view text)
 		if (end == text.npos)
 			break;
 		const auto line = text.substr(pos, end + 1 - pos);
-		if (line.starts_with("sample_indexable(") || line.starts_with("sample_b_indexable(") ||
-		    line.starts_with("sample_l_indexable(") || line.starts_with("sample_d_indexable("))
+		auto suffix = line.substr(6);
+		if (suffix.starts_with("_b") || suffix.starts_with("_l") || suffix.starts_with("_d"))
+			suffix.remove_prefix(2);
+		if (suffix.starts_with("_indexable(") || suffix.starts_with("_aoffimmi_indexable("))
 			samples.emplace_back(line);
 		pos = end + 1;
 	}
@@ -462,7 +464,7 @@ static bool patch_sample(std::string &text, const ShaderRegexPattern &pattern, c
 	if (patch.kind == PixelMapPatch::Kind::Sample) {
 		unsigned ordinal = 0;
 		for (index = 0; index < samples.size(); ++index)
-			if (samples[index].contains("_indexable(texture2d)") &&
+			if (samples[index].contains("(texture2d)") &&
 			    (!patch.bias_only || samples[index].starts_with("sample_b_")) && ordinal++ == patch.sample_index)
 				break;
 	}
@@ -762,6 +764,15 @@ struct ShaderRegexCandidates {
 
 static std::map<std::string, ShaderRegexCandidates> shader_regex_candidates;
 
+// Blending redirects writes to oN, including samples that write directly to the output.
+// Keep their original destinations until all instruction matches are complete.
+static void order_dxbc_patches(auto &groups)
+{
+	std::ranges::stable_partition(groups, [](const ShaderRegexGroup *group) {
+		return !group->pixel_map || !group->pixel_map->blend;
+	});
+}
+
 void index_shader_regex_groups(uint32_t settings)
 {
 	shader_regex_candidates.clear();
@@ -789,6 +800,9 @@ void index_shader_regex_groups(uint32_t settings)
 			candidates.groups.push_back(&group);
 		}
 	}
+	for (auto &[model, candidates] : shader_regex_candidates)
+		if (candidates.needs_samples)
+			order_dxbc_patches(candidates.groups);
 }
 
 static const ShaderRegexCandidates &candidates_for(const std::string &model)
@@ -961,6 +975,7 @@ bool PatchMaterialDxbc(const Dx12ShaderInfo &shader, std::vector<const ShaderReg
 		const auto samples = std::ranges::any_of(groups, [](const auto *g) {
 			return g->pixel_map && g->pixel_map->targets_sample();
 		}) ? texture_instructions(text) : std::vector<std::string>{};
+		order_dxbc_patches(groups);
 		std::erase_if(groups, [&](const ShaderRegexGroup *group) {
 			bool matched, patched;
 			group->apply_regex_patterns(&text, &matched, &patched, scratch, texcoord, samples);

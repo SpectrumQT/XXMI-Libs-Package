@@ -321,8 +321,11 @@ invalidates the rule. In contrast, a material's individual `diffuse_slot = -1`
 omits just the diffuse role.
 
 An unknown layout, duplicate destination within a rule, missing required
-slot or unmatched pass prevents application. A material can use either
-`layout` or individual `_slot` expressions. The layout also gates effects.
+slot or unmatched pass prevents application. A material with a `layout`
+can override a role's physical `ps-t` destinations with one `<role>_slot`
+expression. The override applies only when that pass maps the role to a
+physical slot. It leaves sample-specific destinations and the remaining
+roles intact. Destination collisions reject the binding. The layout also gates effects.
 While its texture bindings are active, a separate `material_effects`
 command with the same layout and shader uses the pass selected before
 texture replacement. Clearing the textures or ending the draw releases
@@ -565,7 +568,8 @@ increase the delay. Deferred contexts cannot capture a D3D11 constant.
 ## RabbitFX compatibility
 
 The DLL reads compatibility data from enabled INIs at startup and on F10.
-To use the supplied rules, place the following files together in one
+Install the matching [release ZIP](../../INSTALLATION.md#rabbitfx-material-profiles)
+or place the following files together in one
 enabled directory such as `Mods/NativeMaterials/`.
 
 - [RabbitFXProfiles.ini](RabbitFXProfiles.ini) declares provider fingerprints,
@@ -607,8 +611,8 @@ the loader checks the contents of the provider INI before substituting
 commands and removing the corresponding legacy material ShaderRegex groups.
 The reviewed files are ZZMI 7.9 and 7.10, WWMI 8.5 and the tested DX11+DX12
 package, and EFMI 2.8 and the tested Vulkan package. The file check ignores
-a UTF-8 BOM and CRLF differences. For ZZMI 7.10, WWMI DX11+DX12 and EFMI
-2.8 + Vulkan the loader also recognizes the ordered INI lines after skipping
+a UTF-8 BOM and CRLF differences. For ZZMI 7.10, WWMI DX11+DX12, EFMI
+2.8 and the tested EFMI Vulkan package the loader also recognizes the ordered INI lines after skipping
 blank lines, full-line comments and surrounding spaces and tabs. Other
 changes require revalidation. Independent auxiliary sections of a recognized
 provider can remain active. No provider files are renamed or written.
@@ -640,6 +644,57 @@ checks the call interface without installing or compiling the adapter.
 Activation cannot guarantee matching shader variants or identical
 game-specific shadows, glow, menu state or other effects. Use `off` and the
 original provider to compare the same scene.
+
+### Per-mod RabbitFX textures
+
+Keep the existing RabbitFX resource assignments and calls. Add one
+`[RabbitFXTextures]` section in the **namespace containing the call** to
+`SetTextures` or its profile-specific texture helper. This requires an active
+profile in `auto` mode. Leave the installed provider INI intact so its
+fingerprint still matches. If multiple files declare the same namespace,
+they share this section. A call inside another namespace's command list
+uses that command list's settings, even if a different mod set the resources.
+
+For example, when the shader samples the normal map third, use
+
+```ini
+[RabbitFXTextures]
+normal_slot = ps->srv_sampled(2)
+```
+
+Use the profile's role names (for example `normal` for `NormalMap`).
+Slot expressions use the calling namespace. They also work on automatic
+bindings. A result of `-1` omits that physical role. This also releases the
+role's layout slot on calls that supply only a subset of the textures. For
+example, to use the normal map's original slot for diffuse, set
+`normal_slot = -1` and assign that slot to `diffuse_slot` in the same section.
+
+A slot override cannot enable a pass that the layout excluded. To change
+pass selection for textures, specify a local or fully qualified layout.
+For example, a mod with one known surface pass can use
+
+```ini
+[RabbitFXTextures]
+layout = TextureLayoutCoat
+
+[TextureLayoutCoat]
+match = ps->target_count == 2 && ps->srv_sampled(1) >= 0
+ps-t[ps->srv_sampled(0)] = diffuse
+ps-t[ps->srv_sampled(1)] = normal
+```
+
+An explicit layout replaces the texture layout and disables the profile's
+automatic fallback for ordinary `SetTextures` calls in this namespace. Include
+every required texture pass. An explicit EFMI `SetTexturesVulkan` call keeps
+its own condition and automatic selectors, with any local slot overrides.
+Effect materials and comparisons with the profile's pass variables still
+use the profile layout. Selection lifetime,
+retained helper calls and cleanup follow the profile. The loader validates
+the local materials as a group. If a local expression fails to parse or a
+layout is missing, it logs a warning and keeps the profile defaults for that
+namespace. This includes unknown RabbitFX variables and pass identifiers
+used as slot expressions. A valid layout with no matching rule leaves
+textures unbound for that pass. Reload with F10 after editing.
 
 ### Adding a profile
 

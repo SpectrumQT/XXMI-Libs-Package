@@ -664,13 +664,14 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 {
 	if (condition.evaluatable && !condition.evaluate(state))
 		return false;
+	auto pending = roles.to_ulong() & (layout ? (~0ul << Cutout) : ~0ul);
+	std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> assigned;
 	if (layout && !layout->bound_pass(state)) {
 		std::span<uint8_t> slot_cache;
 		const auto *rule = layout->select(state, &slot_cache);
 		if (!rule)
 			return false;
 		result.pass = rule->pass();
-		std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> occupied;
 		std::bitset<2 * PixelMapPatch::sample_limit> selected;
 		auto add_sample = [&](const TextureLayoutGroup::Rule &selected_rule, const TextureLayoutGroup::Destination &destination) {
 			if (!textures[destination.role].source)
@@ -703,10 +704,15 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 					return false;
 				continue;
 			}
+			// A local slot replaces all physical destinations for this role on matching passes.
+			if (textures[destination.role].slot.evaluatable) {
+				pending |= 1ul << destination.role;
+				continue;
+			}
 			const auto slot = rule->resolve(destination, state, slot_cache);
-			if (slot == UINT_MAX || occupied[slot] || bindings.resources[slot].dimension != D3D_SRV_DIMENSION_TEXTURE2D)
+			if (slot == UINT_MAX || assigned[slot] || bindings.resources[slot].dimension != D3D_SRV_DIMENSION_TEXTURE2D)
 				return false;
-			occupied.set(slot);
+			assigned.set(slot);
 			if (textures[destination.role].source)
 				result.add(destination.role, slot);
 		}
@@ -722,7 +728,6 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 	}
 	UINT slots[Count];
 	unsigned long automatic = 0;
-	const auto pending = roles.to_ulong() & (layout ? (~0ul << Cutout) : ~0ul);
 	for (auto remaining = pending; remaining; remaining &= remaining - 1) {
 		const auto i = std::countr_zero(remaining);
 		slots[i] = UINT_MAX;
@@ -747,7 +752,6 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 	}
 	if (automatic)
 		policy.resolve(state, bindings, automatic, slots);
-	std::bitset<D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> assigned;
 	for (auto remaining = pending; remaining; remaining &= remaining - 1) {
 		const auto i = std::countr_zero(remaining);
 		if (slots[i] == UINT_MAX && (textures[i].slot.evaluatable || textures[i].optional))
@@ -757,7 +761,8 @@ bool Material::resolve(CommandListState *state, const ShaderBindings &bindings, 
 		    assigned[slot])
 			return false;
 		assigned.set(slot);
-		result.add(i, slot);
+		if (textures[i].source)
+			result.add(i, slot);
 	}
 	return true;
 }
@@ -1317,9 +1322,6 @@ bool MaterialRegistration::parse(const std::wstring &id, const IniSectionVector 
 	}
 	if (material.roles.none())
 		return false;
-	for (auto &texture : material.textures)
-		if ((!texture.source || material.layout) && texture.slot.evaluatable)
-			return false;
 	for (unsigned role = 0; role < Cutout; ++role)
 		if (!material.layout && material.textures[role].source && !material.textures[role].slot.evaluatable && policy.slots[role].empty())
 			return false;
@@ -1351,7 +1353,13 @@ bool ParseMaterial(const std::wstring &id)
 	IniSectionVector *lines;
 	GetIniSection(&lines, id.c_str());
 	Material material;
-	if (!registration.parse(id, *lines, material) || !registration.commit())
+	if (!registration.parse(id, *lines, material))
+		return false;
+	// Only generated RabbitFX batches share slot expressions across calls with different sources.
+	for (const auto &texture : material.textures)
+		if (!texture.source && texture.slot.evaluatable)
+			return false;
+	if (!registration.commit())
 		return false;
 	auto name = id;
 	std::ranges::transform(name, name.begin(), ::towlower);

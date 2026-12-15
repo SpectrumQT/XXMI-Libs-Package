@@ -51,7 +51,45 @@ GIMI/
 └── d3dx.ini                 ← keep
 ```
 
-Do not copy the files into `Mods`, the game directory, or the launcher's package cache.
+Do not copy the DLLs into `Mods`, the game directory, or the launcher's package cache.
+
+#### RabbitFX material profiles
+
+For [native RabbitFX compatibility](ini-language-extensions/materials/README.md#rabbitfx-compatibility),
+download one ZIP from the **same release** as `d3d11.dll`. This also works with a
+manually installed runtime in Nahida Desktop. Skip this step if you already
+have a managed copy or want to keep the original RabbitFX implementation.
+
+| Importer | Release asset |
+| --- | --- |
+| EFMI | `NativeMaterials-EFMI.zip` |
+| WWMI | `NativeMaterials-WWMI.zip` |
+| ZZMI | `NativeMaterials-ZZMI.zip` |
+
+Extract directly into the importer's **Mods** directory. For EFMI the files are
+
+```text
+Mods/NativeMaterials/EFMI.ini
+Mods/NativeMaterials/RabbitFXProfiles.ini
+Mods/NativeMaterials/TexturePolicy.ini
+```
+
+Keep existing RabbitFX and character mods. Leave `material-profiles.json` on
+the release page. It is for installers. Press **F10** to reload INIs after
+changing only the profile. Restart the game after replacing the DLL.
+
+When updating, move the previous profile folder outside the included directories
+before extracting its replacement. Keep any custom rules separately. Install
+only one copy, including any profiles you previously copied from the source
+tree. To undo the manual installation, move that folder out of `Mods` and
+reload. If you have the original RabbitFX installed, setting
+`rabbitfx_compatibility = off` under `[Rendering]` also disables conversion.
+
+If textures are unchanged, inspect the `RabbitFX:` messages in the info log.
+Check that the importer matches the ZIP, the three INIs are enabled, and the
+installed RabbitFX version is supported. A successful conversion identifies
+the active profile. Individual shader passes can still require [local texture
+rules](ini-language-extensions/materials/README.md#per-mod-rabbitfx-textures).
 
 ### 4. Verify the loaded DLL
 

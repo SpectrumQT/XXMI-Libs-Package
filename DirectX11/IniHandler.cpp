@@ -86,6 +86,7 @@ static Section CommandListSections[] = {
 static Section RegularSections[] = {
 	{L"TextureLayout", true},
 	{L"RabbitFXProfile", true},
+	{L"RabbitFXTextures", true},
 	{L"TexturePolicy", false},
 	{L"Material", true},
 	{L"EmissionSource", true},

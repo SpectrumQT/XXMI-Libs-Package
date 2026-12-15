@@ -37,11 +37,13 @@ REFERENCES = {
                  "bloom_missing", "bloom_masked", "bloom_reset", "profile_inactive", "profile_restore", "profile_invalid",
                  "forward_clear", "compat_nested_clear", "profile_role_clear", "profile_collision", "profile_absent",
                  "signal_empty", "signal_clear", "signal_missing", "compat_forward_clear", "compat_fork", "compat_slot_clear",
-                 "automatic_disabled", "indirect_output"),
+                 "automatic_disabled", "indirect_output", "compat_local_skip"),
     "physical": ("automatic", "expression", "conditional", "retained", "discard_map", "resolved_slots",
                  "slot_copy", "profile_pair", "profile_refresh", "slot_override", "forward",
                  "compat_optional", "repeated_helper", "profile_role", "compat_direct", "compat_forward", "compat_role",
-                 "compat_helper", "compat_custom", "compat_branch", "compat_wwmi_pass", "wwmi_pass", "split_pass"),
+                 "compat_helper", "compat_custom", "compat_branch", "compat_wwmi_pass", "wwmi_pass", "split_pass",
+                 "compat_local_isolation", "compat_local_invalid", "compat_local_layout", "compat_local_slot",
+                 "compat_local_split", "compat_local_shared", "compat_local_typo", "compat_local_pass"),
     "skip": ("cutout", "combined", "threshold_high", "bloom_missing_cutout", "profile_effect", "signal_cutout", "compat_combined"),
     "emission": ("scaled", "scaled_effect", "tint", "hue", "interpolated_hsv", "variable_glow", "bloom_primary",
                  "signal_rgb", "signal_restore", "signal_shift", "signal_buffer", "signal_expire", "compat_effect", "compat_hsv", "compat_mask_empty",
@@ -175,6 +177,7 @@ def main():
         if api == "vk":
             comparisons["original"] += ("compat_layout_reject",)
             comparisons["emission"] += ("branch_emission", "compat_zzmi_single", "compat_zzmi_primary")
+            comparisons["physical"] += ("compat_local_alternate",)
             comparisons["compat_zzmi_explicit"] = ("compat_zzmi_secondary",)
         if api != "vk":
             comparisons["original"] += ("other_set",)
@@ -213,6 +216,8 @@ def main():
                 "compat_custom": "auto", "compat_numeric": "auto", "compat_bad_material": "auto", "compat_package": "auto",
                 "compat_no_registry": "generic", "compat_no_layout": "WWMI", "compat_conflict": "auto",
                 "compat_provider": "auto", "compat_layout_reject": "EFMI", "compat_wwmi_pass": "WWMI",
+                "compat_local_slot": "WWMI", "compat_local_split": "WWMI", "compat_local_shared": "WWMI",
+                "compat_local_pass": "WWMI", "compat_local_alternate": "EFMI",
                 "compat_helper": "EFMI" if api == "vk" else "WWMI",
             }.get(case, "ZZMI" if zzmi else "generic" if case.startswith("compat_") else "auto")
             bias = "bias" in case
@@ -242,7 +247,7 @@ fabric = ResourceGreen
                 shutil.copy2(materials / "RabbitFXProfiles.ini", mods)
             if (case in ("compat_efmi", "compat_efmi_compound", "compat_wwmi_eye")
                     or (zzmi and api == "dx11" and case != "compat_zzmi_integer")
-                    or (case == "compat_helper" and api == "vk")):
+                    or (case in ("compat_helper", "compat_local_alternate") and api == "vk")):
                 game = "WWMI" if case == "compat_wwmi_eye" else profile
                 shutil.copy2(materials / f"{game}.ini", mods)
             for name in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
@@ -714,6 +719,58 @@ diffuse = ResourceAlbedo
 """)
             direct = r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 run = CommandList\RabbitFX\SetTextures"""
+            if case in ("compat_local_skip", "compat_local_isolation"):
+                text(mods / "local.ini", "namespace = Sample\n[RabbitFXTextures]\ndiffuse_slot = -1\n")
+            if case in ("compat_local_slot", "compat_local_split", "compat_local_shared"):
+                text(mods / "profile.ini", f"""namespace = WWMI_Materials
+[TextureLayoutCharacter]
+match = 1
+ps-t31 = diffuse
+ps-t{slot} = normal
+""")
+                text(mods / "local.ini", """namespace = Sample
+[RabbitFXTextures]
+diffuse_slot = ps->srv_sampled(0)
+normal_slot = -1
+""")
+                if case != "compat_local_slot":
+                    text(mods / "normal.ini", r"""namespace = Sample
+[CommandListNormal]
+Resource\RabbitFX\NormalMap = ref ResourceMask
+run = CommandList\RabbitFX\SetTextures
+""")
+                if case == "compat_local_shared":
+                    text(mods / "other.ini", r"""namespace = Other
+[CommandListApply]
+run = CommandList\RabbitFX\SetTextures
+""")
+            if case in ("compat_local_typo", "compat_local_pass"):
+                if case == "compat_local_pass":
+                    text(mods / "profile.ini", f"namespace = WWMI_Materials\n[TextureLayoutCharacter]\nmatch = 1\nps-t{slot} = diffuse\n")
+                variable = "RabbitFXID" if case == "compat_local_pass" else "vk_difuse"
+                text(mods / "other.ini", fr"""namespace = Other
+[RabbitFXTextures]
+diffuse_slot = $\RabbitFX\{variable}
+[CommandListApply]
+run = CommandList\RabbitFX\SetTextures
+""")
+            if case == "compat_local_alternate":
+                text(mods / "local.ini", "namespace = Sample\n[RabbitFXTextures]\nlayout = TextureLayoutLocal\n[TextureLayoutLocal]\nmatch = 0\nps-t0 = diffuse\n")
+            if case == "compat_local_layout":
+                text(mods / "local.ini", f"""namespace = Sample
+[RabbitFXTextures]
+layout = TextureLayoutLocal
+[TextureLayoutLocal]
+match = 1
+ps-t{slot} = normal
+""")
+            if case == "compat_local_invalid":
+                text(mods / "local.ini", "namespace = Sample\n[RabbitFXTextures]\nlayout = TextureLayoutMissing\n")
+            if case == "compat_local_isolation":
+                text(mods / "other.ini", r"""namespace = Other
+[CommandListApply]
+run = CommandList\RabbitFX\SetTextures
+""")
             clear = direct + r"""
 Resource\RabbitFX\GlowMap = ref ResourceBlue
 run = CommandList\RabbitFX\Run
@@ -750,6 +807,26 @@ base_color = ResourceGreen
                 "explicit_no_policy": "material = MaterialSelected",
                 "policy_role": "ps-t3 = ref ResourceMask\nmaterial = MaterialFabric",
                 "compat_no_registry": direct,
+                "compat_local_skip": direct,
+                "compat_local_slot": direct,
+                "compat_local_split": direct,
+                "compat_local_shared": direct,
+                "compat_local_typo": direct,
+                "compat_local_pass": direct,
+                "compat_local_alternate": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+run = CommandList\RabbitFX\SetTexturesVulkan""",
+                "compat_local_invalid": direct,
+                "compat_local_layout": r"""if $gain > 0
+    Resource\RabbitFX\NormalMap = ref ResourceAlbedo
+endif
+run = CommandList\RabbitFX\SetTextures""",
+                "compat_local_isolation": direct + r"""
+if ps->material_slot(diffuse) == -1
+    Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+    run = CommandList\Other\Apply
+else
+    material_textures = null
+endif""",
                 "compat_no_layout": r"""ps-t2 = ref ResourceRed
 Resource\RabbitFX\Diffuse = ref ResourceGreen
 run = CommandList\RabbitFX\SetTextures""",

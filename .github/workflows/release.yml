@@ -75,7 +75,8 @@ jobs:
           }
         } else {
           $previous = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" | ConvertFrom-Json
-          $zipAssets = @($previous.assets | Where-Object name -CLike '*.zip')
+          # NativeMaterials archives are built from the tagged source and attested with the DLL.
+          $zipAssets = @($previous.assets | Where-Object { $_.name -clike '*.zip' -and $_.name -notlike 'NativeMaterials-*.zip' })
           $incompleteZips = @($zipAssets | Where-Object { $_.state -cne 'uploaded' -or $_.size -le 0 })
           if ($incompleteZips) {
             $names = $incompleteZips.name -join ', '
@@ -135,6 +136,7 @@ jobs:
         $assets = @(./tools/release-assets.ps1)
         New-Item -ItemType Directory release | Out-Null
         Copy-Item -LiteralPath ($assets + @('x64/Release/d3d11.pdb', 'x64/Release/3dmloader.pdb')) -Destination release
+        python tools/package_materials.py release
 
     - name: Upload release files and symbols
       id: upload
@@ -193,6 +195,14 @@ jobs:
         if (-not ($subjects | Where-Object { $_.name -ceq 'xxmi-release-tag' -and $_.digest.sha256 -ceq $tagDigest })) {
           throw "The build provenance does not attest the release tag $env:RELEASE_TAG as xxmi-release-tag."
         }
+        $profiles = Get-Content -LiteralPath release/material-profiles.json -Raw | ConvertFrom-Json
+        foreach ($name in @('material-profiles.json') + $profiles.profiles.asset) {
+          $file = Get-Item -LiteralPath (Join-Path release $name)
+          $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not ($subjects | Where-Object { $_.name -ceq $file.Name -and $_.digest.sha256 -ceq $digest })) {
+            throw "The build provenance does not attest $($file.Name)."
+          }
+        }
 
   release:
     needs: [plan, build, attest]
@@ -226,8 +236,11 @@ jobs:
         # A re-run fills the draft the failed run left instead of making a second one.
         # Listing (drafts included) keeps "no release" apart from a failed request,
         # which gh release view <tag> reports with the same exit code.
-        $existing = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[] | {tag_name, draft, assets: [.assets[] | {name, state, size, digest}]}' |
-          ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object tag_name -CEQ $env:RELEASE_TAG
+        function Get-TaggedRelease {
+          gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[] | {tag_name, draft, assets: [.assets[] | {name, state, size, digest}]}' |
+            ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object tag_name -CEQ $env:RELEASE_TAG
+        }
+        $existing = Get-TaggedRelease
         if ($existing | Where-Object { -not $_.draft }) {
           throw "$env:RELEASE_TAG is already published."
         }
@@ -253,6 +266,7 @@ jobs:
 
         New-Item -ItemType Directory carry | Out-Null
         foreach ($zip in $plan.zipAssets) {
+          if ($zip.name -like 'NativeMaterials-*.zip') { continue }
           if ($zip.name -cnotmatch '^[^/\\#\x00-\x1f]*\.zip\z' -or $zip.id -notmatch '^[1-9][0-9]*\z' -or $zip.size -le 0) {
             throw "Invalid ZIP entry in release tag $env:RELEASE_TAG."
           }
@@ -278,4 +292,15 @@ jobs:
           gh release upload $env:RELEASE_TAG -R $env:GITHUB_REPOSITORY --clobber @assets
         } else {
           gh release create $env:RELEASE_TAG -R $env:GITHUB_REPOSITORY --draft --verify-tag --title $env:RELEASE_TAG --notes-file release-notes/release-notes.md @assets
+        }
+
+        $uploaded = (Get-TaggedRelease).assets
+        foreach ($path in $assets) {
+          $file = Get-Item -LiteralPath $path
+          $digest = 'sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if (-not ($uploaded | Where-Object {
+            $_.state -ceq 'uploaded' -and $_.name -ceq $file.Name -and $_.size -eq $file.Length -and $_.digest -ceq $digest
+          })) {
+            throw "Release $env:RELEASE_TAG does not contain the staged $($file.Name). Re-run the failed job."
+          }
         }

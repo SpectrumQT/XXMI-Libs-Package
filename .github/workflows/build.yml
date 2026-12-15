@@ -52,6 +52,8 @@ jobs:
         & ./tools/harness/cache/bin/cache.exe --bounded
         python tools/harness/dx12/check_hash_stamps.py
         python -m unittest discover -s tools/harness/shader-scope -p test_check.py
+        python -m unittest discover -s tools -p test_package_materials.py
+        node --test tools/release-planning/materials.test.mjs
 
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
         $vs = & $vswhere -latest -products '*' -version '[18.12,19.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

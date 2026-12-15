@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import process from 'node:process';
 import semanticRelease, { getLogger, resolveConfig, resolveEnvCi } from '@semantic-release/core';
 import { gt, prerelease, valid } from 'semver';
+import { verifyMaterialAssets } from './materials.mjs';
 
 const { env, stdout, stderr } = process;
 const repository = env.GITHUB_REPOSITORY;
@@ -31,7 +32,7 @@ function requireCompleteReleaseTags(publishedTag) {
 
     const releases = new Map();
     const releaseRecords = run('gh', 'api', '--paginate', `repos/${repository}/releases?per_page=100`, '--jq',
-        '.[] | {tag_name, draft, assets: [.assets[] | select(.state == "uploaded" and .size > 0) | {name, size, digest}]}');
+        '.[] | {tag_name, draft, assets: [.assets[] | select(.state == "uploaded" and .size > 0) | {id, name, size, digest}]}');
     for (const line of releaseRecords.split(/\r?\n/).filter(Boolean)) {
         const release = JSON.parse(line);
         releases.set(release.tag_name, release);
@@ -53,6 +54,9 @@ function requireCompleteReleaseTags(publishedTag) {
             'd3d11.dll', '3dmloader.dll', 'd3dcompiler_47.dll', 'd3dx.ini', 'runtime-dependencies.json',
             ...manifest.files.map(file => file.name),
         ];
+        const importers = 'tools/material-importers.json';
+        const hasProfiles = run('git', 'ls-tree', '--name-only', tag, '--', importers);
+        if (hasProfiles) requiredAssets.push('material-profiles.json');
         const uploadedAssets = new Map(release.assets.map(asset => [asset.name, asset]));
         const missing = requiredAssets.filter(name => !uploadedAssets.has(name));
         const mismatched = [];
@@ -66,6 +70,17 @@ function requireCompleteReleaseTags(publishedTag) {
             if (missing.length) problems.push(`missing uploads for ${missing.join(', ')}`);
             if (mismatched.length) problems.push(`different ZIP contents for ${mismatched.join(', ')}`);
             throw new Error(`Release draft ${tag} has ${problems.join(' and ')}. ${retry}`);
+        }
+        if (hasProfiles) {
+            const games = JSON.parse(run('git', 'show', `${tag}:${importers}`));
+            const { id } = uploadedAssets.get('material-profiles.json');
+            const data = execFileSync('gh', ['api', '-H', 'Accept: application/octet-stream',
+                `repos/${repository}/releases/assets/${id}`]);
+            try {
+                verifyMaterialAssets(games, uploadedAssets, data);
+            } catch (error) {
+                throw new Error(`Release draft ${tag} failed material verification. ${error.message} ${retry}`);
+            }
         }
     }
 }
@@ -110,6 +125,9 @@ if (result?.nextRelease) {
     if (gitHead !== commit) {
         throw new Error(`Release plan commit ${gitHead} differs from the selected commit ${commit}.`);
     }
-    await writeFile(join(env.RUNNER_TEMP, 'release-notes.md'), notes, 'utf8');
+    const instructions = 'For RabbitFX compatibility, extract the NativeMaterials ZIP for your importer into its ' +
+        '`Mods` directory. Keep only one copy. ' +
+        `[Installation guide](https://github.com/${repository}/blob/${gitTag}/docs/INSTALLATION.md#rabbitfx-material-profiles)`;
+    await writeFile(join(env.RUNNER_TEMP, 'release-notes.md'), `${notes}\n\n${instructions}\n`, 'utf8');
     await appendFile(env.GITHUB_OUTPUT, `tag=${gitTag}\n`, 'utf8');
 }

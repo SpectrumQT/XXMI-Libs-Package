@@ -14,6 +14,7 @@ constexpr WStringInsensitiveEquality iequals;
 constexpr wstring_view resource_prefix = L"resource\\rabbitfx\\";
 constexpr wstring_view command_prefix = L"commandlist\\rabbitfx\\";
 constexpr wstring_view variable_prefix = L"$\\rabbitfx\\";
+constexpr auto texture_settings = L"RabbitFXTextures";
 
 struct Pass {
 	wstring index, filter;
@@ -364,7 +365,7 @@ bool plan_guards(IniSections &sections, const Profile &profile, const Usage &usa
 		return true;
 	const auto calls = rabbitfx_calls(sections, usage);
 	for (auto &[id, section] : sections) {
-		if (iequals(section.ini_namespace, L"RabbitFX"))
+		if (iequals(section.ini_namespace, L"RabbitFX") || starts_with(id, texture_settings))
 			continue;
 		// A guard controls the rest of its if/elif/else chain, including nested calls.
 		std::vector<bool> controlled;
@@ -501,44 +502,52 @@ void declare_resources(const Usage &usage, const Profile &profile)
 	ParseIniExcerpt(out.str());
 }
 
+void texture_adapter(std::wostringstream &out, const Usage &usage, const Profile &profile,
+		const wstring &suffix, bool local_layout)
+{
+	const auto textures = L"MaterialTextures" + suffix;
+	const auto alternate = L"MaterialAlternate" + suffix;
+	const bool fallback = usage.alternate && !local_layout && !profile.fallback.empty();
+	if (!usage.maps.empty()) {
+		out << L"[" << textures << L"]\n";
+		if (!local_layout && !profile.layout.empty())
+			out << L"layout = " << profile.layout << L"\n";
+		for (const auto &[name, role] : usage.maps)
+			out << role << L" = Resource" << name << L" optional\n";
+	}
+	if (fallback || (usage.alternate && usage.commands.contains(profile.alternate))) {
+		out << L"[" << alternate << L"]\ncondition = " << profile.condition << L"\n";
+		for (const auto &[name, role] : usage.maps)
+			if (profile.alternate_roles.contains(role))
+				out << role << L" = Resource" << name << L" optional\n";
+	}
+	for (const auto &name : usage.commands) {
+		if (name != L"settextures" && name != profile.retain && name != profile.alternate)
+			continue;
+		out << L"[CommandList" << name << suffix << L"]\n";
+		if (usage.maps.empty() || (name == profile.alternate && !usage.alternate))
+			out << L"material_textures = null\n";
+		else if (name == profile.alternate)
+			out << L"material_textures = " << alternate << L"\n";
+		else if (fallback && name == L"settextures")
+			out << L"if (" << profile.fallback << L") && ps->material_pass(" << profile.layout << L") == 0 && (" << profile.condition
+				<< L")\nmaterial_textures = " << alternate << L"\nelse\nmaterial_textures = " << textures << L"\nendif\n";
+		else
+			out << L"material_textures = " << textures << L"\n";
+		if (name == L"settextures")
+			for (const auto &[map, role] : usage.maps)
+				out << L"Resource" << map << L" = null\n";
+	}
+}
+
 IniSections adapter(const Usage &usage, const Profile &profile, bool direct)
 {
 	const auto &layout = profile.layout;
 	std::wostringstream out;
 	out << L"namespace = RabbitFX\n";
 	const auto &commands = usage.commands;
-	if (usage.calls && !direct) {
-		if (!usage.maps.empty()) {
-			out << L"[MaterialTextures]\n";
-			if (!layout.empty())
-				out << L"layout = " << layout << L"\n";
-			for (const auto &[name, role] : usage.maps)
-				out << role << L" = Resource" << name << L" optional\n";
-		}
-		if (usage.alternate && (commands.contains(profile.alternate) || !profile.fallback.empty())) {
-			out << L"[MaterialAlternate]\ncondition = " << profile.condition << L"\n";
-			for (const auto &[name, role] : usage.maps)
-				if (profile.alternate_roles.contains(role))
-					out << role << L" = Resource" << name << L" optional\n";
-		}
-		for (const auto &name : commands) {
-			if (name != L"settextures" && name != profile.retain && name != profile.alternate)
-				continue;
-			out << L"[CommandList" << name << L"]\n";
-			if (usage.maps.empty())
-				out << L"material_textures = null\n";
-			else if (name == profile.alternate)
-				out << (usage.alternate ? L"material_textures = MaterialAlternate\n" : L"material_textures = null\n");
-			else if (usage.alternate && name == L"settextures" && !profile.fallback.empty())
-				out << L"if (" << profile.fallback << L") && ps->material_pass(" << layout << L") == 0 && (" << profile.condition
-					<< L")\nmaterial_textures = MaterialAlternate\nelse\nmaterial_textures = MaterialTextures\nendif\n";
-			else
-				out << L"material_textures = MaterialTextures\n";
-			if (name == L"settextures")
-				for (const auto &[map, role] : usage.maps)
-					out << L"Resource" << map << L" = null\n";
-		}
-	}
+	if (usage.calls && !direct)
+		texture_adapter(out, usage, profile, {}, false);
 
 	const bool run = commands.contains(L"run");
 	const bool color = commands.contains(L"colorshift");
@@ -605,6 +614,103 @@ IniSections adapter(const Usage &usage, const Profile &profile, bool direct)
 	return ParseIniDefinitions(out.str());
 }
 
+IniSections take_materials(IniSections &commands)
+{
+	IniSections definitions;
+	for (auto it = commands.lower_bound(L"Material"); it != commands.end() && starts_with(it->first, L"Material");)
+		definitions.insert(commands.extract(it++));
+	return definitions;
+}
+
+// Keep provider resources and cleanup in RabbitFX. Slot expressions and layouts
+// retain the namespace of the INI that calls SetTextures.
+void specialize_textures(IniSections &sections, const Usage &usage, const Profile &profile,
+		const IniSections &definitions, IniSections &commands, std::vector<DirectCall> &calls)
+{
+	std::map<wstring, wstring, WStringInsensitiveLess> suffixes;
+	for (auto it = sections.lower_bound(texture_settings); it != sections.end() && starts_with(it->first, texture_settings); ++it) {
+		const auto &[id, settings] = *it;
+		const auto &ns = settings.ini_namespace;
+		if (!iequals(id, wstring(texture_settings) + L"\\" + ns + L"\\") || !usage.consumers.contains(ns)) {
+			LogWarning("RabbitFX: [%S] requires [RabbitFXTextures] in a calling namespace\n", id.c_str());
+			continue;
+		}
+		const auto suffix = L"XXMILocal" + std::to_wstring(suffixes.size());
+		const bool local_layout = settings.kv_map.contains(L"layout");
+		IniSections variants, helpers;
+		if (calls.empty()) {
+			std::wostringstream out;
+			out << L"namespace = RabbitFX\n";
+			texture_adapter(out, usage, profile, suffix, local_layout);
+			helpers = ParseIniDefinitions(out.str());
+			variants = take_materials(helpers);
+		} else {
+			for (const auto &call : calls) {
+				if (!iequals(ns, call.section->kv_vec[call.end].ini_namespace))
+					continue;
+				wstring name;
+				get_namespaced_section_name_lower(&call.name, &ns, &name);
+				auto &variant = variants.emplace(name + suffix, definitions.at(name)).first->second;
+				if (local_layout)
+					std::erase_if(variant.kv_vec, [](const IniLine &field) { return iequals(field.first, L"layout"); });
+			}
+		}
+		bool valid = !variants.empty() && !settings.kv_vec.empty() && settings.kv_vec.size() == settings.kv_map.size();
+		for (auto line : settings.kv_vec) {
+			const auto key = lower(line.first);
+			const bool layout = key == L"layout";
+			if (!layout) {
+				if (!key.ends_with(L"_slot") || std::ranges::none_of(profile.textures, [&](const auto &map) {
+					return map.second == wstring_view(key).substr(0, key.size() - 5);
+				})) {
+					valid = false;
+					break;
+				}
+				if (mentions_rabbitfx(line.second)) {
+					Usage references;
+					if (!inspect(line, profile, profile.reviewed, references) || !references.consumers.empty()) {
+						valid = false;
+						break;
+					}
+					if (references.slots)
+						redirect_slots(line.second, profile);
+				}
+			}
+			// The explicit alternate helper keeps its own condition and automatic selectors.
+			for (auto &[name, variant] : variants)
+				if (!layout || !variant.kv_map.contains(L"condition"))
+					variant.kv_vec.push_back(line);
+		}
+		if (!valid || std::ranges::any_of(helpers, [&](const auto &entry) { return sections.contains(entry.first); }) ||
+		    !RegisterMaterialBatch(variants)) {
+			LogWarning("RabbitFX: invalid [%S], using the profile defaults for this namespace\n", id.c_str());
+			continue;
+		}
+		commands.merge(helpers);
+		suffixes.emplace(ns, suffix);
+		LogInfo("RabbitFX: local texture settings for %S\n", ns.c_str());
+	}
+	if (suffixes.empty())
+		return;
+	for (auto &call : calls) {
+		auto found = suffixes.find(call.section->kv_vec[call.end].ini_namespace);
+		if (found != suffixes.end())
+			call.name += found->second;
+	}
+	if (!calls.empty())
+		return;
+	for (auto &[id, section] : sections) {
+		for (auto &line : section.kv_vec) {
+			if (!starts_with(line.second, command_prefix) ||
+			    (!iequals(line.first, L"run") && !iequals(line.first, L"pre run") && !iequals(line.first, L"post run")))
+				continue;
+			auto found = suffixes.find(line.ini_namespace);
+			if (found != suffixes.end() && commands.contains(line.second + found->second))
+				replace_line(line, line.first, line.second + found->second);
+		}
+	}
+}
+
 void apply_rabbitfx(IniSections &sections, const Profile &profile, const Usage &usage, bool installed)
 {
 	const auto &layout = profile.layout;
@@ -628,20 +734,15 @@ void apply_rabbitfx(IniSections &sections, const Profile &profile, const Usage &
 	}
 	auto calls = plan_direct(sections, usage, profile);
 	auto commands = adapter(usage, profile, !calls.empty());
-	IniSections definitions;
-	for (auto it = commands.begin(); it != commands.end();) {
-		if (starts_with(it->first, L"Material"))
-			definitions.insert(commands.extract(it++));
-		else
-			++it;
-	}
+	auto definitions = take_materials(commands);
 	for (auto &batch : calls) {
 		wstring qualified;
 		get_namespaced_section_name_lower(&batch.name, &batch.material.ini_namespace, &qualified);
 		definitions.emplace(qualified, std::move(batch.material));
 	}
 	if (!RegisterMaterialBatch(definitions)) {
-		LogWarning("RabbitFX: invalid material, preserving original commands\n");
+		LogWarning("RabbitFX: invalid material for %S. Check the texture policy, layouts and resource declarations. Preserving original commands.\n",
+			profile.name.c_str());
 		return;
 	}
 	LogInfo("RabbitFX: native %S, %zu consumers, %zu direct and %zu shared texture calls, %s provider\n",
@@ -651,6 +752,8 @@ void apply_rabbitfx(IniSections &sections, const Profile &profile, const Usage &
 		line->raw_line = std::move(rewritten);
 	if (usage.slots) {
 		for (auto &[id, section] : sections) {
+			if (starts_with(id, texture_settings))
+				continue;
 			for (auto &line : section.kv_vec) {
 				if (iequals(line.ini_namespace, L"RabbitFX") || !mentions_rabbitfx(line.raw_line))
 					continue;
@@ -661,6 +764,7 @@ void apply_rabbitfx(IniSections &sections, const Profile &profile, const Usage &
 		}
 	}
 
+	specialize_textures(sections, usage, profile, definitions, commands, calls);
 	apply_direct(calls);
 	if (installed) {
 		std::erase_if(sections, [&](const auto &entry) {
@@ -693,15 +797,15 @@ std::function<void()> PrepareRabbitFX(IniSections &sections, std::optional<Rabbi
 		return {};
 	}
 	const auto first = sections.lower_bound(L"RabbitFXProfile");
-	if (first == sections.end() || !starts_with(first->first, L"RabbitFXProfile"))
-		return {};
 	const auto &rendering = sections[L"Rendering"].kv_map;
 	const auto selection = rendering.find(L"material_profile");
 	const bool automatic = selection == rendering.end() || iequals(selection->second, L"auto");
 	IniSectionSet namespaces;
-	for (const auto &[id, section] : sections)
-		if (!section.ini_namespace.empty())
-			namespaces.insert(section.ini_namespace);
+	if (automatic && first != sections.end() && starts_with(first->first, L"RabbitFXProfile")) {
+		for (const auto &[id, section] : sections)
+			if (!section.ini_namespace.empty())
+				namespaces.insert(section.ini_namespace);
+	}
 	std::optional<Profile> profile;
 	for (auto it = first; it != sections.end() && starts_with(it->first, L"RabbitFXProfile"); ++it) {
 		Profile candidate;
@@ -712,25 +816,31 @@ std::function<void()> PrepareRabbitFX(IniSections &sections, std::optional<Rabbi
 		if (automatic ? !candidate.reviewed && !namespaces.contains(candidate.core) : !iequals(candidate.name, selection->second))
 			continue;
 		if (profile) {
-			LogWarning("RabbitFX: conflicting profiles, preserving original commands\n");
+			LogWarning("RabbitFX: conflicting profiles %S and %S, preserving original commands\n",
+				profile->name.c_str(), candidate.name.c_str());
 			return {};
 		}
 		profile = std::move(candidate);
 	}
-	if (provider && (!profile || !profile->reviewed)) {
-		LogWarning("RabbitFX: unrecognized or multiple providers, preserving original commands\n");
+	if (provider && profile && !profile->reviewed) {
+		LogWarning("RabbitFX: unrecognized or multiple providers (file %016llx, lines %016llx), preserving original commands\n",
+			provider->file, provider->lines);
 		return {};
 	}
 	Usage usage;
 	for (auto &[id, section] : sections) {
-		if (iequals(section.ini_namespace, L"RabbitFX"))
+		if (iequals(section.ini_namespace, L"RabbitFX") || starts_with(id, texture_settings))
 			continue;
 		for (const auto &line : section.kv_vec) {
 			if (!mentions_rabbitfx(line.raw_line) || iequals(line.ini_namespace, L"RabbitFX"))
 				continue;
-			if (!profile || !inspect(line, *profile, provider.has_value(), usage)) {
-				LogWarning("RabbitFX: %s in [%S] %S, preserving original commands\n",
-					profile ? "unsupported reference" : "no material profile", id.c_str(), line.raw_line.c_str());
+			if (!profile) {
+				LogWarning("RabbitFX: no matching material profile for [%S]. Check material_profile and install the matching NativeMaterials ZIP under Mods. Preserving original commands.\n", id.c_str());
+				return {};
+			}
+			if (!inspect(line, *profile, provider.has_value(), usage)) {
+				LogWarning("RabbitFX: unsupported reference in [%S] %S, preserving original commands\n",
+					id.c_str(), line.raw_line.c_str());
 				return {};
 			}
 		}
@@ -744,7 +854,14 @@ std::function<void()> PrepareRabbitFX(IniSections &sections, std::optional<Rabbi
 	}
 	const auto &layout = profile->layout;
 	if (!layout.empty() && !sections.contains(layout)) {
-		LogWarning("RabbitFX: missing %S layout, preserving original commands\n", profile->name.c_str());
+		LogWarning("RabbitFX: missing [%S] for profile %S, preserving original commands\n",
+			layout.c_str(), profile->name.c_str());
+		return {};
+	}
+	if (!sections.contains(L"TexturePolicy") && ((!usage.maps.empty() && layout.empty()) ||
+	    (usage.alternate && (!profile->fallback.empty() || usage.commands.contains(profile->alternate))))) {
+		LogWarning("RabbitFX: %S needs [TexturePolicy] for automatic slots. Install TexturePolicy.ini from the same release.\n",
+			profile->name.c_str());
 		return {};
 	}
 	if (audit) {

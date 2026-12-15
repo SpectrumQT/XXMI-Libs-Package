@@ -102,6 +102,10 @@ with the same rendered references. They cover immediate and shared texture
 selection, unknown provider preservation, repeated direct helpers, slot
 reads after restoration, optional effect maps, WWMI brightness reset, and
 the supplied WWMI eye and EFMI shadow layouts with a stale provider setting.
+All four paths compare local RabbitFX slots and layouts against rendered
+references, including partial texture selections in direct and shared calls
+and invalid slot expressions in a second namespace. Vulkan also checks that
+an unmatched local layout leaves explicit `SetTexturesVulkan` calls active.
 D3D11 also checks omitted policies, registries and layouts, conflicting Core
 namespaces, an INI-defined provider fingerprint and a custom role with a
 second format candidate. The timing runs explicitly

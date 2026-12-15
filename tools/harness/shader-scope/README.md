@@ -13,7 +13,7 @@ python -B tools\harness\shader-scope\check_material.py --exe tools\harness\shade
 Use `--api dx11 dxbc dxil vk` with any subset to limit the run. This compares
 captured pixels or checksums against direct bindings, a skipped draw and the
 original scene. It checks automatic slot selection, restoration, conditional
-migration, cutout thresholds, emission, alpha, tint, HSV, blend modes,
+resource selection, cutout thresholds, emission, alpha, tint, HSV, blend modes,
 output selection, unavailable UVs and occupied effect slots. On D3D12 and
 Vulkan the same pipeline switches from cutout to emission between draws.
 On all four paths, a separate case overwrites the emission view with a
@@ -33,11 +33,11 @@ list consumes its caller's selection.
 The conditional FXMap case checks that a missing mask preserves emission.
 The conditional Run case selects a glow map and brightness before a branch
 and checks that the second branch consumes both.
+D3D11 also checks that a nested Run consumes the caller's glow map once
+and that Clear restores textures on EFMI while retaining them on WWMI.
 Direct helper calls reuse the selected texture
 twice. The Vulkan helper also leaves textures outside set 1 unchanged
 when its automatic selection is used on a D3D shader.
-File checks exercise preview, backup
-refusal, unmapped roles and split INIs that share a namespace.
 
 The D3D11 material test reads both 16×16 RGBA attachments after the same
 draw and checks the brightness curve and alpha separately. It also checks
@@ -51,14 +51,14 @@ the independent cutout active. Rebuild the Vulkan fixtures to generate
 fixture writes to the same color output from two branches and checks
 emission across the image. The bias fixture compares
 repeated biased samples, an explicit LOD lookup after the discard and a
-migrated pass guard with a direct texture binding. The D3D11 shadow fixture
-converts a numeric pass check against the supplied EFMI profile and compares
-the discard mask with a direct binding. A skipped draw checks that migration
-preserves the EFMI pass condition after a GlowMap selection. A second EFMI
+material pass guard with a direct texture binding. The D3D11 shadow fixture
+checks the shadow pass against the supplied EFMI profile and compares
+the discard mask with a direct binding. A skipped draw checks the EFMI pass
+condition after selecting a glow map. A second EFMI
 fixture checks the diffuse slot after two discards with earlier mask samples
 and a later detail texture. The WWMI
 eye fixture checks that repeated mask samples select the iris texture
-through the migrated RabbitFXID guard and the shared profile. Split sample
+through the shared profile's pass query. Split sample
 cases use two biased reads and an explicit LOD read of the same texture.
 They compare a partial override, a two-map discard and restoration with
 direct bindings. The D3D11 case inserts a legacy sample before the game's
@@ -66,7 +66,7 @@ lookups to check that the two overrides retain their original indices.
 The Vulkan case samples a 2D array between the biased reads to check
 that only non-array 2D reads count toward either sample index.
 The mixed fixture addresses the same texture by absolute and bias index.
-A converted SpecialMap replaces only the final explicit LOD sample.
+The special map replaces only the final explicit LOD sample.
 A disabled supplement leaves the base map intact. The D3D11 branch
 fixture checks that the two mask samples between output writes change
 while the preceding read of the same slot keeps the base color.
@@ -75,8 +75,10 @@ output before the two mask samples.
 Shared emission tests read actual constant
 buffers, including a dynamic Vulkan offset and a delayed D3D11 read after
 unbinding the buffer. They compare captured RGB, brightness-only sync,
-maximum blending, reset, a missing producer and a converted ERun/Run pair.
+maximum blending, reset, a missing producer and expiration after capture.
 
+Native cases use explicit INIs like those in the
+[RabbitFX migration guide](../../../docs/ini-language-extensions/materials/rabbitfx-migration.md).
 Compatibility cases leave the original INIs in place and compare directly
 with the same rendered references. They cover immediate and shared texture
 selection, unknown provider preservation, repeated direct helpers, slot
@@ -87,12 +89,12 @@ disable automatic compatibility so the legacy reference remains independent.
 For a Vulkan timing comparison, add
 `--api vk --benchmark-vulkan "C:\reference\RabbitFX.ini"` with the EFMI
 Vulkan adapter that implements `SetTextures`. The harness copies the adapter
-and compares it to the converter's output on one diffuse replacement.
+and compares it to a native material that replaces one diffuse map.
 
 For D3D12 use `--api dxil --benchmark-dxil "C:\reference\RabbitFX.ini"`
 with the WWMI DX12 adapter. This calls its `SetTexturesDX12` directly.
 On this synthetic shader the helper routes the lightmap to both RGBA slots.
-The converter generates a reference to a shared layout that checks the
+The native material references a shared layout that checks the
 output count and texture dimensions before routing one lightmap to both
 slots. This excludes the game's pass filter and multi-format rules.
 

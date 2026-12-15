@@ -33,85 +33,27 @@ ib = ref ResourceIB"""
 
 REFERENCES = {
     "original": ("restore", "invalid", "inactive", "opaque", "reset", "zero", "clear", "threshold", "overwritten",
-                 "unavailable_uv", "unavailable_target", "occupied", "max_zero", "add_zero", "migrated_inactive",
+                 "unavailable_uv", "unavailable_target", "occupied", "max_zero", "add_zero", "inactive_glow",
                  "bloom_missing", "bloom_masked", "bloom_reset", "profile_inactive", "profile_restore", "profile_invalid",
-                 "migrated_forward_clear", "migrated_nested_clear", "profile_role_clear", "profile_collision", "profile_absent",
+                 "forward_clear", "compat_nested_clear", "profile_role_clear", "profile_collision", "profile_absent",
                  "signal_empty", "signal_clear", "signal_missing", "compat_forward_clear", "compat_fork", "compat_slot_clear"),
-    "physical": ("automatic", "expression", "migrated", "retained", "migrated_discard", "migrated_layout",
-                 "migrated_alias", "migrated_profile", "profile_refresh", "migrated_role", "migrated_forward",
-                 "migrated_optional", "migrated_helper", "profile_role", "compat_direct", "compat_forward", "compat_role",
-                 "compat_helper", "migrated_branch", "compat_wwmi_pass", "migrated_wwmi_pass", "migrated_split_pass"),
+    "physical": ("automatic", "expression", "conditional", "retained", "discard_map", "resolved_slots",
+                 "slot_copy", "profile_pair", "profile_refresh", "slot_override", "forward",
+                 "compat_optional", "repeated_helper", "profile_role", "compat_direct", "compat_forward", "compat_role",
+                 "compat_helper", "compat_branch", "compat_wwmi_pass", "wwmi_pass", "split_pass"),
     "skip": ("cutout", "combined", "threshold_high", "bloom_missing_cutout", "profile_effect", "signal_cutout", "compat_combined"),
-    "emission": ("scaled", "migrated_effect", "tint", "hue", "migrated_hsv", "migrated_slot", "bloom_primary",
-                 "signal_rgb", "signal_restore", "signal_shift", "signal_buffer", "migrated_signal", "compat_effect", "compat_hsv", "compat_mask_empty",
-                 "compat_wwmi_reset", "migrated_conditional_mask", "migrated_effect_branch", "migrated_effect_nested"),
-    "maximum": ("migrated_blend", "compat_blend"),
+    "emission": ("scaled", "scaled_effect", "tint", "hue", "interpolated_hsv", "variable_glow", "bloom_primary",
+                 "signal_rgb", "signal_restore", "signal_shift", "signal_buffer", "signal_expire", "compat_effect", "compat_hsv", "compat_mask_empty",
+                 "compat_wwmi_reset", "compat_conditional_mask", "compat_effect_branch", "compat_effect_nested"),
+    "maximum": ("variable_blend", "compat_blend"),
     "yellow": ("signal_max",),
-    "bias_reference": ("bias_layout", "migrated_bias", "bias_reset", "bias_inactive"),
-    "bias_partial": ("bias_first", "migrated_bias_special"),
+    "bias_reference": ("bias_layout", "bias_guard", "bias_reset", "bias_inactive"),
+    "bias_partial": ("bias_first", "bias_special"),
     "bias_discard": ("bias_pair", "bias_mixed"),
     "half": ("bloom_secondary", "signal_strength", "signal_response"),
-    "color_green": ("color_shift", "color_replacement", "migrated_color", "color_keep", "compat_color"),
-    "color_red": ("color_masked", "color_zero", "color_reset", "color_missing", "migrated_color_reset"),
+    "color_green": ("color_shift", "color_replacement", "color_variable", "color_keep", "compat_color"),
+    "color_red": ("color_masked", "color_zero", "color_reset", "color_missing", "compat_color_reset"),
 }
-
-
-def check_migration_files(converter, folder):
-    folder.mkdir()
-    example = b"\xef\xbb\xbf[CommandListBody]\r\nResource\\RabbitFX\\Diffuse = ref ResourceCoat\r\nrun = CommandList\\RabbitFX\\SetTextures\r\n"
-    supported = folder / "coat.ini"
-    unsupported = folder / "unsupported.ini"
-    conflict = folder / "conflict.ini"
-    backup = conflict.with_suffix(".ini.bak")
-    mixed = example + b"run = CommandList\\RabbitFX\\ERun\r\n"
-    supported.write_bytes(example)
-    conflict.write_bytes(example)
-    backup.write_bytes(b"earlier backup")
-    unsupported.write_bytes(mixed)
-    subprocess.run([*converter, supported], check=True, capture_output=True)
-    if supported.read_bytes() != example or supported.with_suffix(".ini.bak").exists():
-        raise AssertionError("preview changed the source or created a backup")
-    result = subprocess.run([*converter, "--apply", folder], capture_output=True)
-    if result.returncode != 1 or conflict.read_bytes() != example or backup.read_bytes() != b"earlier backup":
-        raise AssertionError("migration overwrote a file with an existing backup")
-    if unsupported.read_bytes() != mixed or unsupported.with_suffix(".ini.bak").exists():
-        raise AssertionError("migration partially converted unsupported effects")
-    missing = folder / "missing.ini"
-    consumer = b"[CommandListTest]\nps-u4 = ResourceFXBuffer\nps-t17 = ResourceMap\nrun = CommandList\\RabbitFX\\Run\n"
-    missing.write_bytes(consumer)
-    for args in ([], ["--fx-buffer", "ResourceFXBuffer=ps-cb1[2]"]):
-        result = subprocess.run([*converter, "--apply", "--source", "emission=ps-t17", *args, missing], capture_output=True)
-        if result.returncode != 1 or missing.read_bytes() != consumer or missing.with_suffix(".ini.bak").exists():
-            raise AssertionError("migration disconnected a glow map from its missing FX buffer producer")
-    after = supported.read_bytes()
-    if after == example or supported.with_suffix(".ini.bak").read_bytes() != example:
-        raise AssertionError("converted file lacks an exact backup")
-    subprocess.run([*converter, "--apply", supported], check=True, capture_output=True)
-    if supported.read_bytes() != after:
-        raise AssertionError("second migration changed the converted file")
-    layout = folder / "layout.ini"
-    layout.write_text("namespace = Test\n[TextureLayoutBody]\nmatch = 1\nps-t0 = diffuse\n", encoding="utf-8")
-    extra = folder / "extra.ini"
-    selection = b"[CommandListBody]\nResource\\RabbitFX\\RainMap = ref ResourceRain\nrun = CommandList\\RabbitFX\\SetTextures\n"
-    extra.write_bytes(selection)
-    result = subprocess.run([*converter, "--layout", layout, "--apply", extra], capture_output=True)
-    if result.returncode != 1 or extra.read_bytes() != selection or extra.with_suffix(".ini.bak").exists():
-        raise AssertionError("migration discarded a role missing from the supplied layout")
-    split = folder / "split"
-    split.mkdir()
-    selection = split / "main.ini"
-    cleanup = split / "draw.ini"
-    selection.write_bytes(b"namespace = Coat\n[CommandListLights]\nResource\\RabbitFX\\GlowMap = ref ResourceLights\nrun = CommandList\\RabbitFX\\Run\n")
-    cleanup.write_bytes(b"namespace = Coat\n[CommandListEnd]\nrun = CommandList\\RabbitFX\\Clear\n")
-    cleanup.with_suffix(".ini.bak").write_bytes(b"earlier backup")
-    before = selection.read_bytes()
-    result = subprocess.run([*converter, "--apply", split], capture_output=True)
-    if result.returncode != 1 or selection.read_bytes() != before or selection.with_suffix(".ini.bak").exists():
-        raise AssertionError("a backup conflict left a split material partially converted")
-    cleanup.with_suffix(".ini.bak").unlink()
-    subprocess.run([*converter, "--apply", split], check=True, capture_output=True)
-    if selection.with_suffix(".ini.bak").read_bytes() != before or not cleanup.with_suffix(".ini.bak").exists():
-        raise AssertionError("a split material must migrate together with its cleanup")
 
 
 def benchmark(out, api, reference):
@@ -122,6 +64,8 @@ def benchmark(out, api, reference):
         trigger = VK_TRIGGER
         legacy = r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 run = CommandList\RabbitFX\SetTextures"""
+        native = "material_textures = MaterialBody"
+        material = "[MaterialBody]\ndiffuse = ResourceAlbedo"
         assets = ["tex_rgba.dds", "tri_vb.buf", "tri_ib.buf"]
         draw = "drawindexedinstanced = 3, INSTANCE_COUNT, 0, 0, FIRST_INSTANCE"
         prefix = b"recording and submitting: "
@@ -130,6 +74,10 @@ run = CommandList\RabbitFX\SetTextures"""
         trigger = "[ShaderRegexDraw]\nshader_model = ps_5_0"
         legacy = r"""Resource\RabbitFX\Lightmap = ref ResourceAlbedo
 run = CommandList\RabbitFX\SetTexturesDX12"""
+        native = "material_textures = MaterialPair"
+        material = r"""[MaterialPair]
+layout = TextureLayout\Surface\Pair
+lightmap = ResourceAlbedo"""
         profile = """namespace = Surface
 [TextureLayoutPair]
 match = ps->target_count == 1 && ps->srv_dimension(0) == 4 && ps->srv_dimension(1) == 4
@@ -139,7 +87,7 @@ ps-t1 = lightmap"""
         draw = ""
         prefix = b"of that recording and executing "
     times = {"legacy": [], "native": []}
-    for case, commands in (("control", ""), ("legacy", legacy), ("native", legacy)):
+    for case, commands in (("control", ""), ("legacy", legacy), ("native", native)):
         directory = out / f"benchmark-{api}-{case}"
         mods = directory / "Mods"
         mods.mkdir(parents=True)
@@ -157,6 +105,8 @@ ps-t1 = lightmap"""
 [ResourceAlbedo]
 filename = tex_rgba.dds
 
+{material if case == "native" else ""}
+
 {trigger}
 {commands}
 {draw}
@@ -166,13 +116,8 @@ filename = tex_rgba.dds
             baseline = next(line for line in result.splitlines() if line.startswith(b"picture checksum"))
         elif case == "legacy":
             shutil.copy2(reference, mods / "RabbitFX.ini")
-        else:
-            layout = []
-            if api == "dxil":
-                text(mods / "layout.ini", profile)
-                layout = ["--layout", mods / "layout.ini"]
-            subprocess.run([sys.executable, "-B", harness.parent / "migrate_rabbitfx.py",
-                            "--apply", "--summary", *layout, mods], check=True)
+        elif api == "dxil":
+            text(mods / "layout.ini", profile)
 
     checksum = None
     for pair in range(5):
@@ -197,7 +142,7 @@ def main():
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--benchmark-vulkan", type=Path, metavar="RabbitFX.ini",
-                        help="compare the EFMI Vulkan SetTextures helper with its migrated equivalent")
+                        help="compare the EFMI Vulkan SetTextures helper with a native diffuse material")
     parser.add_argument("--benchmark-dxil", type=Path, metavar="RabbitFX.ini",
                         help="compare WWMI SetTexturesDX12 with a shared layout on a two-texture shader")
     parser.add_argument("--api", choices=["dx11", "dxbc", "dxil", "vk"], nargs="+",
@@ -211,8 +156,6 @@ def main():
     dependencies = harness.parents[1] / "Dependencies"
     out = args.output.resolve()
     out.mkdir(parents=True)
-    converter = [sys.executable, "-B", harness.parent / "migrate_rabbitfx.py", "--summary"]
-    check_migration_files(converter, out / "migration")
     scope = args.exe.resolve()
     if "dx11" in args.api:
         execute(scope, ["compile", out], out)
@@ -227,29 +170,31 @@ def main():
         if api == "vk":
             comparisons["emission"] += ("branch_emission",)
         if api != "vk":
-            comparisons["original"] += ("migrated_other_set",)
+            comparisons["original"] += ("other_set",)
         if api in ("dxil", "dxbc"):
             comparisons["color_second_green"] = ("color_second_shift",)
         if api != "dxbc":
             comparisons["color_green"] += ("color_preceding",)
         if api == "dx11":
-            comparisons["skip"] += ("migrated_efmi_pending",)
-            comparisons["physical"] += ("migrated_efmi", "migrated_efmi_clipped", "migrated_wwmi_eye", "branch_pair", "branch_direct",
-                                        "compat_efmi", "compat_efmi_compound", "compat_wwmi_eye")
+            comparisons["original"] += ("compat_effect_consumed", "compat_clear_efmi")
+            comparisons["skip"] += ("efmi_pending",)
+            comparisons["physical"] += ("efmi_shadow", "efmi_clipped", "wwmi_eye", "branch_pair", "branch_direct",
+                                        "compat_efmi", "compat_efmi_compound", "compat_wwmi_eye",
+                                        "compat_clear_wwmi")
             comparisons["emission"] += ("signal_retained",)
         cases = [*comparisons, *(name for group in comparisons.values() for name in group)]
         if api == "dx11":
-            cases.extend(("secondary", "secondary_preserved", "migrated_bloom"))
+            cases.extend(("secondary", "secondary_preserved", "faint_bloom"))
         for case in cases:
-            fixture = case.replace("compat_", "migrated_", 1)
-            profile = "auto"
-            if case.startswith("compat_"):
-                profile = {"compat_efmi": "EFMI", "compat_efmi_compound": "EFMI", "compat_wwmi_eye": "auto", "compat_wwmi_reset": "WWMI",
-                           "compat_wwmi_pass": "WWMI", "compat_helper": "EFMI" if api == "vk" else "WWMI"}.get(case, "generic")
+            profile = {
+                "compat_efmi": "EFMI", "compat_efmi_compound": "EFMI", "compat_clear_efmi": "EFMI",
+                "compat_wwmi_eye": "auto", "compat_wwmi_reset": "WWMI", "compat_clear_wwmi": "WWMI",
+                "compat_wwmi_pass": "WWMI", "compat_helper": "EFMI" if api == "vk" else "WWMI",
+            }.get(case, "generic" if case.startswith("compat_") else "auto")
             bias = "bias" in case
             color = "color" in case
             sample = 31 if case == "color_missing" else int(case.startswith("color_second"))
-            bloom = case.startswith("bloom_") or case == "migrated_bloom"
+            bloom = case.startswith("bloom_") or case == "faint_bloom"
             target = {"unavailable_target": 7, "secondary": 1, "bloom_secondary": 1}.get(case, 0)
             auxiliary = 7 if case.startswith("bloom_missing") else 1 - target if bloom else -1
             directory = out / f"{api}-{case}"
@@ -270,9 +215,9 @@ def main():
             if api == "dx11":
                 exe = scope
                 shader = None
-                if fixture.startswith("migrated_efmi"):
+                if case.startswith(("efmi_", "compat_efmi")):
                     shader = "clipped" if case.endswith("_clipped") else "shadow"
-                elif fixture == "migrated_wwmi_eye":
+                elif case in ("wwmi_eye", "compat_wwmi_eye"):
                     shader = "eye"
                 elif case in ("branch_pair", "branch_direct"):
                     shader = "branch" if case == "branch_pair" else "branch-direct"
@@ -295,7 +240,7 @@ cutout_map = ResourceRed
                 if shader:
                     shutil.copy2(out / "vs.bin", directory)
                     shutil.copy2(out / f"material-{shader}.bin", directory / "ps.bin")
-                options = ["dx11-signal" if case in ("signal_buffer", "migrated_signal", "signal_retained") else "dx11-mrt", directory / "d3d11.dll", directory if shader else out]
+                options = ["dx11-signal" if case in ("signal_buffer", "signal_expire", "signal_retained") else "dx11-mrt", directory / "d3d11.dll", directory if shader else out]
                 vs = fnv64((out / "vs.bin").read_bytes())
                 trigger = f"[ShaderOverrideMaterial]\nhash = {vs}"
                 if case == "bloom_primary":
@@ -319,7 +264,7 @@ dcl_resource_texture2d (float,float,float,float) t127
                     shutil.copy2(spv, directory)
                 if bloom:
                     shutil.copy2(harness / "vk/bin/ps_mrt.spv", directory / "ps.spv")
-                if case in ("signal_buffer", "migrated_signal"):
+                if case in ("signal_buffer", "signal_expire"):
                     shutil.copy2(harness / "vk/bin/ps_signal.spv", directory / "ps.spv")
                 if bias:
                     shutil.copy2(harness / "vk/bin/ps_bias.spv", directory / "ps.spv")
@@ -359,7 +304,7 @@ match = ps->discard_count == 1 && ps->sample_bias(0) == {slot} && ps->sample_bia
 filter_index = 11.1
 ps-t[ps->sample_bias_run(2)] = rain
 """)
-                if case in ("migrated_bias_special", "bias_inactive", "bias_mixed"):
+                if case in ("bias_special", "bias_inactive", "bias_mixed"):
                     text(mods / "samples.ini", f"""namespace = Sample
 [TextureLayoutParts]
 match = ps->sample_bias(0) == {slot}
@@ -374,6 +319,11 @@ ps-bias1 = lightmap
 supplement = ps->discard_count == 0
 match = 1
 ps-sample1 = rain
+
+[MaterialSpecial]
+layout = TextureLayoutParts
+diffuse = ResourceGreen
+special = ResourceRed
 
 [MaterialMixed]
 layout = TextureLayoutParts
@@ -482,6 +432,10 @@ run = CommandList\RabbitFX\ColorShift"""
 color_mask = ResourceRed
 hue = 120
 
+[MaterialVariableColor]
+color_mask = ResourceRed
+hue = $gain * 40
+
 [MaterialMasked]
 color_mask = ResourceGreen
 hue = 120
@@ -540,26 +494,31 @@ ps-sample0 = diffuse
 layout = TextureLayoutReplacement
 diffuse = ResourceRed
 """)
-            if case == "migrated_nested_clear":
+            if case == "compat_nested_clear":
                 text(mods / "child.ini", r"""namespace = Sample
 [CommandListChild]
 run = CommandList\RabbitFX\SetTextures
 """)
             forward = "run = CommandListChoose\n" + r"run = CommandList\RabbitFX\SetTextures"
-            if case == "migrated_forward":
-                text(mods / "a.ini", "namespace = Sample\n; run = CommandList\\RabbitFX\\SetTextures\n")
-            if case == "migrated_effect_nested":
+            if case in ("compat_effect_nested", "compat_effect_consumed"):
                 text(mods / "child.ini", r"""namespace = Sample
 [CommandListChild]
 run = CommandList\RabbitFX\Run
 """)
-            if case == "migrated_split_pass":
-                text(mods / "child.ini", r"""namespace = Sample
+            if case == "split_pass":
+                text(mods / "child.ini", """namespace = Sample
 [CommandListChild]
-Resource\RabbitFX\Diffuse = ref ResourceAlbedo
-run = CommandList\RabbitFX\SetTextures
+material_textures = MaterialCharacter
 """)
-            if fixture.startswith("migrated_forward"):
+            if case in ("forward", "forward_clear"):
+                text(mods / "select.ini", """namespace = Sample
+[CommandListChoose]
+ResourceSelectedDiffuse = ref ResourceAlbedo
+if $gain < 0
+    ResourceSelectedNormal = ref ResourceRed
+endif
+""")
+            if case in ("compat_forward", "compat_forward_clear"):
                 text(mods / "select.ini", r"""namespace = Sample
 [CommandListChoose]
 Resource\RabbitFX\Diffuse = ref ResourceAlbedo
@@ -568,15 +527,15 @@ if $gain < 0
 endif
 """)
             helper = "SetTexturesVulkan" if api == "vk" else "SetTexturesDX12"
-            if fixture in ("migrated_wwmi_pass", "migrated_split_pass"):
+            if case in ("compat_wwmi_pass", "wwmi_pass", "split_pass"):
                 text(mods / "profile.ini", f"""namespace = WWMI_Materials
 [TextureLayoutCharacter]
 match = ps-t{slot}->width <= 0
 filter_index = 1718.1
 ps-t{slot} = diffuse
 """)
-            if case == "compat_wwmi_reset":
-                text(mods / "profile.ini", f"""namespace = WWMI_Materials
+            if case in ("compat_wwmi_reset", "compat_clear_efmi", "compat_clear_wwmi"):
+                text(mods / "profile.ini", f"""namespace = {profile}_Materials
 [TextureLayoutCharacter]
 match = 1
 ps-t{slot} = diffuse
@@ -591,71 +550,112 @@ ps-t{slot} = diffuse
                 text(directory / "d3dx_user.ini", "[Constants]\n$\\rabbitfx\\censor = 0\n")
                 text(mods / "core.ini", "namespace = WWMIv1\n[CommandListCore]\n")
             if case == "compat_fork":
-                fixture = "migrated_direct"
                 text(mods / "provider.ini", "namespace = RabbitFX\n[ResourceDiffuse]\n[CommandListSetTextures]\nResourceDiffuse = null\n")
+            if case.startswith("efmi_") or case == "wwmi_eye":
+                game = "WWMI" if case == "wwmi_eye" else "EFMI"
+                shutil.copy2(harness.parents[1] / f"docs/ini-language-extensions/materials/{game}.ini", mods)
+                text(mods / "character.ini", fr"""namespace = Sample
+[MaterialCharacter]
+layout = TextureLayout\{game}_Materials\Character
+{"discard_map" if case == "efmi_shadow" else "diffuse"} = ResourceGreen
+
+[MaterialCharacterGlow]
+layout = TextureLayout\{game}_Materials\Character
+emission = ResourcePendingGlow
+""")
+            if case in ("wwmi_pass", "split_pass"):
+                text(mods / "character.ini", r"""namespace = Sample
+[MaterialCharacter]
+layout = TextureLayout\WWMI_Materials\Character
+diffuse = ResourceAlbedo
+""")
+            direct = r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+run = CommandList\RabbitFX\SetTextures"""
+            clear = direct + r"""
+Resource\RabbitFX\GlowMap = ref ResourceBlue
+run = CommandList\RabbitFX\Run
+run = CommandList\RabbitFX\Clear"""
             draw = "drawindexedinstanced = 3, INSTANCE_COUNT, 0, 0, FIRST_INSTANCE" if api == "vk" else "draw = from_caller"
             commands = {
-                "migrated_wwmi_pass": fr"""ps-t{slot} = null
+                "compat_effect_consumed": r"""run = CommandList\RabbitFX\SetTextures
+Resource\RabbitFX\GlowMap = ref ResourceGreen
+run = CommandListChild
+run = CommandList\RabbitFX\Run""",
+                "compat_clear_efmi": clear,
+                "compat_clear_wwmi": clear,
+                "wwmi_pass": fr"""ps-t{slot} = null
+material_textures = MaterialCharacter
+if ps->material_pass(TextureLayout\WWMI_Materials\Character) != 1718.1
+    material_textures = null
+endif""",
+                "compat_wwmi_pass": fr"""ps-t{slot} = null
 Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 run = CommandList\RabbitFX\SetTextures
 if ps != $\RabbitFX\RabbitFXID
     material_textures = null
 endif""",
-                "migrated_split_pass": f"""ps-t{slot} = null
-if ps == 1718.1
+                "split_pass": fr"""ps-t{slot} = null
+if ps->material_pass(TextureLayout\WWMI_Materials\Character) == 1718.1
     run = CommandListChild
 endif""",
-                "migrated_effect_nested": r"""run = CommandList\RabbitFX\SetTextures
+                "compat_effect_nested": r"""run = CommandList\RabbitFX\SetTextures
 $\RabbitFX\brightness = 3
 Resource\RabbitFX\GlowMap = ref ResourceFaint
 if $gain < 0
     run = CommandList\RabbitFX\Run
 endif
 run = CommandListChild""",
-                "migrated_wwmi_reset": r"""$\RabbitFX\brightness = 0
+                "compat_wwmi_reset": r"""$\RabbitFX\brightness = 0
 Resource\RabbitFX\GlowMap = ref ResourceRed
 run = CommandList\RabbitFX\Run
 run = CommandList\RabbitFX\Clear
 Resource\RabbitFX\GlowMap = ref ResourceGreen
 run = CommandList\RabbitFX\Run""",
-                "migrated_slot_clear": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+                "compat_slot_clear": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 run = CommandList\RabbitFX\SetTextures
 material_textures = null
 if $\RabbitFX\vk_diffuse >= 0
     handling = skip
 endif""",
-                "migrated_direct": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
-run = CommandList\RabbitFX\SetTextures""",
-                "migrated_combined": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
+                "compat_direct": direct,
+                "compat_fork": direct,
+                "compat_combined": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
 Resource\RabbitFX\FXMap = ref ResourceMask
 run = CommandList\RabbitFX\Run""",
-                "migrated_conditional_mask": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
+                "compat_conditional_mask": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
 if $gain < 0
     Resource\RabbitFX\FXMap = ref ResourceMask
 endif
 run = CommandList\RabbitFX\Run""",
-                "migrated_mask_empty": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
+                "compat_mask_empty": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
 Resource\RabbitFX\FXMap = null
 run = CommandList\RabbitFX\Run""",
-                "migrated_other_set": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
-run = CommandList\RabbitFX\SetTexturesVulkan""",
-                "migrated_helper": "Resource\\RabbitFX\\Diffuse = ref ResourceAlbedo\n" + f"run = CommandList\\RabbitFX\\{helper}\n" * 2,
-                "migrated_role": r"""Resource\RabbitFX\Diffuse = ref ResourceMask
+                "other_set": "ResourceSelectedDiffuse = ref ResourceAlbedo\nmaterial_textures = MaterialVulkan",
+                "repeated_helper": "ResourceSelectedDiffuse = ref ResourceAlbedo\n" + (
+                    "material_textures = MaterialVulkan\n" if api == "vk" else "material_textures = MaterialHelper\n") * 2,
+                "compat_helper": "Resource\\RabbitFX\\Diffuse = ref ResourceAlbedo\n" + f"run = CommandList\\RabbitFX\\{helper}\n" * 2,
+                "slot_override": """material_textures = MaterialDiffuseMask
+if ps->material_slot(diffuse) >= 0
+    ps-t[ps->material_slot(diffuse)] = ref ResourceAlbedo
+endif""",
+                "compat_role": r"""Resource\RabbitFX\Diffuse = ref ResourceMask
 run = CommandList\RabbitFX\SetTextures
 if $\RabbitFX\vk_diffuse >= 0
     ps-t[$\RabbitFX\vk_diffuse] = ref ResourceAlbedo
 endif""",
-                "migrated_forward": forward,
-                "migrated_nested_clear": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+                "compat_forward": forward,
+                "forward": "run = CommandListChoose\nrun = CommandListBind",
+                "forward_clear": "run = CommandListChoose\nrun = CommandListBind\nrun = CommandListBind",
+                "compat_nested_clear": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 run = CommandListChild
 run = CommandList\RabbitFX\SetTextures""",
-                "migrated_branch": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+                "compat_branch": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 if $gain < 0
     run = CommandList\RabbitFX\SetTextures
 else
     run = CommandList\RabbitFX\SetTextures
 endif""",
-                "migrated_effect_branch": r"""run = CommandList\RabbitFX\SetTextures
+                "compat_effect_branch": r"""run = CommandList\RabbitFX\SetTextures
 $\RabbitFX\brightness = 3
 Resource\RabbitFX\GlowMap = ref ResourceFaint
 if $gain < 0
@@ -663,8 +663,8 @@ if $gain < 0
 else
     run = CommandList\RabbitFX\Run
 endif""",
-                "migrated_forward_clear": forward + "\n" + r"run = CommandList\RabbitFX\SetTextures",
-                "migrated_optional": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+                "compat_forward_clear": forward + "\n" + r"run = CommandList\RabbitFX\SetTextures",
+                "compat_optional": r"""Resource\RabbitFX\Diffuse = ref ResourceAlbedo
 if $gain < 0
     Resource\RabbitFX\LightMap = ref ResourceGreen
 endif
@@ -692,13 +692,12 @@ material_color = MaterialColor""",
                 "color_zero": red + "material_color = MaterialOff",
                 "color_reset": shift + "\nmaterial_color = null",
                 "color_keep": shift + "\nmaterial_effects = MaterialGreen\nmaterial_effects = null",
-                "migrated_color": legacy,
-                "migrated_color_reset": legacy + "\n" + r"run = CommandList\RabbitFX\Clear",
+                "compat_color": legacy,
+                "color_variable": red + "material_color = MaterialVariableColor",
+                "compat_color_reset": legacy + "\n" + r"run = CommandList\RabbitFX\Clear",
                 "original": "",
                 "physical": f"ps-t{slot} = ref ResourceAlbedo",
-                "migrated_profile": r"""Resource\RabbitFX\MaterialMap = ref ResourceAlbedo
-Resource\RabbitFX\Lightmap = ref ResourceEmpty
-run = CommandList\RabbitFX\SetTextures""",
+                "profile_pair": "material_textures = MaterialProfilePair",
                 "profile_effect": f"ps-t{slot} = null\nmaterial_textures = MaterialMapped\nmaterial_effects = MaterialMappedMask",
                 "profile_refresh": f"""ps-t{slot} = null
 material_textures = MaterialRefresh
@@ -725,9 +724,7 @@ material_textures = MaterialRefresh""",
                 "switch_effect": f"material = MaterialMask\n{draw}\nmaterial = MaterialGreen",
                 "signal_rgb": "capture_emission = EmissionSourceColor\nmaterial = MaterialSignal",
                 "signal_buffer": "capture_emission = EmissionSourceGame\nmaterial = MaterialGame",
-                "migrated_bias_special": r"""Resource\RabbitFX\Diffuse = ref ResourceGreen
-Resource\RabbitFX\SpecialMap = ref ResourceRed
-run = CommandList\RabbitFX\SetTextures""",
+                "bias_special": "material_textures = MaterialSpecial",
                 "bias_inactive": "material_textures = MaterialWeather",
                 "bias_mixed": "material_textures = MaterialMixed",
                 "branch_pair": "material_textures = MaterialBranch",
@@ -741,32 +738,37 @@ run = CommandList\RabbitFX\SetTextures""",
                 "bias_layout": r"""if ps->material_pass(TextureLayout\Surface\Rain) == 11.1
     material_textures = MaterialRain
 endif""",
-                "migrated_wwmi_eye": r"""if ps == $\RabbitFX\RabbitFXID
+                "compat_wwmi_eye": r"""if ps == $\RabbitFX\RabbitFXID
     Resource\RabbitFX\Diffuse = ref ResourceGreen
     run = CommandList\RabbitFX\SetTextures
 endif""",
-                "migrated_efmi_clipped": r"""if ps == $\RabbitFX\RabbitFXMain
-    Resource\RabbitFX\Diffuse = ref ResourceGreen
-    run = CommandList\RabbitFX\SetTextures
+                "wwmi_eye": r"""if ps->material_pass(TextureLayout\WWMI_Materials\Character) == 1718.1
+    material_textures = MaterialCharacter
 endif""",
-                "migrated_efmi_compound": r"""if (ps==$\RabbitFX\RabbitFXMain) || (ps==1718.2 && $gain > 0)
+                "efmi_clipped": r"""if ps->material_pass(TextureLayout\EFMI_Materials\Character) == 1718.1
+    material_textures = MaterialCharacter
+endif""",
+                "efmi_shadow": r"""if ps->material_pass(TextureLayout\EFMI_Materials\Character) == 1718.2
+    material_textures = MaterialCharacter
+endif""",
+                "compat_efmi_compound": r"""if (ps==$\RabbitFX\RabbitFXMain) || (ps==1718.2 && $gain > 0)
     Resource\RabbitFX\DiscardMap = ref ResourceGreen
     run = CommandList\RabbitFX\SetTextures
 endif""",
-                "migrated_efmi_pending": r"""ps-t0 = ref ResourceGreen
-Resource\RabbitFX\GlowMap = ref ResourceGreen
-if ps == 1718.2
-    run = CommandList\RabbitFX\Run
+                "efmi_pending": r"""ps-t0 = ref ResourceGreen
+ResourcePendingGlow = ref ResourceGreen
+if ps->material_pass(TextureLayout\EFMI_Materials\Character) == 1718.2
+    material_effects = MaterialCharacterGlow
+    ResourcePendingGlow = null
     handling = skip
 endif""",
-                "migrated_efmi": r"""if ps == 1718.2
+                "compat_efmi": r"""if ps == 1718.2
     Resource\RabbitFX\DiscardMap = ref ResourceGreen
     run = CommandList\RabbitFX\SetTextures
 endif""",
-                "migrated_bias": r"""if ps == $\RabbitFX\RabbitFXMain && DRAW_TYPE > 0
-    Resource\RabbitFX\Rainmap = ref ResourceGreen
-    run = CommandList\RabbitFX\SetTextures
-elif ps == 11.2
+                "bias_guard": r"""if ps->material_pass(TextureLayout\Surface\Rain) == 11.1 && DRAW_TYPE > 0
+    material_textures = MaterialRain
+elif ps->material_pass(TextureLayout\Surface\Rain) == 11.2
     handling = skip
 endif""",
                 "signal_max": "capture_emission = EmissionSourceRed\nmaterial = MaterialPeak",
@@ -778,15 +780,9 @@ else
     expire_emission = EmissionSourceColor
     material = MaterialSignal
 endif""",
-                "migrated_signal": r"""ps-u4 = ResourceFXBuffer
-$\RabbitFX\brightness = 0.577350269
-run = CommandList\RabbitFX\ERun
-ps-u4 = ResourceFXBuffer
-run = CommandList\RabbitFX\UpdateFXBuffer
-Resource\RabbitFX\SetFXBuffer = ref ResourceFXBuffer
-$\RabbitFX\syncBrightnessOnly = 1
-ps-t17 = ResourceGreen
-run = CommandList\RabbitFX\Run""",
+                "signal_expire": """capture_emission = EmissionSourceGame
+expire_emission = EmissionSourceGame
+material_effects = MaterialGame""",
                 "signal_empty": "material = MaterialSignal",
                 "signal_clear": "capture_emission = EmissionSourceColor\nclear_emission = EmissionSourceColor\nmaterial = MaterialSignal",
                 "signal_missing": "capture_emission = EmissionSourceBuffer\nmaterial = MaterialBuffer",
@@ -814,56 +810,48 @@ run = CommandList\RabbitFX\Run""",
                 "bloom_missing_cutout": "material = MaterialCombo",
                 "bloom_masked": "material = MaterialZero",
                 "bloom_reset": "material = MaterialBloom\nmaterial_effects = null",
-                "migrated_bloom": r"""$\RabbitFX\brightness = 0.25
-Resource\RabbitFX\GlowMap = ref ResourceFaint
-run = CommandList\RabbitFX\Run""",
+                "faint_bloom": "material_effects = MaterialFaintBloom",
                 "occupied": "ps-t90 = ref ResourceAlbedo\nmaterial_effects = MaterialMask",
                 "hue": "material = MaterialHue",
                 "maximum": "material = MaterialMax",
                 "max_zero": "material = MaterialMaxZero",
                 "add_zero": "material = MaterialAddZero",
-                "migrated_discard": r"""$\RabbitFX\brightness = $gain
-Resource\RabbitFX\GlowMap = ref ResourceFaint
-run = CommandList\RabbitFX\Run
-Resource\RabbitFX\DiscardMap = ref ResourceAlbedo
-run = CommandList\RabbitFX\Run
-run = CommandList\RabbitFX\SetTextures""",
-                "migrated_layout": r"""Resource\RabbitFX\MaterialMap = ref ResourceAlbedo
-Resource\RabbitFX\Normalmap = ref ResourceEmpty
-run = CommandList\RabbitFX\SetTextures""",
-                "migrated_inactive": r"""Resource\RabbitFX\GlowMap = ref ResourceGreen
-run = CommandList\RabbitFX\Run""",
-                "migrated_alias": r"""$selected = 85
-if $\RabbitFX\vk_diffuse >= 0
-    ps-t[$\RabbitFX\vk_diffuse] = ref ResourceAlbedo
-    Resource\RabbitFX\Diffuse = ref ps-t85
-    Resource\RabbitFX\Lightmap = null
-    run = CommandList\RabbitFX\SetTextures
+                "discard_map": """material_effects = MaterialVariableGlow
+material_effects = null
+material_textures = MaterialDiscard""",
+                "resolved_slots": "run = CommandListLayout\nmaterial_textures = MaterialResolved",
+                "inactive_glow": "material_effects = MaterialInactiveGlow",
+                "slot_copy": """$selected = 85
+if $selected >= 0
+    ps-t[$selected] = ref ResourceAlbedo
+    ResourceSelectedDiffuse = ref ps-t85
+    run = CommandListBind
 endif""",
-                "migrated_blend": r"""$\RabbitFX\BLENDMODE = $gain
+                "variable_blend": "material_effects = MaterialVariableBlend",
+                "interpolated_hsv": "material_effects = MaterialInterpolated",
+                "variable_glow": "material_effects = MaterialVariableGlow",
+                "scaled_effect": "material_effects = MaterialScaled",
+                "compat_blend": r"""$\RabbitFX\BLENDMODE = $gain
 Resource\RabbitFX\GlowMap = ref ResourceGreen
 run = CommandList\RabbitFX\Run""",
-                "migrated_hsv": r"""$\RabbitFX\h = 240
+                "compat_hsv": r"""$\RabbitFX\h = 240
 $\RabbitFX\s = 0
 $\RabbitFX\v = -100
 $\RabbitFX\brightness = 2
 $\RabbitFX\interpolate = 0.5
 Resource\RabbitFX\GlowMap = ref ResourceRed
 run = CommandList\RabbitFX\Run""",
-                "migrated_slot": r"""$\RabbitFX\brightness = $gain
-ps-t17 = ref ResourceFaint
-run = CommandList\RabbitFX\Run""",
-                "migrated_effect": r"""$\RabbitFX\brightness = 3
+                "compat_effect": r"""$\RabbitFX\brightness = 3
 Resource\RabbitFX\GlowMap = ref ResourceFaint
 run = CommandList\RabbitFX\Run""",
-                "migrated": r"""if DRAW_TYPE > 0
-    Resource\RabbitFX\Diffuse = ref ResourceAlbedo
+                "conditional": """if DRAW_TYPE > 0
+    ResourceSelectedDiffuse = ref ResourceAlbedo
 else
-    Resource\RabbitFX\Diffuse = ref ResourceEmpty
+    ResourceSelectedDiffuse = ref ResourceEmpty
 endif
-run = CommandList\RabbitFX\SetTextures""",
+run = CommandListBind""",
             }
-            if "signal" in case and case != "migrated_signal":
+            if "signal" in case:
                 text(mods / "signals.ini", f"""namespace = Sample
 [EmissionSourceColor]
 red = 1
@@ -939,6 +927,11 @@ hue = 120
 [MaterialProfile]
 layout = TextureLayout\Surface\Body
 material_map = ResourceAlbedo
+
+[MaterialProfilePair]
+layout = TextureLayout\Surface\Body
+material_map = ResourceAlbedo
+lightmap = ResourceEmpty
 
 [MaterialRefresh]
 layout = TextureLayout\Surface\Refresh
@@ -1068,6 +1061,64 @@ cutout = ResourceAlbedo
 [MaterialBody]
 diffuse = ResourceAlbedo
 
+[ResourceSelectedDiffuse]
+[ResourceSelectedNormal]
+[ResourcePendingGlow]
+
+[MaterialSelection]
+diffuse = ResourceSelectedDiffuse optional
+normal = ResourceSelectedNormal optional
+
+[CommandListBind]
+material_textures = MaterialSelection
+ResourceSelectedDiffuse = null
+ResourceSelectedNormal = null
+
+[MaterialVulkan]
+condition = ps->srv_set(ps->srv_sampled(0)) == 1
+diffuse = ResourceSelectedDiffuse optional
+
+[MaterialHelper]
+diffuse = ResourceSelectedDiffuse optional
+diffuse_slot = ps->srv_sampled(0)
+
+[MaterialDiffuseMask]
+diffuse = ResourceMask
+
+[MaterialDiscard]
+discard_map = ResourceAlbedo
+discard_map_slot = ps->srv_sampled(0)
+
+[MaterialResolved]
+condition = $selected >= 0
+material_map = ResourceAlbedo
+material_map_slot = $selected
+normal = ResourceEmpty
+normal_slot = -1
+
+[MaterialInactiveGlow]
+condition = $gain < 0
+emission = ResourceGreen
+
+[MaterialVariableGlow]
+emission = ResourceFaint
+brightness = $gain
+
+[MaterialFaintBloom]
+emission = ResourceFaint
+brightness = 0.25
+
+[MaterialVariableBlend]
+emission = ResourceGreen
+emission_blend = $gain != 0
+
+[MaterialInterpolated]
+emission = ResourceRed
+brightness = 2
+hue = 240
+value = -100
+interpolate = 0.5
+
 [MaterialSelected]
 diffuse = ResourceAlbedo
 diffuse_slot = ps->srv_sampled(0)
@@ -1082,39 +1133,9 @@ normal = ResourceAlbedo
 normal_slot = 128
 
 {trigger}
-{commands[fixture]}
+{commands[case]}
 {draw if api == "vk" and case != "skip" else ""}
 """)
-            if case.startswith("migrated"):
-                source = ["--source", "emission=ps-t17"] if case == "migrated_slot" else []
-                if case == "migrated_signal":
-                    source = ["--source", "emission=ps-t17", "--fx-buffer", f"ResourceFXBuffer=ps-cb0[{6 if api == 'vk' else 1}]"]
-                if case == "migrated_helper" and api != "vk":
-                    source = ["--slot", "diffuse=ps->srv_sampled(0)"]
-                if case == "migrated_discard":
-                    source = ["--slot", "discard_map=ps->srv_sampled(0)"]
-                if case.startswith("migrated_efmi"):
-                    layout = shutil.copy2(harness.parents[1] / "docs/ini-language-extensions/materials/EFMI.ini", mods)
-                    source = ["--layout", layout, "--pass", "RabbitFXMain=1718.1", "--pass", "RabbitFXShadow=1718.2"]
-                if case == "migrated_wwmi_eye":
-                    layout = shutil.copy2(harness.parents[1] / "docs/ini-language-extensions/materials/WWMI.ini", mods)
-                    source = ["--layout", layout, "--pass", "RabbitFXID=1718.1"]
-                if case in ("migrated_wwmi_pass", "migrated_split_pass"):
-                    source = ["--layout", mods / "profile.ini", "--pass", "RabbitFXID=1718.1"]
-                if case == "migrated_bias_special":
-                    source = ["--layout", mods / "samples.ini"]
-                if case == "migrated_bias":
-                    source = ["--layout", mods / "layout.ini", "--pass", "RabbitFXMain=11.1", "--pass", "RabbitFXShadow=11.2"]
-                if case == "migrated_profile":
-                    source = ["--layout", mods / "layout.ini"]
-                if case == "migrated_layout":
-                    source = ["--prepare", "CommandListLayout", "--slot", "material_map=$selected",
-                              "--slot", "normal=-1", "--condition", "$selected >= 0"]
-                if case == "migrated_inactive":
-                    source = ["--condition", "$gain < 0"]
-                if case == "migrated_alias":
-                    source = ["--variable", "vk_diffuse=$selected"]
-                subprocess.run([*converter, "--apply", *source, mods], check=True)
             if case.startswith("compat_"):
                 original = (mods / "case.ini").read_bytes()
             result = execute(exe, options, directory)
@@ -1128,7 +1149,7 @@ normal_slot = 128
                 images[case] = secondary if case.startswith("secondary") else primary
                 if case == "bloom_primary" and secondary != bytes([0, 128, 0, 255]) * 256:
                     raise AssertionError("DX11: second target did not receive the independently scaled glow")
-                if case == "migrated_bloom":
+                if case == "faint_bloom":
                     scale = 1 + 2 ** (-0.138346 * 0.25)
                     pixel = bytes([0, round(85 * scale), 0, round(255 * scale * 0.25)])
                     if primary != bytes([0, 21, 0, 255]) * 256 or secondary != pixel * 256:
@@ -1159,7 +1180,7 @@ normal_slot = 128
             for case in cases:
                 if images[case] != images[expected]:
                     raise AssertionError(f"{api}: {case} differs from {expected}")
-        print(f"{api}: texture selection, restoration, cutout, emission, color and migration passed")
+        print(f"{api}: texture selection, restoration, cutout, emission, color and compatibility passed")
     for api, reference in references.items():
         if reference:
             benchmark(out, api, reference)

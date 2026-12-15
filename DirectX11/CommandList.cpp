@@ -4706,6 +4706,8 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 
 float CommandListOperand::evaluate_shader_bindings(CommandListState *state, const ShaderBindings &bindings)
 {
+	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::SAMPLE_COUNT)
+		return static_cast<float>(bindings.samples.size());
 	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::DISCARD_COUNT)
 		return static_cast<float>(bindings.discard_count);
 	const float argument = shader_target.member_args[0].GetValue(state);
@@ -8231,7 +8233,7 @@ bool CommandListOperand::parse_shader(const wstring* operand, const wstring* ini
 	     mode == ShaderTargetEvaluationMode::SAMPLE_BIAS_RUN || mode == ShaderTargetEvaluationMode::SAMPLE_AFTER_DISCARD ||
 	     mode == ShaderTargetEvaluationMode::SAMPLE_IDENTITY || mode == ShaderTargetEvaluationMode::BRANCH_PAIR ||
 	     mode == ShaderTargetEvaluationMode::OUTPUT_SAMPLE || mode == ShaderTargetEvaluationMode::DISCARD_COUNT ||
-	     mode == ShaderTargetEvaluationMode::MATERIAL_PASS) && Dx12ShaderStageFromType(shader_target.shader_type, &stage))
+	     mode == ShaderTargetEvaluationMode::SAMPLE_COUNT || mode == ShaderTargetEvaluationMode::MATERIAL_PASS) && Dx12ShaderStageFromType(shader_target.shader_type, &stage))
 		G->pending_dxil_access_stages |= 1u << stage;
 	return true;
 }
@@ -10813,6 +10815,7 @@ IniParserResult ShaderTarget::ParseTargetMember(
 		{ L"->branch_pair",    13, ShaderTargetEvaluationMode::BRANCH_PAIR, {{
 			MemberArg::Type::Unsigned, MemberArg::Type::Unsigned
 		}} },
+		{ L"->sample_count",   14, ShaderTargetEvaluationMode::SAMPLE_COUNT },
 		{ L"->target_count",   14, ShaderTargetEvaluationMode::DCL_TARGET_COUNT },
 		{ L"->cb_last_slot",   14, ShaderTargetEvaluationMode::DCL_CB_LAST_SLOT },
 		{ L"->srv_dimension",  15, ShaderTargetEvaluationMode::DCL_SRV_DIMENSION, {{

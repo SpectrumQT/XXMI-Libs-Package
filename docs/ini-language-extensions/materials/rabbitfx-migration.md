@@ -1,7 +1,8 @@
 # Migrating a RabbitFX mod to native materials
 
 If the goal is to run an existing mod, try [automatic compatibility](README.md#rabbitfx-compatibility)
-first. It leaves the INIs intact. Use this guide to publish or maintain a
+first. Install the profile, policy and matching layout in an enabled mod
+directory. The loader leaves the consumer INIs intact. Use this guide to publish or maintain a
 mod that runs without RabbitFX on a DLL with [native materials](README.md).
 
 ## Trace one draw before editing
@@ -151,7 +152,7 @@ a pending resource too and clear it at the same point.
 | --- | --- |
 | `SetTextures` | Apply `material_textures` and consume the pending textures only if the call executes. An empty selection restores the bindings. |
 | `SetTexturesDX12` | Retain the selection for repeated calls. Verify the WWMI layout or every destination slot. |
-| `SetTexturesVulkan` | Retain diffuse, lightmap and normal. For EFMI automatic mapping use `condition = ps->srv_set(ps->srv_sampled(0)) == 1` with the default texture roles. |
+| `SetTexturesVulkan` | Retain diffuse, lightmap and normal. For EFMI automatic mapping use `condition = ps->srv_set(ps->srv_sampled(0)) == 1` with the selectors in [TexturePolicy.ini](TexturePolicy.ini). |
 | `Run` | Apply `material_effects` for the selected emission and/or cutout. Consume those inputs, leaving pending textures alone. |
 | `ColorShift` | Apply `material_color` with `color_mask` and at least one HSV offset. Consume the mask and reset the adjustment parameters. |
 | `ClearTSR`, `CleanTextures` | Restore textures with `material_textures = null`. |

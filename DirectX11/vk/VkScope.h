@@ -35,8 +35,8 @@ void VkScopePrefetchShaderResources(int stage, UINT slots, bool formats_only = f
 // has none.
 struct ShaderBindings;
 struct MaterialMaps {
-	UINT normal = UINT_MAX, light = UINT_MAX;
-	bool resolved = false;
+	uint32_t resolved = 0;
+	uint8_t slots[32];
 };
 MaterialMaps *VkScopeMaterialMaps(const ShaderBindings &bindings);
 const ShaderBindings* VkScopeShaderBindings(int stage);

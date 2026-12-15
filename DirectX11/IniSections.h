@@ -1,6 +1,7 @@
 #pragma once
 
 #include "IniHandler.h"
+#include <functional>
 #include <map>
 #include <optional>
 
@@ -67,6 +68,7 @@ struct RabbitFXProvider {
 	uint64_t lines;
 };
 
-std::wstring ReadIniResource(const wchar_t *name);
+void ResetMaterials(const IniSectionMap &settings);
 IniSections ParseIniDefinitions(std::wstring text);
-void ConfigureRabbitFX(IniSections &sections, std::optional<RabbitFXProvider> provider);
+bool RegisterMaterialBatch(const IniSections &definitions);
+std::function<void()> PrepareRabbitFX(IniSections &sections, std::optional<RabbitFXProvider> provider);

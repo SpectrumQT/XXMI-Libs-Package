@@ -120,6 +120,8 @@ filename = tex_rgba.dds
             shutil.copy2(reference, mods / "RabbitFX.ini")
         elif api == "dxil":
             text(mods / "layout.ini", profile)
+        else:
+            shutil.copy2(fixture / "Mods" / "TexturePolicy.ini", mods)
 
     checksum = None
     for pair in range(5):
@@ -156,6 +158,7 @@ def main():
             parser.error(f"benchmark requires {api} and a RabbitFX.ini file")
     harness = Path(__file__).resolve().parents[1]
     dependencies = harness.parents[1] / "Dependencies"
+    materials = harness.parents[1] / "docs/ini-language-extensions/materials"
     out = args.output.resolve()
     out.mkdir(parents=True)
     scope = args.exe.resolve()
@@ -170,6 +173,7 @@ def main():
         if api != "dx11":
             comparisons["emission"] += ("switch_effect",)
         if api == "vk":
+            comparisons["original"] += ("compat_layout_reject",)
             comparisons["emission"] += ("branch_emission", "compat_zzmi_single", "compat_zzmi_primary")
             comparisons["compat_zzmi_explicit"] = ("compat_zzmi_secondary",)
         if api != "vk":
@@ -183,12 +187,14 @@ def main():
         if api != "dxbc":
             comparisons["color_green"] += ("color_preceding",)
         if api == "dx11":
-            comparisons["original"] += ("compat_effect_consumed", "compat_clear_efmi")
+            comparisons["original"] += ("compat_bad_material", "compat_effect_consumed", "compat_clear_efmi",
+                                        "no_policy", "compat_no_registry", "compat_no_layout", "compat_conflict")
             comparisons["skip"] += ("efmi_pending",)
             comparisons["physical"] += ("efmi_shadow", "efmi_clipped", "wwmi_eye", "branch_pair", "branch_direct",
                                         "compat_efmi", "compat_efmi_compound", "compat_wwmi_eye",
                                         "sample_offset", "sample_output", "compat_clear_wwmi", "automatic_no_params",
-                                        "invalid_roles", "compat_numeric")
+                                        "invalid_roles", "compat_numeric", "compat_package", "policy_role",
+                                        "compat_provider", "explicit_no_policy")
             comparisons["emission"] += ("signal_retained", "compat_zzmi_toon", "compat_zzmi_invalid", "compat_zzmi_empty")
         cases = [*comparisons, *(name for group in comparisons.values() for name in group)]
         if api == "dx11":
@@ -202,7 +208,9 @@ def main():
             profile = {
                 "compat_efmi": "EFMI", "compat_efmi_compound": "EFMI", "compat_clear_efmi": "EFMI",
                 "compat_wwmi_eye": "auto", "compat_wwmi_reset": "WWMI", "compat_clear_wwmi": "WWMI",
-                "compat_custom": "auto", "compat_numeric": "auto", "compat_wwmi_pass": "WWMI",
+                "compat_custom": "auto", "compat_numeric": "auto", "compat_bad_material": "auto", "compat_package": "auto",
+                "compat_no_registry": "generic", "compat_no_layout": "WWMI", "compat_conflict": "auto",
+                "compat_provider": "auto", "compat_layout_reject": "EFMI", "compat_wwmi_pass": "WWMI",
                 "compat_helper": "EFMI" if api == "vk" else "WWMI",
             }.get(case, "ZZMI" if zzmi else "generic" if case.startswith("compat_") else "auto")
             bias = "bias" in case
@@ -217,6 +225,24 @@ def main():
             directory = out / f"{api}-{case}"
             mods = directory / "Mods"
             mods.mkdir(parents=True)
+            if case == "policy_role":
+                text(mods / "policy.ini", """namespace = Sample
+[TexturePolicy]
+slot.fabric = BC5_UNORM 0, R8G8B8A8_UNORM 0
+
+[MaterialFabric]
+fabric = ResourceGreen
+""")
+            elif case not in ("no_policy", "explicit_no_policy", "automatic_disabled"):
+                shutil.copy2(materials / "TexturePolicy.ini", mods)
+            registry = profile != "auto" or case in ("compat_wwmi_eye", "compat_conflict")
+            if registry and case not in ("compat_no_registry", "compat_layout_reject"):
+                shutil.copy2(materials / "RabbitFXProfiles.ini", mods)
+            if (case in ("compat_efmi", "compat_efmi_compound", "compat_wwmi_eye")
+                    or (zzmi and api == "dx11" and case != "compat_zzmi_integer")
+                    or (case == "compat_helper" and api == "vk")):
+                game = "WWMI" if case == "compat_wwmi_eye" else profile
+                shutil.copy2(materials / f"{game}.ini", mods)
             for name in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
                 shutil.copy2(dependencies / name, directory)
             shutil.copy2(args.dll, directory / "d3d11.dll")
@@ -238,7 +264,7 @@ def main():
                     shader = "output"
                 elif case.startswith(("efmi_", "compat_efmi")):
                     shader = "clipped" if case.endswith("_clipped") else "shadow"
-                elif case in ("wwmi_eye", "compat_wwmi_eye"):
+                elif case in ("wwmi_eye", "compat_wwmi_eye", "compat_no_layout"):
                     shader = "eye"
                 elif case in ("compat_zzmi_toon", "compat_zzmi_invalid", "compat_zzmi_empty"):
                     shader = "toon"
@@ -369,7 +395,8 @@ ps-t{slot} = diffuse
 
 supplement = ps->discard_count == 1
 match = ps->sample_after_discard(1, 0) == {slot} && ps->sample_after_discard(1, 1) < 0
-ps-sample2 = special
+sample_range = 0, 2
+ps-sample[ps->sample_count - 1] = special
 ps-sample0 = cutout_map
 ps-bias1 = lightmap
 
@@ -603,16 +630,51 @@ ps-t{slot} = diffuse
 match = ps->srv_sampled(0) == {slot}
 ps-t{slot} = diffuse
 """)
-            if case in ("compat_custom", "compat_numeric"):
+            if case == "compat_conflict":
+                text(mods / "core1.ini", "namespace = WWMIv1\n[CommandListCore]\n")
+                text(mods / "core2.ini", "namespace = EFMIv1\n[CommandListCore]\n")
+                for game in ("WWMI", "EFMI"):
+                    text(mods / f"{game}.ini", f"namespace = {game}_Materials\n[TextureLayoutCharacter]\nmatch = 1\nps-t3 = diffuse\n")
+            if case == "compat_provider":
+                provider = b"namespace = RabbitFX\n[ResourceDiffuse]\n[CommandListSetTextures]\nResourceDiffuse = null\n"
+                (mods / "provider.ini").write_bytes(provider)
                 text(mods / "profile.ini", fr"""namespace = Surface
 [RabbitFXProfile]
 name = Fabric
-core = Surface
+layout = TextureLayout\Surface\Fabric
+provider.fixture = {fnv64(provider)}
+texture.diffuse = albedo
+
+[TextureLayoutFabric]
+match = 1
+ps-t{slot} = albedo
+""")
+            if case == "compat_layout_reject":
+                text(mods / "profile.ini", r"""namespace = EFMI_Materials
+[RabbitFXProfile]
+name = EFMI
+layout = TextureLayout\EFMI_Materials\Character
+texture.diffuse = diffuse
+alternate = SetTexturesVulkan
+alternate_roles = diffuse
+condition = ps->srv_set(ps->srv_sampled(0)) == 1
+[TextureLayoutCharacter]
+match = 0
+ps-t0 = diffuse
+""")
+            if case == "compat_package":
+                text(mods / "core.ini", "namespace = WWMIv1\n[CommandListCore]\n")
+            if case in ("compat_custom", "compat_numeric", "compat_bad_material", "compat_package"):
+                text(mods / "profile.ini", fr"""namespace = Surface
+[RabbitFXProfile]
+name = {"WWMI" if case == "compat_package" else "Fabric"}
+core = {"WWMIv1" if case == "compat_package" else "Surface"}
 layout = TextureLayout\Surface\Fabric
 texture.weave = fabric_mask
 slot.woven = fabric_mask
 pass.surface = 42.0
 filter.surface = 7
+{"bloom_scale = $undefined" if case == "compat_bad_material" else ""}
 
 [TextureLayoutFabric]
 match = ps->srv_sampled(0) == {slot}
@@ -626,7 +688,7 @@ ps-t{slot} = fabric_mask
                 text(mods / "provider.ini", "namespace = RabbitFX\n[ResourceDiffuse]\n[CommandListSetTextures]\nResourceDiffuse = null\n")
             if case.startswith("efmi_") or case == "wwmi_eye":
                 game = "WWMI" if case == "wwmi_eye" else "EFMI"
-                shutil.copy2(harness.parents[1] / f"docs/ini-language-extensions/materials/{game}.ini", mods)
+                shutil.copy2(materials / f"{game}.ini", mods)
                 text(mods / "character.ini", fr"""namespace = Sample
 [MaterialCharacter]
 layout = TextureLayout\{game}_Materials\Character
@@ -650,7 +712,7 @@ run = CommandList\RabbitFX\Run
 run = CommandList\RabbitFX\Clear"""
             draw = "drawindexedinstanced = 3, INSTANCE_COUNT, 0, 0, FIRST_INSTANCE" if api == "vk" else "draw = from_caller"
             if case == "automatic_disabled":
-                text(mods / "policy.ini", "[TexturePolicy]\nautomatic_slots = 0\n")
+                text(mods / "policy.ini", "[TexturePolicy]\nautomatic_slots = 0\nslot.diffuse = sampled 0\n")
             if case == "invalid_roles":
                 text(mods / "invalid.ini", "namespace = A\n[TextureLayoutBad]\nmatch = 1\n" +
                      "".join(f"ps-t{i} = unused{i}\n" for i in range(26)) + "match = 1\n" +
@@ -672,6 +734,15 @@ base_color = ResourceGreen
                 "direct_reordered": "material_textures = MaterialDirect",
                 "direct_reordered_glow": "material = MaterialGreen",
                 "indirect_output": "material_textures = MaterialDirect",
+                "no_policy": "material = MaterialBody",
+                "explicit_no_policy": "material = MaterialSelected",
+                "policy_role": "ps-t3 = ref ResourceMask\nmaterial = MaterialFabric",
+                "compat_no_registry": direct,
+                "compat_no_layout": r"""ps-t2 = ref ResourceRed
+Resource\RabbitFX\Diffuse = ref ResourceGreen
+run = CommandList\RabbitFX\SetTextures""",
+                "compat_conflict": direct,
+                "compat_provider": direct,
                 "automatic_disabled": "material = MaterialBody",
                 "automatic_no_params": "material = MaterialBody",
                 "invalid_roles": "run = CommandListLayout\nmaterial_textures = MaterialResolved",
@@ -722,11 +793,27 @@ endif""",
 run = CommandList\RabbitFX\SetTextures
 if ps != 42 || 4.2e1 != ps
     material_textures = null
+endif
+if ps == 42
+    handling = skip
 endif""",
                 "compat_custom": fr"""Resource\RabbitFX\Weave = ref ResourceAlbedo
 run = CommandList\RabbitFX\SetTextures
 if ps != $\RabbitFX\surface || $\RabbitFX\woven != {slot}
     material_textures = null
+endif""",
+                "compat_package": r"""if ps == 42
+    run = CommandListBindFabric
+endif
+
+[CommandListBindFabric]
+Resource\RabbitFX\Weave = ref ResourceAlbedo
+run = CommandList\RabbitFX\SetTextures""",
+                "compat_layout_reject": direct,
+                "compat_bad_material": r"""if ps == 42
+    Resource\RabbitFX\GlowMap = ref ResourceGreen
+    run = CommandList\RabbitFX\Run
+    ps-t3 = ref ResourceGreen
 endif""",
                 "compat_direct": direct,
                 "compat_fork": direct,
@@ -1073,6 +1160,13 @@ diffuse = ResourceAlbedo
 [MaterialBadLayout]
 layout = TextureLayout\Surface\Invalid
 diffuse = ResourceAlbedo
+""")
+            if case in ("compat_zzmi_toon", "compat_zzmi_secondary"):
+                text(mods / "other.ini", """namespace = Other
+[ResourceGlow]
+filename = green.dds
+[MaterialUnused]
+emission = ResourceGlow
 """)
             if zzmi:
                 text(mods / "case.ini", f"""namespace = Sample

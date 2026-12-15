@@ -15,7 +15,11 @@ captured pixels or checksums against direct bindings, a skipped draw and the
 original scene. It checks automatic slot selection, restoration, conditional
 resource selection, cutout thresholds, emission, alpha, tint, HSV, blend modes,
 output selection, unavailable UVs and occupied effect slots. A custom
-profile maps an additional resource, pass and slot query. The direct
+profile maps an additional resource, pass and slot query. The package
+profile case resolves a pass guard through a nested call. Separate cases
+keep unrelated numeric comparisons intact and reject an invalid generated
+emission material before rewriting its guard. The Vulkan layout rejection
+case uses an alternate helper without a fallback condition. The direct
 output fixture compares the inferred slot with an explicit binding.
 The DXIL case also declares target 3 before target 0 to check both the
 sample query and emission routing. D3D11 checks numeric pass aliases,
@@ -76,7 +80,9 @@ Two further D3D11 cases target a sample with an immediate texel offset
 and a sample that writes directly to a color output when another material
 declares emission blending.
 The Vulkan case samples a 2D array between the biased reads to check
-that only non-array 2D reads count toward either sample index.
+that only non-array 2D reads count toward either sample index. The final
+lookup uses the reflected sample count. D3D11 and Vulkan also check that
+an unrelated emission material leaves the selected bloom output intact.
 The mixed fixture addresses the same texture by absolute and bias index.
 The special map replaces only the final explicit LOD sample.
 A disabled supplement leaves the base map intact. The D3D11 branch
@@ -95,7 +101,10 @@ Compatibility cases leave the original INIs in place and compare directly
 with the same rendered references. They cover immediate and shared texture
 selection, unknown provider preservation, repeated direct helpers, slot
 reads after restoration, optional effect maps, WWMI brightness reset, and
-the embedded WWMI eye and EFMI shadow layouts with a stale provider setting. The timing runs explicitly
+the supplied WWMI eye and EFMI shadow layouts with a stale provider setting.
+D3D11 also checks omitted policies, registries and layouts, conflicting Core
+namespaces, an INI-defined provider fingerprint and a custom role with a
+second format candidate. The timing runs explicitly
 disable automatic compatibility so the legacy reference remains independent.
 
 For a Vulkan timing comparison, add

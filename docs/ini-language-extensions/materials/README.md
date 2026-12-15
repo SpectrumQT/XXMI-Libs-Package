@@ -58,20 +58,12 @@ evaluates to `-1` omits just that role for this pass. Use explicit expressions
 for a known layout, including `ps->srv_sampled(n)` for zero-based sample order
 when available. Sample order can differ between compilers.
 
-| Role | Without a slot expression |
-| --- | --- |
-| `diffuse` | First recorded texture access, if it is Texture2D |
-| `lightmap` | First subsequent BC7_UNORM Texture2D |
-| `normal` | First subsequent BC5_UNORM Texture2D, falling back to the second BC7_UNORM |
-| Any custom texture role | An explicit slot or a shared layout is required |
-
-Layouts and material sections register texture roles at load time. Role names
+A texture role needs an explicit slot, a shared layout, or a selector in
+`[TexturePolicy]`. The DLL has no predefined texture roles. Role names
 are case insensitive and use letters, digits and underscores. Avoid reserved
-material fields, effect names and the `_slot` suffix. Up to 29 distinct texture
-roles can be registered per configuration, including the three automatic
-roles. Rejected layouts and materials do not count toward this limit.
-Existing names such as `material_map`, `rain` and `char_fx0` work without
-changes. A new role needs no DLL update.
+material fields, effect names and the `_slot` suffix. Up to 29 texture
+roles can be registered per configuration, including automatic roles.
+Rejected layouts and materials do not count toward this limit.
 
 ```ini
 [MaterialFabric]
@@ -79,20 +71,38 @@ fabric_mask = ResourceFabric
 fabric_mask_slot = ps->srv_sampled(1)
 ```
 
-Format selection stops at a change of descriptor set. These defaults are
-heuristics. A shader can read a lookup table or a mask before its albedo.
-Use explicit slots or conditions when that happens. On Vulkan the format
-query uses the original game view. Other APIs use the current view.
+### Automatic selection
 
-The global [TexturePolicy.ini](TexturePolicy.ini) contains the built-in
-defaults. Override individual keys in `[TexturePolicy]` in an included INI.
-Automatic texture selection also works with `ini_params = -1`.
-Set `automatic_slots = 0` to require explicit slots or a layout. Required
-roles without a destination reject the binding. Optional roles are omitted.
-`lightmap_format` and `normal_format` must be distinct DXGI formats.
-`normal_fallback = 0` disables the second lightmap-format lookup for normals.
-`bloom_falloff` and `signal_power` set the constants of the default bloom and
-captured-intensity curves. An explicit material `bloom_scale` takes precedence.
+Include [TexturePolicy.ini](TexturePolicy.ini) once in the mod directory
+to use the supplied selectors, or define your own in a mod INI.
+
+```ini
+[TexturePolicy]
+automatic_slots = 1
+slot.diffuse = sampled 0
+format_start = 1
+slot.lightmap = BC7_UNORM 0
+slot.normal = BC5_UNORM 0, BC7_UNORM 1
+```
+
+`slot.<role>` tries comma-separated candidates from left to right.
+`sampled N` selects entry N in the shader's list of distinct sampled
+registers. `FORMAT N` selects matching Texture2D number N in sample order.
+Both indices start at zero. Format searches start at `format_start`
+(default 0) and stop on a change from the first descriptor set. Vulkan
+checks the original game view. Other APIs check the current view.
+
+In this example the first sampled register supplies diffuse if it is
+Texture2D. The search after that entry selects the first BC7_UNORM for lightmap and the first
+BC5_UNORM for normal. If BC5_UNORM is absent, normal uses the second
+BC7_UNORM. A shader can read a mask before its albedo. Check the sample
+order before choosing these rules.
+
+Selectors work with `ini_params = -1`. Without a selector or with
+`automatic_slots = 0`, a material that omits both its layout and a role's
+slot is invalid. Explicit slots and layouts work without a policy file.
+For older policies, replace `lightmap_format`, `normal_format` and
+`normal_fallback` with the ordered `slot.<role>` selectors shown above.
 
 Append `optional` to a texture role for a conditional resource, for example
 `normal = ResourceSelectedNormal optional`. If the source is empty or automatic
@@ -282,7 +292,10 @@ ps-t[ps->sample_after_discard(ps->discard_count, 0)] = diffuse
 
 This query includes repeated samples, explicit LODs, gradients and biased
 samples. It excludes comparisons, gathers and loads. A missing sample or
-an invalid index returns -1. `ps->discard_count` counts static discard instructions
+an invalid index returns -1. `ps->sample_count` counts the same Texture2D
+instructions before filtering by discard count. For a nonempty sequence,
+`ps->sample_count - 1` selects the final lookup.
+`ps->discard_count` counts static discard instructions
 (including kill, terminate and demote in SPIR-V). The counts describe the
 shader code, regardless of which branches a particular pixel takes.
 
@@ -368,8 +381,8 @@ Install the material before starting the game to include shaders
 created at startup. Texture-only configs do not install pixel effects.
 
 The built-in shader patches wrap UVs and read mip 0 without filtering.
-For a different game layout, set the following options in the importer's
-`d3dx.ini`. These settings apply to all materials in the profile.
+The following global settings can be supplied in a mod INI or in
+`d3dx.ini`. They apply to all materials in the configuration.
 
 ```ini
 [Rendering]
@@ -390,8 +403,10 @@ To override the default, `material_uv = N` for N from 0 to 30 reads xy of
 D3D input register v(N+1) or Vulkan location N. Check the input register
 or location in the shader. The register can differ from the TEXCOORD index.
 Vulkan accepts float2 and float4 inputs.
-`material_slot` accepts 2–127. The DLL allocates pixel SRVs downwards from
-this slot for the enabled effects, skipping the IniParams register and
+`material_slot` accepts 2–127. The `[Rendering]` value takes precedence
+over `[TexturePolicy] material_slot`. The supplied policy starts at 90.
+With neither value specified, allocation starts at the API limit of 127.
+The DLL allocates pixel SRVs downwards from the selected slot for the enabled effects, skipping the IniParams register and
 texture slots declared by pixel ShaderRegex groups.
 IniParams must be enabled. A conflict with a declared game texture or
 an existing command-list binding prevents that material from applying.
@@ -457,14 +472,16 @@ When `material_bloom_target` is omitted, the ZZMI RabbitFX adapter requests
 `bloom_target = 1` in its emission materials. D3D11 and D3D12 require a
 `float4` secondary output. Vulkan requires a direct `float4` store in the
 entry point. If the secondary output is missing or incompatible, the
-shader keeps primary emission. This automatic selection applies only when all
-emission materials request the same secondary target and none uses
-`emission_source`. Otherwise only the primary output is used.
+shader keeps primary emission. Automatic selection groups emission materials by
+secondary target. Each group uses its own texture slot and parameter block.
+A material that omits `bloom_target`, chooses the primary target or uses
+`emission_source` keeps primary emission only. A global `material_bloom_target`
+setting takes precedence for every group.
 
 Both outputs share one emission sample and one HSV calculation. Let
 `C` be the adjusted RGB multiplied by map alpha and the channel multipliers,
-and `B` the brightness. The default coefficient `S = 1 + exp2(-0.138346 * B)`
-matches the ZZMI RabbitFX soft cap. A material can set `bloom_scale` to
+and `B` the brightness. The supplied policy sets `bloom_falloff = 0.138346`
+for `S = 1 + exp2(-0.138346 * B)`. Without `bloom_falloff`, S is 1. A material can set `bloom_scale` to
 replace this curve. Before blending, primary RGB is `C * B`, bloom RGB is
 `C * S` and bloom alpha is `B * S`. Maximum and additive blending include
 the bloom alpha. A zero map alpha preserves both original outputs.
@@ -528,8 +545,9 @@ down to 1 if necessary and keeps the map alpha. For blend modes 1 and 2,
 it takes the higher of map and source RGB per channel before applying the
 material's HSV adjustment and output blending. Use `sync_brightness_only = 1`
 to keep the map RGB. With material brightness 1, the captured intensity
-controls the gain. Other brightness values use the RabbitFX logarithmic
-intensity curve. An empty or black source suppresses emission only.
+controls the gain. The supplied `[TexturePolicy]` sets `signal_power = 0.05`
+for the RabbitFX logarithmic intensity curve. Omitting it or setting it
+to zero multiplies captured intensity by material brightness directly. An empty or black source suppresses emission only.
 
 `material_effects = null` restores the draw's bindings. The captured color
 survives until the next successful capture, a configuration reload, or
@@ -546,9 +564,23 @@ increase the delay. Deferred contexts cannot capture a D3D11 constant.
 
 ## RabbitFX compatibility
 
-The DLL can resolve existing RabbitFX calls at startup and on F10 without
-editing mod files or running Python. Keep the original mod INIs. No profile
-file is required with a recognized Core. These are the defaults in `d3dx.ini`:
+The DLL reads compatibility data from enabled INIs at startup and on F10.
+To use the supplied rules, place the following files together in one
+enabled directory such as `Mods/NativeMaterials/`.
+
+- [RabbitFXProfiles.ini](RabbitFXProfiles.ini) declares provider fingerprints,
+  Core names, pass aliases, texture roles, cleanup commands and effect options.
+- [TexturePolicy.ini](TexturePolicy.ini) supplies automatic role selectors,
+  the material slot limit and effect curves.
+- Install the matching layout, [ZZMI.ini](ZZMI.ini), [WWMI.ini](WWMI.ini)
+  or [EFMI.ini](EFMI.ini). Keep one copy of each section.
+
+Keep the original consumer INIs. Existing installations that previously used
+embedded profiles also need the external files. Without a profile the DLL
+leaves RabbitFX commands untouched. A mod with explicit native materials
+needs only the layouts and policies it references.
+
+The following settings are optional.
 
 ```ini
 [Rendering]
@@ -558,18 +590,16 @@ material_profile = auto
 
 | Setting | Behavior |
 | --- | --- |
-| `auto` | Translate supported calls after includes are resolved and before resources, commands and ShaderRegex groups are registered. |
+| `auto` | Prepare resources after includes and translate calls after validating the selected layout and generated materials. |
 | `audit` | Report eligibility to the info log, leaving the original commands active. An original provider is needed to render its calls. |
 | `off` | Skip compatibility processing, including the virtual namespace. Explicit native materials still work. |
 
-Automatic profile selection recognizes the active `ZZMIv1`, `WWMIv1` and
-`EFMIv1` Core namespaces and reviewed RabbitFX packages. Multiple conflicting
-signals prevent activation. Set `material_profile` to `ZZMI`, `WWMI` or
-`EFMI` to choose explicitly. The optional `generic` setting uses the
-default texture heuristics above for mods without a provider. It has no
-game-specific pass mapping. An enabled `TextureLayout\<game>_Materials\Character`
-section overrides the corresponding built-in layout. Check its rules and
-filter indices when updating it.
+Automatic selection matches an active `core` namespace or a provider
+fingerprint declared in an included profile. Conflicting matches prevent
+translation. To select by name, set `material_profile` to the profile's
+`name`. The supplied `generic` profile requires explicit selection and
+uses the policy selectors without a layout. It has no provider fingerprints.
+An installed provider must match a fingerprint even for explicit selection.
 
 When the RabbitFX namespace is absent, the loader supplies the required
 resources, parameters and entry points in memory. With an installed provider,
@@ -593,26 +623,31 @@ helpers retain the selection. Reads of `vk_diffuse`, `vk_lightmap` and
 `vk_normalmap` refer to the current material binding. Comparisons such as
 `ps == $\RabbitFX\RabbitFXMain` and `ps != $\RabbitFX\RabbitFXShadow`
 use the selected layout, including inside compound `if` and `elif`
-conditions. The corresponding numeric filters are translated
-only within consumer namespaces. Avoid reusing those filter values for
-unrelated comparisons there.
+conditions. Numeric pass comparisons are translated when the branch
+controls a supported RabbitFX call, including through nested command lists.
+A guard immediately following a call can also undo the binding with
+`material_textures = null` as its first command. Other numeric comparisons
+keep their original meaning.
 
 An unknown or duplicated provider, unsupported shared reference (including
 ERun and custom FXBuffer flows), or unresolved profile keeps the original
 configuration. The decision covers the shared namespace because legacy
 shader groups affect multiple mods. Without a provider, unsupported references
 still require the original RabbitFX. Check the `RabbitFX:` entries in the
-info log before removing a provider. Activation verifies the command
-interface only. It cannot guarantee matching shader variants or identical
+info log before removing a provider. Invalid layouts or generated materials
+leave the original provider commands and shader groups in place. Audit mode
+checks the call interface without installing or compiling the adapter.
+Activation cannot guarantee matching shader variants or identical
 game-specific shadows, glow, menu state or other effects. Use `off` and the
 original provider to compare the same scene.
 
 ### Adding a profile
 
-The DLL embeds [RabbitFXProfiles.ini](RabbitFXProfiles.ini). To support an
-additional Core without an installed RabbitFX provider, include a separate
-INI with a unique profile name and a fully qualified layout. Do not install
-the embedded registry as a mod. The following example maps the consumer's
+Declare each profile in a separate `[RabbitFXProfile...]` section with a
+unique name. Its layout can be in the same file or in a different mod INI.
+Use the fully qualified layout name. Only include profiles from trusted
+sources. Their fingerprints authorize replacement of provider commands.
+The following example maps the consumer's
 `Weave` resource to a custom role. Replace the sample condition and slot
 with the intended shader layout.
 
@@ -639,18 +674,33 @@ for automatic detection. `pass.surface` maps the legacy comparison
 `ps == $\RabbitFX\surface` to the layout's `filter_index`. A numeric
 comparison such as `ps == 42.0` uses the same mapping as `ps == 42`.
 The filter defaults to the pass value. A read of `$\RabbitFX\woven` queries the
-bound slot. The standard Diffuse, LightMap and NormalMap aliases are
-available in every profile.
+bound slot. Declare each texture alias with `texture.<resource> = role`
+and each slot query with `slot.<variable> = role`. The supplied profiles
+declare Diffuse, LightMap, NormalMap and their corresponding slot queries.
 
-`retain` names a helper that keeps selected textures across calls.
-`alternate` and `condition` select an additional helper and a draw-time
-condition for the three automatic roles. Conditional selections stay
-shared. `reset = post` defers the brightness and interpolation reset.
-`clear = effects` preserves textures on Clear and resets effect parameters.
-`bloom_target` and `bloom_scale` apply to generated emission materials.
-Provider fingerprints and passthrough rules are restricted to the embedded
-registry. Conflicting selections and unrecognized providers retain the
-original commands.
+| Profile setting | Meaning |
+| --- | --- |
+| `retain` | Name of a texture helper that keeps selections across calls |
+| `alternate`, `alternate_roles`, `condition` | Helper name, space-separated roles with automatic selectors, and draw condition for the alternate binding |
+| `fallback` | Also allow ordinary SetTextures to use the alternate binding on an unmatched layout when this expression and `condition` are true |
+| `reset = post` | Defer the brightness and interpolation reset to the post phase |
+| `cleanup.<command>` | Restore `textures`, `effects` (including color), or `all`. Use `reset_effects` to restore effects and reset HSV, brightness and interpolation while retaining textures |
+| `bloom_target`, `bloom_scale` | Secondary output and scale for generated emission materials |
+| `provider.<label>` | 16-digit hexadecimal file fingerprint of an accepted provider |
+| `lines.<label>` | 16-digit hexadecimal normalized line fingerprint of an accepted provider |
+| `passthrough.<name>` | Preserve a provider `variable`, `command` or `shaderregex` group prefix |
+
+The supplied EFMI `fallback` requires an indexed instanced draw.
+When replacing the layout, remove `fallback` from its profile to enforce
+the new layout on every ordinary call. Direct calls to the alternate
+helper check only `condition`.
+
+The file fingerprint uses the project's `fnv_64_buf` (FNV-1 starting
+at zero) on UTF-8 bytes after BOM removal and CRLF conversion to LF.
+The line fingerprint uses the same running hash over each retained
+UTF-16LE line including a terminating wide zero. Trim spaces and tabs
+and skip blank lines and full-line comments before hashing. Only register
+a provider after verifying its command interface and shader groups.
 
 ## Migrating RabbitFX
 

@@ -20,18 +20,19 @@ struct Pass {
 	float value = 0;
 };
 
+enum class Cleanup { All, Textures, Effects, ResetEffects };
+
 struct Profile {
 	wstring name, core, layout;
-	wstring retain, alternate, condition;
+	wstring retain, alternate, condition, fallback;
 	wstring bloom_target, bloom_scale;
-	IniSectionMap textures{{L"diffuse", L"diffuse"}, {L"normalmap", L"normal"}, {L"lightmap", L"lightmap"}};
+	IniSectionMap textures, slots;
+	IniSectionSet alternate_roles;
 	std::map<wstring, Pass, WStringInsensitiveLess> passes;
-	IniSectionMap slots{{L"vk_diffuse", L"diffuse"}, {L"vk_normalmap", L"normal"}, {L"vk_lightmap", L"lightmap"}};
+	std::map<wstring, Cleanup, WStringInsensitiveLess> cleanup;
 	IniSectionSet variables, commands, preserved_groups;
 	bool post_reset = false;
-	bool clear_effects = false;
 	bool reviewed = false;
-	bool embedded = false;
 };
 
 struct Usage {
@@ -72,11 +73,10 @@ bool identifier(wchar_t c)
 	return iswalnum(c) || c == L'_';
 }
 
-bool parse_profile(const IniSection &section, bool embedded, const std::optional<RabbitFXProvider> &provider, Profile &profile)
+bool parse_profile(const IniSection &section, const std::optional<RabbitFXProvider> &provider, Profile &profile)
 {
 	if (section.kv_vec.size() != section.kv_map.size())
 		return false;
-	profile.embedded = embedded;
 	for (const auto &[key, value] : section.kv_map) {
 		const auto field = lower(key);
 		const auto dot = field.find(L'.');
@@ -88,10 +88,23 @@ bool parse_profile(const IniSection &section, bool embedded, const std::optional
 		else if (field == L"layout") profile.layout = value;
 		else if (field == L"retain") profile.retain = lower(value);
 		else if (field == L"alternate") profile.alternate = lower(value);
-		else if (field == L"condition") profile.condition = value;
+		else if (field == L"alternate_roles") {
+			std::wistringstream roles(lower(value));
+			for (wstring role; roles >> role;)
+				if (!profile.alternate_roles.insert(role).second)
+					return false;
+		} else if (field == L"condition") profile.condition = value;
+		else if (field == L"fallback") profile.fallback = value;
 		else if (field == L"reset" && iequals(value, L"post")) profile.post_reset = true;
-		else if (field == L"clear" && iequals(value, L"effects")) profile.clear_effects = true;
-		else if (field == L"bloom_target" && value.size() == 1 && value[0] >= L'0' && value[0] <= L'7')
+		else if (field.starts_with(L"cleanup.")) {
+			if (name == L"settextures" || name == L"run" || name == L"colorshift")
+				return false;
+			if (iequals(value, L"all")) profile.cleanup.emplace(name, Cleanup::All);
+			else if (iequals(value, L"textures")) profile.cleanup.emplace(name, Cleanup::Textures);
+			else if (iequals(value, L"effects")) profile.cleanup.emplace(name, Cleanup::Effects);
+			else if (iequals(value, L"reset_effects")) profile.cleanup.emplace(name, Cleanup::ResetEffects);
+			else return false;
+		} else if (field == L"bloom_target" && value.size() == 1 && value[0] >= L'0' && value[0] <= L'7')
 			profile.bloom_target = value;
 		else if (field == L"bloom_scale") profile.bloom_scale = value;
 		else if (field.starts_with(L"texture.")) {
@@ -111,15 +124,15 @@ bool parse_profile(const IniSection &section, bool embedded, const std::optional
 				pass.value = number;
 			} else
 				pass.filter = value;
-		} else if (embedded && field.starts_with(L"passthrough.")) {
+		} else if (field.starts_with(L"passthrough.")) {
 			if (value == L"variable") profile.variables.insert(name);
 			else if (value == L"command") profile.commands.insert(name);
 			else if (value == L"shaderregex") profile.preserved_groups.insert(name);
 			else return false;
-		} else if (embedded && (field.starts_with(L"provider.") || field.starts_with(L"lines."))) {
+		} else if (field.starts_with(L"provider.") || field.starts_with(L"lines.")) {
 			wchar_t *end;
 			const auto hash = wcstoull(value.c_str(), &end, 16);
-			if (*end || !hash || value.size() != 16)
+			if (*end || !hash || value.size() != 16 || value.find_first_not_of(L"0123456789abcdefABCDEF") != wstring::npos)
 				return false;
 			if (provider && hash == (field.starts_with(L"provider.") ? provider->file : provider->lines))
 				profile.reviewed = true;
@@ -133,6 +146,9 @@ bool parse_profile(const IniSection &section, bool embedded, const std::optional
 	for (const auto &[name, role] : profile.slots)
 		if (!roles.contains(role))
 			return false;
+	for (const auto &role : profile.alternate_roles)
+		if (!roles.contains(role))
+			return false;
 	std::set<float> indices;
 	for (auto &[name, pass] : profile.passes) {
 		if (pass.index.empty() || !indices.insert(pass.value).second)
@@ -140,8 +156,10 @@ bool parse_profile(const IniSection &section, bool embedded, const std::optional
 		if (pass.filter.empty())
 			pass.filter = pass.index;
 	}
-	return !profile.name.empty() && (profile.layout.empty() ? embedded && profile.passes.empty() : starts_with(profile.layout, L"TextureLayout")) &&
-		profile.alternate.empty() == profile.condition.empty() &&
+	return !profile.name.empty() && (profile.layout.empty() ? profile.passes.empty() && profile.fallback.empty() : starts_with(profile.layout, L"TextureLayout")) &&
+		profile.alternate.empty() == profile.condition.empty() && profile.alternate.empty() == profile.alternate_roles.empty() &&
+		(profile.fallback.empty() || !profile.alternate.empty()) &&
+		!profile.cleanup.contains(profile.retain) && !profile.cleanup.contains(profile.alternate) &&
 		(profile.retain.empty() || profile.retain != profile.alternate);
 }
 
@@ -160,7 +178,7 @@ bool inspect(const IniLine &line, const Profile &profile, bool installed, Usage 
 		if (installed && profile.commands.contains(name))
 			return true;
 		if (name != L"settextures" && name != L"run" && name != L"colorshift" &&
-			name != L"clear" && name != L"cleartsr" && name != L"clean" && name != L"cleantextures" &&
+			!profile.cleanup.contains(name) &&
 			name != profile.retain && name != profile.alternate)
 			return false;
 		if (name == L"settextures" || name == profile.retain || name == profile.alternate) {
@@ -175,8 +193,7 @@ bool inspect(const IniLine &line, const Profile &profile, bool installed, Usage 
 		const auto name = lhs.substr(resource_prefix.size());
 		if (auto map = profile.textures.find(name); map != profile.textures.end()) {
 			usage.maps.emplace(*map);
-			usage.alternate |= !profile.condition.empty() &&
-				(map->second == L"diffuse" || map->second == L"normal" || map->second == L"lightmap");
+			usage.alternate |= profile.alternate_roles.contains(map->second);
 			++usage.assignments;
 			usage.direct &= lhs == key && value.starts_with(L"ref resource") &&
 				value.find_first_of(L" \t", 4) == wstring::npos;
@@ -254,7 +271,7 @@ void redirect_slots(wstring &text, const Profile &profile)
 		text = result.append(text, copied);
 }
 
-bool rewrite_pass_comparisons(CommandListEvaluatable *node, const Profile &profile, const wstring &layout, wstring &expression)
+bool rewrite_pass_comparisons(CommandListEvaluatable *node, const Profile &profile, const wstring &layout, wstring &expression, bool numeric)
 {
 	auto *op = dynamic_cast<CommandListOperator *>(node);
 	if (!op)
@@ -266,7 +283,7 @@ bool rewrite_pass_comparisons(CommandListEvaluatable *node, const Profile &profi
 		auto *pass = shader == left ? right : left;
 		for (const auto &[name, mapping] : profile.passes) {
 			if (pass->token != wstring(variable_prefix) + name &&
-			    (pass->type != ParamOverrideType::VALUE || pass->val != mapping.value))
+			    (!numeric || pass->type != ParamOverrideType::VALUE || pass->val != mapping.value))
 				continue;
 			if (op->token != L"==" && op->token != L"!=")
 				return false;
@@ -277,23 +294,116 @@ bool rewrite_pass_comparisons(CommandListEvaluatable *node, const Profile &profi
 		}
 	}
 	// Edit the right subtree first so the original token offsets stay valid.
-	return rewrite_pass_comparisons(op->rhs.get(), profile, layout, expression) &&
-		(!op->lhs || rewrite_pass_comparisons(op->lhs.get(), profile, layout, expression));
+	return rewrite_pass_comparisons(op->rhs.get(), profile, layout, expression, numeric) &&
+		(!op->lhs || rewrite_pass_comparisons(op->lhs.get(), profile, layout, expression, numeric));
 }
 
-bool translate_guard(wstring &line, const Profile &profile, const wstring &layout)
+bool translate_guard(wstring &line, const Profile &profile, const wstring &layout, bool numeric)
 {
 	const size_t start = line.starts_with(L"if ") ? 3 : line.starts_with(L"elif ") ? 5 : line.starts_with(L"else if ") ? 8 : 0;
 	if (start && line.contains(L"ps")) {
 		auto expression = line.substr(start);
 		auto tree = CommandListExpression::parse_unbound(expression);
-		if (!tree || !rewrite_pass_comparisons(tree.get(), profile, layout, expression))
+		if (!tree || !rewrite_pass_comparisons(tree.get(), profile, layout, expression, numeric))
 			return false;
 		line.replace(start, wstring::npos, expression);
 	}
 	return std::ranges::none_of(profile.passes, [&](const auto &pass) {
 		return line.contains(wstring(variable_prefix) + pass.first);
 	});
+}
+
+// Walk the reverse call graph so aliases and cycles don't require repeated scans.
+std::unordered_set<const IniLine *> rabbitfx_calls(const IniSections &sections, const Usage &usage)
+{
+	struct Caller {
+		const wstring *section;
+		const IniLine *line;
+	};
+	std::unordered_multimap<wstring, Caller, WStringInsensitiveHash, WStringInsensitiveEquality> callers;
+	for (const auto &[id, section] : sections) {
+		if (iequals(section.ini_namespace, L"RabbitFX"))
+			continue;
+		for (const auto &line : section.kv_vec) {
+			if (!iequals(line.first, L"run") && !iequals(line.first, L"pre run") && !iequals(line.first, L"post run"))
+				continue;
+			if (!starts_with(line.second, L"CommandList"))
+				continue;
+			wstring local;
+			if (!get_namespaced_section_name_lower(&line.second, &line.ini_namespace, &local) || !sections.contains(local))
+				local = line.second;
+			callers.emplace(std::move(local), Caller{&id, &line});
+		}
+	}
+	std::unordered_set<const IniLine *> calls;
+	IniSectionSet visited;
+	std::vector<wstring> work;
+	for (const auto &name : usage.commands)
+		work.push_back(wstring(command_prefix) + name);
+	while (!work.empty()) {
+		auto id = std::move(work.back());
+		work.pop_back();
+		if (!visited.insert(id).second)
+			continue;
+		const auto [first, last] = callers.equal_range(id);
+		for (auto it = first; it != last; ++it) {
+			calls.insert(it->second.line);
+			work.push_back(*it->second.section);
+		}
+	}
+	return calls;
+}
+
+bool plan_guards(IniSections &sections, const Profile &profile, const Usage &usage,
+		std::vector<std::pair<IniLine *, wstring>> &guards)
+{
+	if (profile.passes.empty())
+		return true;
+	const auto calls = rabbitfx_calls(sections, usage);
+	for (auto &[id, section] : sections) {
+		if (iequals(section.ini_namespace, L"RabbitFX"))
+			continue;
+		// A guard controls the rest of its if/elif/else chain, including nested calls.
+		std::vector<bool> controlled;
+		auto &lines = section.kv_vec;
+		for (size_t i = lines.size(); i-- > 0;) {
+			auto &line = lines[i];
+			const auto &raw = line.raw_line;
+			if (iequals(raw, L"endif")) {
+				controlled.push_back(false);
+				continue;
+			}
+			const bool first = starts_with(raw, L"if ");
+			const bool guard = first || starts_with(raw, L"elif ") || starts_with(raw, L"else if ");
+			bool numeric = false;
+			if (!controlled.empty()) {
+				if (calls.contains(&line))
+					controlled.back() = true;
+				if (guard)
+					numeric = controlled.back();
+				if (first) {
+					controlled.pop_back();
+					if (numeric && !controlled.empty())
+						controlled.back() = true;
+					// A pass check can also undo the immediately preceding binding.
+					if (i && calls.contains(&lines[i - 1]) && i + 1 < lines.size() &&
+					    iequals(lines[i + 1].first, L"material_textures") && iequals(lines[i + 1].second, L"null"))
+						numeric = true;
+				}
+			}
+			if (!numeric && (!usage.consumers.contains(line.ini_namespace) || !mentions_rabbitfx(raw)))
+				continue;
+			auto rewritten = lower(raw);
+			if (!translate_guard(rewritten, profile, profile.layout, numeric)) {
+				LogWarning("RabbitFX: unsupported pass condition in [%S] %S, preserving original commands\n",
+					id.c_str(), raw.c_str());
+				return false;
+			}
+			if (!iequals(rewritten, raw))
+				guards.emplace_back(&line, std::move(rewritten));
+		}
+	}
+	return true;
 }
 
 struct DirectCall {
@@ -362,37 +472,37 @@ std::vector<DirectCall> plan_direct(IniSections &sections, const Usage &usage, c
 	return calls;
 }
 
-void apply_direct(IniSections &sections, std::vector<DirectCall> &calls)
+void apply_direct(std::vector<DirectCall> &calls)
 {
 	for (auto &batch : std::views::reverse(calls)) {
-		wstring qualified;
-		get_namespaced_section_name_lower(&batch.name, &batch.material.ini_namespace, &qualified);
-		sections.emplace(qualified, std::move(batch.material));
 		auto &lines = batch.section->kv_vec;
 		replace_line(lines[batch.end], L"material_textures", batch.name);
 		lines.erase(lines.begin() + batch.first, lines.begin() + batch.end);
 	}
 }
 
-wstring adapter(const Usage &usage, const Profile &profile, bool installed, bool direct)
+void declare_resources(const Usage &usage, const Profile &profile)
+{
+	std::wostringstream out;
+	out << L"namespace = RabbitFX\n";
+	out << L"[Constants]\nglobal $h = 0\nglobal $s = 0\nglobal $v = 0\nglobal $brightness = 1\n"
+		L"global $interpolate = 1\nglobal $blendmode = 0\n";
+	for (const auto &[name, pass] : profile.passes)
+		out << L"global $" << name << L" = " << pass.index << L"\n";
+	if (usage.glow)
+		out << L"[ResourceGlowMap]\n";
+	if (usage.mask)
+		out << L"[ResourceFXMap]\n";
+	for (const auto &[name, role] : usage.maps)
+		out << L"[Resource" << name << L"]\n";
+	ParseIniExcerpt(out.str());
+}
+
+IniSections adapter(const Usage &usage, const Profile &profile, bool direct)
 {
 	const auto &layout = profile.layout;
 	std::wostringstream out;
 	out << L"namespace = RabbitFX\n";
-	if (!installed) {
-		out << L"[Constants]\nglobal $h = 0\nglobal $s = 0\nglobal $v = 0\nglobal $brightness = 1\n"
-			L"global $interpolate = 1\nglobal $blendmode = 0\n";
-		for (const auto &[name, pass] : profile.passes)
-			out << L"global $" << name << L" = " << pass.index << L"\n";
-		if (usage.glow)
-			out << L"[ResourceGlowMap]\n";
-		if (usage.mask)
-			out << L"[ResourceFXMap]\n";
-		if (!direct)
-			for (const auto &[name, role] : usage.maps)
-				out << L"[Resource" << name << L"]\n";
-	}
-
 	const auto &commands = usage.commands;
 	if (usage.calls && !direct) {
 		if (!usage.maps.empty()) {
@@ -402,10 +512,10 @@ wstring adapter(const Usage &usage, const Profile &profile, bool installed, bool
 			for (const auto &[name, role] : usage.maps)
 				out << role << L" = Resource" << name << L" optional\n";
 		}
-		if (usage.alternate) {
+		if (usage.alternate && (commands.contains(profile.alternate) || !profile.fallback.empty())) {
 			out << L"[MaterialAlternate]\ncondition = " << profile.condition << L"\n";
 			for (const auto &[name, role] : usage.maps)
-				if (role == L"diffuse" || role == L"normal" || role == L"lightmap")
+				if (profile.alternate_roles.contains(role))
 					out << role << L" = Resource" << name << L" optional\n";
 		}
 		for (const auto &name : commands) {
@@ -414,10 +524,11 @@ wstring adapter(const Usage &usage, const Profile &profile, bool installed, bool
 			out << L"[CommandList" << name << L"]\n";
 			if (usage.maps.empty())
 				out << L"material_textures = null\n";
-			else if (usage.alternate && name == profile.alternate)
-				out << L"material_textures = MaterialAlternate\n";
-			else if (usage.alternate)
-				out << L"if " << profile.condition << L"\nmaterial_textures = MaterialAlternate\nelse\nmaterial_textures = MaterialTextures\nendif\n";
+			else if (name == profile.alternate)
+				out << (usage.alternate ? L"material_textures = MaterialAlternate\n" : L"material_textures = null\n");
+			else if (usage.alternate && name == L"settextures" && !profile.fallback.empty())
+				out << L"if (" << profile.fallback << L") && ps->material_pass(" << layout << L") == 0 && (" << profile.condition
+					<< L")\nmaterial_textures = MaterialAlternate\nelse\nmaterial_textures = MaterialTextures\nendif\n";
 			else
 				out << L"material_textures = MaterialTextures\n";
 			if (name == L"settextures")
@@ -473,65 +584,139 @@ wstring adapter(const Usage &usage, const Profile &profile, bool installed, bool
 		if (usage.blend)
 			out << L"$blendmode = 0\n";
 	}
-	for (auto name : { L"clear", L"cleartsr", L"clean", L"cleantextures" }) {
+	for (const auto &[name, action] : profile.cleanup) {
 		if (!commands.contains(name))
 			continue;
 		out << L"[CommandList" << name << L"]\n";
-		const bool textures_only = iequals(name, L"cleantextures") || iequals(name, L"cleartsr");
-		const bool effects_only = profile.clear_effects && iequals(name, L"clear");
-		if (usage.calls && !effects_only && !iequals(name, L"clean"))
+		if (usage.calls && (action == Cleanup::All || action == Cleanup::Textures))
 			out << L"material_textures = null\n";
-		if (textures_only)
+		if (action == Cleanup::Textures)
 			continue;
-		if (effects_only)
+		if (action == Cleanup::ResetEffects)
 			out << L"$h = 0\n$s = 0\n$v = 0\n$brightness = 1\n$interpolate = 1\n";
 		if (run)
 			out << L"material_effects = null\n";
 		if (color)
 			out << L"material_color = null\n";
 	}
-	return out.str();
+	return ParseIniDefinitions(out.str());
+}
+
+void apply_rabbitfx(IniSections &sections, const Profile &profile, const Usage &usage, bool installed)
+{
+	const auto &layout = profile.layout;
+	if (!layout.empty() && !FindTextureLayout(lower(layout), nullptr)) {
+		LogWarning("RabbitFX: invalid layout, preserving original commands\n");
+		return;
+	}
+	std::vector<std::pair<IniLine *, wstring>> guards;
+	if (!plan_guards(sections, profile, usage, guards))
+		return;
+	if (usage.alternate && !profile.fallback.empty() && usage.commands.contains(L"settextures")) {
+		CommandListScope scope;
+		scope.emplace_front();
+		CommandListExpression condition;
+		const wstring ns = L"RabbitFX";
+		const auto fallback = lower(profile.fallback);
+		if (!condition.parse(&fallback, &ns, &scope)) {
+			LogWarning("RabbitFX: invalid fallback condition, preserving original commands\n");
+			return;
+		}
+	}
+	auto calls = plan_direct(sections, usage, profile);
+	auto commands = adapter(usage, profile, !calls.empty());
+	IniSections definitions;
+	for (auto it = commands.begin(); it != commands.end();) {
+		if (starts_with(it->first, L"Material"))
+			definitions.insert(commands.extract(it++));
+		else
+			++it;
+	}
+	for (auto &batch : calls) {
+		wstring qualified;
+		get_namespaced_section_name_lower(&batch.name, &batch.material.ini_namespace, &qualified);
+		definitions.emplace(qualified, std::move(batch.material));
+	}
+	if (!RegisterMaterialBatch(definitions)) {
+		LogWarning("RabbitFX: invalid material, preserving original commands\n");
+		return;
+	}
+	LogInfo("RabbitFX: native %S, %zu consumers, %zu direct and %zu shared texture calls, %s provider\n",
+		profile.name.c_str(), usage.consumers.size(), calls.size(), usage.calls - calls.size(), installed ? "installed" : "virtual");
+
+	for (auto &[line, rewritten] : guards)
+		line->raw_line = std::move(rewritten);
+	if (usage.slots) {
+		for (auto &[id, section] : sections) {
+			for (auto &line : section.kv_vec) {
+				if (iequals(line.ini_namespace, L"RabbitFX") || !mentions_rabbitfx(line.raw_line))
+					continue;
+				redirect_slots(line.first, profile);
+				redirect_slots(line.second, profile);
+				redirect_slots(line.raw_line, profile);
+			}
+		}
+	}
+
+	apply_direct(calls);
+	if (installed) {
+		std::erase_if(sections, [&](const auto &entry) {
+			const auto &[id, section] = entry;
+			if (!iequals(section.ini_namespace, L"RabbitFX"))
+				return false;
+			if (starts_with(id, command_prefix))
+				return commands.contains(id);
+			constexpr wstring_view prefix = L"ShaderRegex\\RabbitFX\\";
+			return starts_with(id, prefix) && std::ranges::none_of(profile.preserved_groups, [&](const auto &name) {
+				return starts_with(wstring_view(id).substr(prefix.size()), name);
+			});
+		});
+	}
+	for (const auto &[id, section] : commands)
+		explicitCommandListSections.try_emplace(lower(id));
+	sections.merge(commands);
 }
 }
 
-void ConfigureRabbitFX(IniSections &sections, std::optional<RabbitFXProvider> provider)
+std::function<void()> PrepareRabbitFX(IniSections &sections, std::optional<RabbitFXProvider> provider)
 {
-	wchar_t mode[32], requested[32];
+	wchar_t mode[32];
 	GetIniString(L"Rendering", L"rabbitfx_compatibility", L"auto", mode, std::size(mode));
 	if (iequals(mode, L"off"))
-		return;
+		return {};
 	const bool audit = iequals(mode, L"audit");
 	if (!audit && !iequals(mode, L"auto")) {
 		LogWarningW(L"Unknown rabbitfx_compatibility setting: %ls\n", mode);
-		return;
+		return {};
 	}
-	GetIniString(L"Rendering", L"material_profile", L"auto", requested, std::size(requested));
-	const bool automatic = iequals(requested, L"auto");
-	const auto defaults = ParseIniDefinitions(ReadIniResource(L"RABBITFX_PROFILES"));
+	const auto first = sections.lower_bound(L"RabbitFXProfile");
+	if (first == sections.end() || !starts_with(first->first, L"RabbitFXProfile"))
+		return {};
+	const auto &rendering = sections[L"Rendering"].kv_map;
+	const auto selection = rendering.find(L"material_profile");
+	const bool automatic = selection == rendering.end() || iequals(selection->second, L"auto");
 	IniSectionSet namespaces;
 	for (const auto &[id, section] : sections)
 		if (!section.ini_namespace.empty())
 			namespaces.insert(section.ini_namespace);
 	std::optional<Profile> profile;
-	for (const auto *source : { &defaults, &std::as_const(sections) }) {
-		for (auto it = source->lower_bound(L"RabbitFXProfile"); it != source->end() && starts_with(it->first, L"RabbitFXProfile"); ++it) {
-			Profile candidate;
-			if (!parse_profile(it->second, source == &defaults, provider, candidate)) {
-				LogWarningW(L"RabbitFX: invalid profile [%ls], preserving original commands\n", it->first.c_str());
-				return;
-			}
-			if (automatic ? !candidate.reviewed && !namespaces.contains(candidate.core) : !iequals(candidate.name, requested))
-				continue;
-			if (profile) {
-				LogWarning("RabbitFX: conflicting profiles, preserving original commands\n");
-				return;
-			}
-			profile = std::move(candidate);
+	for (auto it = first; it != sections.end() && starts_with(it->first, L"RabbitFXProfile"); ++it) {
+		Profile candidate;
+		if (!parse_profile(it->second, provider, candidate)) {
+			LogWarningW(L"RabbitFX: invalid profile [%ls], preserving original commands\n", it->first.c_str());
+			return {};
 		}
+		if (automatic ? !candidate.reviewed && !namespaces.contains(candidate.core) : !iequals(candidate.name, selection->second))
+			continue;
+		if (profile) {
+			LogWarning("RabbitFX: conflicting profiles, preserving original commands\n");
+			return {};
+		}
+		profile = std::move(candidate);
 	}
 	if (provider && (!profile || !profile->reviewed)) {
 		LogWarning("RabbitFX: unrecognized or multiple providers, preserving original commands\n");
-		return;
+		return {};
 	}
 	Usage usage;
 	for (auto &[id, section] : sections) {
@@ -543,78 +728,33 @@ void ConfigureRabbitFX(IniSections &sections, std::optional<RabbitFXProvider> pr
 			if (!profile || !inspect(line, *profile, provider.has_value(), usage)) {
 				LogWarning("RabbitFX: %s in [%S] %S, preserving original commands\n",
 					profile ? "unsupported reference" : "no material profile", id.c_str(), line.raw_line.c_str());
-				return;
+				return {};
 			}
 		}
 	}
 	if (!usage.calls && !usage.commands.contains(L"run") && !usage.commands.contains(L"colorshift"))
-		return;
+		return {};
 	if ((usage.commands.contains(L"colorshift") && !usage.mask) || (usage.slots && !usage.calls) ||
 		(!usage.maps.empty() && !usage.calls)) {
 		LogWarning("RabbitFX: incomplete resource flow, preserving original commands\n");
-		return;
+		return {};
 	}
 	const auto &layout = profile->layout;
-	wstring embedded;
 	if (!layout.empty() && !sections.contains(layout)) {
-		if (profile->embedded)
-			embedded = ReadIniResource(profile->name.c_str());
-		if (embedded.empty()) {
-			LogWarning("RabbitFX: missing %S layout, preserving original commands\n", profile->name.c_str());
-			return;
-		}
+		LogWarning("RabbitFX: missing %S layout, preserving original commands\n", profile->name.c_str());
+		return {};
 	}
-	std::vector<std::pair<IniLine *, wstring>> guards;
-	for (auto &[id, section] : sections) {
-		for (auto &line : section.kv_vec) {
-			if (profile->passes.empty() || !usage.consumers.contains(line.ini_namespace))
-				continue;
-			auto rewritten = lower(line.raw_line);
-			if (!translate_guard(rewritten, *profile, layout)) {
-				LogWarning("RabbitFX: unsupported pass condition in [%S] %S, preserving original commands\n",
-					id.c_str(), line.raw_line.c_str());
-				return;
-			}
-			if (!iequals(rewritten, line.raw_line))
-				guards.emplace_back(&line, std::move(rewritten));
-		}
+	if (audit) {
+		std::vector<std::pair<IniLine *, wstring>> guards;
+		if (!plan_guards(sections, *profile, usage, guards))
+			return {};
+		LogInfo("RabbitFX: audit %S, %zu consumers, %s provider\n", profile->name.c_str(), usage.consumers.size(),
+			provider ? "installed" : "virtual");
+		return {};
 	}
-	auto calls = plan_direct(sections, usage, *profile);
-	LogInfo("RabbitFX: %s %S, %zu consumers, %zu direct and %zu shared texture calls, %s provider\n",
-		audit ? "audit" : "native", profile->name.c_str(), usage.consumers.size(), calls.size(),
-		usage.calls - calls.size(), provider ? "installed" : "virtual");
-	if (audit)
-		return;
-
-	for (auto &[line, rewritten] : guards)
-		line->raw_line = std::move(rewritten);
-	if (usage.slots) {
-		for (auto &[id, section] : sections) {
-			for (auto &line : section.kv_vec) {
-				if (iequals(line.ini_namespace, L"RabbitFX") || !mentions_rabbitfx(line.raw_line))
-					continue;
-				redirect_slots(line.first, *profile);
-				redirect_slots(line.second, *profile);
-				redirect_slots(line.raw_line, *profile);
-			}
-		}
-	}
-
-	apply_direct(sections, calls);
-	if (provider) {
-		std::erase_if(sections, [&](const auto &entry) {
-			const auto &[id, section] = entry;
-			if (!iequals(section.ini_namespace, L"RabbitFX"))
-				return false;
-			if (starts_with(id, command_prefix))
-				return usage.commands.contains(id.substr(command_prefix.size()));
-			constexpr wstring_view prefix = L"ShaderRegex\\RabbitFX\\";
-			return starts_with(id, prefix) && std::ranges::none_of(profile->preserved_groups, [&](const auto &name) {
-				return starts_with(wstring_view(id).substr(prefix.size()), name);
-			});
-		});
-	}
-	if (!embedded.empty())
-		ParseIniExcerpt(std::move(embedded));
-	ParseIniExcerpt(adapter(usage, *profile, provider.has_value(), !calls.empty()));
+	if (!provider)
+		declare_resources(usage, *profile);
+	return [&sections, profile = std::move(*profile), usage = std::move(usage), installed = provider.has_value()] {
+		apply_rabbitfx(sections, profile, usage, installed);
+	};
 }

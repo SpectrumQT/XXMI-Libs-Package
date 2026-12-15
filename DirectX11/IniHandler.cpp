@@ -693,19 +693,6 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, cons
 		rabbitfx_provider = rabbitfx_provider ? RabbitFXProvider{} : RabbitFXProvider{fnv_64_buf(source.data(), source.size()), line_hash};
 }
 
-std::wstring ReadIniResource(const wchar_t *name)
-{
-	auto data = FindResourceW(migoto_handle, name, RT_RCDATA);
-	if (!data)
-		return {};
-	const auto *bytes = static_cast<const char *>(LockResource(LoadResource(migoto_handle, data)));
-	if (!bytes)
-		return {};
-	auto text = utf8_to_wstring(bytes, bytes + SizeofResource(migoto_handle, data));
-	std::erase(text, L'\r');
-	return text;
-}
-
 IniSections ParseIniDefinitions(std::wstring text)
 {
 	IniSections sections;
@@ -817,9 +804,6 @@ static void InsertBuiltInIniSections()
 	;
 
 	ParseIniExcerpt(text);
-	auto defaults = ParseIniDefinitions(ReadIniResource(L"TEXTURE_POLICY"));
-	if (auto policy = defaults.find(L"TexturePolicy"); policy != defaults.end())
-		ini_sections[L"TexturePolicy"].kv_map.merge(policy->second.kv_map);
 }
 
 static pcre2_code* glob_to_regex(const wstring &pattern)
@@ -5731,9 +5715,10 @@ void LoadConfigFile()
 	// Reuse exact file names from this load's directory enumeration only.
 	std::unordered_set<wstring> included_files;
 	const bool load_includes = G->gConfigInitialized || !G->gSkipEarlyIncludesLoad;
+	std::function<void()> apply_rabbitfx;
 	if (load_includes) {
 		ParseIncludedIniFiles(included_files);
-		ConfigureRabbitFX(ini_sections, rabbitfx_provider);
+		apply_rabbitfx = PrepareRabbitFX(ini_sections, rabbitfx_provider);
 		// User config is loaded very last to allow it to override all other ini files.
 		ParsePersistentSettings();
 	}
@@ -6072,7 +6057,7 @@ void LoadConfigFile()
 		G->track_texture_subresources = true;
 	ParseResourceSections(included_files);
 
-	ResetMaterials();
+	ResetMaterials(ini_sections[L"TexturePolicy"].kv_map);
 	for (auto it = ini_sections.lower_bound(L"TextureLayout"), end = prefix_upper_bound(ini_sections, L"TextureLayout"); it != end; ++it) {
 		IniSectionScope scope(it->first);
 		if (!ParseTextureLayout(it->first))
@@ -6088,6 +6073,9 @@ void LoadConfigFile()
 		if (!ParseMaterial(it->first))
 			IniWarningW(L"Invalid material definition\n - [%ls]\n", it->first.c_str());
 	}
+
+	if (apply_rabbitfx)
+		apply_rabbitfx();
 
 	// Second pass for the Constants command list:
 	G->constants_command_list.clear();

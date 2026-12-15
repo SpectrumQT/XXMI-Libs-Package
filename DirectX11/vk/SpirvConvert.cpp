@@ -233,7 +233,9 @@ std::string sources_list(const std::vector<std::string> &sources)
 // the texel under TEXCOORD and the pixel is discarded where a channel of it is
 // below a threshold.
 class CutoutMask : public Recipe {
+	bool dynamic_threshold;
 public:
+	explicit CutoutMask(bool dynamic_threshold = false) : dynamic_threshold(dynamic_threshold) {}
 	const char *name() const override { return "cutout mask"; }
 
 	bool match(const Group &group, std::vector<std::string> *key) const override
@@ -308,7 +310,7 @@ public:
 				"${c0} = OpConstant %zz_int 0\\n",
 				"${cindex} = OpConstant %zz_int " + index + "\\n",
 				"${cid} = OpConstant %zz_float " + mod_id + "\\n",
-				"${cthreshold} = OpConstant %zz_float " + threshold + "\\n",
+				dynamic_threshold ? "" : "${cthreshold} = OpConstant %zz_float " + threshold + "\\n",
 				"@zz_globals",
 				"",
 				"[" + group + ".SpirvPatternC]",
@@ -317,6 +319,7 @@ public:
 				"[" + group + ".SpirvPatternC.Replace]",
 				"${pini} = OpAccessChain %zz_ptr_Uniform_v4float %IniParams ${c0} ${cindex}\\n",
 				"${ini} = OpLoad %zz_v4float ${pini}\\n",
+				dynamic_threshold ? "${cthreshold} = OpCompositeExtract %zz_float ${ini} 1\\n" : "",
 				"${inix} = OpCompositeExtract %zz_float ${ini} 0\\n",
 				"${on} = OpFOrdEqual %zz_bool ${inix} ${cid}\\n",
 				"OpSelectionMerge ${end} None\\n",
@@ -502,7 +505,7 @@ bool same_path(const std::wstring &a, const std::wstring &b)
 
 // The groups of the ini lines a recipe wrote, the way IniHandler.cpp reads
 // them, under that prefix. Adds none if any fails.
-bool build_groups(const SpirvConverted &converted, ShaderRegexGroups *groups, std::string *why)
+bool build_groups(const SpirvConverted &converted, ShaderRegexGroups *groups, std::string *why, std::optional<unsigned> material_slot = {})
 {
 	struct Written {
 		std::map<std::wstring, std::string> main;
@@ -586,6 +589,7 @@ bool build_groups(const SpirvConverted &converted, ShaderRegexGroups *groups, st
 
 		made.ini_section = entry.first;
 		made.text_hash = text_hash;
+		made.spirv_material_slot = material_slot;
 		made.shader_models = words(entry.second.main[L"shader_model"]);
 		made.temp_regs = words(entry.second.main[L"temps"]);
 		for (const std::string &line : entry.second.declarations) {
@@ -612,7 +616,7 @@ bool build_groups(const SpirvConverted &converted, ShaderRegexGroups *groups, st
 }
 
 // ShaderCache begin Cutout
-std::optional<CutoutPatch> ParseCutoutPatch(const std::vector<std::string> &lines,
+std::optional<PixelMapPatch> ParseCutoutPatch(const std::vector<std::string> &lines,
 	const std::vector<std::string> &replacement, const ShaderRegexDeclarations &declarations)
 {
 	static const Regex body(
@@ -649,7 +653,7 @@ std::optional<CutoutPatch> ParseCutoutPatch(const std::vector<std::string> &line
 		auto result = std::from_chars(text.data(), end, value);
 		return result.ec == std::errc() && result.ptr == end;
 	};
-	CutoutPatch patch;
+	PixelMapPatch patch;
 	if (!read("ini", patch.ini) || !read("index", patch.index) || !read("id", patch.id) ||
 	    !read("mask", patch.mask) || !read("input", patch.input) || !read("threshold", patch.threshold) ||
 	    patch.ini >= 128 || patch.mask >= 128 || patch.ini == patch.mask || !patch.input || patch.input >= 32 ||
@@ -739,6 +743,330 @@ void SpirvConvertSources(const std::vector<ShaderRegexSource> &sources, const st
 			converted->push_back(std::move(made));
 		}
 	}
+}
+
+static void material_color_groups(const PixelMapPatch &patch, unsigned location, std::vector<std::string> &lines)
+{
+	const bool color = patch.kind == PixelMapPatch::Kind::ColorShift;
+	const bool hsv = color || patch.hsv;
+	for (unsigned width : {2, 4}) {
+		const std::string group = std::format("[ShaderRegexBuiltinMaterial{}V{}", color ? "Shift" : "Emission", width);
+		lines.insert(lines.end(), {
+			group + "]",
+			"shader_model = ps_5_0",
+			"temps = m zero index off params ini active on img uv4 uv size sizef scaled coord frac texel alpha enabled cond",
+			group + ".InsertDeclarations]",
+			std::format("dcl_resource_texture1d (float,float,float,float) t{}", patch.ini),
+			std::format("dcl_resource_texture2d (float,float,float,float) t{}", patch.mask),
+			group + ".SpirvPatternA]",
+			std::format("^%zz_in_loc{} = OpVariable %zz_ptr_Input_v{}float Input$", location, width),
+			group + ".SpirvPatternB]",
+		});
+		if (color) {
+			std::string sample = R"(\A(?<head>)";
+			for (unsigned i = 0; i < patch.sample_index; ++i)
+				sample += R"((?>[\s\S]*?^%\w+ = OpImageSample(?:Implicit|Explicit)Lod [^\n]*\n))";
+			sample += R"([\s\S]*?)(?<result>%\w+) = (?<instruction>OpImageSample(?:Implicit|Explicit)Lod %zz_v4float [^\n]+)$)";
+			lines.insert(lines.end(), {
+				sample,
+				group + ".SpirvPatternB.Replace]",
+				"${head}${m}_sample = ${instruction}\\n",
+				"${result} = OpFunctionCall %zz_v4float ${m}_apply_color ${m}_sample",
+			});
+		} else {
+			lines.emplace_back(std::format("^%zz_out_loc{} = OpVariable %zz_ptr_Output_v4float Output$", patch.target));
+		}
+		if (patch.bloom_target >= 0) {
+			lines.insert(lines.end(), {
+				group + ".SpirvPatternBloom]",
+				std::format("^%zz_out_loc{} = OpVariable %zz_ptr_Output_v4float Output$", patch.bloom_target),
+			});
+		}
+		lines.insert(lines.end(), {
+			group + ".SpirvPatternC]",
+			"^@zz_globals$",
+			group + ".SpirvPatternC.Replace]",
+			"${zero} = OpConstant %zz_int 0\\n",
+			"${index} = OpConstant %zz_int " + std::to_string(patch.index) + "\\n",
+			"${off} = OpConstant %zz_float 0\\n",
+		});
+		lines.emplace_back("${m}_zero = OpConstantComposite %zz_v4float ${off} ${off} ${off} ${off}\\n");
+		if (hsv || patch.bloom_target >= 0)
+			lines.emplace_back("${m}_one = OpConstant %zz_float 1\\n");
+		if (patch.bloom_target >= 0)
+			lines.emplace_back("${m}_brow = OpConstant %zz_int " + std::to_string(patch.bloom_index()) + "\\n");
+		if (patch.signal)
+			lines.emplace_back("${m}_signalrow = OpConstant %zz_int " + std::to_string(patch.signal_index()) + "\\n");
+		if (patch.blend || hsv || patch.signal) {
+			lines.emplace_back("${m}_two = OpConstant %zz_float 2\\n");
+			lines.emplace_back("${m}_three = OpConstant %zz_float 3\\n");
+		}
+		if (color)
+			lines.emplace_back("${m}_type = OpTypeFunction %zz_v4float %zz_v4float\\n");
+		if (patch.hsv)
+			lines.emplace_back("${m}_row = OpConstant %zz_int " + std::to_string(patch.index + 1) + "\\n");
+		if (hsv) {
+			lines.insert(lines.end(), {
+				"${m}_four = OpConstant %zz_float 4\\n",
+				"${m}_six = OpConstant %zz_float 6\\n",
+				"${m}_a = OpConstant %zz_float 0.666666667\\n",
+				"${m}_b = OpConstant %zz_float 0.333333333\\n",
+				"${m}_eps = OpConstant %zz_float 0.000001\\n",
+				"${m}_offsets = OpConstantComposite %zz_v4float ${off} ${m}_a ${m}_b ${off}\\n",
+				"${m}_center = OpConstantComposite %zz_v4float ${m}_three ${m}_three ${m}_three ${m}_three\\n",
+				"${m}_unit = OpConstantComposite %zz_v4float ${m}_one ${m}_one ${m}_one ${m}_one\\n",
+			});
+		}
+		lines.insert(lines.end(), {
+			"@zz_globals",
+			group + ".SpirvPatternD]",
+			color ? R"(^OpFunctionEnd\s*\z)" : "^@zz_entry$",
+			group + ".SpirvPatternD.Replace]",
+		});
+		if (color) {
+			lines.insert(lines.end(), {
+				"OpFunctionEnd\\n",
+				"${m}_apply_color = OpFunction %zz_v4float None ${m}_type\\n",
+				"${m}_original = OpFunctionParameter %zz_v4float\\n",
+				"${m}_start = OpLabel\\n",
+			});
+		}
+		lines.insert(lines.end(), {
+			"${params} = OpAccessChain %zz_ptr_Uniform_v4float %IniParams ${zero} ${index}\\n",
+			"${ini} = OpLoad %zz_v4float ${params}\\n",
+			color ? "${active} = OpCompositeExtract %zz_float ${ini} 3\\n" : "${active} = OpCompositeExtract %zz_float ${ini} 0\\n",
+			"${on} = OpFOrdNotEqual %zz_bool ${active} ${off}\\n",
+			"OpBranch ${m}_check\\n",
+			"${m}_check = OpLabel\\n",
+			"OpSelectionMerge ${m}_end None\\n",
+			"OpBranchConditional ${on} ${m}_fetch ${m}_end\\n",
+			"${m}_fetch = OpLabel\\n",
+			"${img} = OpLoad %zz_image2d_float %t" + std::to_string(patch.mask) + "\\n",
+			"${size} = OpImageQuerySizeLod %zz_v2int ${img} ${zero}\\n",
+			std::format("{} = OpLoad %zz_v{}float %zz_in_loc{}\\n", width == 2 ? "${uv}" : "${uv4}", width, location),
+		});
+		if (width == 4)
+			lines.emplace_back("${uv} = OpVectorShuffle %zz_v2float ${uv4} ${uv4} 0 1\\n");
+		lines.insert(lines.end(), {
+			"${frac} = OpExtInst %zz_v2float %zz_glsl Fract ${uv}\\n",
+			"${sizef} = OpConvertSToF %zz_v2float ${size}\\n",
+			"${scaled} = OpFMul %zz_v2float ${frac} ${sizef}\\n",
+			"${coord} = OpConvertFToS %zz_v2int ${scaled}\\n",
+			"${m}_map = OpImageFetch %zz_v4float ${img} ${coord} Lod ${zero}\\n",
+			color ? "${alpha} = OpCompositeExtract %zz_float ${m}_map 0\\n" : "${alpha} = OpCompositeExtract %zz_float ${m}_map 3\\n",
+		});
+		if (patch.signal) {
+			lines.insert(lines.end(), {
+				"${m}_signalptr = OpAccessChain %zz_ptr_Uniform_v4float %IniParams ${zero} ${m}_signalrow\\n",
+				"${m}_signal = OpLoad %zz_v4float ${m}_signalptr\\n",
+				"${m}_mode = OpCompositeExtract %zz_float ${m}_signal 3\\n",
+				"${m}_use = OpFOrdNotEqual %zz_bool ${m}_mode ${off}\\n",
+				"${m}_maxsignal = OpFOrdEqual %zz_bool ${m}_mode ${m}_two\\n",
+				"${m}_use4 = OpCompositeConstruct %zz_v4bool ${m}_use ${m}_use ${m}_use ${m}_use\\n",
+				"${m}_peak4 = OpCompositeConstruct %zz_v4bool ${m}_maxsignal ${m}_maxsignal ${m}_maxsignal ${m}_maxsignal\\n",
+				"${m}_upper = OpExtInst %zz_v4float %zz_glsl FMax ${m}_map ${m}_signal\\n",
+				"${m}_source = OpSelect %zz_v4float ${m}_peak4 ${m}_upper ${m}_signal\\n",
+				"${texel} = OpSelect %zz_v4float ${m}_use4 ${m}_source ${m}_map\\n",
+			});
+		} else
+			lines.emplace_back(color ? "${texel} = OpCopyObject %zz_v4float ${m}_original\\n" : "${texel} = OpCopyObject %zz_v4float ${m}_map\\n");
+		if (color) {
+			lines.emplace_back("${m}_shift = OpCopyObject %zz_v4float ${ini}\\n");
+		} else if (patch.hsv) {
+			lines.insert(lines.end(), {
+				"${m}_params = OpAccessChain %zz_ptr_Uniform_v4float %IniParams ${zero} ${m}_row\\n",
+				"${m}_shift = OpLoad %zz_v4float ${m}_params\\n",
+			});
+		}
+		if (hsv) {
+			lines.insert(lines.end(), {
+				"${m}_dh = OpCompositeExtract %zz_float ${m}_shift 0\\n",
+				"${m}_ds = OpCompositeExtract %zz_float ${m}_shift 1\\n",
+				"${m}_dv = OpCompositeExtract %zz_float ${m}_shift 2\\n",
+				"${m}_enable = OpCompositeExtract %zz_float ${m}_shift 3\\n",
+				"${m}_r = OpCompositeExtract %zz_float ${texel} 0\\n",
+				"${m}_g = OpCompositeExtract %zz_float ${texel} 1\\n",
+				"${m}_b0 = OpCompositeExtract %zz_float ${texel} 2\\n",
+				"${m}_mx = OpExtInst %zz_float %zz_glsl FMax ${m}_r ${m}_g\\n",
+				"${m}_mn = OpExtInst %zz_float %zz_glsl FMin ${m}_r ${m}_g\\n",
+				"${m}_high = OpExtInst %zz_float %zz_glsl FMax ${m}_mx ${m}_b0\\n",
+				"${m}_low = OpExtInst %zz_float %zz_glsl FMin ${m}_mn ${m}_b0\\n",
+				"${m}_chroma = OpFSub %zz_float ${m}_high ${m}_low\\n",
+				"${m}_denom = OpExtInst %zz_float %zz_glsl FMax ${m}_chroma ${m}_eps\\n",
+				"${m}_peak = OpExtInst %zz_float %zz_glsl FMax ${m}_high ${m}_eps\\n",
+				"${m}_red = OpFOrdEqual %zz_bool ${m}_high ${m}_r\\n",
+				"${m}_green = OpFOrdEqual %zz_bool ${m}_high ${m}_g\\n",
+				"${m}_gb = OpFSub %zz_float ${m}_g ${m}_b0\\n",
+				"${m}_br = OpFSub %zz_float ${m}_b0 ${m}_r\\n",
+				"${m}_rg = OpFSub %zz_float ${m}_r ${m}_g\\n",
+				"${m}_alt = OpSelect %zz_float ${m}_green ${m}_br ${m}_rg\\n",
+				"${m}_delta = OpSelect %zz_float ${m}_red ${m}_gb ${m}_alt\\n",
+				"${m}_phasegb = OpSelect %zz_float ${m}_green ${m}_two ${m}_four\\n",
+				"${m}_phase = OpSelect %zz_float ${m}_red ${off} ${m}_phasegb\\n",
+				"${m}_ratio = OpFDiv %zz_float ${m}_delta ${m}_denom\\n",
+				"${m}_sector = OpFAdd %zz_float ${m}_ratio ${m}_phase\\n",
+				"${m}_h0 = OpFDiv %zz_float ${m}_sector ${m}_six\\n",
+				"${m}_h = OpFAdd %zz_float ${m}_h0 ${m}_dh\\n",
+				"${m}_s0 = OpFDiv %zz_float ${m}_chroma ${m}_peak\\n",
+				"${m}_s1 = OpFAdd %zz_float ${m}_s0 ${m}_ds\\n",
+				"${m}_s = OpExtInst %zz_float %zz_glsl FMax ${m}_s1 ${off}\\n",
+				"${m}_v0 = OpFAdd %zz_float ${m}_high ${m}_dv\\n",
+				"${m}_v = OpExtInst %zz_float %zz_glsl FClamp ${m}_v0 ${off} ${m}_one\\n",
+				"${m}_hues = OpCompositeConstruct %zz_v4float ${m}_h ${m}_h ${m}_h ${m}_h\\n",
+				"${m}_split = OpFAdd %zz_v4float ${m}_hues ${m}_offsets\\n",
+				"${m}_wrap = OpExtInst %zz_v4float %zz_glsl Fract ${m}_split\\n",
+				"${m}_wheel = OpVectorTimesScalar %zz_v4float ${m}_wrap ${m}_six\\n",
+				"${m}_offset = OpFSub %zz_v4float ${m}_wheel ${m}_center\\n",
+				"${m}_dist = OpExtInst %zz_v4float %zz_glsl FAbs ${m}_offset\\n",
+				"${m}_ramp = OpFSub %zz_v4float ${m}_dist ${m}_unit\\n",
+				"${m}_clamp = OpExtInst %zz_v4float %zz_glsl FClamp ${m}_ramp ${m}_zero ${m}_unit\\n",
+				"${m}_depth = OpFSub %zz_v4float ${m}_unit ${m}_clamp\\n",
+				"${m}_sat = OpVectorTimesScalar %zz_v4float ${m}_depth ${m}_s\\n",
+				"${m}_result = OpFSub %zz_v4float ${m}_unit ${m}_sat\\n",
+				"${m}_rgb = OpVectorTimesScalar %zz_v4float ${m}_result ${m}_v\\n",
+				"${m}_apply = OpFOrdNotEqual %zz_bool ${m}_enable ${off}\\n",
+				"${m}_cond = OpCompositeConstruct %zz_v4bool ${m}_apply ${m}_apply ${m}_apply ${m}_apply\\n",
+				"${m}_adjusted = OpSelect %zz_v4float ${m}_cond ${m}_rgb ${texel}\\n",
+			});
+		}
+		if (color) {
+			lines.insert(lines.end(), {
+				"${m}_color = OpVectorShuffle %zz_v4float ${m}_adjusted ${texel} 0 1 2 7\\n",
+				"${enabled} = OpFOrdNotEqual %zz_bool ${alpha} ${off}\\n",
+				"${cond} = OpCompositeConstruct %zz_v4bool ${enabled} ${enabled} ${enabled} ${enabled}\\n",
+				"${m}_final = OpSelect %zz_v4float ${cond} ${m}_color ${texel}\\n",
+				"OpBranch ${m}_end\\n",
+				"${m}_end = OpLabel\\n",
+				"${m}_out = OpPhi %zz_v4float ${m}_final ${m}_fetch ${m}_original ${m}_check\\n",
+				"OpReturnValue ${m}_out\\n",
+				"OpFunctionEnd\\n",
+			});
+			continue;
+		}
+		lines.emplace_back(patch.hsv ? "${m}_weighted = OpVectorTimesScalar %zz_v4float ${m}_adjusted ${alpha}\\n" :
+			"${m}_weighted = OpVectorTimesScalar %zz_v4float ${texel} ${alpha}\\n");
+		lines.insert(lines.end(), {
+			"${m}_gain = OpVectorShuffle %zz_v4float ${ini} ${ini} 1 2 3 0\\n",
+			"${m}_primary = OpFMul %zz_v4float ${m}_weighted ${m}_gain\\n",
+		});
+		if (patch.bloom_target >= 0) {
+			lines.insert(lines.end(), {
+				"${m}_bparams = OpAccessChain %zz_ptr_Uniform_v4float %IniParams ${zero} ${m}_brow\\n",
+				"${m}_bgain = OpLoad %zz_v4float ${m}_bparams\\n",
+				"${m}_brgba = OpCompositeInsert %zz_v4float ${m}_one ${m}_weighted 3\\n",
+				"${m}_bloom = OpFMul %zz_v4float ${m}_brgba ${m}_bgain\\n",
+			});
+		}
+		lines.insert(lines.end(), {
+			"OpBranch ${m}_end\\n",
+			"${m}_end = OpLabel\\n",
+			"${m}_alpha = OpPhi %zz_float ${alpha} ${m}_fetch ${off} ${m}_check\\n",
+			"${m}_lit = OpPhi %zz_v4float ${m}_primary ${m}_fetch ${m}_zero ${m}_check\\n",
+		});
+		if (patch.bloom_target >= 0)
+			lines.emplace_back("${m}_blit = OpPhi %zz_v4float ${m}_bloom ${m}_fetch ${m}_zero ${m}_check\\n");
+		if (patch.blend) {
+			lines.insert(lines.end(), {
+				"${m}_maximum = OpFOrdEqual %zz_bool ${active} ${m}_two\\n",
+				"${m}_add = OpFOrdEqual %zz_bool ${active} ${m}_three\\n",
+				"${m}_maskmax = OpCompositeConstruct %zz_v4bool ${m}_maximum ${m}_maximum ${m}_maximum ${m}_maximum\\n",
+				"${m}_maskadd = OpCompositeConstruct %zz_v4bool ${m}_add ${m}_add ${m}_add ${m}_add\\n",
+			});
+		}
+		lines.insert(lines.end(), {
+			"${enabled} = OpFOrdNotEqual %zz_bool ${m}_alpha ${off}\\n",
+			"${cond} = OpCompositeConstruct %zz_v4bool ${enabled} ${enabled} ${enabled} ${enabled}\\n",
+			"@zz_entry",
+		});
+		for (int slot : {static_cast<int>(patch.target), patch.bloom_target}) {
+			if (slot < 0)
+				continue;
+			const bool bloom = slot == patch.bloom_target;
+			const auto pattern = group + (bloom ? ".SpirvPatternF" : ".SpirvPatternE");
+			const auto output = "%zz_out_loc" + std::to_string(slot);
+			const std::string name = bloom ? "${m}_b" : "${m}_";
+			lines.insert(lines.end(), {
+				pattern + "]",
+				"^OpStore " + output + R"( (?<base>%\w+)$)",
+				pattern + ".Replace]",
+			});
+			auto value = name + "lit";
+			if (patch.blend) {
+				lines.insert(lines.end(), {
+					name + "max = OpExtInst %zz_v4float %zz_glsl FMax ${base} " + value + "\\n",
+					name + "sum = OpFAdd %zz_v4float ${base} " + value + "\\n",
+					name + "selected = OpSelect %zz_v4float ${m}_maskmax " + name + "max " + value + "\\n",
+					name + "mix = OpSelect %zz_v4float ${m}_maskadd " + name + "sum " + name + "selected\\n",
+				});
+				value = name + "mix";
+			}
+			if (!bloom) {
+				lines.emplace_back("${m}_color = OpVectorShuffle %zz_v4float " + value + " ${base} 0 1 2 7\\n");
+				value = "${m}_color";
+			}
+			lines.emplace_back(name + "output = OpSelect %zz_v4float ${cond} " + value + " ${base}\\n");
+			lines.emplace_back("OpStore " + output + " " + name + "output");
+		}
+	}
+}
+
+bool RegisterSpirvMaterialMap(const PixelMapPatch &patch, ShaderRegexGroups *groups)
+{
+	SpirvConverted converted;
+	converted.prefix = L"ShaderRegex";
+	const unsigned location = patch.automatic_uv() ? 0 : patch.input - 1;
+	if (patch.kind == PixelMapPatch::Kind::Sample) {
+		const auto name = std::format("[ShaderRegexBuiltinMaterialTexture{:02}", 2 * PixelMapPatch::sample_limit - 1 - patch.sample_key());
+		const std::string op = patch.bias_only ? "OpImageSampleImplicitLod" : "OpImageSample(?:Implicit|Explicit)Lod";
+		const std::string tail = patch.bias_only ? R"( [^\n]*\hBias[^\n]*)" : R"( [^\n]*)";
+		// Only numeric sampled-image IDs belong to the original program.
+		const auto read = R"(^%\w+ = )" + op + R"( %zz_v4float %\d+)" + tail;
+		std::string sample = R"(\A(?<head>)";
+		for (unsigned i = 0; i < patch.sample_index; ++i)
+			sample += R"((?>[\s\S]*?)" + read + R"(\n))";
+		const auto gap = "(?:(?!" + read + R"()[^\n]*\n)*?)";
+		sample += gap + R"(^(?<pair>%\d+) = OpSampledImage %zz_sampled_image2d_float %\w+ (?<sampler>%\w+)\n)"
+			+ gap + R"()(?<result>%\w+) = (?<op>)" + op + R"( %zz_v4float )\k<pair>(?<tail>)" + tail + ")$";
+		converted.lines = {
+			name + "]",
+			"shader_model = ps_5_0",
+			"temps = zero index off ptr row flag active condition image combined original replacement",
+			name + ".InsertDeclarations]",
+			std::format("dcl_resource_texture1d (float,float,float,float) t{}", patch.ini),
+			std::format("dcl_resource_texture2d (float,float,float,float) t{}", patch.mask),
+			name + ".SpirvPatternA]",
+			sample,
+			name + ".SpirvPatternA.Replace]",
+			"${head}${original} = ${op}${pair}${tail}\\n",
+			"${ptr} = OpAccessChain %zz_ptr_Uniform_v4float %IniParams ${zero} ${index}\\n",
+			"${row} = OpLoad %zz_v4float ${ptr}\\n",
+			"${flag} = OpCompositeExtract %zz_float ${row} 0\\n",
+			"${active} = OpFOrdNotEqual %zz_bool ${flag} ${off}\\n",
+			"${condition} = OpCompositeConstruct %zz_v4bool ${active} ${active} ${active} ${active}\\n",
+			"${image} = OpLoad %zz_image2d_float %t" + std::to_string(patch.mask) + "\\n",
+			"${combined} = OpSampledImage %zz_sampled_image2d_float ${image} ${sampler}\\n",
+			"${replacement} = ${op}${combined}${tail}\\n",
+			"${result} = OpSelect %zz_v4float ${condition} ${replacement} ${original}",
+			name + ".SpirvPatternB]",
+			"^@zz_globals$",
+			name + ".SpirvPatternB.Replace]",
+			"${zero} = OpConstant %zz_int 0\\n",
+			"${index} = OpConstant %zz_int " + std::to_string(patch.index) + "\\n",
+			"${off} = OpConstant %zz_float 0\\n",
+			"@zz_globals",
+		};
+	} else if (patch.kind == PixelMapPatch::Kind::Emission || patch.kind == PixelMapPatch::Kind::ColorShift)
+		material_color_groups(patch, location, converted.lines);
+	else
+		converted.lines = CutoutMask(true).write("BuiltinMaterialCutout", {
+			std::to_string(patch.ini), std::to_string(patch.index), std::format("{}", patch.id),
+			std::to_string(patch.mask), std::to_string(location), std::to_string(patch.channel),
+			std::format("{}", patch.threshold), "24" }, { "material" });
+	std::string why;
+	if (build_groups(converted, groups, &why, patch.mask))
+		return true;
+	LogInfo("Material: %s\n", why.c_str());
+	return false;
 }
 
 void VkConvertShaderRegexGroups()

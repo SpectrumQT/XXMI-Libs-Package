@@ -1821,6 +1821,12 @@ struct Dx12DrawScope {
 	const Dx12RootSignatureInfo *signature;
 	UINT pixel_srvs_located;
 	const Dx12DescriptorSlot *pixel_srvs[SCOPE_PIXEL_SRVS];
+	UINT material_srvs_checked;
+	struct {
+		ID3D12Resource *resource;
+		UINT16 format;
+		UINT8 dimension;
+	} material_srvs[SCOPE_PIXEL_SRVS];
 	// The shaders the next draw runs with: the game's, but for the stages
 	// a mod has given its own for a draw of its own, see apply_pipeline.
 	// Those are made up of the mod's ShimShader for the draw.
@@ -2200,7 +2206,7 @@ ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot)
 	return buffer;
 }
 
-bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, UINT *bits)
+bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, void *data, UINT bytes)
 {
 	const Dx12ShaderInfo *shader;
 	Dx12DescriptorSlot view;
@@ -2211,15 +2217,15 @@ bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, I
 	if (!scope || scope->compute != (stage == DX12_STAGE_CS))
 		return false;
 	shader = scope->pipeline->shaders[stage];
-	if (!shader || slot >= DX12_CB_SIZES || shader->cb_bytes[slot] < sizeof(UINT)
-	    || byte_offset > shader->cb_bytes[slot] - sizeof(UINT))
+	if (!shader || slot >= DX12_CB_SIZES || shader->cb_bytes[slot] < bytes
+	    || byte_offset > shader->cb_bytes[slot] - bytes)
 		return false;
 	if (bound) {
 		const auto entry = published_constants.find((UINT64)stage << 40 | (UINT64)slot << 32 | shader->cb_bytes[slot]);
 		if (entry == published_constants.end() || entry->second.buffer != bound)
 			return false;
 	}
-	const UINT end = byte_offset + sizeof(UINT);
+	const UINT end = byte_offset + bytes;
 	if (!scope->signature
 	    || !Dx12ResolveRegister(&scope->list->mState, scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view)
 	    || view.kind != DX12_VIEW_CBV || !view.offset || (view.size && view.size < end)
@@ -2235,7 +2241,7 @@ bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, I
 	if (FAILED(resource->Map(0, &range, &mapped)))
 		return false;
 	if (mapped)
-		memcpy(bits, static_cast<const BYTE*>(mapped) + offset + byte_offset, sizeof(UINT));
+		memcpy(data, static_cast<const BYTE*>(mapped) + offset + byte_offset, bytes);
 	resource->Unmap(0, &no_write);
 	return mapped != nullptr;
 }
@@ -2282,6 +2288,45 @@ static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12Descri
 		return NULL;
 	*view = *descriptor;
 	return publish_resource(view->resource);
+}
+
+DXGI_FORMAT Dx12ScopePixelFormat(UINT slot)
+{
+	Dx12DescriptorSlot view;
+	auto *entry = scope ? publish_scope_srv(DX12_STAGE_PS, slot, &view) : nullptr;
+	if (!entry)
+		return DXGI_FORMAT_UNKNOWN;
+	remember_texture(view.resource, entry);
+	if (slot < SCOPE_PIXEL_SRVS && !(scope->material_srvs_checked & (1u << slot))) {
+		scope->material_srvs[slot] = {view.resource, view.format, view.dimension};
+		scope->material_srvs_checked |= 1u << slot;
+	}
+	if (!view.format || (!view.dimension && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D))
+		return entry->desc.Format;
+	return static_cast<DXGI_FORMAT>(view.format);
+}
+
+// Volatile descriptors can change during a draw. Only reuse a classification
+// while its inputs still match the first views seen in this scope.
+bool Dx12MaterialDescriptorsCurrent(UINT slots)
+{
+	if (!scope)
+		return false;
+	// Undeclared slots and absent tables cannot become bound by the game mid-draw.
+	slots &= scope->pixel_srvs_located;
+	unsigned long slot;
+	for (; _BitScanForward(&slot, slots); slots &= slots - 1) {
+		const auto *view = scope->pixel_srvs[slot];
+		if (!view)
+			continue;
+		if (!(scope->material_srvs_checked & (1u << slot)))
+			return false;
+		const auto &saved = scope->material_srvs[slot];
+		if (view->kind != DX12_VIEW_SRV || saved.resource != view->resource || saved.format != view->format ||
+		    saved.dimension != view->dimension)
+			return false;
+	}
+	return true;
 }
 
 ID3D11Resource* Dx12ScopePixelResource(UINT slot)
@@ -3415,9 +3460,13 @@ static const Dx12ShaderInfo* patched_game_shader(const ShimState *mod, Dx12Shade
 	UINT word;
 
 	textures[0] = textures[1] = 0;
-	if (!(scope->pipeline->filter.dxil_patched_stages & 1u << stage))
+	const auto materials = stage == DX12_STAGE_PS ? ActiveMaterialSlots(*bound) : MaterialSlots{};
+	const bool base_patch = scope->pipeline->filter.dxil_patched_stages & 1u << stage;
+	if (!base_patch && !materials.any())
 		return NULL;
-	patched = DxilGameShader(scope->pipeline->shaders[stage], DxilPatchUse::Draw, &added);
+	patched = DxilGameShader(scope->pipeline->shaders[stage], DxilPatchUse::Draw, &added, materials);
+	if (!patched && base_patch && materials.any())
+		patched = DxilGameShader(scope->pipeline->shaders[stage], DxilPatchUse::Draw, &added);
 	if (!patched || !patch_added_textures(added, textures))
 		return patched;
 	for (word = 0; word < ARRAYSIZE(bound->srv_mask); word++) {
@@ -6376,6 +6425,7 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 	opened->pipeline = pipeline;
 	opened->signature = Dx12ListRootSignature(list, compute);
 	opened->pixel_srvs_located = 0;
+	opened->material_srvs_checked = 0;
 	memcpy(opened->shaders, pipeline->shaders, sizeof(opened->shaders));
 	opened->custom_stages = 0;
 	opened->patched_stages = 0;
@@ -7284,6 +7334,7 @@ void HackerContext::Dx12AfterDraw(DrawContext &data)
 {
 	AfterDraw(data);
 	material_restores.clear();
+	material_matches.clear();
 }
 
 UINT64 HackerContext::Dx12CurrentShader(wchar_t shader_type)

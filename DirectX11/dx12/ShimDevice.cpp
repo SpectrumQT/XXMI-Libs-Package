@@ -307,8 +307,12 @@ bool ShimFlushWrite(ShimResource *resource)
 {
 	// First, as writing goes through Dx12ShimTransition itself
 	resource->write_pending = false;
-	if (ShimWriteSubresource(resource, 0, resource->shadow.data(), 0, 0, false))
+	if (ShimWriteSubresource(resource, 0, resource->shadow.data(), 0, 0, false)) {
+		if (resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE1D &&
+		    resource->desc.MipLevels == 1 && resource->desc.DepthOrArraySize == 1)
+			resource->shadow_version = resource->version;
 		return true;
+	}
 	resource->write_pending = true;
 	return false;
 }

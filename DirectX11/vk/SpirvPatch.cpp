@@ -695,7 +695,7 @@ uint32_t SpirvPatchBinding(const SpirvDeclaration &declaration)
 	return 1 + D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT + declaration.reg;
 }
 
-static std::vector<Candidate> candidates_for(const char *stage, const std::string *declarations)
+static std::vector<Candidate> candidates_for(const char *stage, const std::string *declarations, MaterialSlots materials)
 {
 	std::vector<Candidate> candidates;
 	ShaderRegexScratch scratch;
@@ -705,7 +705,8 @@ static std::vector<Candidate> candidates_for(const char *stage, const std::strin
 		for (auto &entry : *groups) {
 			if (!entry.second.spirv())
 				continue;
-			if (group_wants(entry.second, stage, declarations, scratch))
+			if ((!entry.second.spirv_material_slot || materials.contains(*entry.second.spirv_material_slot)) &&
+			    group_wants(entry.second, stage, declarations, scratch))
 				candidates.push_back({ ordinal, &entry.second });
 			ordinal++;
 		}
@@ -713,11 +714,11 @@ static std::vector<Candidate> candidates_for(const char *stage, const std::strin
 	return candidates;
 }
 
-uint64_t SpirvPatchGroupsKey(const char *stage, const std::string *declarations)
+uint64_t SpirvPatchGroupsKey(const char *stage, const std::string *declarations, MaterialSlots materials)
 {
 	uint64_t key = 0xcbf29ce484222325;
 
-	std::vector<Candidate> candidates = candidates_for(stage, declarations);
+	std::vector<Candidate> candidates = candidates_for(stage, declarations, materials);
 	if (candidates.empty())
 		return 0;
 	for (const Candidate &candidate : candidates) {
@@ -730,10 +731,10 @@ uint64_t SpirvPatchGroupsKey(const char *stage, const std::string *declarations)
 }
 
 SpirvPatchOutcome SpirvPatchShader(const uint32_t *code, size_t words, const char *stage, const char *entry,
-		const std::string *declarations, unsigned ini_params, bool keep_text,
+		const std::string *declarations, MaterialSlots materials, unsigned ini_params, bool keep_text,
 		SpirvPatched *patched, std::string *why)
 {
-	std::vector<Candidate> candidates = candidates_for(stage, declarations);
+	std::vector<Candidate> candidates = candidates_for(stage, declarations, materials);
 
 	if (candidates.empty()) {
 		*patched = SpirvPatched();

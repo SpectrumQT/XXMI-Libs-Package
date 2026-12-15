@@ -1,5 +1,91 @@
 # Shader callback scope
 
+## Material rendering
+
+Build this harness and the D3D12 and Vulkan harnesses in their default
+locations. Use a fresh output directory. The material check needs the
+DLL dependencies under `Dependencies` and a Vulkan device for `vk`.
+
+```bat
+python -B tools\harness\shader-scope\check_material.py --exe tools\harness\shader-scope\bin\harness.exe --dll x64\Release\d3d11.dll --output C:\temp\material-results
+```
+
+Use `--api dx11 dxbc dxil vk` with any subset to limit the run. This compares
+captured pixels or checksums against direct bindings, a skipped draw and the
+original scene. It checks automatic slot selection, restoration, conditional
+migration, cutout thresholds, emission, alpha, tint, HSV, blend modes,
+output selection, unavailable UVs and occupied effect slots. On D3D12 and
+Vulkan the same pipeline switches from cutout to emission between draws.
+A separate case overwrites the emission view before drawing and compares
+the result with the original scene. Masked color
+checks compare a hue rotation against a physically substituted texture
+and cover red-channel masking, independent cleanup, missing samples and
+D3D12 sample selection. Shared layout checks cover nested shader queries,
+computed slots, duplicate and missing destinations, active slot lookup,
+property changes and separate texture and effect commands. Conditional and
+cross-file selection checks verify missing optional inputs and the reset
+after consuming a texture. Direct helper calls reuse the selected texture
+twice. The Vulkan helper also leaves textures outside set 1 unchanged
+when its automatic selection is used on a D3D shader.
+File checks exercise preview, backup
+refusal, unmapped roles and split INIs that share a namespace.
+
+The D3D11 material test reads both 16×16 RGBA attachments after the same
+draw and checks the brightness curve and alpha separately. It also checks
+bloom when a legacy shader regex reserves t126 and t127. The D3D12 and
+Vulkan cases compile a two-output shader and route either emission or bloom
+to the visible attachment for comparison with a single-output reference.
+The missing-output case checks that an unsupported emission layout leaves
+the independent cutout active. Rebuild the Vulkan fixtures to generate
+`ps_mrt.spv`, `ps_signal.spv` and `ps_bias.spv`. The bias fixture compares
+repeated biased samples, an explicit LOD lookup after the discard and a
+migrated pass guard with a direct texture binding. The D3D11 shadow fixture converts a numeric pass
+check against the supplied EFMI profile and compares the discard mask with
+a direct binding. A second EFMI fixture checks the diffuse slot after two
+discards with earlier mask samples and a later detail texture. The WWMI
+eye fixture checks that repeated mask samples select the iris texture
+through the migrated RabbitFXID guard and the shared profile. Split sample
+cases use two biased reads and an explicit LOD read of the same texture.
+They compare a partial override, a two-map discard and restoration with
+direct bindings. The D3D11 case inserts a legacy sample before the game's
+lookups to check that the two overrides retain their original indices.
+The mixed fixture addresses the same texture by absolute and bias index.
+A converted SpecialMap replaces only the final explicit LOD sample.
+A disabled supplement leaves the base map intact. The D3D11 branch
+fixture checks that the two mask samples between output writes change
+while the preceding read of the same slot keeps the base color.
+Shared emission tests read actual constant
+buffers, including a dynamic Vulkan offset and a delayed D3D11 read after
+unbinding the buffer. They compare captured RGB, brightness-only sync,
+maximum blending, reset, a missing producer and a converted ERun/Run pair.
+
+Compatibility cases leave the original INIs in place and compare directly
+with the same rendered references. They cover immediate and shared texture
+selection, unknown provider preservation, repeated direct helpers, slot
+reads after restoration, optional effect maps, WWMI brightness reset, and
+the embedded WWMI eye and EFMI shadow layouts with a stale provider setting. The timing runs explicitly
+disable automatic compatibility so the legacy reference remains independent.
+
+For a Vulkan timing comparison, add
+`--api vk --benchmark-vulkan "C:\reference\RabbitFX.ini"` with the EFMI
+Vulkan adapter that implements `SetTextures`. The harness copies the adapter
+and compares it to the converter's output on one diffuse replacement.
+
+For D3D12 use `--api dxil --benchmark-dxil "C:\reference\RabbitFX.ini"`
+with the WWMI DX12 adapter. This calls its `SetTexturesDX12` directly.
+On this synthetic shader the helper routes the lightmap to both RGBA slots.
+The converter generates a reference to a shared layout that checks the
+output count and texture dimensions before routing one lightmap to both
+slots. This excludes the game's pass filter and multi-format rules.
+
+Each run uses 200 draws per frame over 150 frames, including 30 warmup frames.
+Five pairs alternate which implementation starts first. The benchmark
+requires equal picture checksums that differ from the unmodified draw.
+The reported CPU times cover recording and submission. This scene cannot
+measure game FPS or the cost of emission on a game's pixel shader.
+
+## Callback ordering
+
 This hidden-window D3D11/D3D12 WARP harness checks command-list ordering and
 `CustomShader` scope without a game, extracted shaders, textures, or meshes.
 It does not implement automatic shader replacement.

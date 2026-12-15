@@ -105,6 +105,16 @@ static bool record_texture_access(const uint8_t *tokens, const uint8_t *end, boo
 			if (slot >= bindings.resources.size() || bindings.resources[slot].type != ShaderResourceType::TYPED ||
 			    (ranged && range_ids[slot] != read_u32(tokens)))
 				return false;
+			if (bindings.resources[slot].dimension == D3D_SRV_DIMENSION_TEXTURE2D) {
+				const bool bias = op == D3D10_SB_OPCODE_SAMPLE_B || op == D3DWDDM1_3_SB_OPCODE_SAMPLE_B_CLAMP_FEEDBACK;
+				if (bias || op == D3D10_SB_OPCODE_SAMPLE || op == D3D10_SB_OPCODE_SAMPLE_L || op == D3D10_SB_OPCODE_SAMPLE_D ||
+				    op == D3DWDDM1_3_SB_OPCODE_SAMPLE_CLAMP_FEEDBACK || op == D3DWDDM1_3_SB_OPCODE_SAMPLE_L_FEEDBACK ||
+				    op == D3DWDDM1_3_SB_OPCODE_SAMPLE_D_CLAMP_FEEDBACK) {
+					auto &sample = bindings.samples.emplace_back(bindings.discard_count, static_cast<uint8_t>(slot), bias);
+					if (DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(operand) == D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE)
+						sample.identity_swizzle = DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(operand) == D3D10_SB_OPERAND_4_COMPONENT_NOSWIZZLE;
+				}
+			}
 			if (!std::ranges::contains(bindings.sampled, slot))
 				bindings.sampled.push_back(static_cast<uint8_t>(slot));
 			return true;
@@ -167,7 +177,9 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 		const uint8_t* tokens = chunk + 16;
 		uint32_t remaining = dword_count - 2;
 		std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> range_ids{};
-		bool track_access = samplers && DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER;
+		unsigned branch_depth = 0;
+		uint8_t outputs = 0;
+		bool track_access = DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER;
 
 		while (remaining)
 		{
@@ -198,6 +210,11 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 
 			switch (op)
 			{
+			case D3D10_SB_OPCODE_DCL_OUTPUT:
+				if (length >= 3 && DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER &&
+				    DECODE_D3D10_SB_OPERAND_TYPE(read_u32(tokens + 4)) == D3D10_SB_OPERAND_TYPE_OUTPUT)
+					++out->target_count;
+				break;
 			case D3D10_SB_OPCODE_DCL_RESOURCE:
 			case D3D11_SB_OPCODE_DCL_RESOURCE_RAW:
 			case D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED:
@@ -301,6 +318,21 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 				break;
 			}
 
+			case D3D10_SB_OPCODE_IF:
+			case D3D10_SB_OPCODE_LOOP:
+			case D3D10_SB_OPCODE_SWITCH:
+				++branch_depth;
+				break;
+			case D3D10_SB_OPCODE_ENDIF:
+			case D3D10_SB_OPCODE_ENDLOOP:
+			case D3D10_SB_OPCODE_ENDSWITCH:
+				if (!branch_depth)
+					return false;
+				--branch_depth;
+				break;
+			case D3D10_SB_OPCODE_DISCARD:
+				++out->discard_count;
+				break;
 			case D3D10_SB_OPCODE_LD:
 			case D3D10_SB_OPCODE_LD_MS:
 			case D3D10_SB_OPCODE_SAMPLE:
@@ -325,12 +357,27 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			case D3DWDDM1_3_SB_OPCODE_SAMPLE_B_CLAMP_FEEDBACK:
 			case D3DWDDM1_3_SB_OPCODE_SAMPLE_D_CLAMP_FEEDBACK:
 			case D3DWDDM1_3_SB_OPCODE_SAMPLE_C_CLAMP_FEEDBACK:
+			{
+				const auto count = out->samples.size();
 				if (track_access && !record_texture_access(tokens, end, ranged, range_ids, *out)) {
 					out->sampled.clear();
+					out->samples.clear();
 					track_access = false;
-				}
+				} else if (branch_depth && out->samples.size() != count)
+					out->samples.back().conditional_outputs = outputs;
 				break;
+			}
 			default:
+				// Only direct pixel output destinations carry a stable render-target index.
+				if (track_access && length >= 3 && !DECODE_IS_D3D10_SB_OPCODE_EXTENDED(token)) {
+					const auto dst = read_u32(tokens + 4);
+					if (DECODE_D3D10_SB_OPERAND_TYPE(dst) == D3D10_SB_OPERAND_TYPE_OUTPUT &&
+					    !DECODE_IS_D3D10_SB_OPERAND_EXTENDED(dst) &&
+					    DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(dst) == D3D10_SB_OPERAND_INDEX_1D &&
+					    DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, dst) == D3D10_SB_OPERAND_INDEX_IMMEDIATE32 &&
+					    read_u32(tokens + 8) < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT)
+						outputs |= static_cast<uint8_t>(1u << read_u32(tokens + 8));
+				}
 				break;
 			}
 

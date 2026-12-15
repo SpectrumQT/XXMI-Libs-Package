@@ -161,13 +161,23 @@ bool Dx12ReadSignature(const void *bytecode, size_t size, bool output, std::vect
 			return false;
 		strncpy_s(element.name, (const char*)part.data + offset, min(sizeof(element.name) - 1, part.size - offset));
 		if (!read32(part, base + 4, &element.index) || !read32(part, base + 8, &element.system_value)
-		    || !read32(part, base + 16, &element.reg) || !read32(part, base + 20, &value))
+		    || !read32(part, base + 12, &element.component_type) || !read32(part, base + 16, &element.reg)
+		    || !read32(part, base + 20, &value))
 			return false;
 		element.mask = value & 0xff;
 		element.read_write_mask = (value >> 8) & 0xff;
 		elements->push_back(element);
 	}
 	return true;
+}
+
+UINT Dx12TexcoordRegister(const std::vector<Dx12SignatureElement> &inputs, UINT index)
+{
+	for (const auto &input : inputs)
+		if (input.index == index && !_stricmp(input.name, "TEXCOORD") && (input.mask & 3) == 3 &&
+		    input.system_value == D3D_NAME_UNDEFINED && input.component_type == D3D_REGISTER_COMPONENT_FLOAT32)
+			return input.reg;
+	return UINT_MAX;
 }
 
 static void mark_registers(UINT64 *mask, unsigned words, UINT32 first, UINT32 count)
@@ -450,8 +460,12 @@ static bool dxil_accesses(Blob code, ShaderBindings &bindings)
 	std::unordered_map<UINT, UINT> constants, textures;
 	decltype(bindings.constant_buffers) accessed{};
 	std::vector<uint8_t> sampled;
+	std::vector<ShaderSample> samples;
+	UINT discards = 0;
 	for (auto range : std::string_view(assembly) | std::views::split('\n')) {
 		std::string_view line(range.begin(), range.end());
+		if (line.starts_with("  call void @dx.op.discard("))
+			++discards;
 		if (!line.starts_with("  %") || !line.contains(" = call %dx.types."))
 			continue;
 		UINT id, slot, handle, index;
@@ -497,6 +511,8 @@ static bool dxil_accesses(Blob code, ShaderBindings &bindings)
 			auto found = textures.find(handle);
 			if (found == textures.end() || found->second >= bindings.resources.size())
 				return false;
+			if (opcode >= 60 && opcode <= 63 && bindings.resources[found->second].dimension == D3D_SRV_DIMENSION_TEXTURE2D)
+				samples.push_back({discards, static_cast<uint8_t>(found->second), opcode == 61});
 			if (!std::ranges::contains(sampled, found->second))
 				sampled.push_back(static_cast<uint8_t>(found->second));
 			continue;
@@ -522,6 +538,8 @@ static bool dxil_accesses(Blob code, ShaderBindings &bindings)
 			return false;
 	bindings.constant_buffers = accessed;
 	bindings.sampled = std::move(sampled);
+	bindings.samples = std::move(samples);
+	bindings.discard_count = discards;
 	return true;
 }
 
@@ -539,6 +557,7 @@ static void reflect_bindings(GameShader &shader, Blob code, ShaderSamplers &samp
 	if (!shader.reflected)
 		return;
 
+	bindings.target_count = shader.targets;
 	for (UINT i = 0; i < bindings.resources.size(); ++i) {
 		auto &resource = bindings.resources[i];
 		resource.type = shader.srv_types[i];
@@ -660,12 +679,14 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 			info->text = shader_declarations(*info, container, samplers);
 			info->declarations = &info->text;
 		}
+		if (stage == DX12_STAGE_PS)
+			info->declared.index_texture_ranges();
 	}
 
 	// DXIL ShaderRegex groups patch shaders the game made before the mods
 	// were loaded, at the first present. A group added by a later reload only
 	// reaches those made after.
-	if ((info->dxil && !dx12_config_loaded) || G->hunting || dx12_keep_shader_bytecode) {
+	if (((info->dxil || stage == DX12_STAGE_PS) && !dx12_config_loaded) || G->hunting || dx12_keep_shader_bytecode) {
 		copy = (BYTE*)malloc(info->size);
 		if (copy)
 			memcpy(copy, bytecode->pShaderBytecode, info->size);

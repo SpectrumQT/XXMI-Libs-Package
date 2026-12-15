@@ -26,10 +26,14 @@ enum {
 	OpInBoundsAccessChain = 66,
 	OpSampledImage = 86,
 	OpImageSampleImplicitLod = 87,
+	OpImageSampleExplicitLod = 88,
 	OpImageDrefGather = 97,
 	OpImage = 100,
 	OpDecorate = 71,
 	OpMemberDecorate = 72,
+	OpKill = 252,
+	OpTerminateInvocation = 4416,
+	OpDemoteToHelperInvocation = 5380,
 	OpTypeAccelerationStructureKHR = 5341,
 };
 
@@ -423,11 +427,18 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 				if (count >= 4 && ins[2] < ids.size() && ins[3] < ids.size())
 					origins[ins[2]] = ids[ins[3]].op == OpVariable ? ins[3] : origins[ins[3]];
 				break;
+			case OpKill:
+			case OpTerminateInvocation:
+			case OpDemoteToHelperInvocation:
+				++info->discard_count;
+				break;
 			default:
 				// Type, result id, the image, the coordinate
 				if (op < OpImageSampleImplicitLod || op > OpImageDrefGather || count < 4 || ins[3] >= ids.size())
 					break;
 				first = ids[ins[3]].op == OpVariable ? ins[3] : origins[ins[3]];
+				if (op == OpImageSampleImplicitLod || op == OpImageSampleExplicitLod)
+					info->samples.push_back({first, info->discard_count, op == OpImageSampleImplicitLod && count >= 7 && (ins[5] & 1u)});
 				if (first != NONE && std::find(sampled.begin(), sampled.end(), first) == sampled.end())
 					sampled.push_back(first);
 				first = 0;
@@ -488,5 +499,13 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 			info->sampled.push_back(ids[variable].described);
 	}
 
+	for (auto &sample : info->samples) {
+		auto &variable = sample.binding;
+		if (variable == NONE || ids[variable].described == NONE) {
+			info->samples.clear();
+			break;
+		}
+		variable = ids[variable].described;
+	}
 	info->valid = true;
 }

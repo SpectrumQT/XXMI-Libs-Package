@@ -540,6 +540,7 @@ static bool strip_dxbc_reflection;
 // Pixel shaders without SRVs, for testing added shader resources.
 static bool no_srv;
 static bool early_depth;
+static bool material_mrt, material_bias;
 // rootconst: the pixel shaders scale their colour by root constants (b1) set
 // once a list, which the engine has to set again after switching the root
 // signature for a draw of a mod
@@ -648,7 +649,11 @@ static const char shader_source[] =
 	"#endif\n"
 	"#endif\n"
 	"SamplerState smp : register(s0);\n"
+	"#ifdef MATERIAL_MRT\n"
+	"struct VSOut { float2 uv : TEXCOORD0; float4 pos : SV_Position; float4 color : COLOR0; };\n"
+	"#else\n"
 	"struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 color : COLOR0; };\n"
+	"#endif\n"
 	"VSOut vs(float3 pos : POSITION, float2 uv : TEXCOORD0, float4 color : COLOR0) {\n"
 	"	VSOut o;\n"
 	"	o.pos = float4(pos.xy * placement.zw + placement.xy, pos.z, 1 + VARIANT * 0.0);\n"
@@ -662,7 +667,17 @@ static const char shader_source[] =
 	"#if EARLY_DEPTH\n"
 	"[earlydepthstencil]\n"
 	"#endif\n"
+	"#ifdef MATERIAL_MRT\n"
+	"float4 ps(VSOut i, out float4 second : SV_Target1) : SV_Target0 {\n"
+	"    second = float4(1, 0, 0, 1);\n"
+	"#else\n"
 	"float4 ps(VSOut i) : SV_Target0 {\n"
+	"#endif\n"
+	"#ifdef MATERIAL_BIAS\n"
+	"    float4 a=tex0.SampleBias(smp,i.uv,-1), b=tex0.SampleBias(smp,i.uv,1);\n"
+	"    if(a.r+b.b>1.25) discard;\n"
+	"    return (a+b+tex0.SampleLevel(smp,i.uv+a.xy,0))/3;\n"
+	"#endif\n"
 	"#if GAME_UAV\n"
 	"    if (game_values[0] == 0) discard;\n"
 	"#endif\n"
@@ -1050,9 +1065,11 @@ static void create_pipelines()
 		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
 
+	const std::string source = material_mrt ? std::string("#define MATERIAL_MRT\n") + shader_source :
+		material_bias ? std::string("#define MATERIAL_BIAS\n") + shader_source : shader_source;
 	for (i = 0; i < PIPELINES; i++) {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
-		ID3DBlob *vs = compile(shader_source, "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
+		ID3DBlob *vs = compile(source.c_str(), "vs", use_dxbc_51 ? "vs_5_1" : "vs_5_0", i);
 		ID3DBlob *ps;
 		if (game_converted_ps) {
 			ID3DBlob *dxbc = NULL;
@@ -1074,7 +1091,7 @@ static void create_pipelines()
 			ps = convert_dxbc(dxbc);
 			dxbc->Release();
 		} else {
-			ps = compile(shader_source, "ps", use_dxbc_51 ? "ps_5_1" : "ps_5_0", i);
+			ps = compile(source.c_str(), "ps", use_dxbc_51 ? "ps_5_1" : "ps_5_0", i);
 			if (strip_dxbc_reflection) {
 				ID3DBlob *stripped = NULL;
 				CHECK(D3DStripShader(ps->GetBufferPointer(), ps->GetBufferSize(), D3DCOMPILER_STRIP_REFLECTION_DATA, &stripped));
@@ -1667,6 +1684,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "dump-sampler-dxil")) dump_sampler = true;
 		else if (!strcmp(argv[a], "no-srv")) no_srv = true;
 		else if (!strcmp(argv[a], "early-depth")) early_depth = true;
+		else if (!strcmp(argv[a], "material-mrt")) material_mrt = true;
+		else if (!strcmp(argv[a], "material-bias")) material_bias = true;
 		else if (!strcmp(argv[a], "stream")) stream_pipelines = true;
 		else if (!strcmp(argv[a], "rootconst")) root_constants = true;
 		else if (!strcmp(argv[a], "rootsig11")) root_signature_11 = true;

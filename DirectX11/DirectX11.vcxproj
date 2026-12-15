@@ -29,6 +29,8 @@
     <ClCompile Include="..\ThirdPartyLibs\CRC32C\crc32c.cpp" />
     <ClCompile Include="ByteCodeReader.cpp" />
     <ClCompile Include="CommandList.cpp" />
+    <ClCompile Include="Material.cpp" />
+    <ClCompile Include="RabbitFX.cpp" />
     <ClCompile Include="..\iid.cpp" />
     <ClCompile Include="..\ini_parser_lite.cpp" />
     <ClCompile Include="..\util.cpp" />
@@ -230,6 +232,7 @@
     <ClInclude Include="D3D11GpuTiming.h" />
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="IniHandler.h" />
+    <ClInclude Include="IniSections.h" />
     <ClInclude Include="Input.h" />
     <ClInclude Include="lock.h" />
     <ClInclude Include="Overlay.h" />

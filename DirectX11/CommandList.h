@@ -85,12 +85,22 @@ struct PixelSlotMap {
 	{
 		return slot >= logical && slot - logical < count ? physical + (slot - logical) : slot;
 	}
+	unsigned resolve_range(unsigned first, unsigned size) const
+	{
+		if (!count || first >= logical + count || first + size <= logical)
+			return first;
+		if (first < logical || first + size > logical + count)
+			return UINT_MAX;
+		return physical + (first - logical);
+	}
 	bool operator==(const PixelSlotMap &) const = default;
 };
 
 class CommandListState {
 public:
 	const PixelSlotMap *pixel_slots = nullptr;
+	unsigned resolve_srv_range(wchar_t stage, unsigned first, unsigned count) const;
+	const struct ShaderBindings *material_shader = nullptr;
 	HackerDevice *mHackerDevice;
 	HackerContext *mHackerContext;
 	ID3D11Device1 *mOrigDevice1;
@@ -198,6 +208,19 @@ public:
 	virtual bool noop(bool post, bool ignore_cto_pre, bool ignore_cto_post) { return false; }
 };
 
+void ClearMaterials();
+int MaterialTextureRole(std::wstring_view name);
+bool ParseTextureLayout(const std::wstring &id);
+struct TextureLayout *FindTextureLayout(const std::wstring &name, const std::wstring *ini_namespace);
+float MaterialPass(TextureLayout *layout, CommandListState *state);
+void RegisterMaterialEffects(uint32_t *hash);
+bool ParseEmissionSource(const std::wstring &id);
+bool ParseMaterial(const std::wstring &id);
+enum class MaterialPart { All, Textures, Effects, Color };
+CommandListCommand *ParseMaterialCommand(std::wstring_view key, const std::wstring &value, const std::wstring *ini_namespace);
+const struct ShaderBindings *ResolvePixelShaderBindings(CommandListState *state);
+void invalidate_resolved_resources(CommandListState *state);
+
 enum class VariableFlags {
 	NONE            = 0,
 	GLOBAL          = 0x00000001,
@@ -288,9 +311,11 @@ struct MaterialCondition {
 	struct Texture {
 		unsigned slot;
 		DXGI_FORMAT format;
+		bool operator==(const Texture &) const = default;
 	};
 	std::vector<Texture> textures;
 
+	bool operator==(const MaterialCondition &) const = default;
 	bool read(class CommandListEvaluatable *node);
 };
 
@@ -1393,6 +1418,15 @@ enum class ShaderTargetEvaluationMode : uint32_t {
 	DCL_SRV_SLOT_COUNT = 0b00000000000000000100000000000000,
 	DCL_SRV_FIRST_SLOT = 0b00000000000000001000000000000000,
 	DCL_SRV_LAST_SLOT  = 0b00000000000000010000000000000000,
+	DCL_TARGET_COUNT   = 0b00000000000000100000000000000000,
+	MATERIAL_SLOT      = 0b00000000000001000000000000000000,
+	SAMPLE_BIAS        = 0b00000000000010000000000000000000,
+	SAMPLE_BIAS_RUN    = 0b00000000000100000000000000000000,
+	DISCARD_COUNT      = 0b00000000001000000000000000000000,
+	MATERIAL_PASS      = 0b00000000010000000000000000000000,
+	SAMPLE_AFTER_DISCARD = 0b00000000100000000000000000000000,
+	SAMPLE_IDENTITY    = 0b00000001000000000000000000000000,
+	BRANCH_PAIR        = 0b00000010000000000000000000000000,
 };
 SENSIBLE_ENUM(ShaderTargetEvaluationMode);
 //static EnumName_t<const wchar_t*, ShaderTargetEvaluationMode> ShaderTargetEvaluationModeNames[] = {
@@ -1408,6 +1442,7 @@ public:
 	using MemberInfo = SyntaxTarget::MemberInfo<ShaderTargetEvaluationMode>;
 
 	ShaderTargetEvaluationMode evaluation_mode = ShaderTargetEvaluationMode::SHADER;
+	struct TextureLayout *layout = nullptr;
 	wchar_t shader_type = L'\0';
 
 	bool ParseTarget(const wchar_t* target, bool is_source, const wstring* ini_namespace, CommandListScope* scope);
@@ -1926,7 +1961,7 @@ public:
 	void run(CommandListState*) override;
 
 private:
-	bool TryBindReferences(CommandListState *state);
+	bool TryBindReferences(CommandListState *state, unsigned first);
 };
 
 // "ResourceFoo = ref <stage>-tN" lines: one XXGetShaderResources

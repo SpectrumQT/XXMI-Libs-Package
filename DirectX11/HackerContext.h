@@ -2,6 +2,7 @@
 
 #include <d3d11_1.h>
 #include <atomic>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <INITGUID.h>
@@ -421,6 +422,34 @@ public:
 	void Dx12BeforeDraw(DrawContext &data, const UINT64 *shader_hashes);
 	void Dx12AfterDraw(DrawContext &data);
 	std::vector<std::pair<const CommandList*, PixelSlotMap>> material_restores;
+	struct MaterialMatch {
+		const CommandList *list;
+		UINT inherited;
+		std::optional<PixelSlotMap> slots;
+	};
+	std::vector<MaterialMatch> material_matches;
+	struct MaterialSlot {
+		UINT slot;
+		uint8_t role;
+		UINT sample_param = UINT_MAX;
+		Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> previous, replacement;
+		bool inherited;
+		bool command_bound;
+	};
+	std::vector<MaterialSlot> material_slots, effect_slots, color_slots;
+	struct EmissionState {
+		DirectX::XMFLOAT4 color{};
+		Microsoft::WRL::ComPtr<ID3D11Buffer> staging;
+		UINT queued_frame = UINT_MAX;
+		UINT captured_frame = UINT_MAX;
+		UINT pending_offset = UINT_MAX;
+	};
+	std::vector<EmissionState> emission_states;
+	uint64_t emission_generation = 0;
+	const struct TextureLayout *material_layout = nullptr;
+	const struct ShaderBindings *material_layout_shader = nullptr;
+	void RestoreMaterial(CommandListState *state = nullptr, MaterialPart part = MaterialPart::All);
+	bool FlushIniParams();
 	// Has the input layout of the pipeline of the game's draw set as the
 	// current one, which D3D12 has no call for
 	void Dx12PublishInputLayout();
@@ -586,6 +615,7 @@ public:
 	// declare (CustomShader::buffer_srv_slots), which the current handles do not say.
 	const UINT64 *mCustomShaderSrvSlots[6] = {};
 	void NoteCommandListSrv(wchar_t shader_type, UINT slot, bool bound);
+	bool IsCommandListSrv(wchar_t shader_type, UINT slot) const;
 	bool GuardShaderResources(bool compute);
 	void ForgetCommandListSrvs(int stage, UINT first, UINT count)
 	{

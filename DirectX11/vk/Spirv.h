@@ -69,6 +69,12 @@ struct SpirvInfo {
 	// Which of the bindings the code samples or fetches from, in the order
 	// it first does
 	std::vector<uint32_t> sampled;
+	struct Sample {
+		uint32_t binding, discards;
+		bool biased;
+	};
+	std::vector<Sample> samples;
+	uint32_t discard_count;
 };
 
 void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info);

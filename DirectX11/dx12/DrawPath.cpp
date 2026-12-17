@@ -1,5 +1,6 @@
 #include "DrawPath.h"
 #include "../ShaderStats.h"
+#include "../RenderTrace.h"
 
 #include <d3dcompiler.h>
 #include <immintrin.h>
@@ -3643,7 +3644,7 @@ bool Dx12ScopeCanBindSampler(wchar_t shader_type, UINT slot)
 	default: return false;
 	}
 	if (Dx12LocateRegister(scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, slot, &location)
-	    || Dx12HasStaticSampler(scope->signature, stage, slot))
+	    || Dx12HasStaticSampler(scope->signature, stage, slot).value_or(true))
 		return false;
 	const ShimShader *mod_shader = mod_shader_form(dx12_shim->shim_context->mState, stage);
 	if (mod_shader && (mod_shader->sampler_used & 1u << slot))
@@ -5831,10 +5832,9 @@ static void note_custom_shader_failure(UINT stages, const char *why)
 	Dx12DumpNote("%s\n", text);
 }
 
-static bool extra_sampler(Dx12ShaderStage stage, UINT reg, D3D12_STATIC_SAMPLER_DESC *out)
+static bool extra_sampler(Dx12ShaderStage stage, UINT reg, const ShimState *mod, D3D12_STATIC_SAMPLER_DESC *out)
 {
-	const ShimState *mod = dx12_shim->shim_context->mState;
-	const ShimSamplerState *sampler = reg < SHIM_SAMPLER_SLOTS ? static_cast<const ShimSamplerState*>(mod->stages[stage].samplers[reg]) : NULL;
+	const ShimSamplerState *sampler = mod && reg < SHIM_SAMPLER_SLOTS ? static_cast<const ShimSamplerState*>(mod->stages[stage].samplers[reg]) : NULL;
 	D3D11_SAMPLER_DESC desc = {};
 	if (sampler) {
 		desc = sampler->mDesc;
@@ -5874,8 +5874,9 @@ static bool extra_sampler(Dx12ShaderStage stage, UINT reg, D3D12_STATIC_SAMPLER_
 // the stages that it has nothing for, made once for each set of shaders. NULL
 // if it has something for all of them, or it cannot be extended for them.
 static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc *variant, UINT stages,
-		const Dx12RootSignatureInfo *signature, ID3D12Device *device, bool preparing)
+		const Dx12RootSignatureInfo *signature, ID3D12Device *device, bool *can_prepare)
 {
+	const bool preparing = can_prepare != nullptr;
 	static bool too_many;
 	auto *extended = &signature->extended;
 	Dx12ExtendedSignature entry = {};
@@ -5890,9 +5891,11 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 			for (reg = 0; reg < SHIM_SAMPLER_SLOTS; reg++) {
 				D3D12_STATIC_SAMPLER_DESC sampler;
 				if (!(variant->shaders[stage]->samplers & 1u << reg)
-				    || Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, &location))
+				    || Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, &location)
+				    || Dx12HasStaticSampler(signature, stage, reg).value_or(false))
 					continue;
-				if (preparing || !extra_sampler(stage, reg, &sampler))
+				// Predict the unbound default. A bound sampler changes the key.
+				if (!extra_sampler(stage, reg, preparing ? nullptr : dx12_shim->shim_context->mState, &sampler))
 					return NULL;
 				entry.samplers.push_back(sampler);
 				key = (key * 0x9e3779b97f4a7c15ull) ^ fnv_64_buf(&sampler, sizeof(sampler));
@@ -5906,16 +5909,15 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 	size_t used = 0;
 	for (Dx12ExtendedSignature &existing : *extended) {
 		if (existing.key == key) {
-			if (!preparing)
+			if (preparing)
+				*can_prepare = existing.original;
+			else
 				existing.prepared = false;
 			return existing.signature ? &existing : NULL;
 		}
 		used += !existing.prepared;
 	}
-	// An unused prediction must not take a slot away from a later draw.
-	if (preparing && extended->size() >= 64)
-		return NULL;
-	if (used >= 64) {
+	if (!preparing && used >= 64) {
 		log_once(&too_many, "Too many sets of shaders of mods to extend a root signature of the game for. Not extended for more.");
 		return NULL;
 	}
@@ -5952,11 +5954,18 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 		}
 		missing |= entry.extra.cbv[stage] || entry.extra.srv[stage][0] || entry.extra.srv[stage][1] || entry.extra.uav[stage];
 	}
-	if (missing || !entry.samplers.empty())
+	if (missing || !entry.samplers.empty()) {
+		// Only predictions that extend the signature need a cache slot.
+		if (preparing && extended->size() >= 64)
+			return NULL;
 		Dx12ExtendRootSignature(signature, device, &entry);
+	} else
+		entry.original = true;
 unextended:
-	if (preparing && !entry.signature)
+	if (preparing && !entry.signature) {
+		*can_prepare = entry.original;
 		return NULL;
+	}
 	extended->push_back(entry);
 	return extended->back().signature ? &extended->back() : NULL;
 }
@@ -5965,39 +5974,32 @@ void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12DeviceChild 
 {
 	Dx12PipelineVariantDesc variant{};
 	UINT stages = 0;
-	bool compatible = true, needs_extension = false;
-	auto signature = Dx12FindRootSignature(info->root_signature);
 	for (auto stage : graphics_stages) {
-		const auto *shader = info->shaders[stage];
 		const UINT64 *added;
-		const auto *replacement = DxilGameShader(shader, DxilPatchUse::Prepare, &added);
+		const auto *replacement = DxilGameShader(info->shaders[stage], DxilPatchUse::Prepare, &added);
 		if (!replacement)
 			continue;
 		UINT64 textures[2];
-		if (patch_added_textures(added, textures) || replacement->samplers != shader->samplers || replacement->uav != shader->uav)
-			compatible = false;
-		else if (added[0] || added[1]) {
-			Dx12RegisterLocation location;
-			needs_extension |= !signature || !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-				G->IniParamsReg, &location);
-		}
+		if (!replacement->optional_patch_textures && patch_added_textures(added, textures))
+			continue;
 		variant.shaders[stage] = replacement;
 		stages |= 1u << stage;
 	}
-	if (!stages || !compatible)
+	if (!stages)
 		return;
 
 	Microsoft::WRL::ComPtr<ID3D12Device> device;
 	if (FAILED(owner->GetDevice(IID_PPV_ARGS(&device))))
 		return;
-	if (needs_extension) {
-		if (!signature)
-			return;
-		if (auto extension = extension_for(&variant, stages, signature, device.Get(), true))
+	if (auto signature = Dx12FindRootSignature(info->root_signature)) {
+		bool original = false;
+		if (auto extension = extension_for(&variant, stages, signature, device.Get(), &original)) {
 			variant.root_signature = extension->signature;
-		if (!variant.root_signature)
+			variant.root_hash = extension->blob_hash;
+		} else if (!original)
 			return;
-	}
+	} else if (info->root_signature)
+		return;
 	bool retry = false;
 	variant.quiet = true;
 	Dx12PipelineVariant(info, device.Get(), &variant, nullptr, retry, true);
@@ -6123,9 +6125,11 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 	}
 	variant_stages = stages | patched_stages;
 	if (variant_stages && mode == PipelineMode::ExtendSignature && scope->signature)
-		extension = extension_for(&wanted, variant_stages, scope->signature, dx12_shim->device, false);
-	if (extension)
+		extension = extension_for(&wanted, variant_stages, scope->signature, dx12_shim->device, nullptr);
+	if (extension) {
 		wanted.root_signature = extension->signature;
+		wanted.root_hash = extension->blob_hash;
+	}
 
 	// A state the game's pipeline cannot be made with costs the mod its
 	// states, not its shaders or layout. Only the second try's failure is
@@ -7099,6 +7103,41 @@ static bool register_guard(CommandListExpression *expression, const CommandListC
 	return true;
 }
 
+// Linked callbacks invalidate only their own override. Reload destroys the
+// overrides together with the expressions referenced by the guards.
+static bool shader_draw_checks(ShaderOverride &shader, CommandListCheckedSlots &slots)
+{
+	if (!shader.draw_checks) {
+		RenderTrace::Span analysis("Shader.DrawChecks", UINT64(&shader));
+		auto checks = std::make_unique<ShaderOverride::DrawChecks>();
+		checks->only_checks = CommandListOnlyChecksTextureOverrides(&shader.command_list, &checks->slots)
+			&& CommandListOnlyChecksTextureOverrides(&shader.post_command_list, &checks->slots);
+		shader.draw_checks = std::move(checks);
+	}
+	if (!shader.draw_checks->only_checks)
+		return false;
+	const auto &extra = shader.draw_checks->slots;
+	// When combined lists might exceed a limit, keep the original analysis
+	// which can coalesce duplicate slots and select alternate branch guards.
+	if (slots.cb_count + extra.cb_count > std::size(slots.cbs)
+			|| slots.texture_count + extra.texture_count > std::size(slots.textures)
+			|| slots.guard_count + extra.guard_count > std::size(slots.guards)
+			|| slots.assignment_count + extra.assignment_count > std::size(slots.assignments))
+		return CommandListOnlyChecksTextureOverrides(&shader.command_list, &slots)
+			&& CommandListOnlyChecksTextureOverrides(&shader.post_command_list, &slots);
+	slots.vbs |= extra.vbs;
+	slots.ib |= extra.ib;
+	std::copy_n(extra.cbs, extra.cb_count, slots.cbs + slots.cb_count);
+	std::copy_n(extra.textures, extra.texture_count, slots.textures + slots.texture_count);
+	std::copy_n(extra.guards, extra.guard_count, slots.guards + slots.guard_count);
+	std::copy_n(extra.assignments, extra.assignment_count, slots.assignments + slots.assignment_count);
+	slots.cb_count += extra.cb_count;
+	slots.texture_count += extra.texture_count;
+	slots.guard_count += extra.guard_count;
+	slots.assignment_count += extra.assignment_count;
+	return true;
+}
+
 // With the lock held
 // The hashes are of the shaders the engine is told of, by stage and 0 for
 // none
@@ -7122,8 +7161,7 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, const 
 		if (found == G->mShaderOverrideMap.end())
 			continue;
 		if (found->second.depth_filter != DepthBufferFilter::NONE
-		    || !CommandListOnlyChecksTextureOverrides(&found->second.command_list, &slots)
-		    || !CommandListOnlyChecksTextureOverrides(&found->second.post_command_list, &slots)) {
+		    || !shader_draw_checks(found->second, slots)) {
 			only_checks = false;
 			break;
 		}

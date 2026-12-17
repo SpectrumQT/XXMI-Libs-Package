@@ -992,6 +992,21 @@ On a later run the runtime checks the original shader, candidate groups in order
 
 Set `dx12_cache_patched_shaders = 0` to disable disk reads and writes for DXIL patches. This leaves in-memory reuse and the separate `cache_shaders` setting for CustomShader compilation unchanged.
 
+### D3D12 pipeline variants
+
+With `cache_shaders = 1` and `dx12_cache_pipelines = 1` (both defaults),
+the runtime saves driver-compiled pipeline variants under
+`cache_directory/Shaders/v2/Pipeline/DX12`. These entries share the
+`shader_cache_size_mb` budget. The key includes the adapter model, driver
+version, shader bytecode, root signature, input layout and final pipeline
+state. If the driver rejects a cached blob, the runtime retries without
+the blob. Set `dx12_cache_pipelines = 0` to disable this disk cache.
+
+Shader preparation and pipeline compilation use separate background queues.
+`shader_precompile_limit` bounds each queue. A predicted variant can be
+reused only when the draw requests the same variant of the same pipeline.
+Draw-specific state can still require synchronous creation on first use.
+
 With `dx12_dump_hashes = 1` in `[Hunting]`, the `Shader totals` line in `dx12_report.txt` records cumulative shader hashing, reflection, DXIL processing, disk hits and mod pipeline creation. DXIL processing includes cache lookup, validation, patching on misses and preparation for writing. Background writes report successful and failed attempts separately, with their combined time.
 
 ## Legacy declaration matches

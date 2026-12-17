@@ -2354,11 +2354,9 @@ static bool if_only_checks_texture_overrides(IfCommand *branch, CommandListCheck
 
 bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandListCheckedSlots *slots, unsigned depth)
 {
-	// Bounds circular references:
-	if (depth > 8)
+	// A redirect can change the commands after the draw filter has been cached.
+	if (depth > 8 || command_list->runtime_populated)
 		return false;
-
-	command_list = command_list->ResolveCommandList();
 
 	for (auto &command : command_list->commands) {
 		CommandListCommand *cmd = command.get();

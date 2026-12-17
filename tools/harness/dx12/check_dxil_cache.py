@@ -108,6 +108,22 @@ handling = skip
         os.utime(entry, (1000000000, 1000000000))
     assert render() == baseline
     assert all(entry.stat().st_mtime == 1000000000 for entry in entries), "negative result was not reused"
+    fixture.write_text("""[ShaderRegexRedirect]
+shader_model = ps_5_0
+run = CommandListCurrent
+
+[CommandListCurrent]
+checktextureoverride = ps-t2
+
+[CommandListSkip]
+handling = skip
+
+[Present]
+if FRAME_NUMBER >= 8
+    pre CommandListCurrent = ref CommandListSkip
+endif
+""")
+    assert render() == skipped, "draw filtering ignored a redirected command list"
     fixture.write_text(r"""[ShaderRegexFallback]
 shader_model = ps_5_0
 dx12_fallback_for = ShaderRegex\Provider\Effect

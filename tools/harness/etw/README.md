@@ -127,7 +127,9 @@ be missing. Object addresses and variant keys are local to the process.
 | DX11.ShaderCache, ShaderPatch, DriverShader | Shader hash | Input bytes for patch and creation |
 | DX12 or Vulkan shader operations | Shader hash | Stage index in VS, PS, GS, HS, DS, CS order |
 | DX12.PreparePSO, DrawPSO, PipelineWait | Parent pipeline identity | Variant key |
-| DX12.DriverPSO, Worker, QueueDelay | Parent pipeline identity | Unused |
+| DX12.DriverPSO, PipelineCache | Parent pipeline identity | Unused |
+| DX12.Worker, QueueDelay, DriverWorker, DriverQueueDelay | Parent pipeline identity | Unused |
+| Shader.DrawChecks | ShaderOverride identity | Unused |
 | Vulkan.PreparePSO | Shader hash | Recipe identity also recorded as the DriverPSO object |
 | DX11.Worker, DX11.QueueDelay, Vulkan.QueueDelay | Shader hash | Unused |
 | Submit, Submit2 | Queue identity | List count on D3D12 or submit count on Vulkan |
@@ -139,3 +141,10 @@ different thread overlaps the wait and both parent and variant match. The
 creation result is `created`, `failed` or `retry`. Other activity in
 the window provides investigation leads. Follow nested spans and the driver
 stack in WPA before attributing a stall to a particular shader or operation.
+
+`DX12.PipelineCache` covers key creation and disk lookup. `DX12.DriverPSO`
+reports `hit` when the driver accepts a blob, `retry` when it rejects one,
+`miss` when there is no usable blob and `uncached` when caching is disabled
+or unavailable. `DX12.DriverWorker` covers background PSO preparation,
+while `DX12.Worker` covers shader preparation. `Shader.DrawChecks` measures
+the initial analysis of a shader override's pre- and post-command lists.

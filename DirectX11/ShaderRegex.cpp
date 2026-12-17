@@ -614,6 +614,7 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 
 	LogDebug("ShaderRegex: %016I64x callback [%S]\n", shader_hash, ini_section.c_str());
 	shader_override = &G->mShaderOverrideMap[shader_hash];
+	shader_override->draw_checks.reset();
 	G->shader_override_generation++;
 
 	// Initialise the ShaderOverride's command lists if they aren't already:
@@ -894,6 +895,7 @@ bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash)
 		return false;
 
 	shader_override = &shader_override_i->second;
+	shader_override->draw_checks.reset();
 
 	for (i = shader_override->command_list.commands.begin(), next = i;
 	    i != shader_override->command_list.commands.end(); i = next) {

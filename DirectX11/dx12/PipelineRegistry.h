@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <deque>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -136,7 +137,9 @@ struct Dx12ExtraRegisters {
 // has extra registers: the b registers of the stage in ascending order, then
 // its t registers, then its u registers, one descriptor each
 struct Dx12ExtendedSignature {
+	UINT64 blob_hash;
 	UINT64 key;
+	bool original;
 	bool prepared;
 	Dx12ExtraRegisters extra;
 	std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
@@ -169,7 +172,7 @@ struct Dx12RootSignatureInfo {
 	// something for, with the register it was worked out for. 0 if it
 	// has not been.
 	mutable volatile LONG ini_params = 0;
-	mutable bool static_samplers_read = false;
+	mutable INIT_ONCE static_samplers_once = INIT_ONCE_STATIC_INIT;
 	mutable UINT static_samplers[DX12_STAGE_COUNT] = {};
 	// A draw keeps a pointer while the preparation worker can append another entry.
 	mutable std::deque<Dx12ExtendedSignature> extended;
@@ -180,7 +183,7 @@ struct Dx12RootSignatureInfo {
 // Makes extended->signature from info and extended->extra, and sets
 // extended->parameters. The original root parameters retain their indices.
 bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended);
-bool Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12ShaderStage stage, UINT reg);
+std::optional<bool> Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12ShaderStage stage, UINT reg);
 
 struct Dx12InputElement {
 	std::string semantic;
@@ -293,6 +296,7 @@ struct Dx12PipelineVariantDesc {
 	// In place of the game's root signature, for registers of the mod's
 	// shaders the game's has nothing for (Dx12ExtendRootSignature)
 	ID3D12RootSignature *root_signature;
+	UINT64 root_hash;
 	// Output-merger state set by a CustomShader on the shim context
 	bool blend_override;
 	D3D12_BLEND_DESC blend;

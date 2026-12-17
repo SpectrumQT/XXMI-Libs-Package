@@ -58,10 +58,12 @@ size_t DxilBodyStart(std::string_view text, size_t entry)
 
 namespace {
 
-static std::string metadata_line(const std::string &text, unsigned id)
+static std::string metadata_line(const std::string &text, unsigned id, size_t start_at = 0)
 {
 	std::string key = "!" + std::to_string(id) + " = ";
-	size_t start = text.find(key), end;
+	size_t start = text.find(key, start_at), end;
+	if (start == std::string::npos && start_at)
+		start = text.find(key);
 
 	if (start == std::string::npos)
 		return "";
@@ -128,7 +130,7 @@ static bool add_srv(std::string *text, const DxilDeclaration &declaration, unsig
 		return false;
 	}
 	resources_id = root_refs[0];
-	resources_line = metadata_line(*text, resources_id);
+	resources_line = metadata_line(*text, resources_id, root_start);
 	pos = resources_line.find("!{");
 	first_srv = pos == std::string::npos ? pos : resources_line.find_first_not_of(" \t", pos + 2);
 	if (first_srv == std::string::npos) {
@@ -138,7 +140,7 @@ static bool add_srv(std::string *text, const DxilDeclaration &declaration, unsig
 	if (resources_line[first_srv] == '!' && first_srv + 1 < resources_line.size()
 	    && isdigit((unsigned char)resources_line[first_srv + 1])) {
 		srv_list_id = (unsigned)strtoul(resources_line.c_str() + first_srv + 1, NULL, 10);
-		srv_line = metadata_line(*text, srv_list_id);
+		srv_line = metadata_line(*text, srv_list_id, root_start);
 		if (srv_line.empty()) {
 			*why = "the DXIL SRV table could not be read";
 			return false;
@@ -151,7 +153,7 @@ static bool add_srv(std::string *text, const DxilDeclaration &declaration, unsig
 	}
 
 	for (unsigned id : srv_refs) {
-		std::string entry = metadata_line(*text, id);
+		std::string entry = metadata_line(*text, id, root_start);
 		std::vector<unsigned> fields = metadata_i32(entry);
 		if (fields.size() < 5)
 			continue;
@@ -299,7 +301,8 @@ malformed:
 
 static bool add_aux_resource(std::string *text, unsigned reg, bool sampler, unsigned *range_id, std::string *why, bool existing_only = false)
 {
-	size_t pos = text->find("!dx.resources = !{"), end;
+	const auto root_start = text->find("!dx.resources = !{");
+	size_t pos = root_start, end;
 	unsigned resources_id, table_id = 0, highest = 0, next_id = 0;
 	std::string root, resources, table;
 	std::vector<unsigned> refs, entries;
@@ -313,7 +316,7 @@ static bool add_aux_resource(std::string *text, unsigned reg, bool sampler, unsi
 	if (refs.empty())
 		goto malformed;
 	resources_id = refs[0];
-	resources = metadata_line(*text, resources_id);
+	resources = metadata_line(*text, resources_id, root_start);
 	pos = resources.find("!{");
 	for (unsigned field = 0; field < (sampler ? 3u : 1u) && pos != std::string::npos; field++)
 		pos = resources.find(',', pos + 1);
@@ -321,7 +324,7 @@ static bool add_aux_resource(std::string *text, unsigned reg, bool sampler, unsi
 		goto malformed;
 	if (resources[pos] == '!' && pos + 1 < resources.size() && isdigit((unsigned char)resources[pos + 1])) {
 		table_id = (unsigned)strtoul(resources.c_str() + pos + 1, NULL, 10);
-		table = metadata_line(*text, table_id);
+		table = metadata_line(*text, table_id, root_start);
 		if (table.empty())
 			goto malformed;
 		has_table = true;
@@ -330,7 +333,7 @@ static bool add_aux_resource(std::string *text, unsigned reg, bool sampler, unsi
 		goto malformed;
 	}
 	for (unsigned id : entries) {
-		std::vector<unsigned> fields = metadata_i32(metadata_line(*text, id));
+		std::vector<unsigned> fields = metadata_i32(metadata_line(*text, id, root_start));
 		if (fields.size() < 5)
 			continue;
 		highest = (std::max)(highest, fields[0]);
@@ -865,7 +868,7 @@ static bool local_id(const std::string &line, size_t at, size_t *end, std::strin
 	return true;
 }
 
-static void map_local_ids(const std::string &line, std::map<std::string, unsigned> *ids, unsigned *next)
+static void map_local_ids(const std::string &line, std::unordered_map<std::string, unsigned> *ids, unsigned *next)
 {
 	size_t pos = line.find_first_not_of(" \t"), end;
 	std::string key;
@@ -874,8 +877,8 @@ static void map_local_ids(const std::string &line, std::map<std::string, unsigne
 	pos = line.find_first_not_of(" \t", end);
 	if (pos == std::string::npos || line[pos] != '=')
 		return;
-	if (!ids->count(key))
-		(*ids)[key] = (*next)++;
+	if (ids->try_emplace(std::move(key), *next).second)
+		++(*next);
 }
 
 // The DXBC converter places the immediate constant buffer in address space 5.
@@ -970,7 +973,8 @@ static bool renumber_ids(std::string *text, std::string *why)
 			return false;
 		}
 
-		std::map<std::string, unsigned> ids;
+		std::unordered_map<std::string, unsigned> ids;
+		ids.reserve(last - first);
 		unsigned next = 0;
 		// Numeric arguments precede the unnamed entry block in DXIL's value numbering.
 		size_t header_end = lines[first].find('{');
@@ -980,8 +984,8 @@ static bool renumber_ids(std::string *text, std::string *why)
 				break;
 			size_t end = at + 1;
 			std::string key;
-			if (local_id(lines[first], at, &end, &key) && !ids.count(key))
-				ids[key] = next++;
+			if (local_id(lines[first], at, &end, &key) && ids.try_emplace(std::move(key), next).second)
+				++next;
 			at = (std::max)(at + 1, end);
 		}
 		if (!named_block(lines[first + 1])) {
@@ -995,8 +999,8 @@ static bool renumber_ids(std::string *text, std::string *why)
 				if (isdigit((unsigned char)*begin)) {
 					unsigned old = (unsigned)strtoul(begin, NULL, 10);
 					std::string key = "n" + std::to_string(old);
-					if (!ids.count(key))
-						ids[key] = next++;
+					if (ids.try_emplace(std::move(key), next).second)
+						++next;
 				}
 			}
 			map_local_ids(lines[line], &ids, &next);
@@ -1004,7 +1008,13 @@ static bool renumber_ids(std::string *text, std::string *why)
 
 		for (size_t line = first; line <= last; line++) {
 			std::string result;
+			result.reserve(lines[line].size());
 			for (size_t at = 0; at < lines[line].size();) {
+				auto marker = lines[line].find_first_of("%;", at);
+				result.append(lines[line], at, marker - at);
+				if (marker == std::string::npos)
+					break;
+				at = marker;
 				if (lines[line][at] == ';' && lines[line].compare(at, 10, "; <label>:") == 0) {
 					result.append(lines[line], at, 10);
 					at += 10;
@@ -1033,8 +1043,10 @@ static bool renumber_ids(std::string *text, std::string *why)
 	}
 
 	text->clear();
-	for (const std::string &line : lines)
-		*text += line + "\n";
+	for (const std::string &line : lines) {
+		text->append(line);
+		text->push_back('\n');
+	}
 	return true;
 }
 

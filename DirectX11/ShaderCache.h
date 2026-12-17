@@ -8,8 +8,10 @@
 #include <string>
 #include <vector>
 
+struct ID3D12PipelineState;
+
 namespace ShaderCache {
-enum class Kind : uint32_t { DX11, DX12, Vulkan, DXBC, DXIL, SPIRV };
+enum class Kind : uint32_t { DX11, DX12, Vulkan, DXBC, DXIL, SPIRV, Pipeline };
 
 bool submit_worker(PTP_SIMPLE_CALLBACK callback);
 uint64_t module_identity(HMODULE module);
@@ -22,7 +24,7 @@ inline std::atomic<uint64_t> retained_bytes{}, peak_retained{}, peak_queued{}, d
 struct WriteStats {
 	std::atomic<uint64_t> ticks{}, writes{}, failures{};
 };
-inline WriteStats background[size_t(Kind::SPIRV) + 1];
+inline WriteStats background[size_t(Kind::Pipeline) + 1];
 
 struct Key {
 	uint64_t source, environment, configuration, variant;
@@ -41,7 +43,8 @@ public:
 	File(const wchar_t *directory, Kind kind, Key key);
 	const std::wstring &filename() const { return path; }
 	std::shared_ptr<Write> pending(std::vector<BYTE> &code) const;
-	std::shared_ptr<Write> save_async(std::vector<BYTE> code, std::vector<uint32_t> groups = {}) const;
+	std::shared_ptr<Write> save_async(std::vector<BYTE> code, std::vector<uint32_t> groups = {},
+		ID3D12PipelineState *pipeline = nullptr) const;
 	bool load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t candidates);
 	void discard() const;
 	bool save(std::span<const BYTE> code, std::span<const uint32_t> groups) const;

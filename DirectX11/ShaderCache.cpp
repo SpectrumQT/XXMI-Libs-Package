@@ -10,6 +10,8 @@
 #include <mutex>
 #include <unordered_map>
 #include <bcrypt.h>
+#include <d3d12.h>
+#include <wrl/client.h>
 
 #pragma comment(lib, "bcrypt.lib")
 
@@ -29,7 +31,7 @@ static_assert(sizeof(Header) == 64);
 
 static const wchar_t *const folders[] = {
 	L"Patched\\DX11", L"Patched\\DX12", L"Patched\\Vulkan",
-	L"Compiled\\DXBC", L"Compiled\\DXIL", L"Compiled\\SPIRV"
+	L"Compiled\\DXBC", L"Compiled\\DXIL", L"Compiled\\SPIRV", L"Pipeline\\DX12"
 };
 
 std::wstring filename_for(const Key &key)
@@ -171,6 +173,7 @@ struct PendingWrite {
 	std::vector<BYTE> code;
 	std::vector<uint32_t> groups;
 	WriteStats *stats;
+	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
 
 	size_t bytes() const { return sizeof(Header) + code.capacity() + groups.capacity() * sizeof(uint32_t); }
 };
@@ -178,7 +181,7 @@ struct PendingWrite {
 std::mutex writer_mutex, publication_mutex;
 std::deque<PendingWrite> queue;
 std::unordered_map<std::wstring, PendingWrite*> pending_paths;
-size_t queued_bytes;
+size_t queued_bytes, queued_pipelines;
 bool writing;
 
 void CALLBACK write_files(PTP_CALLBACK_INSTANCE instance, void *module)
@@ -191,12 +194,22 @@ void CALLBACK write_files(PTP_CALLBACK_INSTANCE instance, void *module)
 		guard.unlock();
 		LARGE_INTEGER start, end;
 		QueryPerformanceCounter(&start);
-		bool saved = next.write->file.save(next.code, next.groups);
+		bool saved;
+		const bool pipeline = next.pipeline != nullptr;
+		if (pipeline) {
+			Microsoft::WRL::ComPtr<ID3DBlob> blob;
+			saved = SUCCEEDED(next.pipeline->GetCachedBlob(&blob)) && blob && blob->GetBufferSize()
+				&& next.write->file.save({static_cast<const BYTE*>(blob->GetBufferPointer()), blob->GetBufferSize()}, {});
+			next.pipeline.Reset();
+		} else {
+			saved = next.write->file.save(next.code, next.groups);
+		}
 		QueryPerformanceCounter(&end);
 		next.stats->ticks.fetch_add(end.QuadPart - start.QuadPart, std::memory_order_relaxed);
 		(saved ? next.stats->writes : next.stats->failures).fetch_add(1, std::memory_order_relaxed);
 		guard.lock();
 		queued_bytes -= next.bytes();
+		queued_pipelines -= pipeline;
 		pending_paths.erase(next.write->file.filename());
 		next.write->failed = !saved;
 		queue.pop_front();
@@ -257,7 +270,7 @@ File::File(const wchar_t *directory, Kind kind, Key input) : kind(kind), key(inp
 {
 	static constexpr uint64_t revisions[] = {
 		Compatibility::DX11, Compatibility::DX12, Compatibility::Vulkan,
-		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV
+		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV, 1
 	};
 	key.environment ^= revisions[size_t(kind)] ^ strict_build.load();
 	path = long_path_for_open(std::wstring(directory) + L"\\Shaders\\v2\\" + folders[size_t(kind)] + L"\\" + filename_for(key));
@@ -328,7 +341,8 @@ std::shared_ptr<Write> File::pending(std::vector<BYTE> &code) const
 	return found->second->write;
 }
 
-std::shared_ptr<Write> File::save_async(std::vector<BYTE> code, std::vector<uint32_t> groups) const
+std::shared_ptr<Write> File::save_async(std::vector<BYTE> code, std::vector<uint32_t> groups,
+	ID3D12PipelineState *pipeline) const
 {
 	std::lock_guard guard(writer_mutex);
 	auto found = pending_paths.find(path);
@@ -339,12 +353,15 @@ std::shared_ptr<Write> File::save_async(std::vector<BYTE> code, std::vector<uint
 	auto write = std::make_shared<Write>(*this);
 	PendingWrite pending{write, std::move(code), std::move(groups), &background[size_t(kind)]};
 	if (found != pending_paths.end() || pending.bytes() > max_bytes - queued_bytes || pending_paths.size() >= 4096
+			|| (pipeline && queued_pipelines >= 64)
 			|| (!writing && !submit_worker(write_files))) {
 		++dropped;
 		write->failed = true;
 		return write;
 	}
 	writing = true;
+	pending.pipeline = pipeline;
+	queued_pipelines += pipeline != nullptr;
 	queued_bytes += pending.bytes();
 	if (queued_bytes > peak_queued)
 		peak_queued = queued_bytes;

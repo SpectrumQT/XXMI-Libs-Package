@@ -18,6 +18,7 @@ param(
 	[string]$Pdb,
 	[switch]$Graphics,
 	[switch]$FileIO,
+	[switch]$Hotkey,
 	[ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Name = (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
 )
 $ErrorActionPreference = 'Stop'
@@ -61,8 +62,13 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 		'-Seconds', $Seconds, '-Settle', $Settle, '-StartDelay', $StartDelay, '-Name', $Name)
 	if ($Graphics) { $arguments += '-Graphics' }
 	if ($FileIO) { $arguments += '-FileIO' }
+	if ($Hotkey) { $arguments += '-Hotkey' }
 	$shell = (Get-Process -Id $PID).Path
-	Write-Host "After elevation, switch to the game within $StartDelay seconds. Recording starts at the beep."
+	if ($Hotkey) {
+		Write-Host "After elevation, switch to the game. Press Ctrl+Alt+F9 to start and again to finish each phase."
+	} else {
+		Write-Host "After elevation, switch to the game within $StartDelay seconds. Recording starts at the beep."
+	}
 	$process = Start-Process $shell -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -PassThru -Wait
 	if ($process.ExitCode) {
 		if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log -Tail 20 | Write-Host }
@@ -84,7 +90,65 @@ function Invoke-Wpr {
 	}
 }
 
-Write-Host "Recording starts in $StartDelay seconds: bring the game to the front."
+if ($Hotkey -and !('CaptureHotkey' -as [type])) {
+	Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public static class CaptureHotkey {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Message {
+        public IntPtr window;
+        public uint id;
+        public UIntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public int x, y;
+        public uint extra;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
+    [DllImport("user32.dll")]
+    private static extern bool UnregisterHotKey(IntPtr window, int id);
+    [DllImport("user32.dll")]
+    private static extern bool PeekMessageW(out Message message, IntPtr window, uint min, uint max, uint remove);
+
+    public static void Register() {
+        const uint controlAltNoRepeat = 0x4003, f9 = 0x78;
+        if (!RegisterHotKey(IntPtr.Zero, 1, controlAltNoRepeat, f9))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    public static void Release() { UnregisterHotKey(IntPtr.Zero, 1); }
+
+    private static bool TryRead(out Message message) {
+        const uint hotkey = 0x0312, remove = 1;
+        return PeekMessageW(out message, new IntPtr(-1), hotkey, hotkey, remove);
+    }
+
+    public static void DiscardPending() {
+        Message message;
+        while (TryRead(out message)) {}
+    }
+
+    public static bool Wait(int seconds) {
+        var timer = Stopwatch.StartNew();
+        while (timer.Elapsed.TotalSeconds < seconds) {
+            Message message;
+            if (TryRead(out message) && message.wParam.ToUInt64() == 1)
+                return true;
+            Thread.Sleep(10);
+        }
+        return false;
+    }
+}
+'@
+}
+
+Write-Host "Tracing starts in $StartDelay seconds: bring the game to the front."
 Start-Sleep $StartDelay
 
 $profiles = @('-start', 'CPU')
@@ -92,25 +156,40 @@ if ($Graphics) {
 	$profiles += @('-start', 'GPU', '-start', 'DesktopComposition', '-start', "$PSScriptRoot\graphics.wprp!XXMI")
 }
 if ($FileIO) { $profiles += @('-start', 'DiskIO', '-start', 'FileIO') }
-Invoke-Wpr @profiles -filemode -recordtempto $Output
-$recording = $true
+if ($Hotkey) { [CaptureHotkey]::Register() }
+$recording = $false
 try {
+	Invoke-Wpr @profiles -filemode -recordtempto $Output
+	$recording = $true
 	for ($i = 0; $i -lt $Phases.Count; $i++) {
 		$phase = $Phases[$i]
-		[Console]::Beep(880, 300)
+		if ($Hotkey) {
+			[CaptureHotkey]::DiscardPending()
+			"Waiting for Ctrl+Alt+F9 ($phase)" | Out-File -LiteralPath $log -Append
+			if (![CaptureHotkey]::Wait(60)) {
+				"Timed out waiting for Ctrl+Alt+F9" | Out-File -LiteralPath $log -Append
+				throw 'No start hotkey within 60 seconds.'
+			}
+		} else { [Console]::Beep(880, 300) }
 		Invoke-Wpr -marker "xxmi-phase-start $phase"
 		Write-Host "Phase $phase, $Seconds seconds"
-		Start-Sleep $Seconds
+		if ($Hotkey) {
+			"Started $phase" | Out-File -LiteralPath $log -Append
+			$finished = [CaptureHotkey]::Wait($Seconds)
+		} else { Start-Sleep $Seconds }
 		Invoke-Wpr -marker "xxmi-phase-end $phase"
-		1..3 | ForEach-Object { [Console]::Beep(440, 150) }
+		if ($Hotkey) {
+			"Ended $phase (hotkey: $finished)" | Out-File -LiteralPath $log -Append
+		} else { 1..3 | ForEach-Object { [Console]::Beep(440, 150) } }
 		if ($i + 1 -lt $Phases.Count) { Start-Sleep $Settle }
 	}
 	Write-Host 'Merging the trace'
 	Invoke-Wpr -stop $trace
 	$recording = $false
 } finally {
+	if ($Hotkey) { [CaptureHotkey]::Release() }
 	if ($recording) { Invoke-Wpr -cancel }
 }
-[Console]::Beep(1320, 500)
+if (!$Hotkey) { [Console]::Beep(1320, 500) }
 Write-Host "Trace: $trace"
 if ($Game) { Write-FrameReport }

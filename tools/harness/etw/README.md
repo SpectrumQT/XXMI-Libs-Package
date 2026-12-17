@@ -48,6 +48,12 @@ fast drive with `-Output` if trace writes interfere with game streaming.
 - `-StartDelay`, `-Seconds` and `-Settle` control the initial delay, length of
   each measurement and time between measurements. Use unique phase names.
   The script does not change game settings.
+- `-Hotkey` replaces the beeps with Ctrl+Alt+F9. When `<name>-capture.txt`
+  shows `Waiting for Ctrl+Alt+F9`, press it once to start the phase and
+  again to end it early. Presses during startup or `-Settle` are ignored.
+  Each phase ends automatically after `-Seconds`. WPR records while waiting
+  for a start, but the report excludes that time. A 60-second timeout
+  waiting for a start cancels the recording.
 
 For a paired comparison in one process, start with automatic translation
 enabled. During the gap set `[Rendering] unified_shader = 0` and press F10.

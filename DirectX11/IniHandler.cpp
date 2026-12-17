@@ -3297,7 +3297,7 @@ static bool parse_projection_inputs(const wstring &id, ShaderRegexGroup::Project
 		bind(L"projection_uv", inputs.uv);
 }
 
-static bool parse_projection_provider(ShaderRegexGroup &group)
+static bool parse_projection_provider(ShaderRegexGroup &group, bool unified_shader)
 {
 	auto reject = [&](const char *reason) {
 		if (G->vk_dump_hashes || G->dx12_dump_hashes)
@@ -3322,11 +3322,17 @@ static bool parse_projection_provider(ShaderRegexGroup &group)
 		return reject("vertex_resources");
 	group.spirv_declarations = std::move(resources);
 	group.projection_provider = true;
-	group.prepare_inference();
+	if (unified_shader) {
+		group.prepare_inference();
+	} else {
+		// F10 can enable translation after the game has discarded the pipeline's shader inputs.
+		dx12_keep_shader_bytecode = true;
+		G->pending_dxil_access_stages |= 1u << (vertex ? DX12_STAGE_VS : DX12_STAGE_PS);
+	}
 	return true;
 }
 
-static uint32_t ParseShaderRegexSections()
+static uint32_t ParseShaderRegexSections(bool unified_shader)
 {
 	const std::wstring *section_id;
 	std::wstring section_prefix, section_suffix;
@@ -3344,6 +3350,7 @@ static uint32_t ParseShaderRegexSections()
 	hash = crc32c_hw(hash, &G->disassemble_undecipherable_custom_data, sizeof(G->disassemble_undecipherable_custom_data));
 	hash = crc32c_hw(hash, &G->patch_cb_offsets, sizeof(G->patch_cb_offsets));
 	const uint32_t settings = hash;
+	hash = crc32c_hw(hash, &unified_shader, sizeof(unified_shader));
 	hash = crc32c_hw(hash, &G->strict_shader_cache, sizeof(G->strict_shader_cache));
 
 	for (auto &entry : ActiveShaderRegexSections()) {
@@ -3479,14 +3486,14 @@ static uint32_t ParseShaderRegexSections()
 				if (group.pixel_map || ParseDxilAtlas(lines, &group)) {
 					LogInfo("ShaderRegex: [%S] %s can be converted for DX12\n", regex_id.c_str(),
 						group.pixel_map ? "cutout mask" : "material atlas");
-				} else if (auto program = CompileShaderPatch(group, lines, G->IniParamsReg)) {
-					group.translated = std::move(program);
+				} else if (unified_shader) {
+					group.translated = CompileShaderPatch(group, lines, G->IniParamsReg);
 				}
 			}
 			auto &group = current->second;
 			if (group.translated)
 				group.dxil_declarations.assign_range(group.translated->resources | std::views::transform(PatchDxilDeclaration));
-			else if (parse_projection_provider(group)) {
+			else if (parse_projection_provider(group, unified_shader)) {
 				group.dxil_declarations.assign_range(group.spirv_declarations | std::views::transform(PatchDxilDeclaration));
 				if (group.inference) {
 					shader_regex_dxil_groups = true;
@@ -5901,6 +5908,7 @@ void LoadConfigFile(bool parallel_shaders)
 	G->shader_hash_type = GetIniEnumClass(L"Rendering", L"shader_hash", ShaderHashType::FNV, NULL, ShaderHashNames);
 	G->texture_hash_version = GetIniInt(L"Rendering", L"texture_hash", 0, NULL);
 	G->extended_rendering = GetIniBool(L"Rendering", L"extended_rendering", true, NULL);
+	const bool unified_shader = GetIniBool(L"Rendering", L"unified_shader", true, NULL);
 	G->dx12_dump_hashes = GetIniBool(L"Hunting", L"dx12_dump_hashes", false, NULL);
 	Dx12ConfigureHashCollection(G->dx12_dump_hashes, gLogDebug);
 	G->vk_dump_hashes = GetIniBool(L"Hunting", L"vk_dump_hashes", false, NULL);
@@ -6191,7 +6199,7 @@ void LoadConfigFile(bool parallel_shaders)
 	ParseExplicitCommandListSections();
 
 	ParseShaderOverrideSections();
-	const auto shader_regex_settings = ParseShaderRegexSections();
+	const auto shader_regex_settings = ParseShaderRegexSections(unified_shader);
 	ParseTextureOverrideSections();
 
 	// Build match_index_cound and match_vertex_count based cache for TextureOverride's

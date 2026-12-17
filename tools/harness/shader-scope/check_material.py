@@ -1640,7 +1640,7 @@ fabric = ResourceGreen
                                    "modulated_update_order", "modulated_update_exclusive", "modulated_update_alias", "modulated_update_conflict",
                                    "modulated_chain_both", "modulated_chain_callback", "modulated_chain_reverse",
                                    "modulated_chain_reverse_three", "modulated_alias", "modulated_alias_callback", "modulated_vertex_offset")
-            subprocess.run([sys.executable, harness / "common/make_ini.py", directory / "d3dx.ini",
+            write_config = [sys.executable, harness / "common/make_ini.py", directory / "d3dx.ini",
                             "Loader.target=harness.exe", "Loader.require_admin=false",
                             "System.check_foreground_window=0", "System.skip_early_includes_load=0",
                             "Rendering.track_region_hashes=1", f"Hunting.vk_dump_hashes={int(not check_cache)}",
@@ -1653,7 +1653,8 @@ fabric = ResourceGreen
                             f"Rendering.material_target={target}",
                             *([] if auxiliary is None else [f"Rendering.material_bloom_target={auxiliary}"]),
                             "Logging.unbuffered=1", "Logging.log_level=info",
-                            "System.config_initialization_delay=0"], check=True)
+                            "System.config_initialization_delay=0"]
+            subprocess.run(write_config, check=True)
             prior = case.startswith("prior_") and case != "prior_missing"
             product = case.startswith("modulated_product_") and case != "modulated_product_missing"
             if prior or product:
@@ -2856,11 +2857,32 @@ normal_slot = 128
             else:
                 images[case] = (directory / "picture.bmp").read_bytes()
             if check_cache:
-                result = execute(exe, options, directory)
-                warm = (next(line for line in result.splitlines() if line.startswith(b"picture checksum"))
-                        if api == "vk" else (directory / "picture.bmp").read_bytes())
-                if warm != images[case]:
-                    raise AssertionError(f"{api}: {case} callbacks changed the image on the second launch")
+                disabled_reference = {"translated_tint": "original", "modulated_auto": "modulated_red",
+                                      "modulated_override": "modulated_green"}.get(case)
+                for enabled in ((0, 1) if disabled_reference else (1,)):
+                    if disabled_reference:
+                        subprocess.run([*write_config, f"Rendering.unified_shader={enabled}"], check=True)
+                    result = execute(exe, options, directory)
+                    warm = (next(line for line in result.splitlines() if line.startswith(b"picture checksum"))
+                            if api == "vk" else (directory / "picture.bmp").read_bytes())
+                    if warm != images[case if enabled else disabled_reference]:
+                        raise AssertionError(f"{api}: {case} unexpected cached image with unified_shader={enabled}")
+                if api == "dxil" and case in ("translated_tint", "modulated_translate_on"):
+                    # Material sections would request pixel shader declarations even with translation off.
+                    text(mods / "case.ini", f"[ResourceRed]\nfilename = red.dds\n{trigger}\n{commands[case]}\n")
+                    subprocess.run([*write_config, "Rendering.unified_shader=0", "Hunting.reload_config=NO_VK_F22"], check=True)
+                    with subprocess.Popen([exe, *options, "sync=2", "dump=reload.bmp"], cwd=directory,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+                        try:
+                            if not any(line.strip() == b"sync" for line in process.stdout):
+                                raise AssertionError("DXIL: harness exited before the configuration switch")
+                            subprocess.run(write_config, check=True)
+                            process.communicate(b"\n", timeout=90)
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+                    if process.returncode or (directory / "reload.bmp").read_bytes() != images[case]:
+                        raise AssertionError(f"DXIL: {case} did not patch the existing pipeline after reload")
         if api in ("dxil", "vk") and images["modulated_rotate_reference"] == images["modulated_red"]:
             raise AssertionError(f"{api}: the rotation reference did not move the geometry")
         if api in ("dxil", "vk") and images["modulated_vertex_reference"] == images["modulated_red"]:

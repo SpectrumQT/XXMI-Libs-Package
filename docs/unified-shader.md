@@ -5,6 +5,17 @@ original INIs and runs their command lists. See the [upgrade instructions](INSTA
 before switching from a NativeMaterials installation. A missing provider
 cannot be supplied by a profile. If a mod requires RabbitFX, install it.
 
+## Automatic translation
+
+In `d3dx.ini`, set `unified_shader` under `[Rendering]` and press **F10** to reload.
+The default is `1`, including when the setting is absent. Set it to `0` to
+disable automatic translation and inference by the shared compiler on DXIL
+and SPIR-V. Cached patches from the previous setting do not need to be deleted.
+
+D3D11 ShaderRegex, explicit `DxilPattern` and `SpirvPattern` rules and their
+projection mappings remain active. The existing cutout, atlas and Vulkan
+recipe conversions also remain available.
+
 ## Initial scope
 
 | Runtime | Provider used for validation | Character INIs checked |

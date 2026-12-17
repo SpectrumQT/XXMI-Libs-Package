@@ -54,9 +54,9 @@
 //     way: as an image of the game's device, filled once with what the
 //     engine loaded on the D3D12 device.
 //
-//   - A draw of a mod with a vertex and a pixel shader of its own is recorded
-//     on the D3D12 device. It has none of the targets of the game there, so
-//     all it is good for is writing a buffer of the mod through a UAV.
+//   - Single-subpass framebuffers expose attachment metadata to command
+//     lists. These views have no backing on the shim device and cannot be
+//     used to sample or modify game attachments.
 //
 //   - The ShaderRegex sections that tell shaders apart by their declarations
 //     are matched against those of the SPIR-V shader, written out as the
@@ -200,9 +200,11 @@ void VkModsMemoryFreed(VkDeviceMemory memory);
 SRWLOCK* VkModsMapLock(VkDeviceMemory memory);
 
 void VkModsBeginCommands(VkCommandBuffer cmd);
+void VkModsFramebuffer(VkDevice device, VkFramebuffer framebuffer, const VkFramebufferCreateInfo *info);
 void VkModsRenderPass(VkDevice device, VkRenderPass pass, const VkRenderPassCreateInfo &info);
 void VkModsForgetRenderPass(VkDevice device, VkRenderPass pass);
 void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkSubpassContents contents);
+void VkModsEndPass(VkCommandBuffer cmd);
 void VkModsDisablePassRestart(VkCommandBuffer cmd);
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds);
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline);

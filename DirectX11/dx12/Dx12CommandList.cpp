@@ -1,6 +1,7 @@
 #include "../Globals.h"
 #include "Dx12CommandList.h"
 
+#include <algorithm>
 #include <bit>
 #include <vector>
 
@@ -153,6 +154,7 @@ void Dx12GraphicsCommandList::ForgetInfo()
 	mSignatureInfo[0] = mSignatureInfo[1] = NULL;
 	if (!++mMemoEpoch) {
 		memset(mPipelineMemo, 0, sizeof(mPipelineMemo));
+		memset(mTextureStates, 0, sizeof(mTextureStates));
 		mMemoEpoch = 1;
 	}
 }
@@ -175,6 +177,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mShimReads.clear();
 	ForgetInfo();
 	mTransitions.clear();
+	mAfterAliasing = 0;
 	mDHashWrites.clear();
 	mDHashRequests.clear();
 	mDHashAliasingBarrier = false;
@@ -391,32 +394,38 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetDescriptorHeaps(UINT NumDescr
 	mOrig->SetDescriptorHeaps(NumDescriptorHeaps, heaps);
 }
 
+static Dx12DescriptorSlot target_descriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle)
+{
+	const auto *slot = Dx12SlotsFromCpuHandle(handle, 1);
+	return slot ? *slot : Dx12DescriptorSlot{};
+}
+
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::OMSetRenderTargets(UINT NumRenderTargetDescriptors, const D3D12_CPU_DESCRIPTOR_HANDLE *pRenderTargetDescriptors, BOOL RTsSingleHandleToDescriptorRange, const D3D12_CPU_DESCRIPTOR_HANDLE *pDepthStencilDescriptor)
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT], depth_stencil;
-	UINT i, count;
 
 	mState.render_target_count = 0;
-	if (pRenderTargetDescriptors && NumRenderTargetDescriptors <= ARRAYSIZE(targets)) {
+	mState.targets_aliased = false;
+	if (pRenderTargetDescriptors && NumRenderTargetDescriptors && NumRenderTargetDescriptors <= ARRAYSIZE(targets)) {
 		mState.render_target_count = NumRenderTargetDescriptors;
-		for (i = 0; i < NumRenderTargetDescriptors; i++) {
-			mState.render_targets[i] = RTsSingleHandleToDescriptorRange
-				? Dx12AdvanceCpuHandle(pRenderTargetDescriptors[0], i) : pRenderTargetDescriptors[i];
+		if (RTsSingleHandleToDescriptorRange) {
+			const auto *slots = Dx12SlotsFromCpuHandle(*pRenderTargetDescriptors, NumRenderTargetDescriptors);
+			if (slots)
+				std::copy_n(slots, NumRenderTargetDescriptors, mState.render_targets);
+			else
+				std::fill_n(mState.render_targets, NumRenderTargetDescriptors, Dx12DescriptorSlot{});
+			targets[0] = Dx12OrigCpuHandle(*pRenderTargetDescriptors);
+		} else {
+			for (UINT i = 0; i < NumRenderTargetDescriptors; i++) {
+				mState.render_targets[i] = target_descriptor(pRenderTargetDescriptors[i]);
+				targets[i] = Dx12OrigCpuHandle(pRenderTargetDescriptors[i]);
+			}
 		}
-	}
-	mState.has_depth_stencil = !!pDepthStencilDescriptor;
-	if (pDepthStencilDescriptor)
-		mState.depth_stencil = *pDepthStencilDescriptor;
-
-	if (pRenderTargetDescriptors && NumRenderTargetDescriptors <= ARRAYSIZE(targets)) {
-		// A single handle stands for a contiguous range of descriptors
-		count = RTsSingleHandleToDescriptorRange && NumRenderTargetDescriptors ? 1 : NumRenderTargetDescriptors;
-		for (i = 0; i < count; i++)
-			targets[i] = Dx12OrigCpuHandle(pRenderTargetDescriptors[i]);
 		pRenderTargetDescriptors = targets;
 	}
-
+	mState.has_depth_stencil = !!pDepthStencilDescriptor;
 	if (pDepthStencilDescriptor) {
+		mState.depth_stencil = target_descriptor(*pDepthStencilDescriptor);
 		depth_stencil = Dx12OrigCpuHandle(*pDepthStencilDescriptor);
 		pDepthStencilDescriptor = &depth_stencil;
 	}
@@ -433,12 +442,12 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginRenderPass(UINT NumRenderTa
 	mState.render_target_count = 0;
 	mState.has_depth_stencil = !!pDepthStencil;
 	if (pDepthStencil)
-		mState.depth_stencil = pDepthStencil->cpuDescriptor;
+		mState.depth_stencil = target_descriptor(pDepthStencil->cpuDescriptor);
 
 	if (pRenderTargets && NumRenderTargets <= ARRAYSIZE(targets)) {
 		mState.render_target_count = NumRenderTargets;
 		for (i = 0; i < NumRenderTargets; i++) {
-			mState.render_targets[i] = pRenderTargets[i].cpuDescriptor;
+			mState.render_targets[i] = target_descriptor(pRenderTargets[i].cpuDescriptor);
 			targets[i] = pRenderTargets[i];
 			targets[i].cpuDescriptor = Dx12OrigCpuHandle(targets[i].cpuDescriptor);
 		}
@@ -458,6 +467,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginRenderPass(UINT NumRenderTa
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::EndRenderPass()
 {
 	mOrig->EndRenderPass();
+	mState.render_target_count = 0;
+	mState.has_depth_stencil = false;
 	mInRenderPass = false;
 }
 
@@ -689,6 +700,33 @@ void Dx12GraphicsCommandList::RecordTextureWrite(const TextureWrite &write)
 	mDHashWrites.push_back(write);
 }
 
+const Dx12GraphicsCommandList::TextureStates &Dx12GraphicsCommandList::TextureTransitions(ID3D12Resource *resource, UINT planes, bool placed)
+{
+	constexpr UINT bits = std::countr_zero((UINT)ARRAYSIZE(mTextureStates));
+	auto &memo = mTextureStates[((UINT64)(uintptr_t)resource * 0x9e3779b97f4a7c15ull) >> (64 - bits)];
+	if (memo.epoch != mMemoEpoch || memo.resource != resource || (placed && memo.scanned <= mAfterAliasing))
+		memo = {resource, placed ? mAfterAliasing : 0, mMemoEpoch};
+	if (memo.scanned == mTransitions.size())
+		return memo;
+
+	UINT pending = (1u << planes) - 1;
+	for (size_t i = mTransitions.size(); pending && i > memo.scanned; ) {
+		const auto &transition = mTransitions[--i];
+		if (transition.resource != resource)
+			continue;
+		for (UINT plane = 0; plane < planes; plane++) {
+			const UINT bit = 1u << plane;
+			if ((pending & bit) && (transition.subresource == plane || transition.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)) {
+				memo.states[plane] = transition.state;
+				memo.recorded |= bit;
+				pending &= ~bit;
+			}
+		}
+	}
+	memo.scanned = mTransitions.size();
+	return memo;
+}
+
 void Dx12GraphicsCommandList::DHashAliasingBarrier()
 {
 	mDHashAliasingBarrier = true;
@@ -701,8 +739,12 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers
 
 	for (i = 0; pBarriers && i < NumBarriers; i++) {
 		const auto &barrier = pBarriers[i];
-		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING && G->track_texture_subresources)
-			DHashAliasingBarrier();
+		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+			mAfterAliasing = mTransitions.size();
+			mState.targets_aliased = true;
+			if (G->track_texture_subresources)
+				DHashAliasingBarrier();
+		}
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
 			LONG state = (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
 				? DX12_STATE_UNKNOWN : (LONG)barrier.Transition.StateAfter;

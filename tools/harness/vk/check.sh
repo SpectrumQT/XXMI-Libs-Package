@@ -1,9 +1,10 @@
 #!/bin/bash
-# check.sh [tests] [material] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [queues] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
+# check.sh [tests] [game-targets] [material] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [queues] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
+#   game-targets  condition the mesh override on the active framebuffer
 #   material a displaced texture is classified, replaced and restored across command lists
 #   rounding the conditional triangle must match test_plain only when the
 #          final frame switches to upward rounding with unchanged draw inputs.
@@ -141,6 +142,27 @@ run_tests() {
 	done
 	restore_dll || { echo "tests: FAILED, cannot put d3d11.dll.new back as d3d11.dll"; ok=0; }
 	cp ../case/tests/test_texture.ini Mods/test.ini
+}
+
+run_game_targets() {
+	local plain=../case/tests/test_plain.ini want got original missing queried
+	cp "$plain" Mods/test.ini || return 1
+	want=$(picture --pool)
+	original=$(picture --pool --nodll)
+	sed 's/^if \$enable_mods$/if dll_game_targets \&\& !dll_game_texture_copy \&\& o0 !== null \&\& o0->Width > 0 \&\& o1 === null/' "$plain" >Mods/test.ini || return 1
+	got=$(picture --pool)
+	queried=$(picture --pool --occlusion)
+	sed 's/^if \$enable_mods$/if o0 === null/' "$plain" >Mods/test.ini || return 1
+	missing=$(picture --pool)
+	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
+	if [ "$got" = "$want" ] && [ "$queried" = "$want" ] && [ "$missing" = "$original" ] && [ "$want" != "$original" ] &&
+		echo "$got" | grep -q "^middle.*checksum.*exit 0$" &&
+		echo "$missing" | grep -q "^middle.*checksum.*exit 0$"; then
+		echo "same  game-targets: $got"
+	else
+		echo "DIFF  game-targets: populated [$got] during query [$queried] expected [$want], missing [$missing] expected [$original]"
+		return 1
+	fi
 }
 
 run_material() {
@@ -654,9 +676,10 @@ PY
 	done
 }
 
-for what in ${@:-tests material rounding postdraw fg upload lowmip filter bind2 resetsets submits queues native native-draw native-present native-overlay native-fg}; do
+for what in ${@:-tests game-targets material rounding postdraw fg upload lowmip filter bind2 resetsets submits queues native native-draw native-present native-overlay native-fg}; do
 	case $what in
 	tests) run_tests ;;
+	game-targets) run_game_targets || ok=0 ;;
 	material) run_material || ok=0 ;;
 	rounding) run_rounding || ok=0 ;;
 	postdraw) run_postdraw ;;

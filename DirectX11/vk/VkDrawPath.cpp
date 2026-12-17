@@ -2306,15 +2306,44 @@ static VkPhysicalDeviceLimits device_limits;
 // See VkModsNullDescriptor
 static bool null_descriptor;
 static bool fragment_stores;
-struct LoadPass {
+struct RenderPass {
 	std::vector<VkAttachmentDescription> attachments;
 	std::vector<VkAttachmentReference> colors;
 	std::optional<VkAttachmentReference> depth;
 	std::vector<VkSubpassDependency> dependencies;
 	VkRenderPass handle = VK_NULL_HANDLE;
+	bool restartable = false;
 
-	VkRenderPass get()
+	void prepare_restart(const VkRenderPassCreateInfo &info)
 	{
+		const auto &subpass = info.pSubpasses[0];
+		if (subpass.flags || subpass.inputAttachmentCount || subpass.preserveAttachmentCount ||
+		    subpass.pResolveAttachments || subpass.pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS)
+			return;
+		auto descriptions = std::span(info.pAttachments, info.attachmentCount);
+		for (const auto &attachment : descriptions) {
+			if (attachment.flags || attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE)
+				return;
+			if ((attachment.format == VK_FORMAT_S8_UINT || attachment.format == VK_FORMAT_D16_UNORM_S8_UINT ||
+			     attachment.format == VK_FORMAT_D24_UNORM_S8_UINT || attachment.format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+			    && attachment.stencilStoreOp != VK_ATTACHMENT_STORE_OP_STORE)
+				return;
+		}
+		attachments.assign_range(descriptions);
+		for (auto &attachment : attachments) {
+			attachment.initialLayout = attachment.finalLayout;
+			attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+			if (attachment.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE)
+				attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		}
+		dependencies.assign_range(std::span(info.pDependencies, info.dependencyCount));
+		restartable = true;
+	}
+
+	VkRenderPass load_pass()
+	{
+		if (!restartable)
+			return VK_NULL_HANDLE;
 		if (handle)
 			return handle;
 		VkSubpassDescription subpass = {};
@@ -2334,37 +2363,36 @@ struct LoadPass {
 		return handle;
 	}
 };
-static std::unordered_map<VkRenderPass, LoadPass> load_passes;
+static std::unordered_map<VkRenderPass, RenderPass> render_passes;
+static std::unordered_map<VkFramebuffer, std::vector<VkImageView>> framebuffers;
+
+void VkModsFramebuffer(VkDevice device, VkFramebuffer framebuffer, const VkFramebufferCreateInfo *info)
+{
+	Dx12ShimLock();
+	if (device == mods_device) {
+		if (info)
+			framebuffers[framebuffer].assign_range(std::span(info->pAttachments, info->attachmentCount));
+		else
+			framebuffers.erase(framebuffer);
+	}
+	Dx12ShimUnlock();
+}
 
 void VkModsRenderPass(VkDevice device, VkRenderPass pass, const VkRenderPassCreateInfo &info)
 {
 	if (info.pNext || info.flags || info.subpassCount != 1)
 		return;
 	const auto &subpass = info.pSubpasses[0];
-	if (subpass.flags || subpass.inputAttachmentCount || subpass.preserveAttachmentCount ||
-	    subpass.pResolveAttachments || subpass.pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS)
-		return;
-	LoadPass load;
-	for (auto attachment : std::span(info.pAttachments, info.attachmentCount)) {
-		if (attachment.flags || attachment.storeOp != VK_ATTACHMENT_STORE_OP_STORE)
-			return;
-		attachment.initialLayout = attachment.finalLayout;
-		attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-		if (attachment.format == VK_FORMAT_S8_UINT || attachment.format == VK_FORMAT_D16_UNORM_S8_UINT ||
-		    attachment.format == VK_FORMAT_D24_UNORM_S8_UINT || attachment.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-			if (attachment.stencilStoreOp != VK_ATTACHMENT_STORE_OP_STORE)
-				return;
-			attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-		}
-		load.attachments.push_back(attachment);
-	}
+	RenderPass description;
+	description.colors.assign_range(std::span(subpass.pColorAttachments, subpass.colorAttachmentCount));
 	if (subpass.pDepthStencilAttachment)
-		load.depth = *subpass.pDepthStencilAttachment;
-	load.colors.assign_range(std::span(subpass.pColorAttachments, subpass.colorAttachmentCount));
-	load.dependencies.assign_range(std::span(info.pDependencies, info.dependencyCount));
+		description.depth = *subpass.pDepthStencilAttachment;
 	Dx12ShimLock();
-	if (device == mods_device && fragment_stores)
-		load_passes.emplace(pass, std::move(load));
+	if (device == mods_device) {
+		if (fragment_stores)
+			description.prepare_restart(info);
+		render_passes.emplace(pass, std::move(description));
+	}
 	Dx12ShimUnlock();
 }
 
@@ -2372,7 +2400,7 @@ void VkModsForgetRenderPass(VkDevice device, VkRenderPass pass)
 {
 	Dx12ShimLock();
 	if (device == mods_device) {
-		auto load = load_passes.extract(pass);
+		auto load = render_passes.extract(pass);
 		if (load && load.mapped().handle)
 			api.DestroyRenderPass(device, load.mapped().handle, nullptr);
 	}
@@ -4262,10 +4290,11 @@ void VkModsForgetDevice(VkDevice device)
 	Dx12ShimLock();
 	if (device == mods_device) {
 		forget_patching();
-		for (const auto &[pass, load] : load_passes)
+		for (const auto &[pass, load] : render_passes)
 			if (load.handle)
 				api.DestroyRenderPass(device, load.handle, nullptr);
-		load_passes.clear();
+		render_passes.clear();
+		framebuffers.clear();
 		for (auto &mirror : mirrors) {
 			mirror.first->mirrored = false;
 			if (mirror.second.native)
@@ -4800,10 +4829,19 @@ static const GameFormat game_formats[] = {
 	{ VK_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 4 }, { VK_FORMAT_R8G8B8A8_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0, 4 },
 	{ VK_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 4 }, { VK_FORMAT_B8G8R8A8_SRGB, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 0, 4 },
 	{ VK_FORMAT_R16G16B16A16_SFLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 8 },
+	{ VK_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM, 0, 2 },
+	{ VK_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, 0, 4 },
+	{ VK_FORMAT_D32_SFLOAT, DXGI_FORMAT_D32_FLOAT, 0, 4 },
+	{ VK_FORMAT_D32_SFLOAT_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, 0, 8 },
+	{ VK_FORMAT_A2B10G10R10_UNORM_PACK32, DXGI_FORMAT_R10G10B10A2_UNORM, 0, 4 },
+	{ VK_FORMAT_B10G11R11_UFLOAT_PACK32, DXGI_FORMAT_R11G11B10_FLOAT, 0, 4 },
 };
 
 struct GameImage {
 	const GameFormat *format;
+	UINT bind_flags;
+	ShimRenderTargetView *rtv;
+	ShimDepthStencilView *dsv;
 	uint32_t width, height, mips, layers;
 	bool cube;
 	// The level the hash is of
@@ -4854,8 +4892,16 @@ void VkModsImageCreated(VkImage image, const VkImageCreateInfo *info)
 	GameImage created = {};
 
 	if (info->imageType != VK_IMAGE_TYPE_2D || info->samples != VK_SAMPLE_COUNT_1_BIT
-	    || !(info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(info->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+	    || (info->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT))
 		return;
+	if (info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+		created.bind_flags |= D3D11_BIND_RENDER_TARGET;
+	if (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+		created.bind_flags |= D3D11_BIND_DEPTH_STENCIL;
+	if (!created.bind_flags && (!(info->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(info->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)))
+		return;
+	if (info->usage & VK_IMAGE_USAGE_SAMPLED_BIT)
+		created.bind_flags |= D3D11_BIND_SHADER_RESOURCE;
 	for (const GameFormat &format : game_formats) {
 		if (format.vk == info->format)
 			created.format = &format;
@@ -4931,6 +4977,10 @@ static void release_retired_images()
 	gone.swap(retired_images);
 	ReleaseSRWLockExclusive(&image_lock);
 	for (const auto &image : gone) {
+		if (image->rtv)
+			image->rtv->Release();
+		if (image->dsv)
+			image->dsv->Release();
 		if (image->srv)
 			image->srv->Release();
 		if (image->object)
@@ -5227,6 +5277,7 @@ void VkModsCopyImage(VkImage src, VkImage dst, uint32_t count, const VkImageCopy
 
 struct CmdState {
 	VkRenderPassBeginInfo pass;
+	bool restart_disabled;
 	Pipeline *pipeline;
 	VkPipeline compute_pipeline;
 	VkBuffer ib;
@@ -5301,7 +5352,9 @@ static CmdState* cmd_state(VkCommandBuffer cmd)
 
 void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkSubpassContents contents)
 {
-	auto &pass = cmd_state(cmd)->pass;
+	auto *state = cmd_state(cmd);
+	state->restart_disabled = false;
+	auto &pass = state->pass;
 	pass = {};
 	if (!info.pNext && contents == VK_SUBPASS_CONTENTS_INLINE) {
 		pass = info;
@@ -5310,9 +5363,14 @@ void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkS
 	}
 }
 
+void VkModsEndPass(VkCommandBuffer cmd)
+{
+	cmd_state(cmd)->pass = {};
+}
+
 void VkModsDisablePassRestart(VkCommandBuffer cmd)
 {
-	cmd_state(cmd)->pass.renderPass = VK_NULL_HANDLE;
+	cmd_state(cmd)->restart_disabled = true;
 }
 
 static void forget_pending(CmdState *state);
@@ -7155,7 +7213,7 @@ static void publish_game_texture(GameImage *image)
 		desc.ArraySize = image->layers;
 		desc.Format = image->format->dxgi;
 		desc.SampleDesc.Count = 1;
-		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		desc.BindFlags = image->bind_flags;
 		desc.MiscFlags = image->cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
 
 		if (!image->object) {
@@ -7212,20 +7270,78 @@ static ID3D11ShaderResourceView* shown_texture(GameImage *image)
 	return image->srv;
 }
 
-static ID3D11ShaderResourceView* shown_texture(VkImageView bound)
+static GameImage *game_image(VkImageView bound)
 {
 	if (!bound)
 		return NULL;
 	ShownTexture *remembered = shown_texture_slot(bound);
 	if (shown_texture_current(*remembered, bound))
-		return shown_texture(remembered->image);
+		return remembered->image;
 
 	AcquireSRWLockExclusive(&image_lock);
 	GameImage *image = find_game_image(remembered, bound);
 	if (image)
 		publish_game_texture(image);
 	ReleaseSRWLockExclusive(&image_lock);
-	return image ? image->srv : NULL;
+	return image;
+}
+
+static ID3D11ShaderResourceView *shown_texture(VkImageView bound)
+{
+	return shown_texture(game_image(bound));
+}
+
+static GameImage *scope_attachment(UINT slot, bool depth)
+{
+	if (!scope || !scope->state.pass.renderPass)
+		return nullptr;
+	const auto &pass = scope->state.pass;
+	auto targets = render_passes.find(pass.renderPass);
+	auto framebuffer = framebuffers.find(pass.framebuffer);
+	if (targets == render_passes.end() || framebuffer == framebuffers.end())
+		return nullptr;
+	const auto &layout = targets->second;
+	if (depth ? !layout.depth : slot >= layout.colors.size())
+		return nullptr;
+	const UINT attachment = depth ? layout.depth->attachment : layout.colors[slot].attachment;
+	if (attachment >= framebuffer->second.size())
+		return nullptr;
+	auto *image = game_image(framebuffer->second[attachment]);
+	return image && image->layers == 1 && image->mips == 1 && shown_texture(image) ? image : nullptr;
+}
+
+ID3D11RenderTargetView *VkScopeRenderTarget(UINT slot)
+{
+	auto *image = scope_attachment(slot, false);
+	if (!image || !(image->bind_flags & D3D11_BIND_RENDER_TARGET))
+		return nullptr;
+	if (!image->rtv) {
+		auto *view = image->rtv = new ShimRenderTargetView();
+		view->v.resource11 = image->object;
+		image->object->AddRef();
+		view->v.resource = &image->object->r;
+		view->v.kind = ShimView::RTV;
+		view->v.format = image->format->dxgi;
+		view->mDesc = {view->v.format, D3D11_RTV_DIMENSION_TEXTURE2D};
+	}
+	return image->rtv;
+}
+
+ID3D11DepthStencilView *VkScopeDepthStencil()
+{
+	auto *image = scope_attachment(0, true);
+	if (!image || !(image->bind_flags & D3D11_BIND_DEPTH_STENCIL))
+		return nullptr;
+	if (!image->dsv) {
+		auto *view = image->dsv = new ShimDepthStencilView();
+		view->v.resource11 = image->object;
+		image->object->AddRef();
+		view->v.resource = &image->object->r;
+		view->v.kind = ShimView::DSV;
+		view->v.format = image->format->dxgi;
+		view->mDesc = {view->v.format, D3D11_DSV_DIMENSION_TEXTURE2D};
+	}
+	return image->dsv;
 }
 
 static VkImageView game_texture_view(const SpirvBinding *slot)
@@ -9365,8 +9481,10 @@ static bool bind_raw_buffer(const ShimView *view, PatchBuffer &bound, VkRenderPa
 	if (!writable && (found == mirrors.end() || !found->second.writable || found->second.version != resource->version))
 		return bring_buffer_copy(resource, first * 4, count * 4, count * 4, &bound.data) &&
 			bound.data.offset % device_limits.minTexelBufferOffsetAlignment == 0;
-	auto pass = load_passes.find(scope->state.pass.renderPass);
-	if (pass == load_passes.end() || !(load = pass->second.get()) ||
+	if (scope->state.restart_disabled)
+		return false;
+	auto pass = render_passes.find(scope->state.pass.renderPass);
+	if (pass == render_passes.end() || !(load = pass->second.load_pass()) ||
 	    (first * 4) % device_limits.minTexelBufferOffsetAlignment || !ShimUploadShadow(resource, 0, UINT64_MAX))
 		return false;
 	auto *mirror = mirror_of(static_cast<ShimBuffer*>(view->resource11), true);

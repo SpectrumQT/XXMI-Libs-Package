@@ -49,11 +49,12 @@ struct Dx12CmdState {
 	D3D12_INDEX_BUFFER_VIEW index_buffer;
 	D3D12_PRIMITIVE_TOPOLOGY topology;
 
-	// As the game passed them, for Dx12SlotsFromCpuHandle
-	D3D12_CPU_DESCRIPTOR_HANDLE render_targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
-	D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil;
+	// CPU descriptors may be overwritten immediately after the bind.
+	Dx12DescriptorSlot render_targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
+	Dx12DescriptorSlot depth_stencil;
 	UINT render_target_count;
 	bool has_depth_stencil;
+	bool targets_aliased;
 
 	D3D12_VIEWPORT viewports[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
 	D3D12_RECT scissors[D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];

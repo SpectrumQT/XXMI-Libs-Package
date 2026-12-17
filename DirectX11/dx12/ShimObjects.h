@@ -213,8 +213,8 @@ struct ShimResource {
 
 	// Address of the game's buffer that DrawPath skinned a mod's vertices for.
 	UINT64 skin_va;
-	// One plus the frame in which a post-skinning command wrote this resource.
-	UINT64 post_skin_frame = 0;
+	// One plus the frame in which a game command list wrote this resource.
+	UINT64 game_write_frame = 0;
 
 	// The views made of the resource, for ShimRenameResource to make them
 	// again. Not referenced: a view goes before its resource.

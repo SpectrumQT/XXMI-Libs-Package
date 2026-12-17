@@ -851,7 +851,7 @@ static HRESULT finish_view(View *view, Interface **out)
 			view->Release();
 			return hr;
 		}
-	} else
+	} else if (view->v.resource->resource)
 		ShimRecreateView(&view->v);
 
 	*out = view;
@@ -1096,12 +1096,13 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateRenderTargetView(ID3D11Resource *pRe
 		return S_FALSE;
 	*ppRTView = NULL;
 
+	auto *backing = ShimResourceOf(pResource);
 	ShimGetResourceDesc(pResource, &resource);
 	if (pDesc) {
 		desc = *pDesc;
 	} else {
 		desc.Format = resource.format;
-		switch (ShimResourceOf(pResource)->dimension) {
+		switch (backing->dimension) {
 		case D3D11_RESOURCE_DIMENSION_BUFFER:
 			return E_INVALIDARG;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
@@ -1170,7 +1171,8 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateRenderTargetView(ID3D11Resource *pRe
 		return E_INVALIDARG;
 	}
 
-	hr = begin_view(pResource, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, desc.Format, &view);
+	hr = begin_view(pResource, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, desc.Format, &view,
+		backing->foreign && backing->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D);
 	if (FAILED(hr))
 		return hr;
 	view->mDesc = desc;
@@ -1193,12 +1195,13 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateDepthStencilView(ID3D11Resource *pRe
 		return S_FALSE;
 	*ppDepthStencilView = NULL;
 
+	auto *backing = ShimResourceOf(pResource);
 	ShimGetResourceDesc(pResource, &resource);
 	if (pDesc) {
 		desc = *pDesc;
 	} else {
 		desc.Format = resource.format;
-		switch (ShimResourceOf(pResource)->dimension) {
+		switch (backing->dimension) {
 		case D3D11_RESOURCE_DIMENSION_TEXTURE1D:
 			desc.ViewDimension = resource.array_size > 1 ? D3D11_DSV_DIMENSION_TEXTURE1DARRAY : D3D11_DSV_DIMENSION_TEXTURE1D;
 			desc.Texture1DArray.ArraySize = resource.array_size;
@@ -1256,7 +1259,8 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateDepthStencilView(ID3D11Resource *pRe
 		return E_INVALIDARG;
 	}
 
-	hr = begin_view(pResource, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, desc.Format, &view);
+	hr = begin_view(pResource, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, desc.Format, &view,
+		backing->foreign && backing->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D);
 	if (FAILED(hr))
 		return hr;
 	view->mDesc = desc;

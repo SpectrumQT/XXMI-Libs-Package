@@ -125,6 +125,17 @@ public:
 	// They only become true when the list is executed, which is when the
 	// queue hands them to the resource tracker, each time it is.
 	std::vector<Dx12Transition> mTransitions;
+	size_t mAfterAliasing = 0;
+	// Only explicit transitions are cached. Current output bindings can
+	// change without adding a barrier.
+	struct TextureStates {
+		ID3D12Resource *resource;
+		size_t scanned;
+		UINT epoch;
+		UINT recorded;
+		LONG states[2];
+	} mTextureStates[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+	const TextureStates &TextureTransitions(ID3D12Resource *resource, UINT planes, bool placed);
 	// The same for what the copies it records write to buffers
 	Dx12ListBufferWrites mBufferWrites;
 	// Uploads to textures whose hash is worked out when the list is first

@@ -1639,6 +1639,8 @@ static const char* stage_list(UINT stages, char *text, size_t size)
 static UINT64 variant_key(const Dx12PipelineVariantDesc *variant)
 {
 	UINT64 key = variant->layout_hash;
+	if (variant->targets)
+		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(variant->targets, sizeof(*variant->targets));
 	for (auto shader : variant->shaders)
 		key = key * 0x9e3779b97f4a7c15ull ^ (shader ? shader->hash : 0);
 	key = key * 0x9e3779b97f4a7c15ull ^ variant->removed_stages;
@@ -1717,6 +1719,14 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 			desc->SampleMask = variant->sample_mask;
 		if (variant->depth_stencil_override)
 			desc->DepthStencilState = variant->depth_stencil;
+		if (const auto *targets = variant->targets) {
+			desc->NumRenderTargets = targets->colors.NumRenderTargets;
+			memcpy(desc->RTVFormats, targets->colors.RTFormats, sizeof(desc->RTVFormats));
+			desc->DSVFormat = DXGI_FORMAT_UNKNOWN;
+			desc->SampleDesc = targets->samples;
+			if (targets->cull)
+				desc->RasterizerState.CullMode = targets->cull;
+		}
 		desc->InputLayout.pInputElementDescs = elements;
 		desc->InputLayout.NumElements = count;
 		desc->CachedPSO = {};
@@ -1727,6 +1737,8 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 		}
 	} else {
 		bool blend_patched = false, sample_mask_patched = false, depth_stencil_patched = false;
+		bool colors_patched = false, samples_patched = false, rasterizer_patched = false;
+		const auto *targets = variant->targets;
 
 		for (pos = 0; !failed && pos < creation.size(); pos += size) {
 			BYTE *subobject = creation.data() + pos;
@@ -1749,6 +1761,23 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 				if (variant->root_signature)
 					*(ID3D12RootSignature**)value = variant->root_signature;
 				has_signature = true;
+			} else if (targets && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) {
+				*stream_value<D3D12_RT_FORMAT_ARRAY>(subobject) = targets->colors;
+				colors_patched = true;
+			} else if (targets && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
+				*stream_value<DXGI_FORMAT>(subobject) = DXGI_FORMAT_UNKNOWN;
+			} else if (targets && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC) {
+				*stream_value<DXGI_SAMPLE_DESC>(subobject) = targets->samples;
+				samples_patched = true;
+			} else if (targets && targets->cull && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) {
+				stream_value<D3D12_RASTERIZER_DESC>(subobject)->CullMode = targets->cull;
+				rasterizer_patched = true;
+			} else if (targets && targets->cull && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1) {
+				stream_value<D3D12_RASTERIZER_DESC1>(subobject)->CullMode = targets->cull;
+				rasterizer_patched = true;
+			} else if (targets && targets->cull && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2) {
+				stream_value<D3D12_RASTERIZER_DESC2>(subobject)->CullMode = targets->cull;
+				rasterizer_patched = true;
 			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND && variant->blend_override) {
 				*stream_value<D3D12_BLEND_DESC>(subobject) = variant->blend;
 				blend_patched = true;
@@ -1786,8 +1815,24 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, variant->sample_mask);
 		if (!failed && variant->depth_stencil_override && !depth_stencil_patched)
 			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, variant->depth_stencil);
-		// A subobject is not made up for a stage the game's stream has
-		// none for: the stream would have to be put together again
+		if (!failed && targets) {
+			if (!colors_patched)
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets->colors);
+			if (!samples_patched)
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, targets->samples);
+			if (!rasterizer_patched && targets->cull) {
+				D3D12_RASTERIZER_DESC rasterizer = {};
+				rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+				rasterizer.CullMode = targets->cull;
+				rasterizer.DepthClipEnable = TRUE;
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer);
+			}
+			if (mod_stages & ~patched & (1u << DX12_STAGE_GS)) {
+				const auto *gs = shaders[DX12_STAGE_GS];
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE{gs->bytecode, gs->size});
+				patched |= 1u << DX12_STAGE_GS;
+			}
+		}
 		if (!failed && (mod_stages & ~patched))
 			failed = "the game's pipeline state stream has no subobject for a shader of the mod's";
 		if (!failed && variant->root_signature && !has_signature)

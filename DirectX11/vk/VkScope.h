@@ -14,6 +14,8 @@
 // dx12/Bridge.h held.
 
 bool VkInDrawScope();
+ID3D11RenderTargetView* VkScopeRenderTarget(UINT slot);
+ID3D11DepthStencilView* VkScopeDepthStencil();
 void VkScopeNoteConstantCopy(ID3D11Resource *destination, ID3D11Resource *source);
 // stage is a Dx12ShaderStage
 bool VkScopeHasShader(int stage);

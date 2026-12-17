@@ -42,9 +42,9 @@
 //     executed on another queue than ours has that queue wait for ours,
 //     and where it cannot the mods are kept from its lists
 //     (Dx12ShimQueueWaits).
-//   - Every submission leaves our resources in COMMON, from where D3D12
-//     lets a list read them without a barrier. Post-skinning writes on the
-//     game's list use barriers on a backing resource the list has not read.
+//   - Each submission leaves our resources in COMMON. Game-list reads
+//     use promotion except for depth textures. Writes use barriers on a
+//     backing resource the list has not read.
 //     When the backing is renamed, any preserved contents are copied on
 //     the game's list so the copy follows preceding writes on that list.
 //   - What a game list uses is pinned to it (Dx12ShimPin), and lives until
@@ -296,12 +296,14 @@ class Dx12GameListResources {
 		ID3D12Resource *resource;
 		UINT subresource;
 		D3D12_RESOURCE_STATES state;
+		bool restore_common = false;
 	};
 	std::vector<Access> accesses;
+	std::vector<D3D12_RESOURCE_BARRIER> restores;
 	std::vector<ShimResource*> writes;
 
 	bool Prepare(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite);
-	bool TransitionResource(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state);
+	bool TransitionResource(ShimResource *resource, UINT subresource, D3D12_RESOURCE_STATES state);
 
 public:
 	Dx12GraphicsCommandList *const list;
@@ -310,6 +312,7 @@ public:
 	Dx12GameListResources &operator=(const Dx12GameListResources &) = delete;
 	~Dx12GameListResources();
 
+	ID3D12Resource *TransitionGameTexture(ID3D11Resource *texture, D3D12_RESOURCE_STATES state);
 	bool Transition(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite = false);
 	bool TransitionView(const ShimView *view, D3D12_RESOURCE_STATES state);
 	void CommitWrites();

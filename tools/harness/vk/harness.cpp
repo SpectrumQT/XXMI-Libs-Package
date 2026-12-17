@@ -10,7 +10,7 @@
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
 //               [--markers] [--aux-queue | --aux-queue2] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
-//               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail]
+//               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail] [--occlusion]
 //               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
@@ -64,6 +64,7 @@
 	X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceProperties) X(EnumerateDeviceExtensionProperties)
 
 #define DEVICE_FUNCS(X) \
+	X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) \
 	X(DestroyDevice) X(GetDeviceQueue) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) \
 	X(AcquireNextImageKHR) X(QueuePresentKHR) X(CreateImageView) X(DestroyImageView) X(CreateRenderPass) \
 	X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateShaderModule) X(DestroyShaderModule) \
@@ -200,7 +201,7 @@ int main(int argc, char **argv)
 	bool bind2 = false, vb2 = false;
 	// --tail: after the draws of the mesh, its first 3 indices are drawn
 	// with the vertex and index buffers still bound
-	bool tail = false;
+	bool tail = false, occlusion = false;
 	bool round_up_last = false;
 	// --gpufilled: the GPU fills that buffer with vkCmdCopyBuffer just before
 	// the copy to the texture; the CPU never maps it
@@ -310,6 +311,8 @@ int main(int argc, char **argv)
 			bind2 = vb2 = true;
 		else if (!strcmp(argv[i], "--vb2"))
 			vb2 = true;
+		else if (!strcmp(argv[i], "--occlusion"))
+			occlusion = true;
 		else if (!strcmp(argv[i], "--tail"))
 			tail = true;
 		else if (!strcmp(argv[i], "--round-up-last"))
@@ -779,6 +782,13 @@ int main(int argc, char **argv)
 	};
 	VkSubpassDescription subpass = {};
 	VkRenderPassCreateInfo pass_info = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+	VkQueryPool queries = VK_NULL_HANDLE;
+	if (occlusion) {
+		VkQueryPoolCreateInfo query = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+		query.queryType = VK_QUERY_TYPE_OCCLUSION;
+		query.queryCount = 1;
+		CHECK(vk.CreateQueryPool(device, &query, nullptr, &queries));
+	}
 	VkRenderPass pass;
 	attachment.format = formats[0].format;
 	attachment.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -1816,7 +1826,11 @@ int main(int argc, char **argv)
 				vk.CmdPipelineBarrier(part_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 1, &filled, 0, NULL);
 			}
 			pass_begin.renderPass = first_part ? pass : load_pass;
+			if (queries)
+				vk.CmdResetQueryPool(part_cmd, queries, 0, 1);
 			vk.CmdBeginRenderPass(part_cmd, &pass_begin, VK_SUBPASS_CONTENTS_INLINE);
+			if (queries)
+				vk.CmdBeginQuery(part_cmd, queries, 0, 0);
 			if (first_part && efmi) {
 				VkBuffer streams[5] = { efmi_buffer, efmi_buffer, efmi_buffer, efmi_buffer, efmi_buffer };
 				VkDeviceSize stream_offsets[5] = { EFMI_VB, EFMI_VB, EFMI_VB, EFMI_VB, EFMI_VB };
@@ -1866,6 +1880,8 @@ int main(int argc, char **argv)
 				_mm_setcsr(saved_control);
 			if (tail)
 				vk.CmdDrawIndexed(part_cmd, 3, 1, 0, 0, 0);
+			if (queries)
+				vk.CmdEndQuery(part_cmd, queries, 0);
 			vk.CmdEndRenderPass(part_cmd);
 			if (last_part && last) {
 				VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
@@ -2162,6 +2178,8 @@ int main(int argc, char **argv)
 	for (VkSemaphore semaphore : chain)
 		vk.DestroySemaphore(device, semaphore, NULL);
 	destroy_framebuffers();
+	if (queries)
+		vk.DestroyQueryPool(device, queries, nullptr);
 	vk.DestroyRenderPass(device, pass, NULL);
 	vk.DestroyRenderPass(device, load_pass, NULL);
 	vk.DestroyCommandPool(device, pool, NULL);

@@ -274,7 +274,14 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline);
 // What a pipeline of the game is made again with. Where nothing is given the
 // game's is kept.
+struct Dx12VariantTargets {
+	D3D12_RT_FORMAT_ARRAY colors;
+	DXGI_SAMPLE_DESC samples;
+	D3D12_CULL_MODE cull;
+};
+
 struct Dx12PipelineVariantDesc {
+	const Dx12VariantTargets *targets;
 	// An input layout of a mod, hashed by the caller
 	UINT64 layout_hash;
 	const D3D12_INPUT_ELEMENT_DESC *elements;

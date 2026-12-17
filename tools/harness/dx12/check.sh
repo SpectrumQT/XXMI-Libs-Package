@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [test] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
+# check.sh [test] [game-targets] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
 # Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch draw-batch fold
 # move lowmip srv-type filter present shape-keys wic-cache rename rename-uav).
 # Exits with 1 when one fails.
@@ -44,6 +44,8 @@
 #   blend-stream  a custom shader's blend state on game pipelines made from
 #          pipeline state streams (harness.cpp stream) gives the picture it
 #          gives on pipelines made from descriptions
+#   game-targets  copy a bound target, dispatch a tint and composite it
+#          before the game draws with its original pipeline
 #   bb-scope  a copy of bb in the command list of a game's draw (case/bb-scope.ini)
 #          records no barrier the D3D12 debug layer reports; needs the debug
 #          layer (Graphics Tools)
@@ -972,6 +974,36 @@ run_blend_stream() {
 	fi
 }
 
+run_game_targets() {
+	local name status=0
+	for name in plain composite; do
+		if [ "$name" = composite ]; then
+			cp case/game-targets.ini case/game-targets.hlsl run/Mods/ || { ok=0; return; }
+		fi
+		(cd run && ./harness.exe frames=6 meshes=4 passes=1 gpu-debug dump="targets-$name.bmp") || status=1
+	done
+	rm -f run/Mods/game-targets.ini run/Mods/game-targets.hlsl
+	if [ "$status" != 0 ]; then
+		ok=0
+		return
+	fi
+	python -I - <<'EOF' || ok=0
+from pathlib import Path
+from struct import unpack_from
+
+def pixels(name):
+    bmp = Path(f"run/targets-{name}.bmp").read_bytes()
+    return bmp[unpack_from("<I", bmp, 10)[0]:]
+
+plain, composite = pixels("plain"), pixels("composite")
+assert len(plain) == len(composite) == 640 * 360 * 4
+assert composite[0::4] == plain[0::4] and composite[1::4] == plain[1::4], "scene copy or game draw changed"
+assert plain[2] != 255 and composite[2] == 255, "background was not tinted"
+assert any(r != 255 and r == before and before != plain[2] for r, before in zip(composite[2::4], plain[2::4])), "game draw missing"
+print("game-targets: OK")
+EOF
+}
+
 run_bb_scope() {
 	local status errors
 	cp run/d3dx.ini run/d3dx.ini.keep || { ok=0; return; }
@@ -1428,6 +1460,7 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	present-fg-bb) run_present_fg $what bb ;;
 	present-fg-var) run_present_fg $what var ;;
 	blend-stream) run_blend_stream ;;
+	game-targets) run_game_targets ;;
 	bb-scope) run_bb_scope ;;
 	side) run_side ;;
 	rename) run_rename ;;

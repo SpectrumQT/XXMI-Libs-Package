@@ -8,6 +8,7 @@
 #include "../DrawCallInfo.h"
 
 struct ShimResource;
+struct ShimState;
 
 // What HackerContext does around every Draw and Dispatch of a D3D11 game, for
 // the draws and dispatches a D3D12 game records: run the [ShaderOverride]
@@ -19,9 +20,8 @@ struct ShimResource;
 //
 //   - What the engine asks it for (ps-t0, vb0, ib, ...) is answered from
 //     what the game has set on the command list, as D3D11 objects made up
-//     for the purpose. They carry the hashes of the D3D11 resources they
-//     correspond to, which is all checktextureoverride wants from them, and
-//     cannot be used for anything else.
+//     for the purpose. Game texture references carry the resource identity
+//     and serial number. GPU access requires a known state on this list.
 //   - What the engine binds stays with the shim context and is applied to the
 //     game's list when something is drawn: the game's own call, unless
 //     handling = skip said otherwise, and any draw of the mod's. Those use the
@@ -40,13 +40,9 @@ struct ShimResource;
 // buffers the game's shader writes a buffer of ours each
 // (Dx12ScopeWrittenBuffer).
 //
-// A draw of a mod with shaders of its own is made with the game's pipeline
-// state made again with those in it, as with an input layout of a mod. The
-// game's root signature stays, so the shaders can only read the registers the
-// game's shaders can.
-//
-// Not in here yet: render targets and unordered access views for these draws,
-// and reading the game's textures.
+// Draws that inherit game stages use a variant of the game pipeline and
+// its root signature. A draw with its own vertex and pixel shaders can use
+// the shim pipeline on the game's list when it needs the current scene.
 
 // Whether any draw could be of interest at all. Read without the lock by the
 // threads recording, like dx12_draw_generation, which changes when what was
@@ -144,10 +140,6 @@ void Dx12ModsFaulted(HRESULT hr);
 // The engine's half of a scope, for a draw that is not on a D3D12 list: of a
 // Vulkan game (vk/VkDrawPath), which answers what the functions below are
 // asked while it has one open. With the lock of Bridge.h held.
-// Whether a list of a game's draw finds the game's render targets, depth target
-// and pixel shader UAVs bound. ShimContext gives only what mods bound, and
-// CommandListOnlyChecksTextureOverrides goes by that.
-constexpr bool dx12_lists_see_game_targets = false;
 void Dx12OpenForeignScope();
 void Dx12CloseForeignScope();
 
@@ -173,14 +165,17 @@ bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, I
 // Whether the game's pipeline has a shader for the stage
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
-Dx12GraphicsCommandList* Dx12ScopePostSkinList(const ShimResource *resource = nullptr);
-bool Dx12ScopePostSkinReady();
-void Dx12ScopePostSkinFailed();
+// Once a command depends on the current scene or a game-list write,
+// subsequent commands in the scope must follow it on the same list.
+Dx12GraphicsCommandList* Dx12ScopeGameList(const ShimResource *resource = nullptr);
+Dx12GraphicsCommandList* Dx12ScopeShaderList(const ShimState &state, Dx12ShaderStage index);
+bool Dx12ScopeGameListReady();
+void Dx12ScopeGameListFailed();
 ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes);
-bool Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
+bool Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
 		D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu, ID3D12DescriptorHeap **heap);
-bool Dx12ScopeBeginPostSkinDispatch();
-void Dx12ScopeEndPostSkinDispatch();
+bool Dx12ScopeBeginPipelineChange();
+void Dx12ScopeRestorePipeline(bool compute);
 ID3D11Buffer* Dx12ScopeStreamOutput();
 ID3D11Buffer* Dx12ScopeIndexBuffer(DXGI_FORMAT *format);
 struct TextureOverride;
@@ -218,7 +213,9 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 DXGI_FORMAT Dx12ScopePixelFormat(UINT slot);
 bool Dx12MaterialDescriptorsCurrent(UINT slots);
 ID3D11Resource* Dx12ScopePixelResource(UINT slot);
-ID3D11UnorderedAccessView* Dx12ScopeUnorderedAccess(UINT slot);
+ID3D11RenderTargetView* Dx12ScopeRenderTarget(UINT slot);
+ID3D11DepthStencilView* Dx12ScopeDepthStencil();
+ID3D11UnorderedAccessView* Dx12ScopeUnorderedAccess(Dx12ShaderStage stage, UINT slot);
 // For a compute shader of a mod that writes what the game has at the
 // register: a view of a buffer of ours that stands in for the game's. NULL if
 // there is nothing a mod could write.

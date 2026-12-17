@@ -1,4 +1,5 @@
 #include "VkShimInternal.h"
+#include "../VkDrawPath.h"
 #include "../../ShaderStats.h"
 #include "../../dx12/FrameBoundary.h"
 #include "../../dx12/FrameDriver.h"
@@ -200,8 +201,23 @@ void VkShimSwapchainImages(VkDevice device, VkSwapchainKHR chain, uint32_t count
 		auto &slots = it->second.images;
 		if (slots.size() < count)
 			slots.resize(count);
-		for (uint32_t i = 0; i < count; ++i)
+		const auto &presenter = it->second;
+		VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+		info.imageType = VK_IMAGE_TYPE_2D;
+		info.extent = {presenter.extent.width, presenter.extent.height, 1};
+		info.mipLevels = 1;
+		info.arrayLayers = presenter.layers;
+		info.format = presenter.format;
+		info.samples = VK_SAMPLE_COUNT_1_BIT;
+		info.usage = presenter.usage;
+		for (uint32_t i = 0; i < count; ++i) {
+			if (slots[i].image == images[i])
+				continue;
+			if (slots[i].image)
+				VkModsForgetImage(slots[i].image);
 			slots[i].image = images[i];
+			VkModsImageCreated(images[i], &info);
+		}
 	}
 	Dx12ShimUnlock();
 }
@@ -216,6 +232,9 @@ void VkShimDestroySwapchain(VkDevice device, VkSwapchainKHR chain)
 			FramePresenterReleased(active);
 			active = nullptr;
 		}
+		for (auto &slot : p.images)
+			if (slot.image)
+				VkModsForgetImage(slot.image);
 		if (p.runtime == vkshim) {
 			// Only the present phase can record uses of these images. Post may
 			// have queued unrelated work, with no queue owned by this thread.

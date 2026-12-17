@@ -34,6 +34,8 @@
 	X(DestroyPipeline) \
 	X(CreatePipelineLayout) \
 	X(DestroyPipelineLayout) \
+	X(CreateFramebuffer) \
+	X(DestroyFramebuffer) \
 	X(CreateRenderPass) \
 	X(DestroyRenderPass) \
 	X(CmdBeginRenderPass) \
@@ -382,6 +384,22 @@ static void VKAPI_CALL Hooked_vkDestroyPipelineLayout(VkDevice device, VkPipelin
 	}
 }
 
+static VkResult VKAPI_CALL Hooked_vkCreateFramebuffer(VkDevice device, const VkFramebufferCreateInfo *info,
+		const VkAllocationCallbacks *allocator, VkFramebuffer *framebuffer)
+{
+	auto result = next_CreateFramebuffer(device)(device, info, allocator, framebuffer);
+	if (result == VK_SUCCESS && draw_path(device) && !(info->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT))
+		VkModsFramebuffer(device, *framebuffer, info);
+	return result;
+}
+
+static void VKAPI_CALL Hooked_vkDestroyFramebuffer(VkDevice device, VkFramebuffer framebuffer, const VkAllocationCallbacks *allocator)
+{
+	if (draw_path(device))
+		VkModsFramebuffer(device, framebuffer, nullptr);
+	next_DestroyFramebuffer(device)(device, framebuffer, allocator);
+}
+
 static VkResult VKAPI_CALL Hooked_vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *info,
 		const VkAllocationCallbacks *allocator, VkRenderPass *pass)
 {
@@ -401,14 +419,14 @@ static void VKAPI_CALL Hooked_vkCmdBeginRenderPass(VkCommandBuffer cmd, const Vk
 static void VKAPI_CALL Hooked_vkCmdEndRenderPass(VkCommandBuffer cmd)
 {
 	if (draw_path(cmd))
-		VkModsDisablePassRestart(cmd);
+		VkModsEndPass(cmd);
 	next_CmdEndRenderPass(cmd)(cmd);
 }
 
 static void VKAPI_CALL Hooked_vkCmdEndRenderPass2(VkCommandBuffer cmd, const VkSubpassEndInfo *info)
 {
 	if (draw_path(cmd))
-		VkModsDisablePassRestart(cmd);
+		VkModsEndPass(cmd);
 	next_CmdEndRenderPass2(cmd)(cmd, info);
 }
 
@@ -1890,8 +1908,8 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.CreateGraphicsPipelines = next.CreateGraphicsPipelines;
 		api.CreateRenderPass = next.CreateRenderPass;
 		api.DestroyRenderPass = next.DestroyRenderPass;
-		api.CreateFramebuffer = (PFN_vkCreateFramebuffer)get(device, "vkCreateFramebuffer");
-		api.DestroyFramebuffer = (PFN_vkDestroyFramebuffer)get(device, "vkDestroyFramebuffer");
+		api.CreateFramebuffer = next.CreateFramebuffer;
+		api.DestroyFramebuffer = next.DestroyFramebuffer;
 		api.CmdBeginRenderPass = next.CmdBeginRenderPass;
 		api.CmdEndRenderPass = next.CmdEndRenderPass;
 		api.CmdSetViewport = (PFN_vkCmdSetViewport)get(device, "vkCmdSetViewport");

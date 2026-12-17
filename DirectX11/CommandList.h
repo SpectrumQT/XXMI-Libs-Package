@@ -2329,6 +2329,8 @@ enum class ParamOverrideType {
 	FPS,
 	DX12,
 	DLL_SAMPLER_SLOTS,
+	DLL_GAME_TARGETS,
+	DLL_GAME_TEXTURE_COPY,
 	RESOURCE_FILTER,
 };
 static EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] = {
@@ -2375,6 +2377,8 @@ static EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] =
 	{L"frame_time", ParamOverrideType::FRAME_TIME},
 	{L"fps", ParamOverrideType::FPS},
 	{L"dx12", ParamOverrideType::DX12},
+	{L"dll_game_targets", ParamOverrideType::DLL_GAME_TARGETS},
+	{L"dll_game_texture_copy", ParamOverrideType::DLL_GAME_TEXTURE_COPY},
 	{L"dll_sampler_slots", ParamOverrideType::DLL_SAMPLER_SLOTS},
 	{L"resource_filter", ParamOverrideType::RESOURCE_FILTER},
 	{NULL, ParamOverrideType::INVALID} // End of list marker
@@ -2925,10 +2929,6 @@ struct CommandListCheckedSlots {
 // effect: the D3D12 and Vulkan draw paths use this to skip draws of the game.
 // Frame analysis dumps count as nothing, which the caller has to make sure of.
 //
-// Only for a list of a game's draw on those: it takes render targets, the
-// depth target and pixel shader UAVs to be unbound (see
-// dx12_lists_see_game_targets), which does not hold under D3D11.
-//
 // A local variable given a value that comes of the draw alone counts as
 // nothing too. One the list reads before giving it a value in the same run is
 // left as the last run that was not skipped had it.
@@ -2971,6 +2971,7 @@ bool ParseCommandListFlowControl(const wchar_t *section, const wstring *line,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);
 void optimise_command_lists(HackerDevice *device);
+DXGI_FORMAT MakeTypeless(DXGI_FORMAT fmt);
 bool parse_command_list_var_name(const wstring &name, const wstring *ini_namespace, CommandListVariable **target);
 bool valid_variable_name(const wstring &name);
 

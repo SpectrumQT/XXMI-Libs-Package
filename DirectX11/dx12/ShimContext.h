@@ -20,10 +20,8 @@ public:
 	bool mChanged;
 	UINT64 mRecordedDispatches = 0;
 
-	// A draw of a mod in the draw of a game that is not D3D12's, with a
-	// vertex and a pixel shader of its own: recorded on our list, where
-	// none of the targets of the game are. False if it could not be.
-	bool DrawApart(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance);
+	bool DrawApart(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance,
+		Dx12GameListResources *game = nullptr);
 	void RecordDispatch(UINT x, UINT y, UINT z);
 	static void CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *source, UINT64 src_offset, UINT64 size);
 

@@ -437,7 +437,24 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 			return false;
 	}
 	const auto state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-	if (game && view && !game->TransitionView(view, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+	if (game && view && view->resource->foreign) {
+		auto *texture = static_cast<ShimShaderResourceView*>(srv);
+		const auto &desc = texture->mDesc;
+		if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || desc.Texture2D.MostDetailedMip ||
+		    !texture->dhash_component_mapping || view->resource->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+			return false;
+		auto *native = game->TransitionGameTexture(view->resource11, state);
+		if (!native)
+			return false;
+		D3D12_SHADER_RESOURCE_VIEW_DESC read = {};
+		read.Format = desc.Format;
+		read.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		read.Texture2D.MipLevels = 1;
+		read.Shader4ComponentMapping = texture->dhash_component_mapping;
+		dx12_shim->device->CreateShaderResourceView(native, &read, handle);
+		return true;
+	}
+	if (game && view && !game->TransitionView(view, state))
 		return false;
 	if (!view || (!game && !Dx12ShimTransitionView(view, state))) {
 		return Dx12ShimNullSrv(shader->srv_dimension[slot], shader->srv_buffer[slot], handle)
@@ -494,10 +511,10 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 	});
 
 	if (game) {
-		if (views && !Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+		if (views && !Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 				views, &cpu, &gpu, &game_heaps[game_heap_count++]))
 			return false;
-		if (sampler_count && !Dx12ScopeComputeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+		if (sampler_count && !Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
 				sampler_count, &sampler_cpu, &sampler_gpu, &game_heaps[game_heap_count++]))
 			return false;
 	} else {
@@ -534,6 +551,9 @@ static bool bind_tables(const ShimState *state, const RootKey *key, const ShimSh
 			if (game) {
 				dx12_shim->device->CopyDescriptors(1, &sampler_cpu, &registers, registers, samplers, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 				tables[count] = sampler_gpu;
+				const auto bytes = registers * dx12_shim->device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+				sampler_cpu.ptr += bytes;
+				sampler_gpu.ptr += bytes;
 			} else {
 				tables[count] = Dx12ShimSamplerTable(samplers, registers);
 			}
@@ -799,7 +819,7 @@ static ID3D12PipelineState* get_pipeline(const ShimState *state, const PipelineK
 	return pipeline;
 }
 
-bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
+bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed, Dx12GameListResources *game)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_PREPARE_DRAW);
 	static bool no_vs, no_topology, no_viewport, no_target, no_ib;
@@ -844,8 +864,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		rtvs[i] = null_rtv;
 		if (!view)
 			continue;
-		// A back buffer the game has released since
-		if (!view->resource->resource)
+		if (!view->resource->resource && !(game && view->resource->foreign))
 			return false;
 		rtvs[i] = view->handle;
 		key.rtv_formats[i] = view->format;
@@ -853,7 +872,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		key.samples = view->resource->desc.SampleDesc;
 	}
 	if (dsv) {
-		if (!dsv->resource->resource)
+		if (!dsv->resource->resource && !(game && dsv->resource->foreign))
 			return false;
 		key.dsv_format = dsv->format;
 		key.samples = dsv->resource->desc.SampleDesc;
@@ -902,8 +921,12 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		Profiling::Spike::SelfTime resources_time(Profiling::Spike::CL_PREPARE_DRAW_RESOURCES);
 		// Everything up to here was able to bail out without leaving half a
 		// draw on the list
+		auto address = [&](ID3D11Buffer *source, D3D12_RESOURCE_STATES usage) {
+			UINT size;
+			return game ? Dx12ShimGameBufferAddress(source, game->list, &size) : Dx12ShimBufferAddress(source, usage);
+		};
 		if (indexed) {
-			if (!state->ib || !(ib.BufferLocation = Dx12ShimBufferAddress(state->ib, D3D12_RESOURCE_STATE_INDEX_BUFFER))) {
+			if (!state->ib || !(ib.BufferLocation = address(state->ib, D3D12_RESOURCE_STATE_INDEX_BUFFER))) {
 				log_once(&no_ib, "A mod draws indexed without an index buffer of its own, which needs the draw of the game it belongs to. Dropped.");
 				return false;
 			}
@@ -921,7 +944,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 			ShimGetResourceDesc(state->vbs[i], &buffer);
 			if (state->vb_offsets[i] >= buffer.byte_width)
 				continue;
-			vbs[i].BufferLocation = Dx12ShimBufferAddress(state->vbs[i], D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			vbs[i].BufferLocation = address(state->vbs[i], D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			if (!vbs[i].BufferLocation && (ShimNotReady(ShimResourceOf(state->vbs[i])) || ShimResourceOf(state->vbs[i])->upload_pending))
 				return false;
 			if (!vbs[i].BufferLocation)
@@ -933,21 +956,32 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed)
 		}
 
 		for (i = 0; i < key.rtv_count; i++) {
-			if (state->rtvs[i] && !Dx12ShimTransitionView(ShimViewOf(state->rtvs[i]), D3D12_RESOURCE_STATE_RENDER_TARGET))
+			auto *target = ShimViewOf(state->rtvs[i]);
+			if (!target)
+				continue;
+			if (!(game ? game->TransitionView(target, D3D12_RESOURCE_STATE_RENDER_TARGET)
+			           : Dx12ShimTransitionView(target, D3D12_RESOURCE_STATE_RENDER_TARGET)))
 				return false;
 		}
-		if (dsv && !Dx12ShimTransitionDepthStencil(dsv))
+		if (dsv && !(game ? !dsv->read_only_planes && game->TransitionView(dsv, D3D12_RESOURCE_STATE_DEPTH_WRITE)
+		                 : Dx12ShimTransitionDepthStencil(dsv)))
 			return false;
 	}
 
-	list = Dx12ShimList();
+	list = game ? game->list->mOrig : Dx12ShimList();
+	if (game)
+		Dx12ShimPin(game->list, signature);
 	list->SetGraphicsRootSignature(signature);
 	{
 		Profiling::Spike::SelfTime tables_time(Profiling::Spike::CL_PREPARE_DRAW_TABLES);
-		if (!bind_tables(state, &root, shaders, uav_used, false))
+		if (!bind_tables(state, &root, shaders, uav_used, false, game))
 			return false;
 	}
-	Dx12ShimSetPipelineState(pipeline);
+	if (game) {
+		Dx12ShimPin(game->list, pipeline);
+		list->SetPipelineState(pipeline);
+	} else
+		Dx12ShimSetPipelineState(pipeline);
 
 	list->OMSetRenderTargets(key.rtv_count, rtvs, FALSE, dsv ? &dsv->handle : NULL);
 	list->OMSetBlendFactor(state->blend_factor);

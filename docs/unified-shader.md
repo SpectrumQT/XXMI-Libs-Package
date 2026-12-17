@@ -99,13 +99,48 @@ the compiler skips the sequence replacement as a unit.
 * Ambiguous sites or unsupported instructions can leave a shader or an
   individual effect unchanged. A working texture override does not imply
   every mask, shadow, outline, brightness mode or extra pass is present.
-* Full FXBuffer synchronization, custom render-pass insertion, access to
-  arbitrary game render targets and depth buffers, and advanced compute
-  simulations such as LiquidGravityProbe remain outside this scope.
 * Explicit [Material and TextureLayout commands](ini-language-extensions/materials/README.md)
   remain available to mod authors. Existing DX11 mods need no conversion
   to these commands. The old provider fingerprint, virtual sections,
   automatic helper rewrite and ownership rules have been removed.
+
+## Game render targets
+
+Command lists can check two capabilities independently of shader translation.
+These operands describe the backend. Check the actual slot for a null binding
+before using it.
+
+| Operand | D3D11 | D3D12 | Vulkan |
+| --- | --- | --- | --- |
+| `dll_game_targets` | Yes | Yes | Single-subpass framebuffers |
+| `dll_game_texture_copy` | Yes | Restricted | No |
+
+During a D3D12 draw, `o0` through `o7` and `od` expose tracked 2D color and
+depth views. Pixel and compute UAV queries use the active descriptor tables.
+A `ref` to a game texture preserves its identity without keeping the game's
+allocation alive. A later copy requires the same live allocation and a known
+state on the current command list.
+
+D3D12 supports whole-resource copies to compatible mod textures with one
+mip and one array slice. A custom draw or dispatch that depends on the
+current scene runs on the game's list. The shim restores resource states
+and pipeline bindings before the game resumes. It skips operations that
+require switching targets, copying or dispatching inside an explicit
+D3D12 render pass or bundle. A mod that inherits the game's vertex shader
+can draw to contiguous mod color targets without a depth target when its
+shaders and resource bindings fit the game pipeline.
+
+D3D12 can skip a slot check when a global condition already selects a
+branch with no work for the draw. For example, a once-per-frame pass
+guarded by `!$done && o0 !== null` can skip looking up `o0` while
+`$done` is set. Clearing the flag makes the next draw check the slot
+again.
+
+Vulkan exposes attachment metadata for supported single-sample 2D images
+in ordinary framebuffers created for a single subpass. Dynamic rendering,
+imageless framebuffers and copying or writing game attachments from a
+custom pass are unsupported. An occlusion query prevents restarting the
+pass but leaves the attachment metadata visible.
 
 ## Checking a mod
 

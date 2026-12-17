@@ -2264,7 +2264,7 @@ static bool note_checked_slot(CheckTextureOverrideCommand *check, CommandListChe
 
 static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of_draw = false);
 static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value);
-static const std::shared_ptr<CommandListEvaluatable>& undecided_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable);
+static const std::shared_ptr<CommandListEvaluatable>& guard_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable, bool nonzero);
 
 static bool note_assignment(CommandListVariable *var, int param_idx, float DirectX::XMFLOAT4::*param_component,
 		CommandListExpression *expression, float val, CommandListCheckedSlots *slots)
@@ -2293,9 +2293,6 @@ static bool note_guard(CommandListExpression *expression, bool nonzero, CommandL
 {
 	unsigned i;
 
-	if (!expression_is_stateless(expression->evaluatable.get()))
-		return false;
-
 	for (i = 0; i < slots->guard_count; i++) {
 		if (slots->guards[i].expression == expression)
 			return slots->guards[i].nonzero == nonzero;
@@ -2322,12 +2319,6 @@ static bool branch_only_checks_texture_overrides(CommandList *pre, CommandList *
 
 static bool if_only_checks_texture_overrides(IfCommand *branch, CommandListCheckedSlots *slots, unsigned depth)
 {
-	// A list of a game's draw on D3D12 or Vulkan starts with no render
-	// target, depth target or pixel shader UAV bound, and only a command
-	// that binds one would change that, which is no check. So a list that
-	// gets to be judged as only checking finds them unbound, and only the
-	// branch a condition of nothing else would take can run, see
-	// dx12_lists_see_game_targets.
 	CommandListExpression *guard = &branch->expression;
 	float known;
 	if (known_on_game_draw(branch->expression.evaluatable.get(), &known)) {
@@ -2351,7 +2342,9 @@ static bool if_only_checks_texture_overrides(IfCommand *branch, CommandListCheck
 	if (if_true == if_false)
 		return true;
 
-	const std::shared_ptr<CommandListEvaluatable> &undecided = undecided_on_game_draw(branch->expression.evaluatable);
+	const auto &undecided = guard_on_game_draw(branch->expression.evaluatable, if_true);
+	if (!expression_is_stateless(undecided.get()))
+		return false;
 	if (undecided != branch->expression.evaluatable) {
 		branch->undecided_on_game_draw.evaluatable = undecided;
 		guard = &branch->undecided_on_game_draw;
@@ -4016,7 +4009,7 @@ void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const Shi
 	for (auto &input : inherited) {
 		auto view = ShimViewOf(cs.srvs[input.slot]);
 		if (!view || view->resource->dimension != D3D11_RESOURCE_DIMENSION_BUFFER || view->resource->foreign
-		    || view->resource->post_skin_frame || ShimNotReady(view->resource) || !view->resource->resource
+		    || view->resource->game_write_frame || ShimNotReady(view->resource) || !view->resource->resource
 		    || view->desc12.srv.Buffer.FirstElement || view->desc12.srv.Buffer.StructureByteStride != shader.srv_buffer[input.slot]
 		    || UINT64(view->desc12.srv.Buffer.NumElements) * shader.srv_buffer[input.slot] != view->resource->byte_width) {
 			_RunCommandList(&list, state);
@@ -5366,6 +5359,10 @@ float CommandListOperand::evaluate(CommandListState *state, HackerDevice *device
 			return 0;
 		case ParamOverrideType::DX12:
 			return dx12_shim ? 1.0f : 0.0f;
+		case ParamOverrideType::DLL_GAME_TARGETS:
+			return 1.0f;
+		case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
+			return VkModsHaveDevice() ? 0.0f : 1.0f;
 		case ParamOverrideType::DLL_SAMPLER_SLOTS:
 			// SamplerBindCommand ignores *-s# lines on D3D12 and Vulkan
 			return dx12_shim ? 0.0f : 1.0f;
@@ -6961,6 +6958,8 @@ static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of
 			case ParamOverrideType::VALUE:
 			case ParamOverrideType::INI_PARAM:
 			case ParamOverrideType::DX12:
+			case ParamOverrideType::DLL_GAME_TARGETS:
+			case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
 			case ParamOverrideType::DLL_SAMPLER_SLOTS:
 				return true;
 			case ParamOverrideType::VARIABLE:
@@ -7044,17 +7043,6 @@ DEFINE_OPERATOR(or_operator,            "||", (lhs || rhs));
 
 // TODO: Ternary if operator
 
-static bool is_unbound_on_game_draw(const ResourceCopyTarget &target)
-{
-	if (target.type == ResourceCopyTargetType::EMPTY)
-		return true;
-	if (dx12_lists_see_game_targets || !is_static_pipeline_slot(target))
-		return false;
-	return target.type == ResourceCopyTargetType::RENDER_TARGET
-	    || target.type == ResourceCopyTargetType::DEPTH_STENCIL_TARGET
-	    || (target.type == ResourceCopyTargetType::UNORDERED_ACCESS_VIEW && target.shader_type == L'p');
-}
-
 // What the expression evaluates to in a list of a game's draw before anything
 // is bound, where that does not depend on the draw or on variables, see
 // if_only_checks_texture_overrides
@@ -7070,12 +7058,14 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 		switch (operand->type) {
 			case ParamOverrideType::VALUE:
 			case ParamOverrideType::DX12:
+			case ParamOverrideType::DLL_GAME_TARGETS:
+			case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
 			case ParamOverrideType::DLL_SAMPLER_SLOTS:
 				*value = operand->evaluate(NULL, dx12_shim->hacker_device);
 				return true;
 			case ParamOverrideType::TEXTURE:
 				if (operand->texture_filter_target.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE
-				    || !is_unbound_on_game_draw(operand->texture_filter_target))
+				    || operand->texture_filter_target.type != ResourceCopyTargetType::EMPTY)
 					return false;
 				// As process_texture_filter has it for no resource
 				*value = -0.0f;
@@ -7107,20 +7097,53 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 	return true;
 }
 
-// For an expression known_on_game_draw does not know: the part of it that tells
-// whether it is zero there, which is less than all of it where a side of && or
-// || is known, as that side cannot be the one that decides.
-static const std::shared_ptr<CommandListEvaluatable>& undecided_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable)
+static bool is_slot_test(CommandListEvaluatable *expression)
 {
-	CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable.get());
-	float known;
+	if (auto *operand = expression->as_operand) {
+		if (operand->type != ParamOverrideType::TEXTURE)
+			return operand->type == ParamOverrideType::VALUE;
+		const auto &target = operand->texture_filter_target;
+		if (target.type == ResourceCopyTargetType::EMPTY)
+			return target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE;
+		if (!is_static_pipeline_slot(target))
+			return false;
+		switch (target.evaluation_mode) {
+		case ResourceCopyTargetEvaluationMode::RESOURCE:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_FORMAT:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_WIDTH:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_HEIGHT:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_ARRAY:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_MIPS:
+		case ResourceCopyTargetEvaluationMode::RESOURCE_BIND_FLAGS:
+			return true;
+		default:
+			return false;
+		}
+	}
+	auto *op = dynamic_cast<CommandListOperator*>(expression);
+	return op && is_deterministic_operator(op) && (!op->lhs || is_slot_test(op->lhs.get())) && is_slot_test(op->rhs.get());
+}
 
-	if (!dynamic_cast<and_operatorT*>(op) && !dynamic_cast<or_operatorT*>(op))
+// A false operand proves an AND false, and a true operand proves an OR
+// true. When that selects the checks-only branch, a guard can watch just
+// that operand. If the guard stops holding the full condition must run.
+static const std::shared_ptr<CommandListEvaluatable>& guard_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable, bool nonzero)
+{
+	auto *op = dynamic_cast<CommandListOperator*>(evaluatable.get());
+	const bool is_or = dynamic_cast<or_operatorT*>(op) != nullptr;
+	if (!is_or && !dynamic_cast<and_operatorT*>(op))
 		return evaluatable;
+	float known;
 	if (known_on_game_draw(op->lhs.get(), &known))
-		return undecided_on_game_draw(op->rhs);
+		return guard_on_game_draw(op->rhs, nonzero);
 	if (known_on_game_draw(op->rhs.get(), &known))
-		return undecided_on_game_draw(op->lhs);
+		return guard_on_game_draw(op->lhs, nonzero);
+	if (is_or == nonzero) {
+		if (is_slot_test(op->rhs.get()))
+			return guard_on_game_draw(op->lhs, nonzero);
+		if (is_slot_test(op->lhs.get()))
+			return guard_on_game_draw(op->rhs, nonzero);
+	}
 	return evaluatable;
 }
 
@@ -8103,6 +8126,8 @@ static bool operand_allowed_in_context(ParamOverrideType type, CommandListScope 
 		case ParamOverrideType::STEREO_ACTIVE:
 		case ParamOverrideType::STEREO_AVAILABLE:
 		case ParamOverrideType::DX12:
+		case ParamOverrideType::DLL_GAME_TARGETS:
+		case ParamOverrideType::DLL_GAME_TEXTURE_COPY:
 		case ParamOverrideType::DLL_SAMPLER_SLOTS:
 			return true;
 	}
@@ -14757,7 +14782,7 @@ static ID3D11Buffer *RecreateCompatibleBuffer(
 		(ini_line, src_resource, dst_resource, resource_pool, state, &new_desc);
 }
 
-static DXGI_FORMAT MakeTypeless(DXGI_FORMAT fmt)
+DXGI_FORMAT MakeTypeless(DXGI_FORMAT fmt)
 {
 	switch(fmt)
 	{

@@ -1776,10 +1776,66 @@ bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list
 	return true;
 }
 
+// A saved ref is a weak key. Only a binding or a transition on this recording
+// proves the game still needs the resource and establishes its state here.
+ID3D12Resource *Dx12GameListResources::TransitionGameTexture(ID3D11Resource *texture, D3D12_RESOURCE_STATES state)
+{
+	auto *resource = ShimResourceOf(texture);
+	if (!resource->foreign || resource->dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D ||
+	    list->mBundle || list->mInRenderPass || resource->desc.MipLevels != 1 || resource->desc.DepthOrArraySize != 1)
+		return nullptr;
+	auto *image = static_cast<ShimTexture2D*>(texture);
+	auto *native = resource->present_queue ? resource->resource : image->dhash_source;
+	Dx12ResourceInfo info;
+	if (!native || (resource->present_queue ? resource->present_queue != shim.queue :
+	    !Dx12GetResourceInfo(native, &info) || info.serial != image->dhash_serial))
+		return nullptr;
+
+	for (const auto &access : accesses)
+		if (access.resource == native)
+			return access.state == state && read_only(state) ? native : nullptr;
+	const auto &bindings = list->mState;
+	const UINT planes = ShimPlaneCount(resource);
+	LONG before[2] = {DX12_STATE_UNKNOWN, DX12_STATE_UNKNOWN};
+	if (!planes || planes > ARRAYSIZE(before))
+		return nullptr;
+	const auto &transitions = list->TextureTransitions(native, planes, image->dhash_placed);
+	for (UINT plane = 0; plane < planes; plane++) {
+		if (transitions.recorded & (1u << plane)) {
+			before[plane] = transitions.states[plane];
+		} else if (!bindings.targets_aliased || !image->dhash_placed) {
+			if (bindings.has_depth_stencil && bindings.depth_stencil.resource == native &&
+			    !(bindings.depth_stencil.size & (1u << plane)))
+				before[plane] = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+			for (UINT i = 0; i < bindings.render_target_count; i++)
+				if (bindings.render_targets[i].resource == native && bindings.render_targets[i].target.plane == plane)
+					before[plane] = D3D12_RESOURCE_STATE_RENDER_TARGET;
+		}
+		if (before[plane] < 0)
+			return nullptr;
+	}
+	accesses.push_back({native, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state});
+	if (!resource->present_queue)
+		Dx12ShimPin(list, native);
+	const bool whole = planes == 1 || before[0] == before[1];
+	for (UINT plane = 0; plane < (whole ? 1u : planes); plane++) {
+		if ((before[plane] & state) == state)
+			continue;
+		D3D12_RESOURCE_BARRIER barrier = {};
+		barrier.Transition = {native, whole ? D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES : plane, (D3D12_RESOURCE_STATES)before[plane], state};
+		list->mOrig->ResourceBarrier(1, &barrier);
+		std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+		restores.push_back(barrier);
+	}
+	return native;
+}
+
 Dx12GameListResources::~Dx12GameListResources()
 {
+	if (!restores.empty())
+		list->mOrig->ResourceBarrier((UINT)restores.size(), restores.data());
 	for (const auto &access : accesses) {
-		if (read_only(access.state))
+		if (!access.restore_common)
 			continue;
 		D3D12_RESOURCE_BARRIER barrier = {};
 		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1831,32 +1887,50 @@ bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATE
 	return true;
 }
 
-bool Dx12GameListResources::TransitionResource(ID3D12Resource *resource, UINT subresource, D3D12_RESOURCE_STATES state)
+bool Dx12GameListResources::TransitionResource(ShimResource *backing, UINT subresource, D3D12_RESOURCE_STATES state)
 {
+	auto *resource = backing->resource;
+	const bool promote = read_only(state) && !(backing->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
 	for (const auto &access : accesses) {
 		if (access.resource == resource && access.subresource == subresource)
-			return access.state == state || (read_only(access.state) && read_only(state));
+			return access.state == state || (promote && !access.restore_common);
 	}
 
-	if (!read_only(state)) {
+	if (!promote) {
 		D3D12_RESOURCE_BARRIER barrier = {};
 		barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 		barrier.Transition = { resource, subresource, D3D12_RESOURCE_STATE_COMMON, state };
 		list->mOrig->ResourceBarrier(1, &barrier);
 	}
-	accesses.push_back({ resource, subresource, state });
+	accesses.push_back({ resource, subresource, state, !promote });
 	return true;
 }
 
 bool Dx12GameListResources::Transition(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite)
 {
 	return Prepare(resource, state, overwrite)
-		&& TransitionResource(resource->resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state);
+		&& TransitionResource(resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state);
 }
 
 bool Dx12GameListResources::TransitionView(const ShimView *view, D3D12_RESOURCE_STATES state)
 {
 	ShimResource *resource = view->resource;
+	if (resource->foreign) {
+		const bool color = state == D3D12_RESOURCE_STATE_RENDER_TARGET && view->kind == ShimView::RTV &&
+			(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+		const bool depth = state == D3D12_RESOURCE_STATE_DEPTH_WRITE && view->kind == ShimView::DSV &&
+			(resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+		if ((!color && !depth) || !view->handle.ptr || view->read_only_planes)
+			return false;
+		auto *native = TransitionGameTexture(view->resource11, state);
+		if (!native)
+			return false;
+		if (color)
+			shim.device->CreateRenderTargetView(native, &view->desc12.rtv, view->handle);
+		else
+			shim.device->CreateDepthStencilView(native, &view->desc12.dsv, view->handle);
+		return true;
+	}
 	if (is_buffer(resource))
 		return Transition(resource, state);
 	const auto &range = view->range;
@@ -1868,7 +1942,7 @@ bool Dx12GameListResources::TransitionView(const ShimView *view, D3D12_RESOURCE_
 		for (UINT slice = range.slice; slice < range.slice + range.slices; slice++) {
 			UINT first = plane * texture_plane_size(resource) + slice * resource->desc.MipLevels + range.mip;
 			for (UINT mip = 0; mip < range.mips; mip++)
-				if (!TransitionResource(resource->resource, first + mip, state))
+				if (!TransitionResource(resource, first + mip, state))
 					return false;
 		}
 	}
@@ -1881,7 +1955,7 @@ void Dx12GameListResources::CommitWrites()
 	for (ShimResource *resource : writes) {
 		game_uses[resource->resource].written = true;
 		resource->version++;
-		resource->post_skin_frame = frame;
+		resource->game_write_frame = frame;
 	}
 }
 

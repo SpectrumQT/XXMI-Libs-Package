@@ -145,13 +145,17 @@ public:
 	bool mDHashAliasingBarrier = false;
 	void DHashAliasingBarrier();
 	struct TextureWrite {
+		enum class Kind { Copy, Discard, Clear };
 		ID3D12Resource *resource;
 		UINT mip;
 		DHashRect dst;
 		ID3D12Resource *copy_source = nullptr;
 		UINT src_mip = 0;
 		DHashRect src{};
+		Kind kind = Kind::Copy;
 	};
+	void RecordTextureOutput(ID3D12Resource *resource, UINT mip, bool cleared);
+	void RecordUavClear(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource *resource, UINT count);
 	void RecordTextureWrite(const TextureWrite &write);
 	std::vector<TextureWrite> mDHashWrites;
 

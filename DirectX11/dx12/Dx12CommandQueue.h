@@ -55,6 +55,7 @@ void Dx12QueueUnlock(ID3D12CommandQueue *queue);
 // and whatever holds it up there would without the wait as well. Where it is
 // false and why is given, why gets what was found in the way, for a report.
 bool Dx12QueueCanWait(ID3D12CommandQueue *waiter, ID3D12Fence *fence, UINT64 value, char *why = NULL, size_t why_size = 0);
+bool Dx12QueueCanDrain(ID3D12CommandQueue *queue);
 // The place of an execution of lists among those signals and waits, taken
 // before the lists are handed to the queue, with Dx12QueueLock held
 UINT64 Dx12QueueExecutes(ID3D12CommandQueue *queue);

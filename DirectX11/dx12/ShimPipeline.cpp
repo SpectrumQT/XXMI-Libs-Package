@@ -440,7 +440,7 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 	if (game && view && view->resource->foreign) {
 		auto *texture = static_cast<ShimShaderResourceView*>(srv);
 		const auto &desc = texture->mDesc;
-		if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || desc.Texture2D.MostDetailedMip ||
+		if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || desc.Texture2D.MostDetailedMip || texture->dhash_min_mip ||
 		    !texture->dhash_component_mapping || view->resource->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
 			return false;
 		auto *native = game->TransitionGameTexture(view->resource11, state);

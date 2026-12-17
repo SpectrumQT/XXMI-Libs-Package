@@ -335,7 +335,10 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 				std::erase_if(requests, [](const auto &r) { return r.placed; });
 			for (const auto &write : proxy->mDHashWrites) {
 				std::erase_if(requests, [&](const auto &r) { return r.overlaps(write.resource, write.mip); });
-				if (write.mip == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+				using Kind = Dx12GraphicsCommandList::TextureWrite::Kind;
+				if (write.kind != Kind::Copy)
+					Dx12DHashOutput(write.resource, write.mip, write.kind == Kind::Clear);
+				else if (write.mip == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
 					Dx12DHashCopied(write.resource, write.copy_source);
 				else
 					Dx12DHashWritten(write.resource, write.mip, write.dst, write.copy_source, write.src_mip, write.src);
@@ -353,7 +356,8 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		Dx12QueueUnlock(mOrig);
 
 	if (track_dhash) {
-		Dx12SubmitTextureDHashes(mOrig, requests);
+		if (!requests.empty() && dx12_shim && dx12_shim->device == mDevice->mOrig)
+			Dx12SubmitTextureDHashes(mOrig, requests);
 		ReleaseSRWLockExclusive(&mSubmissionLock);
 		Dx12ShimUnlock();
 	}
@@ -492,6 +496,14 @@ static bool queue_reaches(ID3D12CommandQueue *waiter, ID3D12CommandQueue *queue,
 			return false;
 	}
 	return true;
+}
+
+bool Dx12QueueCanDrain(ID3D12CommandQueue *queue)
+{
+	AcquireSRWLockShared(&fence_lock);
+	bool reachable = queue_reaches(nullptr, queue, MAXUINT64, 0);
+	ReleaseSRWLockShared(&fence_lock);
+	return reachable;
 }
 
 void Dx12QueueSignalled(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value)

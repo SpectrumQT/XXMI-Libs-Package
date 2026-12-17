@@ -1,8 +1,8 @@
 #include "ResourceTracker.h"
 #include "../TextureDHash.h"
 
-
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -101,6 +101,7 @@ struct ResourceShard {
 	struct DHashMipStates {
 		DHashMipHistory history;
 		std::array<LONG, 16> states;
+		std::optional<UINT> last_gpu_write;
 	};
 	std::unordered_map<ID3D12Resource*, DHashMipStates> mips;
 	SRWLOCK lock;
@@ -271,16 +272,20 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 		initial_state = D3D12_RESOURCE_STATE_COMMON;
 	info.state = info.top_state = initial_state;
 
+	const bool writable = info.desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+	const bool track_mips = tracking != Dx12DHashTracking::none && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+	    && info.desc.DepthOrArraySize == 1 && info.desc.SampleDesc.Count == 1
+	    && !(info.desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
+	info.dhash_output = track_mips && writable && !(info.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+
 	shard = shard_of(resource);
 	AcquireSRWLockExclusive(&shard->lock);
 	shard->resources[resource] = info;
 	shard->mips.erase(resource);
-	if (tracking != Dx12DHashTracking::none && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-	    && info.desc.DepthOrArraySize == 1 && info.desc.SampleDesc.Count == 1
-	    && !(info.desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-		D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
+	// Subresource transitions are applied before the first upload or clear.
+	// Only a single-mip output can recover its state from the resource alone.
+	if (track_mips && (!writable || (info.dhash_output && info.desc.MipLevels > 1)))
 		shard->mips[resource].states.fill(info.state);
-	}
 	InterlockedIncrement64(texture_stamp(resource));
 	ReleaseSRWLockExclusive(&shard->lock);
 
@@ -695,12 +700,25 @@ static DHashMipHistory copy_mip_history(ID3D12Resource *src)
 	return history;
 }
 
+static auto writable_mips(ResourceShard *shard, ID3D12Resource *resource)
+{
+	auto found = shard->mips.find(resource);
+	if (found != shard->mips.end())
+		return found;
+	auto info = shard->resources.find(resource);
+	if (info == shard->resources.end() || !info->second.dhash_output)
+		return found;
+	auto entry = shard->mips.try_emplace(resource).first;
+	entry->second.states.fill(info->second.state);
+	return entry;
+}
+
 void Dx12DHashWritten(ID3D12Resource *resource, UINT mip, DHashRect dst, ID3D12Resource *src, UINT src_mip, DHashRect src_area)
 {
 	auto source = src ? copy_mip_history(src) : DHashMipHistory{};
 	auto *shard = shard_of(resource);
 	AcquireSRWLockExclusive(&shard->lock);
-	auto found = shard->mips.find(resource);
+	auto found = writable_mips(shard, resource);
 	if (found != shard->mips.end()) {
 		auto &history = found->second.history;
 		const auto &desc = shard->resources.at(resource).desc;
@@ -710,12 +728,33 @@ void Dx12DHashWritten(ID3D12Resource *resource, UINT mip, DHashRect dst, ID3D12R
 	ReleaseSRWLockExclusive(&shard->lock);
 }
 
+void Dx12DHashOutput(ID3D12Resource *resource, UINT mip, bool cleared)
+{
+	auto *shard = shard_of(resource);
+	AcquireSRWLockExclusive(&shard->lock);
+	auto found = cleared ? writable_mips(shard, resource) : shard->mips.find(resource);
+	if (found != shard->mips.end()) {
+		auto &history = found->second.history;
+		const UINT levels = shard->resources.at(resource).desc.MipLevels;
+		++history.generation;
+		found->second.last_gpu_write = UINT(dx12_frame);
+		for (UINT i = 0; i < levels; ++i) {
+			if (mip != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && mip != i)
+				continue;
+			history.partial.erase(i);
+			history.invalidated[i] = history.generation;
+			history.written[i] = cleared ? history.generation : 0;
+		}
+	}
+	ReleaseSRWLockExclusive(&shard->lock);
+}
+
 void Dx12DHashCopied(ID3D12Resource *dst, ID3D12Resource *src)
 {
 	auto copied = copy_mip_history(src);
 	auto *dest = shard_of(dst);
 	AcquireSRWLockExclusive(&dest->lock);
-	auto found = dest->mips.find(dst);
+	auto found = writable_mips(dest, dst);
 	if (found != dest->mips.end()) {
 		auto &history = found->second.history;
 		++history.generation;
@@ -738,9 +777,21 @@ bool Dx12DHashMip(ID3D12Resource *resource, UINT64 serial, UINT preferred, UINT6
 	int mip = -1;
 	if (found != shard->mips.end()) {
 		const auto &info = shard->resources.at(resource);
-		if (info.serial == serial) {
-			const auto &history = found->second.history;
+		const auto &history = found->second.history;
+		// Leave one full frame for recurring render and compute writes before scheduling a read.
+		if (info.serial == serial && history.generation > after &&
+		    (!found->second.last_gpu_write || dx12_frame - *found->second.last_gpu_write > 1)) {
 			mip = history.select((UINT)info.desc.Width, info.desc.Height, info.desc.MipLevels, preferred, after, first, count);
+			// Only fall back to a smaller mip if it is the finest one available.
+			if (mip < 0 && preferred && count > 1) {
+				mip = history.select((UINT)info.desc.Width, info.desc.Height, info.desc.MipLevels, 0, 0, first, count);
+				if (mip >= 0 && history.written[mip] <= after)
+					mip = -1;
+			}
+			if (mip >= 0 && info.dhash_output &&
+			    (found->second.states[mip] & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+				D3D12_RESOURCE_STATE_RESOLVE_DEST)))
+				mip = -1;
 			if (mip >= 0) {
 				*level = mip;
 				*state = found->second.states[mip];

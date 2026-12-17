@@ -251,6 +251,7 @@ static const UINT TEST_A = 30, TEST_B = 31, TEST_C = 32, TEST_CONTROL = 33, TEST
 // first, and with match_lower_mip_textures those with the second.
 static bool lowmip_test, bc5_fixture, bc7_fixture, refresh_fixture, overwrite_fixture, partial_fixture, copy_fixture, tiled_fixture, region_copy;
 static bool split_fixture, placed_fixture, alias_fixture;
+static bool clamp_fixture, streamed_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
 static ID3D12Heap *fixture_heap;
 static const UINT TEST_LOWMIP_FULL = 43, TEST_LOWMIP_COPY = 44;
 // decay: the vertex and index buffers of the meshes are left in COPY_DEST
@@ -402,13 +403,14 @@ static ID3D12Resource* create_buffer(UINT64 bytes, D3D12_HEAP_TYPE type, D3D12_R
 	return resource;
 }
 
-static void transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+static void transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource, D3D12_RESOURCE_STATES before,
+	D3D12_RESOURCE_STATES after, UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
 {
 	D3D12_RESOURCE_BARRIER barrier = {};
 
 	barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 	barrier.Transition.pResource = resource;
-	barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+	barrier.Transition.Subresource = subresource;
 	barrier.Transition.StateBefore = before;
 	barrier.Transition.StateAfter = after;
 	list->ResourceBarrier(1, &barrier);
@@ -1549,7 +1551,7 @@ static void create_scene(UINT mesh_count)
 				CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 					D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
 			}
-			for (UINT level = 0; level < 2; ++level) {
+			for (UINT level = streamed_fixture ? 1 : 0; level < 2; ++level) {
 				src.pResource = upload;
 				src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 				device->GetCopyableFootprints(&desc, level, 1, at, &src.PlacedFootprint, NULL, NULL, NULL);
@@ -1586,8 +1588,9 @@ static void create_scene(UINT mesh_count)
 			view.Format = desc.Format;
 			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
 			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-			view.Texture2D.MostDetailedMip = partial_fixture ? 0 : 1;
-			view.Texture2D.MipLevels = 1;
+			view.Texture2D.MostDetailedMip = partial_fixture || streamed_fixture || clamp_fixture ? 0 : 1;
+			view.Texture2D.MipLevels = streamed_fixture || clamp_fixture ? 2 : 1;
+			view.Texture2D.ResourceMinLODClamp = clamp_fixture ? 1.0f : 0.0f;
 			device->CreateShaderResourceView(textures[i], &view, cpu);
 			cpu.ptr += view_size;
 			continue;
@@ -1601,10 +1604,12 @@ static void create_scene(UINT mesh_count)
 
 		heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-		desc.Width = TEXTURE_SIZE;
-		desc.Height = TEXTURE_SIZE;
+		const UINT mip = i == TEST_TEXTURE_B && uav_mip_fixture ? 1 : 0;
+		desc.Width = desc.Height = TEXTURE_SIZE << mip;
+		if (i == TEST_TEXTURE_B && (rt_fixture || uav_fixture))
+			desc.Flags = rt_fixture ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 		desc.DepthOrArraySize = 1;
-		desc.MipLevels = 1;
+		desc.MipLevels = mip + 1;
 		desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 		desc.SampleDesc.Count = 1;
 		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
@@ -1614,8 +1619,11 @@ static void create_scene(UINT mesh_count)
 
 		if (i == TEST_TEXTURE)
 			memcpy(test_texels, texels, sizeof(test_texels));
+		if (i == TEST_TEXTURE_B && uav_fixture)
+			std::fill_n(texels, TEXTURE_SIZE * TEXTURE_SIZE, 0xff0000ffu);
 
 		dst.pResource = textures[i];
+		dst.SubresourceIndex = mip;
 		dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 		src.pResource = upload;
 		src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -1623,10 +1631,17 @@ static void create_scene(UINT mesh_count)
 		src.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, TEXTURE_SIZE, TEXTURE_SIZE, 1, TEXTURE_SIZE * 4 };
 		list->CopyTextureRegion(&dst, 0, 0, 0, &src, NULL);
 		transition(list, textures[i], D3D12_RESOURCE_STATE_COPY_DEST,
-			shared_srv ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+			shared_srv ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+			mip ? mip : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
 		at += TEXTURE_SIZE * TEXTURE_SIZE * 4;
 
-		device->CreateShaderResourceView(textures[i], NULL, cpu);
+		D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+		view.Format = desc.Format;
+		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		view.Texture2D.MostDetailedMip = mip;
+		view.Texture2D.MipLevels = 1;
+		device->CreateShaderResourceView(textures[i], mip ? &view : nullptr, cpu);
 		cpu.ptr += view_size;
 	}
 
@@ -1841,6 +1856,12 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strcmp(argv[a], "bc5-clamp")) { bc5_fixture = clamp_fixture = true; continue; }
+		if (!strcmp(argv[a], "bc5-streamed")) { bc5_fixture = streamed_fixture = true; continue; }
+		if (!strcmp(argv[a], "dhash-rt")) { rt_fixture = true; continue; }
+		if (!strcmp(argv[a], "dhash-uav")) { uav_fixture = true; continue; }
+		if (!strcmp(argv[a], "dhash-uav-mip")) { uav_fixture = uav_mip_fixture = true; continue; }
+		if (!strcmp(argv[a], "bc5-between-draws")) { bc5_fixture = between_draws_fixture = true; continue; }
 		if (!strcmp(argv[a], "unset-srv-table")) {
 			no_srv = unset_srv_table = true;
 			continue;
@@ -2180,7 +2201,7 @@ int main(int argc, char **argv)
 	rtv_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 	view_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 	heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-	heap_desc.NumDescriptors = BACK_BUFFERS + 1;
+	heap_desc.NumDescriptors = BACK_BUFFERS + 1 + rt_fixture;
 	CHECK(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&rtv_heap)));
 	heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
 	heap_desc.NumDescriptors = TEXTURES;
@@ -2280,6 +2301,8 @@ int main(int argc, char **argv)
 	if (probe_shader)
 		register_probe_shader();
 	create_scene(mesh_count);
+	if (rt_fixture)
+		device->CreateRenderTargetView(textures[TEST_TEXTURE_B], nullptr, {rtv.ptr + (BACK_BUFFERS + 1) * rtv_size});
 	if (appear_frames) {
 		int groups = 0;
 		for (UINT k = 0; k < scene_parts.size() && k < mesh_count; k++)
@@ -2533,7 +2556,14 @@ int main(int argc, char **argv)
 		};
 		if (refresh_fixture && f == 100)
 			write_bc5_mip(lists[0], 0);
-		if (overwrite_fixture)
+		if (rt_fixture && f == 100) {
+			auto *texture = textures[TEST_TEXTURE_B];
+			const float red[] = {1, 0, 0, 1};
+			transition(lists[0], texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+			lists[0]->ClearRenderTargetView({rtv.ptr + (BACK_BUFFERS + 1) * rtv_size}, red, 0, nullptr);
+			transition(lists[0], texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		}
+		if (overwrite_fixture || between_draws_fixture)
 			write_bc5_mip(lists[0], 1);
 		if (test && !bc5_fixture && !bc7_fixture && f == 400) {
 			D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
@@ -3016,6 +3046,8 @@ int main(int argc, char **argv)
 				}
 				if (!bundle_draws)
 					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
+				if (between_draws_fixture && !pass && m == TEST_TEXTURE)
+					write_bc5_mip(list, 0);
 			}
 		};
 

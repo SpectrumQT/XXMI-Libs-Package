@@ -1,6 +1,7 @@
 #include "DescriptorShadow.h"
 
 #include "ResourceTracker.h"
+#include <cmath>
 
 static Dx12DescriptorSlot *write_slot(D3D12_CPU_DESCRIPTOR_HANDLE dest, UINT8 kind, ID3D12Resource *resource,
 		DXGI_FORMAT format, UINT dimension, UINT64 offset, UINT size)
@@ -48,9 +49,12 @@ void Dx12ShadowShaderResourceView(ID3D12Resource *resource, const D3D12_SHADER_R
 	auto *slot = write_slot(dest, DX12_VIEW_SRV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
 		desc ? desc->ViewDimension : 0, offset, size);
 	if (slot && desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
-		slot->texture.first_mip = desc->Texture2D.MostDetailedMip;
-		slot->texture.component_mapping = desc->Texture2D.PlaneSlice || desc->Texture2D.ResourceMinLODClamp != 0
-			? 0 : desc->Shader4ComponentMapping;
+		const auto &view = desc->Texture2D;
+		slot->texture.first_mip = UINT16(view.MostDetailedMip);
+		if (view.ResourceMinLODClamp != 0)
+			slot->texture.min_mip = view.ResourceMinLODClamp > 0 && view.ResourceMinLODClamp < D3D12_REQ_MIP_LEVELS
+				? UINT16(std::ceil(view.ResourceMinLODClamp)) : D3D12_REQ_MIP_LEVELS;
+		slot->texture.component_mapping = view.PlaneSlice ? 0 : desc->Shader4ComponentMapping;
 	}
 }
 
@@ -64,8 +68,10 @@ void Dx12ShadowUnorderedAccessView(ID3D12Resource *resource, const D3D12_UNORDER
 		size = desc->Buffer.NumElements;
 	}
 
-	write_slot(dest, DX12_VIEW_UAV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
+	auto *slot = write_slot(dest, DX12_VIEW_UAV, resource, desc ? desc->Format : DXGI_FORMAT_UNKNOWN,
 		desc ? desc->ViewDimension : 0, offset, size);
+	if (slot && desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D)
+		slot->target = {UINT16(desc->Texture2D.MipSlice), 0, 1, UINT16(desc->Texture2D.PlaneSlice)};
 }
 
 void Dx12ShadowRenderTargetView(ID3D12Resource *resource, const D3D12_RENDER_TARGET_VIEW_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest)

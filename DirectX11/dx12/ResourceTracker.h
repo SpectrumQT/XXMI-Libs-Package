@@ -23,6 +23,7 @@ struct Dx12ResourceInfo {
 	D3D12_RESOURCE_DESC desc;
 	D3D12_HEAP_TYPE heap_type;
 	bool placed;
+	bool dhash_output;
 	// Whether Map can be expected to work
 	bool cpu_accessible;
 	// Buffers only
@@ -167,5 +168,6 @@ void Dx12FindBufferStampCounters(UINT64 va, const volatile LONG64 *counters[DX12
 struct DHashRect;
 void Dx12DHashWritten(ID3D12Resource *resource, UINT mip, DHashRect dst, ID3D12Resource *src, UINT src_mip, DHashRect src_area);
 void Dx12DHashCopied(ID3D12Resource *dst, ID3D12Resource *src);
+void Dx12DHashOutput(ID3D12Resource *resource, UINT mip, bool cleared);
 bool Dx12DHashMip(ID3D12Resource *resource, UINT64 serial, UINT preferred, UINT64 after, UINT first, UINT count,
 	UINT *level, UINT64 *generation, LONG *state, UINT64 *invalidated = nullptr, UINT64 *upload_version = nullptr);

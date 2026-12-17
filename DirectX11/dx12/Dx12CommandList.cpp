@@ -448,6 +448,16 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginRenderPass(UINT NumRenderTa
 		mState.render_target_count = NumRenderTargets;
 		for (i = 0; i < NumRenderTargets; i++) {
 			mState.render_targets[i] = target_descriptor(pRenderTargets[i].cpuDescriptor);
+			if (G->track_texture_subresources) {
+				const auto &view = mState.render_targets[i];
+				const auto &target = pRenderTargets[i];
+				if (target.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR ||
+				    target.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_DISCARD ||
+				    target.EndingAccess.Type != D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE)
+					RecordTextureOutput(view.resource, view.target.mip,
+						target.BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR &&
+						target.EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE);
+			}
 			targets[i] = pRenderTargets[i];
 			targets[i].cpuDescriptor = Dx12OrigCpuHandle(targets[i].cpuDescriptor);
 		}
@@ -700,6 +710,56 @@ void Dx12GraphicsCommandList::RecordTextureWrite(const TextureWrite &write)
 	mDHashWrites.push_back(write);
 }
 
+void Dx12GraphicsCommandList::RecordTextureOutput(ID3D12Resource *resource, UINT mip, bool cleared)
+{
+	if (!resource)
+		return;
+	TextureWrite write{resource, mip, {}};
+	write.kind = cleared ? TextureWrite::Kind::Clear : TextureWrite::Kind::Discard;
+	RecordTextureWrite(write);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::DiscardResource(ID3D12Resource *resource, const D3D12_DISCARD_REGION *region)
+{
+	if (G->track_texture_subresources)
+		RecordTextureOutput(resource, region && region->NumSubresources == 1 ? region->FirstSubresource :
+			D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, false);
+	mOrig->DiscardResource(resource, region);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE handle,
+	const FLOAT color[4], UINT count, const D3D12_RECT *rects)
+{
+	if (G->track_texture_subresources) {
+		const auto view = target_descriptor(handle);
+		RecordTextureOutput(view.resource, view.target.mip, !count);
+	}
+	mOrig->ClearRenderTargetView(Dx12OrigCpuHandle(handle), color, count, rects);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearUnorderedAccessViewUint(D3D12_GPU_DESCRIPTOR_HANDLE gpu,
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *resource, const UINT values[4], UINT count, const D3D12_RECT *rects)
+{
+	if (G->track_texture_subresources)
+		RecordUavClear(cpu, resource, count);
+	mOrig->ClearUnorderedAccessViewUint(gpu, Dx12OrigCpuHandle(cpu), resource, values, count, rects);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE gpu,
+	D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *resource, const FLOAT values[4], UINT count, const D3D12_RECT *rects)
+{
+	if (G->track_texture_subresources)
+		RecordUavClear(cpu, resource, count);
+	mOrig->ClearUnorderedAccessViewFloat(gpu, Dx12OrigCpuHandle(cpu), resource, values, count, rects);
+}
+
+void Dx12GraphicsCommandList::RecordUavClear(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource *resource, UINT count)
+{
+	const auto view = target_descriptor(handle);
+	if (view.resource == resource && (!view.dimension || view.dimension == D3D12_UAV_DIMENSION_TEXTURE2D))
+		RecordTextureOutput(resource, view.target.mip, !count && !view.target.plane);
+}
+
 const Dx12GraphicsCommandList::TextureStates &Dx12GraphicsCommandList::TextureTransitions(ID3D12Resource *resource, UINT planes, bool placed)
 {
 	constexpr UINT bits = std::countr_zero((UINT)ARRAYSIZE(mTextureStates));
@@ -746,6 +806,11 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers
 				DHashAliasingBarrier();
 		}
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+			const auto &change = barrier.Transition;
+			if (G->track_texture_subresources && !(barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
+			    (change.StateAfter & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
+				D3D12_RESOURCE_STATE_RESOLVE_DEST)))
+				RecordTextureOutput(change.pResource, change.Subresource, false);
 			LONG state = (barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
 				? DX12_STATE_UNKNOWN : (LONG)barrier.Transition.StateAfter;
 			mTransitions.push_back({barrier.Transition.pResource, barrier.Transition.Subresource, state});

@@ -116,7 +116,7 @@ extern std::atomic<bool> dx12_d3d11_presented;
 bool Dx12IsD3D11Game();
 
 bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_adapter);
-// For when the swap chain being presented is on another queue than before
+// Orders the next submission after the previous queue's last shim fence.
 bool Dx12ShimSetQueue(ID3D12CommandQueue *queue);
 
 void Dx12ShimNotImplemented(const char *method, bool *reported);

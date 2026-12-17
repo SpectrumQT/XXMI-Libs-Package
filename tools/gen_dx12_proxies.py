@@ -74,6 +74,7 @@ CLASSES = {
         'RSSetViewports', 'RSSetScissorRects',
         'OMSetBlendFactor', 'OMSetStencilRef', 'OMSetFrontAndBackStencilRef',
         'ResourceBarrier', 'Barrier',
+        'ClearRenderTargetView', 'ClearUnorderedAccessViewUint', 'ClearUnorderedAccessViewFloat', 'DiscardResource',
         'CopyTextureRegion', 'CopyResource', 'CopyBufferRegion',
     ]),
     'Dx12DescriptorHeap': ('ID3D12DescriptorHeap', [

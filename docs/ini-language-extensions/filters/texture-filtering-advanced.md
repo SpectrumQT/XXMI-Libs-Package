@@ -12,11 +12,9 @@ The DLL chooses the mip level used to create the fingerprint. By default, it **p
 
 ### Computation and Performance
 
-The dHash is computed on the GPU by a dedicated compute shader. The resulting 64-bit hash is then transferred back to the CPU through a synchronous readback and cached for the lifetime of the resource. Because the hash is cached, the readback is normally a one-time cost per resource rather than work repeated for every draw that uses it.
+All three backends use a compute shader to calculate a 64-bit dHash and cache the result. Direct3D 11 reads it back synchronously on the immediate context.
 
-A typical end-to-end dHash operation takes around 0.5 ms, with most of that time spent transferring the result from the GPU to the CPU rather than running the shader itself. In common modding scenarios, this overhead is generally not noticeable. It could become more significant if hundreds of distinct modded textures need to be hashed in the same frame, since each new resource may require its own readback.
-
-Asynchronous readback could reduce the synchronization cost, but the current implementation uses synchronous readback.
+Direct3D 12 and Vulkan read results asynchronously. The first draw can still show the original texture. Direct3D 12 batches hashes from the same submission into a shared readback buffer. See [texture filtering](texture-filtering.md#direct3d-12-and-vulkan) for mip selection and resource restrictions.
 
 ## 2. What Is Hamming Distance?
 

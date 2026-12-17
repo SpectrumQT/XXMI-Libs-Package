@@ -182,6 +182,16 @@ The first draw that requests a hash may still show the original texture. The run
 
 In `[Rendering]`, `dhash_mip_size` controls the preferred mip size (default 256). With `dhash_allow_rehash = 1`, a later upload can refresh a cached hash. Vulkan requires a sampled color image on a compute-capable queue and a descriptor binding that is stable through submission. Storage images, render targets and update-after-bind descriptors are excluded. Uploads may fill a mip in several regions. A texture-to-texture copy carries the known initialized coverage of its source. Discarding a Vulkan mip clears that coverage and invalidates its cached hash. An upload followed by a draw in the same Vulkan submission can supply the new hash. Overlapping writes to the same mip on different queues clear its known coverage when GPU completion has not established their order. A fresh upload after completion can initialize the mip again. With `vkQueueSubmit2`, a submission with a signal that does not include `ALL_COMMANDS` keeps its original signal scope and supplies no new hash.
 
-Direct3D 12 cancels a deferred hash request if a later copy in the same submission overwrites the visible mip range. It defers reads across unfinished split barriers and skips a placed texture read if an aliasing barrier follows its draw in the submission. Reserved textures are excluded because their tile mappings can change. A whole-resource copy carries over the source's known initialized mip levels.
+### Direct3D 12
 
-In Direct3D 12 games the snapshot covers every `ps-t` slot that holds a view, because the slots declared by the game's pixel shader are not known.
+The runtime schedules the hash on the Direct queue that executed the draw. If the scene and presentation use different queues, the runtime checks their fence dependencies before switching. An unresolved wait can defer hashing until a later draw.
+
+The runtime restricts sampling to the SRV's visible mip range and rounds a fractional minimum LOD up to the next whole mip. When the preferred size is unavailable, it uses the finest fully initialized mip in that range. Changing `dhash_mip_size` selects a separate cache entry.
+
+Textures created with render target or unordered access flags can match after a complete upload, a copy with known coverage or a full clear. A transition to a writable output state invalidates the affected mips. A partial clear, a discard or a draw alone cannot establish full coverage. The runtime leaves one full frame after output writes before hashing, so continuously rewritten targets remain ineligible. Depth, multisampled, reserved and simultaneous-access output textures are excluded.
+
+A later write in the same submission cancels overlapping requests. An unfinished split barrier defers the read. An aliasing barrier after a draw cancels outstanding requests for placed textures.
+
+Frame analysis includes `dhash=...` on texture binding lines in `log.txt`, even without `dump_tex`. The log can remain open for up to five presentations while readbacks complete. Unavailable hashes are omitted.
+
+The snapshot uses the pixel shader's declared slots when binding metadata is available. Otherwise it checks the entire `ps-t` range.

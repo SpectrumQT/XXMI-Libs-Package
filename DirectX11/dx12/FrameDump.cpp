@@ -47,16 +47,41 @@ static const unsigned CAPTURE_WAIT_PRESENTS = 5;
 static bool active;
 static std::wstring capture_path;
 static FILE *log_file;
+static std::unordered_map<std::shared_ptr<Dx12DHashResult>, std::vector<fpos_t>> pending_hashes;
+static UINT hash_presents;
 static UINT draw_number;
 static std::vector<DumpedTexture> textures;
 static std::unordered_map<ID3D12Resource*, size_t> texture_index;
 static UINT textures_written, textures_failed;
 static bool links_failed;
 
+static void finish_log(bool allow_pending)
+{
+	if (!log_file)
+		return;
+	std::erase_if(pending_hashes, [](const auto &entry) {
+		uint64_t value;
+		bool pending;
+		if (Dx12ReadTextureDHash(*entry.first, value, pending)) {
+			for (const auto &pos : entry.second)
+				if (fsetpos(log_file, &pos) == 0)
+					fprintf(log_file, " dhash=%016llx", value);
+		}
+		return !pending;
+	});
+	if (allow_pending && !pending_hashes.empty() && ++hash_presents < CAPTURE_WAIT_PRESENTS)
+		return;
+	pending_hashes.clear();
+	fclose(log_file);
+	log_file = nullptr;
+}
+
 static void begin()
 {
 	wchar_t path[MAX_PATH];
 
+	finish_log(false);
+	hash_presents = 0;
 	active = true;
 	capture_path = G->ANALYSIS_PATH;
 	draw_number = 0;
@@ -131,9 +156,24 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 			if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
 				fprintf(log_file, "       %s-t%u=%08x buffer of %llu bytes\n", dx12_stage_names[stage], reg, hash, info.desc.Width);
 			} else {
-				fprintf(log_file, "       %s-t%u=%08x %llux%u format=%u mips=%u%s\n", dx12_stage_names[stage], reg, hash,
+				fprintf(log_file, "       %s-t%u=%08x %llux%u format=%u mips=%u%s", dx12_stage_names[stage], reg, hash,
 					info.desc.Width, info.desc.Height, view.format ? view.format : info.desc.Format, info.desc.MipLevels,
 					info.has_data_hash ? "" : " (hash of the description alone)");
+				uint64_t value;
+				bool pending = false;
+				std::shared_ptr<Dx12DHashResult> capture;
+				if (Dx12GetTextureDHash(ShimViewOf(srv)->resource11, srv, G->dhash_mip_size, G->dhash_allow_rehash,
+					value, pending, &capture)) {
+					fprintf(log_file, " dhash=%016llx", value);
+				} else if (capture) {
+					// Reserve the field until the GPU has executed this draw's list.
+					fpos_t pos;
+					if (fgetpos(log_file, &pos) == 0) {
+						pending_hashes[capture].push_back(pos);
+						fprintf(log_file, "%*s", int(sizeof(" dhash=0000000000000000") - 1), "");
+					}
+				}
+				fputc('\n', log_file);
 			}
 		}
 
@@ -452,7 +492,11 @@ void Dx12FrameDumpFramePresented()
 	size_t i;
 
 	// The key was pressed during this present: the frame is yet to come
-	if (!active || (G->analyse_frame && capture_path == G->ANALYSIS_PATH))
+	if (!active) {
+		finish_log(true);
+		return;
+	}
+	if (G->analyse_frame && capture_path == G->ANALYSIS_PATH)
 		return;
 
 	if (!textures.empty()) {
@@ -481,9 +525,7 @@ void Dx12FrameDumpFramePresented()
 	textures.clear();
 	texture_index.clear();
 
-	if (log_file)
-		fclose(log_file);
-	log_file = NULL;
+	finish_log(true);
 	active = false;
 
 	LogOverlayW(LOG_INFO, L"Frame analysis saved to %ls: %u draws, %u textures written, %u not\n",

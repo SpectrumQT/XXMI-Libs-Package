@@ -18,9 +18,7 @@
 #   lowmip a copy of a texture without its top mip level, with
 #          track_texture_updates = 1 and match_lower_mip_textures off and on,
 #          also with every upload hash deferred
-#   filter a texture bound over the game's after SnapshotInitialTextures, with
-#          a ps-t[Filter] line, is taken back by RestoreInitialTextures: the
-#          picture has to be the one without them
+#   filter texture dHash matching, frame analysis and restoration on game draws
 #   shape-keys  reuse independent buffer transforms and preserve dynamic parameter reads
 #   wic-cache   texture replacement, pixel recovery and shared disk budget
 #   present  with 1 and 5 presents frame generation would add (harness.cpp
@@ -1373,29 +1371,36 @@ run_filter() {
 	if [ -z "$base" ] || [ "$base" = "$leak" ]; then
 		echo "filter: FAILED, no difference to tell: base [$base] leak [$leak]"; ok=0; return
 	fi
-	local direct=$(filter_picture direct "ps-t0 = ResourceFilterTex
-" 240)
-	got=$(filter_picture dhash "if ps-t0->HammingDistance(FilterTexture40) == 0
+	local direct original mode fixture
+	for mode in "" queue2=1; do
+		direct=$(filter_picture direct "ps-t0 = ResourceFilterTex
+" 240 "$mode")
+		original=$(filter_picture original "" 240 "$mode")
+		got=$(filter_picture dhash "if ps-t0->HammingDistance(FilterTexture40) == 0
     ps-t[FilterTexture40] = ref ResourceFilterTex
 endif
-" 240)
-	if [ -n "$direct" ] && [ "$got" = "$direct" ] && [ "$got" != "$(filter_picture original "" 240)" ]; then
-		echo "filter: OK (matched texture 40)"
-	else
-		echo "filter: FAILED, texture 40: want [$direct], got [$got]"; ok=0
-	fi
+" 240 "$mode")
+		if [ -n "$original" ] && [ -n "$direct" ] && [ "$got" = "$direct" ] && [ "$got" != "$original" ]; then
+			echo "filter: OK (matched texture 40, ${mode:-single queue})"
+		else
+			echo "filter: FAILED, texture 40 $mode: want [$direct], got [$got]"; ok=0
+		fi
+	done
 	local ini=run/d3dx.ini
 	cp "$ini" "$ini.dhash" || { ok=0; return; }
 	sed -i '/^\[Rendering\]/a dhash_allow_rehash = 1' "$ini"
-	for fixture in bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
+	for fixture in bc5-clamp bc5-streamed dhash-rt dhash-uav dhash-uav-mip bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
 		local digest=3c3c3c3c3c3c3c3c
-		[ "$fixture" = bc7-mip ] && digest=000700010000ffff
-		case "$fixture" in bc5-tiles|bc5-refresh) digest=000000000000ffff ;; esac
-		local matched=$(filter_picture "$fixture-match" "if ps-t1->HammingDistance(FilterCompressed) == 0
+		case "$fixture" in
+			bc7-mip) digest=000700010000ffff ;;
+			bc5-tiles|bc5-refresh) digest=000000000000ffff ;;
+			dhash-rt|dhash-uav|dhash-uav-mip) digest=ffff00000000ffff ;;
+		esac
+		local matched=$(filter_picture "$fixture-match" "if ps-t1->HammingDistance(FilterExpected) == 0
     ps-t0 = ResourceFilterTex
 endif
 
-[FilterCompressed]
+[FilterExpected]
 match_dhash = $digest
 " 240 "$fixture")
 		local replaced=$(filter_picture "$fixture-replaced" "ps-t0 = ResourceFilterTex
@@ -1421,6 +1426,35 @@ endif
 		fi
 	done
 	mv "$ini.dhash" "$ini"
+	python -I - <<'EOF' || ok=0
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+with tempfile.TemporaryDirectory(dir="run") as folder:
+    root = Path(folder).resolve()
+    for file in ("harness.exe", "d3d11.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
+        shutil.copyfile(Path("run") / file, root / file)
+    (root / "d3dx.ini").write_text("""[System]
+check_foreground_window = 0
+[Hunting]
+hunting = 1
+analyse_frame = NO_VK_F24
+""", encoding="utf-8")
+    subprocess.run([root / "harness.exe", "frames=30", "meshes=64", "passes=2", "test", "bc5-between-draws"],
+                   cwd=root, check=True, timeout=60)
+    logs = list(root.glob("FrameAnalysis-*/log.txt"))
+    assert logs, "missing frame analysis"
+    for log in logs:
+        lines = log.read_text().splitlines()
+        assert any("ps-t0=b090e28e " in line and "dhash=000100ff003fffff" in line for line in lines), "texture 40 dHash"
+        before, after, next_list_t1, next_list_t0 = [line for line in lines if "8x8 format=83 " in line]
+        assert "ps-t1=" in before and "dhash=" not in before, before
+        for line in (after, next_list_t1, next_list_t0):
+            assert "dhash=000000000000ffff" in line, line
+    print("filter: OK (frame analysis across a texture overwrite without a texture dump)")
+EOF
 	got=$(filter_picture restore "run = SnapshotInitialTextures
 ps-t0 = ResourceFilterTex
 ps-t[FilterTest] = ref ResourceFilterTex

@@ -2380,7 +2380,7 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 	if (!view.dimension && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
 		view.format = entry->desc.Format;
 		view.dimension = entry->desc.DepthOrArraySize == 1 ? D3D12_SRV_DIMENSION_TEXTURE2D : D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-		view.texture = {0, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+		view.texture = {0, 0, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
 		view.size = entry->desc.MipLevels;
 	}
 
@@ -2392,6 +2392,7 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 	if (srv && (srv->mDesc.Format != (DXGI_FORMAT)view.format || srv->mDesc.ViewDimension != (D3D11_SRV_DIMENSION)view.dimension
 	    || (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D && (srv->mDesc.Texture2D.MostDetailedMip != view.texture.first_mip
 		|| srv->dhash_component_mapping != view.texture.component_mapping
+		|| srv->dhash_min_mip != view.texture.min_mip
 		|| srv->mDesc.Texture2D.MipLevels != view.size)))) {
 		entry->srv->Release();
 		entry->srv = NULL;
@@ -2404,6 +2405,7 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 		srv->mDesc.ViewDimension = (D3D11_SRV_DIMENSION)view.dimension;
 		if (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
 			srv->dhash_component_mapping = view.texture.component_mapping;
+			srv->dhash_min_mip = view.texture.min_mip;
 			srv->mDesc.Texture2D.MostDetailedMip = view.texture.first_mip;
 			srv->mDesc.Texture2D.MipLevels = view.size;
 		}

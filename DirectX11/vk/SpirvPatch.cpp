@@ -418,19 +418,16 @@ struct SpirvOutputs {
 			return {};
 		return std::bit_cast<float>(value[2]);
 	}
-	struct UnitVector : VectorNormalization {
-		uint32_t id;
-	};
 	struct PackedNormal {
 		unsigned target;
 		uint32_t id;
 	};
 	std::optional<PackedNormal> packed_normal() const;
-	std::optional<UnitVector> unit_vector() const;
+	ShaderCandidates<VectorNormalization, uint32_t> unit_vectors() const;
 	bool visit_blocks(ShaderControlFlow<uint32_t> &flow, auto visit) const;
 	void bind_vertex_rows(VertexSite &site, size_t insertion) const;
 	bool available_at_store(uint32_t source, unsigned target) const;
-	std::optional<SpirvNormalTransform> normal_transform() const;
+	ShaderCandidates<ConstantBufferRow, SpirvNormalTransform> normal_transforms() const;
 	std::optional<SpirvNormalTransform> view_transform(const std::string &header,
 		std::span<const ShaderRegexGroup *const> providers, ShaderRegexScratch &scratch) const;
 	std::vector<GuardSite> guard_sites(const std::vector<std::string> &lines) const;
@@ -953,7 +950,7 @@ void SpirvOutputs::bind_vertex_rows(VertexSite &site, size_t insertion) const
 			load.source = std::format("%{}", load.id);
 }
 
-std::optional<SpirvOutputs::UnitVector> SpirvOutputs::unit_vector() const
+ShaderCandidates<VectorNormalization, uint32_t> SpirvOutputs::unit_vectors() const
 {
 	struct Candidate : VectorNormalization {
 		uint32_t input;
@@ -982,31 +979,22 @@ std::optional<SpirvOutputs::UnitVector> SpirvOutputs::unit_vector() const
 			lengths.emplace(op[5 - i], candidate);
 		}
 	}
-	std::optional<UnitVector> result;
+	ShaderCandidates<VectorNormalization, uint32_t> result;
+	auto packed = packed_normal();
 	for (auto [id, inst] : definitions) {
+		if (inst->opcode == OP_EXT_INST) {
+			auto op = operands(id, OP_EXT_INST, 5);
+			if (op && named(op[0], "zz_v3float") && named(op[2], "zz_glsl") && op[3] == GLSL_NORMALIZE)
+				result.add({.has_length = false, .packed = packed && packed->id == id}, id);
+			continue;
+		}
 		if (inst->opcode != OP_VECTOR_TIMES_SCALAR || inst->words != 5)
 			continue;
 		auto op = module.operands(*inst);
 		auto length = lengths.find(op[3]);
 		if (length == lengths.end() || !named(op[0], "zz_v3float") || length->second.input != op[2])
 			continue;
-		if (result)
-			return {};
-		result = UnitVector{length->second, id};
-	}
-	if (result)
-		return result;
-	if (auto packed = packed_normal())
-		return UnitVector{{.has_length = false}, packed->id};
-	for (auto [id, inst] : definitions) {
-		if (inst->opcode != OP_EXT_INST)
-			continue;
-		auto op = operands(id, OP_EXT_INST, 5);
-		if (!op || !named(op[0], "zz_v3float") || !named(op[2], "zz_glsl") || op[3] != GLSL_NORMALIZE)
-			continue;
-		if (result)
-			return {};
-		result = UnitVector{{.has_length = false}, id};
+		result.add(length->second, id);
 	}
 	return result;
 }
@@ -1121,7 +1109,7 @@ std::optional<SpirvNormalTransform> SpirvOutputs::view_transform(const std::stri
 	return result;
 }
 
-std::optional<SpirvNormalTransform> SpirvOutputs::normal_transform() const
+ShaderCandidates<ConstantBufferRow, SpirvNormalTransform> SpirvOutputs::normal_transforms() const
 {
 	auto term = [&](uint32_t product, SpirvNormalTransform &transform) {
 		auto multiply = operands(product, OP_VECTOR_TIMES_SCALAR, 4);
@@ -1150,7 +1138,7 @@ std::optional<SpirvNormalTransform> SpirvOutputs::normal_transform() const
 		transform.pointers[axis[3]] = load[2];
 		return true;
 	};
-	std::optional<SpirvNormalTransform> found;
+	ShaderCandidates<ConstantBufferRow, SpirvNormalTransform> found;
 	for (auto [id, inst] : definitions) {
 		if (inst->opcode != OP_FADD || inst->words != 5)
 			continue;
@@ -1162,9 +1150,7 @@ std::optional<SpirvNormalTransform> SpirvOutputs::normal_transform() const
 			SpirvNormalTransform transform{};
 			if (!sum || !term(op[5 - i], transform) || !term(sum[2], transform) || !term(sum[3], transform))
 				continue;
-			if (found)
-				return {};
-			found = transform;
+			found.add(transform.first, transform);
 		}
 	}
 	return found;
@@ -1697,8 +1683,18 @@ std::vector<SampleContext> SpirvOutputs::contexts(const SpirvInfo &info, bool se
 		}
 		if (!result.empty() && context.forms_pair_with(result.back()))
 			if (auto first = sample_index->resolve(result.back().key))
-				if (auto blend = blends.find((*first)->result, sample->result))
+				if (auto blend = blends.find((*first)->result, sample->result)) {
 					context.blend_with_previous = blend->weights;
+					for (auto [name, value] : stores) {
+						if (value != blend->result[0])
+							continue;
+						if (context.blend_target) {
+							context.blend_target.reset();
+							break;
+						}
+						context.blend_target = DxbcAssembly::number<unsigned>(name.substr(std::string_view("zz_out_loc").size()));
+					}
+				}
 		if (auto it = multipliers.find(sample->result); it != multipliers.end() && (it->second.mask == 7 || it->second.mask == 15)) {
 			context.multiplier = it->second.buffer.row();
 			if (it->second.mask == 7)
@@ -2243,14 +2239,17 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 		std::vector<GuardSite> guards;
 		if (guards_needed)
 			guards = outputs->guard_sites(lines);
-		std::optional<SpirvNormalTransform> transform;
+		ShaderCandidates<ConstantBufferRow, SpirvNormalTransform> transforms;
 		if (needs_transform) {
-			transform = outputs->normal_transform();
-			if (!transform && std::ranges::contains(inferred, ShaderRegexGroup::InitializeNormal, &ShaderRegexGroup::inference))
-				transform = outputs->view_transform(*shader_declarations, inferred, scratch);
+			transforms = outputs->normal_transforms();
+			if (transforms.shapes.empty() && std::ranges::contains(inferred, ShaderRegexGroup::InitializeNormal, &ShaderRegexGroup::inference))
+				if (auto view = outputs->view_transform(*shader_declarations, inferred, scratch))
+					transforms.add(view->first, std::move(*view));
 		}
-		auto unit = needs_unit ? outputs->unit_vector() : std::nullopt;
-		inference_state.compose(*shader_declarations, contexts, contexts, aliases, guards, transform ? &transform->first : nullptr, unit ? &*unit : nullptr,
+		ShaderCandidates<VectorNormalization, uint32_t> units;
+		if (needs_unit)
+			units = outputs->unit_vectors();
+		inference_state.compose(*shader_declarations, contexts, contexts, aliases, guards, transforms.shapes, units.shapes,
 			inferred, applied_groups, scratch,
 			[&](std::span<const ShaderPatch> programs) {
 				auto trial = text;
@@ -2294,13 +2293,13 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 							if (found == accesses.end())
 								return false;
 							basis.first = *program.normalized_basis;
-							basis.normal = unit->id;
+							basis.normal = units.sources[*program.normal_source];
 							basis.pointers[0] = found->pointer;
 							basis.matrix_type = found->matrix_type;
 							basis.row_major = found->row_major;
 							inputs.transform = &basis;
-						} else if (transform && std::ranges::contains(program.values, ShaderPatch::Op::Normal, &ShaderPatch::Value::op))
-							inputs.transform = &*transform;
+						} else if (program.normal_source)
+							inputs.transform = &transforms.sources[*program.normal_source];
 						if (inputs.transform && !std::ranges::all_of(program.colors, [&](const auto &output) {
 							    return outputs->available_at_store(inputs.transform->normal, output.first);
 						    }))

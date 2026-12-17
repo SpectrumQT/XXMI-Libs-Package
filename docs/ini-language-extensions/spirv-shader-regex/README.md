@@ -234,9 +234,10 @@ to `v1`. A direct load or a two-component shuffle from one input
 can supply the coordinates. The two indices must address the first
 source vector. Repeated reads of one image and sampler can match
 independently when the original pattern distinguishes their coordinates.
-An incomplete set of candidate reads or multiple matches prevents an
-automatic selection. Uniform
-buffer references require a known, 16-byte-aligned offset. Native Vulkan
+An incomplete set of reads of the same binding or a tie prevents automatic
+selection. For two different textures contributing to one output, the
+[shared ranking rules](../../unified-shader.md#choosing-among-inferred-candidates)
+can use a matching D3D11 blend observation. Uniform buffer references require a known, 16-byte-aligned offset. Native Vulkan
 files and folders keep their existing precedence.
 
 [Edits to a captured sample](../dxil-shader-regex/README.md#editing-a-sample-before-the-game-uses-it)

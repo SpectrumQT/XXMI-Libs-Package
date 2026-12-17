@@ -66,6 +66,7 @@ struct SampleContext {
 	std::optional<ConstantBufferRow> multiplier;
 	std::string_view mask = "xyzw";
 	std::optional<std::array<float, 2>> blend_with_previous;
+	std::optional<unsigned> blend_target;
 	std::optional<std::string> following;
 
 	// Allow a preserved wildcard span without inventing adjacency or a short bounded gap.
@@ -252,6 +253,18 @@ public:
 struct VectorNormalization {
 	std::optional<float> minimum;
 	bool has_length = true;
+	bool packed = false;
+};
+
+template<class Shape, class T>
+struct ShaderCandidates {
+	std::vector<Shape> shapes;
+	std::vector<T> sources;
+
+	void add(Shape shape, T source) {
+		shapes.push_back(shape);
+		sources.push_back(std::move(source));
+	}
 };
 
 class ShaderPatchInference {
@@ -262,14 +275,17 @@ class ShaderPatchInference {
 		std::span<const SampleContext> samples, ShaderRegexScratch &scratch) const;
 	void project(const std::string &original, std::span<const SampleContext> samples, std::span<const MaterialAlias> aliases);
 public:
-	static constexpr uint32_t cache_version = 30;
+	static constexpr uint32_t observation_version = 30;
+	static constexpr uint32_t cache_version = 32;
 	static std::optional<VertexSource> observe_vertex(const std::string &assembly, const ShaderRegexGroup &group,
 		const void *data, size_t size);
 	static uint64_t observe_guard(const std::string &assembly, const ShaderRegexGroup &group);
+	static uint64_t observe_sample(std::string_view assembly, std::string_view patched,
+		const ShaderRegexGroup &group, unsigned first_temp);
 
 	void compose(const std::string &original, std::span<const SampleContext> samples, std::span<const SampleContext> sequence,
 		std::span<const MaterialAlias> aliases,
-		std::span<const GuardSite> guards, const ConstantBufferRow *transform, const VectorNormalization *normalization,
+		std::span<const GuardSite> guards, std::span<const ConstantBufferRow> transforms, std::span<const VectorNormalization> normalizations,
 		std::span<const ShaderRegexGroup *const> providers, std::vector<const ShaderRegexGroup *> &applied,
 		ShaderRegexScratch &scratch, const std::function<bool(std::span<const ShaderPatch>)> &emit);
 	void commit(const std::string &original, std::span<const SampleReplacement> replacements);
@@ -306,6 +322,8 @@ public:
 		}
 		if (!incomplete.empty())
 			std::erase_if(result, [&](const auto &sample) { return incomplete.contains(sample.key.binding()); });
+		if (result.size() == 2 && samples.size() != 2)
+			result.back().blend_target.reset();
 		return result;
 	}
 
@@ -341,6 +359,7 @@ struct ShaderPatch {
 	};
 
 	ShaderRegexPattern selector;
+	std::optional<size_t> normal_source;
 	std::optional<ConstantBufferRow> normalized_basis;
 	bool matches(const std::string &declarations, ShaderRegexScratch &scratch) const;
 	std::vector<SpirvDeclaration> resources;
@@ -361,6 +380,7 @@ struct ShaderPatch {
 		SampleKey source;
 		std::array<unsigned, 4> result;
 		std::optional<SampleKey> previous;
+		bool operator==(const SampleUpdate &) const = default;
 	};
 	std::optional<SampleUpdate> sample_update;
 	struct Guard {

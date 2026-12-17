@@ -43,6 +43,11 @@ void ShaderStats::report(unsigned frame)
 		compile.ticks += part->ticks.load();
 	}
 	log("compile", compile);
+	log("candidate evaluation", inference);
+	if (inference.count.load())
+		LogInfo("  Shader candidates: unique %llu, ranked %llu, ambiguous %llu, insufficient evidence %llu, no match %llu, invalid %llu, emission failed %llu\n",
+			unique_matches.count.load(), ranked_matches.count.load(), ambiguous_matches.count.load(), weak_matches.count.load(),
+			no_matches.count.load(), invalid_matches.count.load(), emission_failures.count.load());
 	log("FXC", fxc);
 	log("DXIL", dxil);
 	log("SPIR-V", spirv);

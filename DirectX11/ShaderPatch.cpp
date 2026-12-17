@@ -1,4 +1,5 @@
 #include "ShaderPatch.h"
+#include "ShaderStats.h"
 #include "globals.h"
 #include "DxbcAssembly.h"
 #include "dx12/PipelineRegistry.h"
@@ -1258,7 +1259,7 @@ static View take(View &text)
 // A projection supplies the pass context. Only the texture operand may
 // change inside a sample, so the backend can clone the game's instruction.
 static std::vector<SampleReplacement> compile_sample_overrides(View original, View patched, const ShaderRegexGroup &provider,
-	const SampleReplacement *prior = nullptr)
+	const SampleReplacement *prior = nullptr, std::optional<unsigned> first_temp = {})
 {
 	std::vector<SampleReplacement> replacements;
 	while (!original.empty()) {
@@ -1293,6 +1294,10 @@ static std::vector<SampleReplacement> compile_sample_overrides(View original, Vi
 		auto slot = binding(size.operands[2], 't', 128);
 		auto temp = reg(size.operands[0]);
 		auto declared = [&](View name) {
+			if (first_temp) {
+				auto index = binding(name, 'r', 4096);
+				return index && *index >= *first_temp && *index - *first_temp < provider.temp_regs.size();
+			}
 			return name.starts_with('$') && provider.temp_regs.contains(std::string(name.substr(1)));
 		};
 		if (!slot || *slot == *texture || !declared(temp) || !swizzle(size.operands[0]).starts_with('x') ||
@@ -1365,6 +1370,147 @@ void ShaderPatchInference::commit(const std::string &original, std::span<const S
 		declarations += std::format("dcl_resource_texture2d (float,float,float,float) t{}\n", request.replacement);
 		active.insert_or_assign(request.source, request);
 	}
+}
+
+namespace {
+// FXC may sample a blend in the opposite order. Key the relationship from
+// the edited input to its sibling, including the weights on all four lanes.
+static uint64_t blend_signature(unsigned texture, unsigned sibling, unsigned sampler, unsigned target, float weight, float other)
+{
+	const uint32_t fields[]{texture, sibling, sampler, target, std::bit_cast<uint32_t>(weight), std::bit_cast<uint32_t>(other)};
+	return fnv_64_buf(fields, sizeof(fields));
+}
+}
+
+uint64_t ShaderPatchInference::observe_sample(View assembly, View patched, const ShaderRegexGroup &group, unsigned first_temp)
+{
+	constexpr View lookup = "sample_indexable(texture2d)(float,float,float,float)";
+	View source = assembly;
+	auto start = source.find(lookup);
+	if (start == View::npos)
+		return 0;
+	source.remove_prefix(start);
+	auto first = take(source);
+	auto multiply = assembly_instruction(take(source));
+	auto second = take(source);
+	auto add = assembly_instruction(take(source));
+	if (multiply.opcode != "mul" || multiply.operands.size() != 3 || add.opcode != "mad" || add.operands.size() != 4 ||
+	    take(source) != "ret" || source.contains(lookup))
+		return 0;
+	auto a = assembly_instruction(first), b = assembly_instruction(second);
+	auto direct = [&](const AssemblyInstruction &inst) {
+		auto &args = inst.operands;
+		return inst.opcode == lookup && args.size() == 4 && binding(args[0], 'r', 4096) && swizzle(args[0]) == "xyzw" &&
+			binding(args[1], 'v', 32) && swizzle(args[1]) == "xyxx" && swizzle(args[2]) == "xyzw";
+	};
+	auto target = binding(add.operands[0], 'o', 8);
+	if (!direct(a) || !direct(b) || a.operands[1] != b.operands[1] || a.operands[3] != b.operands[3] ||
+	    multiply.operands[1] != a.operands[0] || add.operands[1] != b.operands[0] || add.operands[3] != multiply.operands[0] ||
+	    multiply.operands[0] == b.operands[0] || swizzle(multiply.operands[0]) != "xyzw" ||
+	    !target || swizzle(add.operands[0]) != "xyzw")
+		return 0;
+	auto left = binding(a.operands[2], 't', 128), right = binding(b.operands[2], 't', 128), sampler = binding(a.operands[3], 's', 16);
+	auto uniform = [](View value) {
+		auto weight = literal<float>(value);
+		for (unsigned i = 1; i < 4; ++i)
+			if (literal<float>(value, i) != weight)
+				return std::optional<float>{};
+		return weight;
+	};
+	auto x = uniform(multiply.operands[2]), y = uniform(add.operands[2]);
+	if (!left || !right || left == right || !sampler || !x || !y || x == y)
+		return 0;
+	auto changed = [&](View line) {
+		const auto offset = size_t(line.data() - assembly.data());
+		const auto end = offset + line.size() + 1;
+		if (end > assembly.size() || patched.size() <= assembly.size())
+			return false;
+		if (group.inference == ShaderRegexGroup::UpdateSample)
+			return patched.starts_with(assembly.substr(0, end)) && patched.ends_with(assembly.substr(end));
+		if (!patched.starts_with(assembly.substr(0, offset)) || !patched.ends_with(assembly.substr(end)))
+			return false;
+		return compile_sample_overrides(assembly.substr(offset, end - offset),
+			patched.substr(offset, end - offset + patched.size() - assembly.size()), group, nullptr, first_temp).size() == 1;
+	};
+	const bool edit_a = changed(first);
+	if (edit_a == changed(second))
+		return 0;
+	return edit_a ? blend_signature(*left, *right, *sampler, *target, *x, *y) : blend_signature(*right, *left, *sampler, *target, *y, *x);
+}
+
+namespace {
+enum class Evidence { Pattern, DataFlow, Observed };
+
+struct CandidateScore {
+	Evidence level;
+	unsigned points;
+
+	constexpr CandidateScore(Evidence level = Evidence::Pattern, bool bounded = false) :
+		level(level), points(60 + (level >= Evidence::DataFlow ? 25 : 0) +
+			(level == Evidence::Observed ? 15 : 0) + (bounded ? 10 : 0)) {}
+};
+
+CandidateScore sample_score(const ShaderRegexGroup &provider, std::span<const SampleContext> samples, SampleKey key)
+{
+	constexpr CandidateScore pattern{Evidence::Pattern};
+	const auto observed = provider.sample_observation.snapshot;
+	if (!observed || observed == UINT64_MAX || samples.size() != 2 ||
+	    !samples[1].blend_with_previous || !samples[1].blend_target)
+		return pattern;
+	const auto &a = samples[0], &b = samples[1];
+	if (a.key.method != SampleMethod::Implicit || b.key.method != SampleMethod::Implicit ||
+	    a.key.texture == b.key.texture || !b.forms_pair_with(a) || (key != a.key && key != b.key) ||
+	    a.transform != UVTransform{InputUV{0, 1}} || b.transform != a.transform ||
+	    a.key.site != SIZE_MAX || b.key.site != SIZE_MAX)
+		return pattern;
+	const auto [x, y] = *b.blend_with_previous;
+	auto signature = key == a.key ? blend_signature(a.key.texture, b.key.texture, key.sampler, *b.blend_target, x, y) :
+		blend_signature(b.key.texture, a.key.texture, key.sampler, *b.blend_target, y, x);
+	return signature == observed ? CandidateScore{Evidence::Observed} : pattern;
+}
+
+struct CandidateRanking {
+	size_t count = 0;
+	CandidateScore best{};
+	unsigned second = 0;
+
+	bool consider(CandidateScore score) {
+		if (!count++ || score.points > best.points) {
+			second = best.points;
+			best = score;
+			return true;
+		}
+		second = (std::max)(second, score.points);
+		return false;
+	}
+
+	bool accepted(const ShaderRegexGroup &provider) const {
+		const auto [min_score, min_margin] = provider.candidate_policy;
+		const unsigned margin = best.points - second;
+		const bool tied = count > 1 && !margin;
+		const bool low_score = best.points < min_score;
+		const bool weak = count > 1 && (tied || low_score || margin < min_margin);
+		if (ShaderStats::enabled.load(std::memory_order_relaxed)) {
+			using namespace ShaderStats;
+			auto &metric = !count ? no_matches : count == 1 ? unique_matches : tied ? ambiguous_matches :
+				weak ? weak_matches : ranked_matches;
+			metric.add();
+			if (count > 1) {
+				auto operation = provider.inference == ShaderRegexGroup::NormalizeVector ? "NormalizeVector" :
+					provider.inference == ShaderRegexGroup::TransformNormal ? "TransformNormal" :
+					provider.inference == ShaderRegexGroup::SelectSamples ? "SelectSamples" :
+					provider.inference == ShaderRegexGroup::UpdateSample ? "UpdateSample" : "SelectTexture";
+				auto evidence = best.level == Evidence::Observed ? "DX11 blend" :
+					best.level == Evidence::DataFlow ? "data flow" : "pattern";
+				LogInfo("Shader candidates [%S] %s, eligible %zu, best %u (%s), second %u, margin %u, minimum score %u, minimum margin %u, %s\n",
+					provider.ini_section.c_str(), operation, count, best.points, evidence, second, margin,
+					unsigned(min_score), unsigned(min_margin),
+					tied ? "tied" : low_score ? "insufficient score" : weak ? "insufficient margin" : "ranked");
+			}
+		}
+		return count && !weak;
+	}
+};
 }
 
 struct SampleProjection {
@@ -1453,17 +1599,19 @@ void ShaderPatchInference::project(const std::string &original, std::span<const 
 std::optional<std::vector<SampleReplacement>> ShaderPatchInference::infer(const std::string &original, const ShaderRegexGroup &provider,
 	std::span<const SampleContext> samples, ShaderRegexScratch &scratch) const
 {
+	ShaderStats::Timer evaluation(ShaderStats::inference);
 	if (std::ranges::any_of(provider.spirv_declarations, [&](const auto &d) { return occupied.contains(d.reg); }))
 		return {};
 	const auto &header = declarations.empty() ? original : declarations;
-	std::vector<SampleReplacement> found;
+	std::vector<SampleReplacement> found, best;
+	CandidateRanking ranking;
 	const auto count = provider.spirv_declarations.size();
 	auto probe = [&](const std::string &instructions, bool second, const SampleReplacement *prior,
 	                 std::span<const SampleContext> window) {
 		auto patched = header + instructions;
 		if (!apply_insertions(provider, patched, scratch))
 			return !second;
-		if (!patched.starts_with(header) || (!second && !found.empty()))
+		if (!patched.starts_with(header))
 			return false;
 		auto replacements = compile_sample_overrides(instructions, View(patched).substr(header.size()), provider, prior);
 		if (replacements.size() != count || (count == 2 && replacements[0].replacement == replacements[1].replacement))
@@ -1500,7 +1648,7 @@ std::optional<std::vector<SampleReplacement>> ShaderPatchInference::infer(const 
 		// Native SSA has no DXBC temporary numbers. Both assignments must
 		// produce the same source-to-replacement bindings.
 		const auto &first = window.front();
-		const bool matched = !found.empty();
+		found.clear();
 		for (unsigned base : {0u, (std::max)(first.temporary_count(), window.back().temporary_count())}) {
 			SampleProjection projection{first, base};
 			auto instructions = projection.inputs(window.back());
@@ -1531,23 +1679,30 @@ std::optional<std::vector<SampleReplacement>> ShaderPatchInference::infer(const 
 			}
 			if (!probe(instructions, base != 0, nullptr, window))
 				return {};
-			if (matched || found.empty())
+			if (found.empty())
 				break;
 		}
+		if (!found.empty() && ranking.consider(count == 1 && active.empty() ?
+		    sample_score(provider, samples, found.front().source) : CandidateScore{Evidence::Pattern}))
+			best = std::move(found);
 	}
 	if (count == 1) {
 		// A projected branch also contains the original lookup. Do not match a direct replacement twice.
-		const bool direct_match = !found.empty();
+		const bool direct_match = !best.empty();
 		for (const auto &[key, prior] : active) {
 			if (direct_match && !prior.layers)
 				continue;
-			const bool matched = !found.empty();
+			found.clear();
 			if (!probe(prior.branches[0], false, &prior, {}) ||
-			    (!matched && !found.empty() && !probe(prior.branches[1], true, &prior, {})))
+			    (!found.empty() && !probe(prior.branches[1], true, &prior, {})))
 				return {};
+			if (!found.empty() && ranking.consider({Evidence::Pattern}))
+				best = std::move(found);
 		}
 	}
-	return found;
+	if (!ranking.accepted(provider) && ranking.count)
+		return {};
+	return best;
 }
 
 // Only substitute an external sample on a path where that texture has nonzero dimensions.
@@ -1861,38 +2016,50 @@ static std::vector<ShaderPatch> compile_sample_sequence(const std::string &heade
 static std::vector<ShaderPatch> infer_sample_sequence(const std::string &header, const ShaderRegexGroup &provider,
 	std::span<const SampleContext> samples, ShaderRegexScratch &scratch)
 {
+	ShaderStats::Timer evaluation(ShaderStats::inference);
 	if (samples.empty() || samples.size() > 128)
 		return {};
-	auto declarations = header;
+	CandidateRanking ranking;
+	std::vector<ShaderPatch> programs;
+	std::string narrowed;
+	const auto *declarations = &header;
+	auto same_edit = [](const ShaderPatch &a, const ShaderPatch &b) {
+		return a.sample_update == b.sample_update && a.values == b.values && a.colors == b.colors &&
+			a.resources == b.resources && a.inherited_samplers == b.inherited_samplers && a.reads_sample == b.reads_sample;
+	};
+	auto consider = [&](const std::string &projection, Evidence evidence) {
+		auto candidate = compile_sample_sequence(projection, provider, samples, scratch, 0);
+		if (!candidate.empty() && !std::ranges::equal(candidate, programs, same_edit) && ranking.consider({evidence})) {
+			declarations = &projection;
+			programs = std::move(candidate);
+		}
+	};
+	consider(header, Evidence::DataFlow);
 	const auto &first = samples.front();
-	auto programs = compile_sample_sequence(declarations, provider, samples, scratch, 0);
-	if (auto uv = std::get_if<InputUV>(&first.transform); programs.empty() && uv && *uv == InputUV{0, 1}) {
+	if (auto uv = std::get_if<InputUV>(&first.transform); uv && *uv == InputUV{0, 1}) {
 		auto row = std::format("dcl_input_ps linear v{}.xy", first.input);
-		auto start = declarations.find(row + "zw\n");
-		if (start == View::npos)
-			return {};
-		declarations.erase(start + row.size(), 2);
-		programs = compile_sample_sequence(declarations, provider, samples, scratch, 0);
+		auto start = header.find(row + "zw\n");
+		if (start != View::npos) {
+			narrowed = header;
+			narrowed.erase(start + row.size(), 2);
+			consider(narrowed, Evidence::Pattern);
+		}
 	}
-	if (programs.empty())
+	if (!ranking.accepted(provider))
 		return {};
-	auto check = compile_sample_sequence(declarations, provider, samples, scratch, 256);
-	if (check.size() != programs.size())
+	auto check = compile_sample_sequence(*declarations, provider, samples, scratch, 256);
+	if (!std::ranges::equal(programs, check, same_edit))
 		return {};
-	for (size_t i = 0; i < programs.size(); ++i) {
-		auto &a = programs[i], &b = check[i];
-		if (a.values != b.values || a.colors != b.colors || a.sample_update.has_value() != b.sample_update.has_value() ||
-		    (a.sample_update && (a.sample_update->source != b.sample_update->source || a.sample_update->result != b.sample_update->result)))
+	for (auto &program : programs) {
+		if (std::ranges::any_of(program.values, [](auto value) { return value.op == Op::Register || value.op == Op::Buffer; }))
 			return {};
-		if (std::ranges::any_of(a.values, [](auto value) { return value.op == Op::Register || value.op == Op::Buffer; }))
-			return {};
-		const PatchBindings used(a.values);
-		if (a.sample_update)
-			for (auto &value : a.values)
-				if (value.op == Op::Sample && value.sampler != a.sample_update->source.sampler &&
-				    !std::ranges::contains(a.resources, SpirvDeclaration{SpirvDeclarationKind::SAMPLER, value.sampler}))
+		const PatchBindings used(program.values);
+		if (program.sample_update)
+			for (auto &value : program.values)
+				if (value.op == Op::Sample && value.sampler != program.sample_update->source.sampler &&
+				    !std::ranges::contains(program.resources, SpirvDeclaration{SpirvDeclarationKind::SAMPLER, value.sampler}))
 					return {};
-		std::erase_if(a.resources, [&](auto resource) { return !used.uses(resource); });
+		std::erase_if(program.resources, [&](auto resource) { return !used.uses(resource); });
 	}
 	auto &bindings = programs.front().resources;
 	for (const auto &program : programs | std::views::drop(1))
@@ -1962,9 +2129,11 @@ static std::unique_ptr<SampleEdit> infer_sample_update(const std::string &header
 	auto plain = header;
 	if (apply_insertions(provider, plain, scratch))
 		return {};
-	std::unique_ptr<SampleEdit> found;
+	ShaderStats::Timer evaluation(ShaderStats::inference);
+	std::unique_ptr<SampleEdit> best;
+	CandidateRanking ranking;
 	auto probe = [&](const SampleContext &sample, const SampleContext *previous) {
-		bool matched = false;
+		std::unique_ptr<SampleEdit> found;
 		// Neither backend retains DXBC temporary numbers. Compare the expanded
 		// programs so a capture-dependent branch cannot change the operation.
 		const auto count = previous ? (std::max)({3u, sample.temporary_count(), previous->temporary_count()}) : sample.temporary_count();
@@ -1981,13 +2150,12 @@ static std::unique_ptr<SampleEdit> infer_sample_update(const std::string &header
 				source += projected.lookup(sample, 0, sample.key.texture, false);
 			auto patched = source;
 			if (!apply_insertions(provider, patched, scratch)) {
-				if (matched)
+				if (found)
 					return false;
 				continue;
 			}
-			if (!patched.starts_with(source) || (base ? !matched : bool(found)))
+			if (!patched.starts_with(source) || (base && !found))
 				return false;
-			matched = true;
 			auto edit = std::make_unique<SampleEdit>();
 			auto *program = &edit->program;
 			program->resources = provider.spirv_declarations;
@@ -2061,17 +2229,20 @@ static std::unique_ptr<SampleEdit> infer_sample_update(const std::string &header
 			}
 			found->inserted[variant] = patched.substr(source.size());
 		}
+		if (found && ranking.consider(previous ? CandidateScore{Evidence::Pattern} : sample_score(provider, samples, sample.key)))
+			best = std::move(found);
 		return true;
 	};
 	for (const auto &sample : samples)
 		if (!std::holds_alternative<UVOffset>(sample.transform) && !probe(sample, nullptr))
 			return {};
-	if (found)
-		return found;
-	for (size_t i = 1; i < samples.size(); ++i)
-		if (samples[i].blend_with_previous && samples[i].forms_pair_with(samples[i - 1]) && !probe(samples[i], &samples[i - 1]))
-			return {};
-	return found;
+	if (!best)
+		for (size_t i = 1; i < samples.size(); ++i)
+			if (samples[i].blend_with_previous && samples[i].forms_pair_with(samples[i - 1]) && !probe(samples[i], &samples[i - 1]))
+				return {};
+	if (!ranking.accepted(provider))
+		return {};
+	return best;
 }
 
 static std::shared_ptr<ShaderPatch> infer_header_insertion(const std::string &header, const ShaderRegexGroup &provider,
@@ -2643,11 +2814,9 @@ std::optional<ConstantBufferRow> InferViewBasis(const std::string &header, const
 	return found;
 }
 
-static std::shared_ptr<ShaderPatch> infer_output_captures(const std::string &header, const std::string &source,
-	const ShaderRegexGroup &provider, const ShaderRegexGroup::Projection &projection, ShaderRegexScratch &scratch)
+static std::vector<unsigned> append_output_moves(const std::string &header, unsigned normal, std::string &patched)
 {
 	std::vector<unsigned> targets;
-	auto patched = source;
 	for (auto line : header | std::views::split('\n')) {
 		View declaration(line);
 		constexpr View prefix = "dcl_output ";
@@ -2658,8 +2827,16 @@ static std::shared_ptr<ShaderPatch> infer_output_captures(const std::string &hea
 		if (!slot || swizzle(output) != "xyzw")
 			return {};
 		targets.push_back(*slot);
-		patched += std::format("mov o{}.xyz, r{}.xyzx\n", *slot, *projection.normal + 3 + *slot);
+		patched += std::format("mov o{}.xyz, r{}.xyzx\n", *slot, normal + 3 + *slot);
 	}
+	return targets;
+}
+
+static std::shared_ptr<ShaderPatch> infer_output_captures(const std::string &header, const std::string &source,
+	const ShaderRegexGroup &provider, const ShaderRegexGroup::Projection &projection, ShaderRegexScratch &scratch)
+{
+	auto patched = source;
+	auto targets = append_output_moves(header, *projection.normal, patched);
 	patched += "ret\n";
 	if (targets.empty() || !apply_insertions(provider, patched, scratch) ||
 	    !patched.starts_with(source) || !patched.ends_with("ret\n"))
@@ -2694,27 +2871,37 @@ static std::shared_ptr<ShaderPatch> infer_output_captures(const std::string &hea
 	return redirected ? nullptr : program;
 }
 
-static std::shared_ptr<ShaderPatch> infer_normal_transform(const std::string &header, const ShaderRegexGroup &provider,
-	const std::variant<ConstantBufferRow, VectorNormalization> &operand, std::span<const SampleContext> samples, ShaderRegexScratch &scratch)
+static std::string normalization_mapping(const VectorNormalization &unit, unsigned normal)
+{
+	auto input = normal + 1, length = normal + 2;
+	auto mapping = std::format("dp3 r{0}.x, r{1}.xyzx, r{1}.xyzx\n", length, input);
+	if (unit.minimum)
+		mapping += std::format("max r{0}.y, r{0}.x, l({1})\n", length, *unit.minimum);
+	mapping += std::format("rsq r{0}.y, r{0}.{1}\n", length, unit.minimum ? 'y' : 'x');
+	if (unit.has_length)
+		mapping += std::format("mul r{0}.x, r{0}.x, r{0}.y\n", length);
+	return mapping + std::format("mul r{}.xyz, r{}.xyzx, r{}.yyyy\n", normal, input, length);
+}
+
+using NormalOperand = std::variant<ConstantBufferRow, VectorNormalization>;
+
+static std::string normal_mapping(const NormalOperand &operand, unsigned normal)
+{
+	if (auto unit = std::get_if<VectorNormalization>(&operand))
+		return normalization_mapping(*unit, normal);
+	auto first = std::get<ConstantBufferRow>(operand);
+	return normal_transform_mapping(std::format("r{}", normal + 1), std::format("r{}", normal),
+		std::format("cb{}[", first.slot), first.index);
+}
+
+static std::shared_ptr<ShaderPatch> compile_normal_transform(const std::string &header, const ShaderRegexGroup &provider,
+	const NormalOperand &operand, std::span<const SampleContext> samples, ShaderRegexScratch &scratch)
 {
 	const auto *first = std::get_if<ConstantBufferRow>(&operand);
 	const auto *normalization = std::get_if<VectorNormalization>(&operand);
 	std::shared_ptr<ShaderPatch> found;
 	for (unsigned normal : {0u, 8u}) {
-		std::string mapping;
-		if (normalization) {
-			auto input = normal + 1, length = normal + 2;
-			mapping = std::format("dp3 r{0}.x, r{1}.xyzx, r{1}.xyzx\n", length, input);
-			if (normalization->minimum)
-				mapping += std::format("max r{0}.y, r{0}.x, l({1})\n", length, *normalization->minimum);
-			mapping += std::format("rsq r{0}.y, r{0}.{1}\n", length, normalization->minimum ? 'y' : 'x');
-			if (normalization->has_length)
-				mapping += std::format("mul r{0}.x, r{0}.x, r{0}.y\n", length);
-			mapping += std::format("mul r{}.xyz, r{}.xyzx, r{}.yyyy\n", normal, input, length);
-		} else {
-			mapping = normal_transform_mapping(std::format("r{}", normal + 1), std::format("r{}", normal),
-				std::format("cb{}[", first->slot), first->index);
-		}
+		auto mapping = normal_mapping(operand, normal);
 		auto source = header + mapping;
 		const ShaderRegexGroup::Projection projection{.shared = true, .normal = normal};
 		std::shared_ptr<ShaderPatch> program;
@@ -2758,14 +2945,69 @@ static std::shared_ptr<ShaderPatch> infer_normal_transform(const std::string &he
 	return found;
 }
 
+template<class Shape>
+static std::shared_ptr<ShaderPatch> infer_normal_transform(const std::string &header, const ShaderRegexGroup &provider,
+	std::span<const Shape> shapes, std::span<const SampleContext> samples, ShaderRegexScratch &scratch)
+{
+	ShaderStats::Timer evaluation(ShaderStats::inference);
+	CandidateRanking ranking;
+	size_t best = 0;
+	std::optional<unsigned> plain_matches[2];
+	for (size_t i = 0; i < shapes.size(); ++i) {
+		NormalOperand operand = shapes[i];
+		auto unit = std::get_if<VectorNormalization>(&operand);
+		if (shapes.size() > 1) {
+			std::optional<unsigned> distinct;
+			auto &matches = unit && !unit->minimum ? plain_matches[unit->has_length] : distinct;
+			if (!matches) {
+				matches = 0;
+				for (unsigned normal : {0u, 8u}) {
+					auto text = header + normal_mapping(operand, normal);
+					if (unit && !unit->has_length && append_output_moves(header, normal, text).empty())
+						break;
+					text += "ret\n";
+					*matches += provider.patterns.begin()->second.matches(text, scratch);
+				}
+			}
+			if (!*matches)
+				continue;
+			if (*matches != 2) {
+				ShaderStats::invalid_matches.add();
+				return {};
+			}
+		}
+		const bool linked = !unit || unit->has_length || unit->packed;
+		if (ranking.consider({linked ? Evidence::DataFlow : Evidence::Pattern, unit && unit->minimum}))
+			best = i;
+	}
+	if (ranking.count != 1 && !ranking.accepted(provider))
+		return {};
+	auto program = compile_normal_transform(header, provider, shapes[best], samples, scratch);
+	if (!program) {
+		ShaderStats::invalid_matches.add();
+		return {};
+	}
+	if (ranking.count == 1)
+		ShaderStats::unique_matches.add();
+	program->normal_source = best;
+	return program;
+}
+
 void ShaderPatchInference::compose(const std::string &original, std::span<const SampleContext> samples, std::span<const SampleContext> sequence,
-	std::span<const MaterialAlias> aliases, std::span<const GuardSite> guards, const ConstantBufferRow *transform, const VectorNormalization *normalization,
+	std::span<const MaterialAlias> aliases, std::span<const GuardSite> guards,
+	std::span<const ConstantBufferRow> transforms, std::span<const VectorNormalization> normalizations,
 	std::span<const ShaderRegexGroup *const> providers,
 	std::vector<const ShaderRegexGroup *> &applied, ShaderRegexScratch &scratch,
 	const std::function<bool(std::span<const ShaderPatch>)> &emit)
 {
 	project(original, samples, aliases);
-	auto apply = [&](const ShaderPatch &program) { return emit({&program, 1}); };
+	auto submit = [&](std::span<const ShaderPatch> programs) {
+		if (emit(programs))
+			return true;
+		ShaderStats::emission_failures.add();
+		return false;
+	};
+	auto apply = [&](const ShaderPatch &program) { return submit({&program, 1}); };
 	enum class State { Pending, Rejected, Applied };
 	std::vector<State> states(providers.size(), State::Pending);
 	std::set<SampleKey> updated;
@@ -2806,12 +3048,9 @@ void ShaderPatchInference::compose(const std::string &original, std::span<const 
 			if (provider->inference == ShaderRegexGroup::InitializeNormal || std::ranges::contains(applied, provider))
 				continue;
 			if (provider->inference == ShaderRegexGroup::TransformNormal || provider->inference == ShaderRegexGroup::NormalizeVector) {
-				std::shared_ptr<ShaderPatch> program;
-				if (provider->inference == ShaderRegexGroup::NormalizeVector) {
-					if (normalization)
-						program = infer_normal_transform(original, *provider, *normalization, samples, scratch);
-				} else if (transform)
-					program = infer_normal_transform(original, *provider, *transform, samples, scratch);
+				auto program = provider->inference == ShaderRegexGroup::NormalizeVector ?
+					infer_normal_transform(original, *provider, normalizations, samples, scratch) :
+					infer_normal_transform(original, *provider, transforms, samples, scratch);
 				if (program && apply(*program))
 					states[i] = State::Applied;
 				continue;
@@ -2821,7 +3060,7 @@ void ShaderPatchInference::compose(const std::string &original, std::span<const 
 				if (pattern.mentions_dither || pattern.guards_buffer_limits()) {
 					auto infer = pattern.mentions_dither ? infer_dither : infer_buffer_limits;
 					auto programs = infer(original, *provider, guards, scratch);
-					if (!programs.empty() && emit(programs))
+					if (!programs.empty() && submit(programs))
 						states[i] = State::Applied;
 					continue;
 				}
@@ -2837,7 +3076,7 @@ void ShaderPatchInference::compose(const std::string &original, std::span<const 
 							return false;
 						auto key = program.sample_update->source;
 						return active.contains(key) || updated.contains(key);
-					}) || !emit(programs))
+					}) || !submit(programs))
 					continue;
 				for (const auto &program : programs)
 					if (program.sample_update)

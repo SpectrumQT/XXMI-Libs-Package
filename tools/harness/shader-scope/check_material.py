@@ -1,5 +1,6 @@
 """Compare material and translated shader commands with direct bindings on the same draws."""
 import argparse
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import struct
@@ -58,7 +59,51 @@ REFERENCES = {
 }
 
 
-def matrix_sources(assembler, out, api):
+@contextmanager
+def paused_harness(command, directory):
+    with subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        try:
+            if not any(line.strip() == b"sync" for line in process.stdout):
+                raise AssertionError(f"{command[0]} exited before synchronization")
+            yield
+            process.communicate(b"\n", timeout=90)
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, command)
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def observation_sources(assembler, out, api):
+    for name, first, a, b in (("left", 0, "0.25", "0.75"), ("right", 1, "0.75", "0.25"), ("other", 0, "0.5", "0.75")):
+        source = out / f"{api}-{name}.txt"
+        text(source, f"""// Input signature:
+//
+// Name                 Index   Mask Register SysValue  Format   Used
+// -------------------- ----- ------ -------- -------- ------- ------
+// TEXCOORD                 0   xy          0     NONE   float   xy
+//
+// Output signature:
+//
+// Name                 Index   Mask Register SysValue  Format   Used
+// -------------------- ----- ------ -------- -------- ------- ------
+// SV_Target                0   xyzw        0   TARGET   float   xyzw
+//
+ps_5_0
+dcl_globalFlags refactoringAllowed
+dcl_sampler s0, mode_default
+dcl_resource_texture2d (float,float,float,float) t0
+dcl_resource_texture2d (float,float,float,float) t1
+dcl_input_ps linear sample v0.xy
+dcl_output o0.xyzw
+dcl_temps 2
+sample_indexable(texture2d)(float,float,float,float) r0.xyzw, v0.xyxx, t{first}.xyzw, s0
+mul r0.xyzw, r0.xyzw, l({a}, {a}, {a}, {a})
+sample_indexable(texture2d)(float,float,float,float) r1.xyzw, v0.xyxx, t{1-first}.xyzw, s0
+mad o0.xyzw, r1.xyzw, l({b}, {b}, {b}, {b}), r0.xyzw
+ret
+""")
+        execute(assembler, ["-a", source.name], out)
     base = 2 if api == "dxil" else 0
     second, mask, third = ("TEXCOORD", "xy", "COLOR") if api == "dxil" else ("COLOR", "xyzw", "BLENDINDICES")
     for name in ("split", "packed", "different", "selected", "indexed"):
@@ -185,7 +230,7 @@ def main():
                                                          "modulated_translate_on", "modulated_translate_chain", "modulated_dot_on",
                                                          "modulated_product_split", "modulated_product_packed",
                                                          "modulated_product_selected")
-            matrix_sources((args.assembler or harness.parents[1] / "x64/Release/cmd_Decompiler.exe").resolve(), out, api)
+            observation_sources((args.assembler or harness.parents[1] / "x64/Release/cmd_Decompiler.exe").resolve(), out, api)
             if api == "dxil":
                 comparisons["modulated_vertex_reference"] += ("modulated_dot_shared", "modulated_product_indexed",
                                                               "modulated_product_indexed_y")
@@ -215,10 +260,13 @@ def main():
             comparisons["pair_green"] = ("pair_sequence_color", "pair_blend_sources", "pair_scaled_edit")
             comparisons["pair_red_blue"] = ("pair_blend_wrong_weight", "pair_blend_fixed", "pair_repeat_swap", "pair_sequence_wildcard")
             comparisons["pair_first"] = ("pair_sequence_unbound", "pair_sequence_off", "pair_unbound", "pair_update", "pair_dynamic_update", "pair_repeat_edit")
+            comparisons["pair_first"] += ("pair_update_observed", "pair_swap_observed")
+            comparisons["pair_second"] = ("pair_update_right", "pair_update_order")
             comparisons["pair_original"] = ("pair_sequence_invalid", "pair_sequence_wrong_gate", "pair_invalid_second", "pair_update_ambiguous", "pair_dynamic_same",
                                             "pair_dynamic_wrong_row", "pair_dynamic_changed_bias", "pair_repeat_ambiguous",
                                             "pair_scaled_wrong_lane", "pair_sequence_alias", "pair_sequence_hidden",
                                             "pair_sequence_removed", "pair_sequence_duplicate", "pair_sequence_bounded")
+            comparisons["pair_original"] += ("pair_update_conflict", "pair_update_evicted", "pair_swap_mismatch")
             comparisons["modulated_blue"] = ("modulated_chain_both", "modulated_chain_only", "modulated_chain_mapped",
                                              "modulated_chain_callback", "modulated_chain_reverse",
                                              "modulated_alias", "modulated_alias_direct", "modulated_alias_callback",
@@ -256,7 +304,7 @@ def main():
             comparisons["pair_original"] += ("view_relative", "view_packed")
             comparisons["pair_green"] += ("view_ambiguous", "view_unmatched", "view_wrong_axis", "view_incomplete", "view_no_init")
             comparisons["pair_original"] += ("limits_both", "unit_capture", "matrix_capture", "matrix_repeat", "matrix_mask", "matrix_levels", "matrix_defined")
-            comparisons["pair_green"] += ("limits_off", "limits_unknown", "unit_wrong_bound", "unit_unbound", "matrix_unnormalized", "matrix_wrong_row", "matrix_unbound", "matrix_undefined")
+            comparisons["pair_green"] += ("limits_off", "limits_unknown", "unit_wrong_bound", "unit_tie", "unit_unbound", "matrix_unnormalized", "matrix_wrong_row", "matrix_tie", "matrix_unbound", "matrix_undefined")
             comparisons["pair_green"] += ("prior_missing", "prior_off", "prior_conflict", "prior_changed")
             comparisons["pair_green"] += ("combined_keep", "combined_wrong_clip")
             comparisons["skip"] += ("combined_off", "combined_wrong_limit", "combined_missing_middle")
@@ -269,6 +317,7 @@ def main():
             if api == "dxil":
                 comparisons["pair_green"] += ("outputs_out_of_range",)
             if api == "vk":
+                comparisons["pair_original"] += ("unit_partial_output",)
                 comparisons["pair_gap_reference"] = ("pair_sequence_gap",)
                 comparisons["pair_gap_original"] = ("pair_sequence_reordered",)
                 comparisons["emission"] += ("outputs_secondary",)
@@ -279,6 +328,8 @@ def main():
             cases.extend(("secondary", "secondary_preserved", "faint_bloom", "sample_cache", "integer_target"))
         for case in cases:
             pair = case.startswith("pair_")
+            observed = case in ("pair_update_observed", "pair_swap_observed", "pair_update_right", "pair_update_order",
+                                "pair_update_conflict", "pair_update_evicted", "pair_swap_mismatch")
             direct_output = case.startswith("direct_")
             packed = case in ("outputs_packed", "outputs_conflict", "outputs_out_of_range")
             capture_outputs = packed or case in ("outputs_capture", "outputs_capture_secondary", "outputs_wrong_source")
@@ -356,6 +407,8 @@ dcl_resource_texture1d (float,float,float,float) t120
 """)
             if case.startswith("unit_"):
                 bound = "0.25" if case == "unit_wrong_bound" else "0.125"
+                if case == "unit_tie":
+                    bound = r"0\.\d+"
                 row = 6 if case == "unit_unbound" else 4
                 text(mods / "unit.ini", fr"""[ShaderRegexUnit]
 shader_model = ps_5_0
@@ -381,7 +434,7 @@ mad $view.xy, cb0[$row.x + 1].xyxx, ${{n}}.{axis*4}, $view.xyxx\n
 mad $view.xy, cb0[$row.x + {offset}].xyxx, ${{n}}.zzzz, $view.xyxx\n${{store}}
 """)
             if case.startswith(("matrix_", "view_")):
-                row = 5 if case == "matrix_wrong_row" else 4
+                first, middle, row = (r"\d+",) * 3 if case == "matrix_tie" else (2, 3, 5 if case == "matrix_wrong_row" else 4)
                 capture = r"mov $view.xy, ${v}.xyxx\n"
                 resource = ""
                 if case == "matrix_mask":
@@ -408,7 +461,7 @@ temps = view mask
 [ShaderRegexTransform.InsertDeclarations]
 {resource}
 [ShaderRegexTransform.Pattern]
-(?<rows>^mul (?<v>r\d+)\.xy, (?<n>r\d+)\.yyyy, cb0\[3\]\.xyxx\nmad \k<v>\.xy, cb0\[2\]\.xyxx, \k<n>\.xxxx, \k<v>\.xyxx\nmad \k<v>\.xy, cb0\[{row}\]\.xyxx, \k<n>\.zzzz, \k<v>\.xyxx\n)(?<body>(?:.*\n)*?)(?<end>ret\n)
+(?<rows>^mul (?<v>r\d+)\.xy, (?<n>r\d+)\.yyyy, cb0\[{middle}\]\.xyxx\nmad \k<v>\.xy, cb0\[{first}\]\.xyxx, \k<n>\.xxxx, \k<v>\.xyxx\nmad \k<v>\.xy, cb0\[{row}\]\.xyxx, \k<n>\.zzzz, \k<v>\.xyxx\n)(?<body>(?:.*\n)*?)(?<end>ret\n)
 [ShaderRegexTransform.Pattern.Replace]
 ${{rows}}{capture}${{body}}ge $view.x, $view.x, l(0.75)\nlt $view.y, $view.y, l(2.1)\nand $view.x, $view.x, $view.y\nif_nz $view.x\nmov o0.xy, l(1.0, 0.0, 0.0, 0.0)\nendif\n${{end}}
 """)
@@ -1039,8 +1092,17 @@ shader_model = ps_5_0
 ${{lookup}}mov ${{dst}}.xyz, ${{dst}}.{swizzle}\n{scale}
 """)
             if case.startswith(("modulated_update", "pair_update")) and case != "modulated_update_alias":
+                if case == "pair_update_order":
+                    # Only the second lookup still matches ShaderRegexEdit after this DXBC rule.
+                    text(mods / "before.ini", r"""[ShaderRegexBefore]
+shader_model = ps_5_0
+[ShaderRegexBefore.Pattern]
+(?<start>^sample_indexable.*?,) v0\.xyxx, t0\.xyzw
+[ShaderRegexBefore.Pattern.Replace]
+${start}  v0.xyxx, t0.xyzw
+""")
                 destination = "r0" if case == "modulated_update_fixed" else r"r\d+"
-                source = r"t\d+" if case == "pair_update_ambiguous" else "t0"
+                source = r"t\d+" if observed or case == "pair_update_ambiguous" else "t0"
                 operation = (r"mov ${dst}.xyz, ${dst}.zxyw\n" if consecutive
                              else r"add ${dst}.y, ${dst}.x, ${dst}.y\nmov ${dst}.x, l(0.000000)\n")
                 text(mods / "update.ini", fr"""[ShaderRegexEdit]
@@ -1055,7 +1117,7 @@ ${{lookup}}ld_indexable(texture1d)(float,float,float,float) $flag.x, l(169,0), t
 if_nz $flag.x\n
 {operation}endif\n
 """)
-            infer_sample = case in ("modulated_auto", "modulated_alias_direct", "modulated_wrong_input", "modulated_fixed_temp") or (
+            infer_sample = case in ("modulated_auto", "modulated_alias_direct", "modulated_wrong_input", "modulated_fixed_temp", "pair_swap_observed", "pair_swap_mismatch") or (
                 dependent and case != "modulated_chain_mapped")
             if infer_sample or case in ("modulated_chain_mapped", "modulated_override", "modulated_unbound", "modulated_changed_uv",
                                         "bias_override_level", "bias_override_ambiguous"):
@@ -1077,6 +1139,7 @@ shader_model = ps_5_0
 {backend}""")
                 destination = "r0" if case == "modulated_fixed_temp" else r"r\d+"
                 source = "v2" if case in ("modulated_wrong_input", "modulated_chain_missing") else r"v\d+"
+                texture = r"t\d+" if observed else "t0"
                 uv = "v1.yxxx" if case == "modulated_changed_uv" else "${uv}"
                 text(mods / "surface.ini", fr"""{'namespace = Weave' if reverse else ''}
 [ShaderRegexSwap]
@@ -1085,7 +1148,7 @@ temps = size
 [ShaderRegexSwap.InsertDeclarations]
 dcl_resource_texture2d (float,float,float,float) t61
 [ShaderRegexSwap.Pattern]
-(?<original>^(?<head>sample\w+\(texture2d\)\(float,float,float,float\)\h+{destination}\.xyzw,\h*)(?<uv>{source}\.xyxx),\h*t0(?<tail>\.xyzw,[^\n]+)\n)
+(?<original>^(?<head>sample\w+\(texture2d\)\(float,float,float,float\)\h+{destination}\.xyzw,\h*)(?<uv>{source}\.xyxx),\h*{texture}(?<tail>\.xyzw,[^\n]+)\n)
 [ShaderRegexSwap.Pattern.Replace]
 resinfo_indexable(texture2d)(float,float,float,float) ${{size}}.xyzw, l(0), t61.xyzw\n
 if_nz ${{size}}.x\n
@@ -1631,8 +1694,8 @@ fabric = ResourceGreen
             for name in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
                 shutil.copy2(dependencies / name, directory)
             shutil.copy2(args.dll, directory / "d3d11.dll")
-            shader_variant = case if case in ("view_packed", "view_ambiguous") else case.partition("_")[0]
-            check_cache = case.startswith("pair_sequence") or projected_raw or flow or pair_shader != "pair" or case.startswith(("modulated_product_", "modulated_dot_", "modulated_translate_", "outputs_", "ir_chain_", "translated_raw", "header_", "guard_", "predicate_", "combined_", "prior_", "offset_", "dither_", "limits_", "unit_", "matrix_", "view_")) or case in ("translated_tint", "translated_cube", "translated_array",
+            shader_variant = case if case in ("view_packed", "view_ambiguous", "unit_partial_output") else case.partition("_")[0]
+            check_cache = observed or case.startswith("pair_sequence") or projected_raw or flow or pair_shader != "pair" or case.startswith(("modulated_product_", "modulated_dot_", "modulated_translate_", "outputs_", "ir_chain_", "translated_raw", "header_", "guard_", "predicate_", "combined_", "prior_", "offset_", "dither_", "limits_", "unit_", "matrix_", "view_")) or case in ("translated_tint", "translated_cube", "translated_array",
                                    "translated_offset", "translated_offset_rg", "translated_dead", "translated_buffer", "modulated_vertex_buffer", "inferred_normal",
                                    "modulated_rotate_vector", "modulated_rotate_split",
                                    "modulated_override", "modulated_auto", "pair_auto", "uv_auto_gradient",
@@ -1657,8 +1720,11 @@ fabric = ResourceGreen
             subprocess.run(write_config, check=True)
             prior = case.startswith("prior_") and case != "prior_missing"
             product = case.startswith("modulated_product_") and case != "modulated_product_missing"
-            if prior or product:
-                if product:
+            if prior or product or observed:
+                if observed:
+                    sources = {"pair_update_right": ("right",), "pair_update_conflict": ("left", "right"),
+                               "pair_update_evicted": ("left", "right"), "pair_swap_mismatch": ("other",)}.get(case, ("left",))
+                elif product:
                     sources = {"modulated_product_packed": ("packed",),
                                "modulated_product_selected": ("selected",),
                                "modulated_product_indexed": ("indexed",),
@@ -1672,8 +1738,20 @@ fabric = ResourceGreen
                 seed = shutil.copy2(scope, directory / "seed.exe")
                 for source in sources:
                     shutil.copy2(out / (f"{api}-{source}.shdr" if product else "vs.bin"), directory / "vs.bin")
-                    shutil.copy2(out / ("ps.bin" if product else f"prior-{source}.bin"), directory / "ps.bin")
-                    execute(seed, ["dx11", directory / "d3d11.dll", directory], directory)
+                    pixel = f"{api}-{source}.shdr" if observed else "ps.bin" if product else f"prior-{source}.bin"
+                    shutil.copy2(out / pixel, directory / "ps.bin")
+                    if case != "pair_update_evicted" or source == "left":
+                        execute(seed, ["dx11", directory / "d3d11.dll", directory], directory)
+                    if case not in ("pair_update_evicted", "pair_update_observed"):
+                        continue
+                    observation, = (directory / "ShaderCache").rglob("*-53414d50-*.bin")
+                    if case == "pair_update_evicted" and source == "left":
+                        observation.unlink()
+                        execute(seed, ["dx11", directory / "d3d11.dll", directory], directory)
+                    else:
+                        # Evict SAMP after configuration loading, before the cached left or conflicting right shader.
+                        with paused_harness([seed, "dx11-sync", directory / "d3d11.dll", directory], directory):
+                            observation.unlink()
                 if case == "prior_changed":
                     rule = mods / "prior.ini"
                     text(rule, rule.read_text().replace("if_z $flag.x", "if_nz $flag.x"))
@@ -2210,11 +2288,14 @@ base_color = ResourceGreen
                                  "pair_dynamic_changed_bias", "pair_repeat_ordered", "pair_scaled_ordered", "pair_scaled_wrong_lane"),
                                 red + "ps-t1 = ref ResourceRed\nps-t61 = ResourceGreen\nps-t62 = ResourceBlue"),
                 "pair_scaled_edit": "ps-t0 = ref ResourceGreen\nps-t1 = ref ResourceRed",
-                **dict.fromkeys(("pair_update", "pair_update_ambiguous"), red + "ps-t1 = ref ResourceRed\nx169 = 1"),
+                **dict.fromkeys(("pair_update", "pair_update_ambiguous", "pair_update_observed", "pair_update_right", "pair_update_order",
+                                 "pair_update_conflict", "pair_update_evicted"), red + "ps-t1 = ref ResourceRed\nx169 = 1"),
+                **dict.fromkeys(("pair_swap_observed", "pair_swap_mismatch"), red + "ps-t1 = ref ResourceRed\nps-t61 = ResourceGreen"),
                 **dict.fromkeys(("pair_both", "pair_gap_reference"), "ps-t0 = ref ResourceGreen\nps-t1 = ref ResourceBlue"),
                 "pair_green": "ps-t0 = ref ResourceGreen\nps-t1 = ref ResourceGreen",
                 **dict.fromkeys(("pair_red_blue", "pair_blend_swap", "pair_blend_sources", "pair_blend_wrong_weight",
                                  "pair_blend_fixed"), red + "ps-t1 = ref ResourceBlue"),
+                "pair_second": "ps-t0 = ref ResourceRed\nps-t1 = ref ResourceGreen",
                 "pair_first": "ps-t0 = ref ResourceGreen\nps-t1 = ref ResourceRed",
                 **dict.fromkeys(("pair_sequence", "pair_sequence_gap", "pair_sequence_invalid", "pair_sequence_wrong_gate",
                                  "pair_sequence_same", "pair_sequence_distinct", "pair_sequence_alias", "pair_sequence_hidden",
@@ -2366,7 +2447,8 @@ material_color = MaterialColor""",
                 "dither_pass": red + "x181 = 1\ny181 = 1\nps-t61 = ResourceRed",
                 "limits_partial": red + "x181 = 1\ny181 = 0",
                 **dict.fromkeys(("view_relative", "view_packed", "view_ambiguous", "view_wrong_axis", "view_incomplete", "view_unmatched", "view_no_init"), red),
-                **dict.fromkeys(("unit_capture", "unit_wrong_bound", "unit_unbound", "matrix_capture", "matrix_repeat", "matrix_wrong_row", "matrix_unbound", "matrix_unnormalized"), red + "x181 = 1"),
+                **dict.fromkeys(("unit_capture", "unit_partial_output", "unit_wrong_bound", "unit_tie", "unit_unbound",
+                                 "matrix_capture", "matrix_repeat", "matrix_wrong_row", "matrix_tie", "matrix_unbound", "matrix_unnormalized"), red + "x181 = 1"),
                 "matrix_defined": red + "x181 = 1\ny181 = 0",
                 "matrix_undefined": red + "x181 = 1\ny181 = 1",
                 **dict.fromkeys(("matrix_mask", "matrix_levels"), red + "ps-t61 = ResourceGreen"),
@@ -2859,29 +2941,50 @@ normal_slot = 128
             if check_cache:
                 disabled_reference = {"translated_tint": "original", "modulated_auto": "modulated_red",
                                       "modulated_override": "modulated_green"}.get(case)
-                for enabled in ((0, 1) if disabled_reference else (1,)):
-                    if disabled_reference:
-                        subprocess.run([*write_config, f"Rendering.unified_shader={enabled}"], check=True)
+                checks = [((), case)]
+                if disabled_reference:
+                    checks = [(("Rendering.unified_shader=0",), disabled_reference), (("Rendering.unified_shader=1",), case)]
+                elif case == "outputs_packed":
+                    # The packed direction scores 85 and the other direction scores 60.
+                    checks += [(("Rendering.unified_shader_min_score=86",), "pair_green"),
+                               (("Rendering.unified_shader_min_margin=26",), "pair_green"),
+                               (("Rendering.unified_shader_min_margin=25",), case),
+                               (("Rendering.unified_shader_min_score=101", "Rendering.unified_shader_min_margin=-1"), case)]
+                elif case == "unit_tie":
+                    checks.append((("Rendering.unified_shader_min_score=0", "Rendering.unified_shader_min_margin=0"), case))
+                elif case == "pair_sequence":
+                    checks.append((("Rendering.unified_shader_min_score=100", "Rendering.unified_shader_min_margin=100"), case))
+
+                def check_image(reference, settings=()):
+                    if settings:
+                        subprocess.run([*write_config, *settings], check=True)
                     result = execute(exe, options, directory)
                     warm = (next(line for line in result.splitlines() if line.startswith(b"picture checksum"))
                             if api == "vk" else (directory / "picture.bmp").read_bytes())
-                    if warm != images[case if enabled else disabled_reference]:
-                        raise AssertionError(f"{api}: {case} unexpected cached image with unified_shader={enabled}")
-                if api == "dxil" and case in ("translated_tint", "modulated_translate_on"):
-                    # Material sections would request pixel shader declarations even with translation off.
-                    text(mods / "case.ini", f"[ResourceRed]\nfilename = red.dds\n{trigger}\n{commands[case]}\n")
-                    subprocess.run([*write_config, "Rendering.unified_shader=0", "Hunting.reload_config=NO_VK_F22"], check=True)
-                    with subprocess.Popen([exe, *options, "sync=2", "dump=reload.bmp"], cwd=directory,
-                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
-                        try:
-                            if not any(line.strip() == b"sync" for line in process.stdout):
-                                raise AssertionError("DXIL: harness exited before the configuration switch")
-                            subprocess.run(write_config, check=True)
-                            process.communicate(b"\n", timeout=90)
-                        finally:
-                            if process.poll() is None:
-                                process.kill()
-                    if process.returncode or (directory / "reload.bmp").read_bytes() != images[case]:
+                    if warm != images[reference]:
+                        raise AssertionError(f"{api}: {case} expected {reference} with {settings}")
+
+                for settings, reference in checks:
+                    check_image(reference, settings)
+                if case == "pair_update_order":
+                    before = mods / "before.ini"
+                    disabled = before.rename(mods / "before.off")
+                    check_image("pair_original")
+                    execute(seed, ["dx11", directory / "d3d11.dll", directory], directory)
+                    check_image("pair_first")
+                    disabled.rename(before)
+                    check_image("pair_second")
+                if api == "dxil" and case in ("translated_tint", "modulated_translate_on", "outputs_packed"):
+                    if case == "outputs_packed":
+                        initial = "Rendering.unified_shader_min_margin=26"
+                    else:
+                        # Material sections would request pixel shader declarations even with translation off.
+                        text(mods / "case.ini", f"[ResourceRed]\nfilename = red.dds\n{trigger}\n{commands[case]}\n")
+                        initial = "Rendering.unified_shader=0"
+                    subprocess.run([*write_config, initial, "Hunting.reload_config=NO_VK_F22"], check=True)
+                    with paused_harness([exe, *options, "sync=2", "dump=reload.bmp"], directory):
+                        subprocess.run(write_config, check=True)
+                    if (directory / "reload.bmp").read_bytes() != images[case]:
                         raise AssertionError(f"DXIL: {case} did not patch the existing pipeline after reload")
         if api in ("dxil", "vk") and images["modulated_rotate_reference"] == images["modulated_red"]:
             raise AssertionError(f"{api}: the rotation reference did not move the geometry")
@@ -2893,7 +2996,7 @@ normal_slot = 128
             raise AssertionError(f"{api}: UV references must distinguish the original, direct and displaced samples")
         if api in ("dxil", "vk") and images["decode_red"] == images["decode_green"]:
             raise AssertionError(f"{api}: decoded normals must distinguish the source and replacement")
-        if api in ("dxil", "vk") and len({images["pair_original"], images["pair_first"], images["pair_both"]}) != 3:
+        if api in ("dxil", "vk") and len({images["pair_original"], images["pair_first"], images["pair_second"], images["pair_both"]}) != 4:
             raise AssertionError(f"{api}: paired samples must distinguish the two texture bindings")
         if len({images["bias_reference"], images["bias_partial"], images["bias_discard"]}) != 3:
             raise AssertionError(f"{api}: split sample references must distinguish fallback, replacement and discard")

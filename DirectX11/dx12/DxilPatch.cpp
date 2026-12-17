@@ -1125,7 +1125,7 @@ struct DxilOutputs {
 		size_t multiply) const;
 	void bind_vertex_rows(VertexSite &site, const std::string &text, const Dx12ShaderInfo &shader) const;
 	std::vector<VertexSite> vertex_sites(const Dx12ShaderInfo &shader) const;
-	std::array<std::array<View, 3>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rgb{};
+	std::array<std::array<View, 4>, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> colors{};
 
 	static std::optional<float> literal(View value)
 	{
@@ -1141,20 +1141,16 @@ struct DxilOutputs {
 			return {};
 		return static_cast<float>(number);
 	}
-	struct UnitVector : VectorNormalization {
-		std::array<View, 3> components{};
-		bool packed = false;
-	};
 	bool packs_vector(const std::array<View, 3> &components) const;
 	View unbias(View id, View op) const;
 	bool available_at_return(const std::string &text, const std::array<View, 3> &ids) const;
-	std::optional<UnitVector> unit_vector() const;
+	ShaderCandidates<VectorNormalization, std::array<View, 3>> unit_vectors() const;
 	bool read(const std::string &text, const Dx12ShaderInfo &shader);
 	View squared_length(View scale) const;
 	View unclamp_length(View squared, std::optional<float> &minimum) const;
 	std::optional<std::array<View, 3>> squared_terms(View id) const;
 	std::optional<std::array<View, 3>> dot_source(View id) const;
-	std::optional<DxilNormalTransform> normal_transform(const Dx12ShaderInfo &shader) const;
+	ShaderCandidates<ConstantBufferRow, DxilNormalTransform> normal_transforms(const Dx12ShaderInfo &shader) const;
 	struct HalfNormal {
 		unsigned target;
 		std::array<View, 3> components;
@@ -1614,12 +1610,12 @@ bool DxilOutputs::read(const std::string &text, const Dx12ShaderInfo &shader)
 				continue;
 			auto id = DxbcAssembly::number<unsigned>(fields[1].substr(4));
 			auto lane = DxbcAssembly::number<unsigned>(fields[3].substr(3));
-			if (!id || !lane || *lane >= 3)
+			if (!id || !lane || *lane >= 4)
 				continue;
 			auto target = std::ranges::find_if(shader.target_ids, [&](auto slot) { return slot && *slot == *id; });
 			if (target == shader.target_ids.end())
 				continue;
-			auto &value = rgb[target - shader.target_ids.begin()][*lane];
+			auto &value = colors[target - shader.target_ids.begin()][*lane];
 			ambiguous_outputs = !value.empty();
 			value = fields[4].substr(6);
 		} else if (line.starts_with("br ") || line.starts_with("switch ")) {
@@ -1631,7 +1627,7 @@ bool DxilOutputs::read(const std::string &text, const Dx12ShaderInfo &shader)
 	}
 	// Output provenance can be ambiguous even when a sample has a unique source.
 	if (ambiguous_outputs)
-		rgb = {};
+		colors = {};
 	return true;
 }
 
@@ -1644,7 +1640,7 @@ bool DxilOutputs::color_sample(const Dx12ShaderInfo &shader, unsigned target, Dx
 	};
 	View source;
 	for (unsigned lane = 0; lane < 3; ++lane) {
-		auto id = rgb[target][lane];
+		auto id = colors[target][lane];
 		while (true) {
 			auto [left, right] = binary(id, "fmul ");
 			if (left.empty())
@@ -2426,8 +2422,12 @@ std::vector<SampleContext> DxilOutputs::contexts(const Dx12ShaderInfo &shader, s
 		}
 		if (!result.empty() && context.forms_pair_with(result.back()))
 			if (auto first = index.resolve(result.back().key))
-				if (auto blend = blends.find(first->id, match.id))
+				if (auto blend = blends.find(first->id, match.id)) {
 					context.blend_with_previous = blend->weights;
+					auto target = std::ranges::find(colors, blend->result);
+					if (target != colors.end() && std::find(target + 1, colors.end(), blend->result) == colors.end())
+						context.blend_target = unsigned(target - colors.begin());
+				}
 		if (auto it = multipliers.find(match.id); it != multipliers.end() && (it->second.mask == 7 || it->second.mask == 15)) {
 			context.multiplier = buffer(shader, it->second.source);
 			if (it->second.mask == 7)
@@ -2597,7 +2597,7 @@ bool DxilOutputs::packs_vector(const std::array<View, 3> &components) const
 		}
 		return false;
 	};
-	for (const auto &target : rgb) {
+	for (const auto &target : colors) {
 		View edge;
 		if (matches(target[0], components[0], edge) && matches(target[1], components[1], edge) &&
 		    matches(target[2], components[2], edge))
@@ -2606,19 +2606,19 @@ bool DxilOutputs::packs_vector(const std::array<View, 3> &components) const
 	return false;
 }
 
-std::optional<DxilOutputs::UnitVector> DxilOutputs::unit_vector() const
+ShaderCandidates<VectorNormalization, std::array<std::string_view, 3>> DxilOutputs::unit_vectors() const
 {
 	struct Candidate {
-		UnitVector unit;
+		VectorNormalization unit;
 		View squared;
 		std::array<View, 3> source;
+		std::array<View, 3> components{};
 	};
 	std::unordered_map<View, Candidate> candidates;
 	for (auto [id, op] : definitions) {
 		if (!op.starts_with("call float @dx.op.unary.f32("))
 			continue;
-		UnitVector unit;
-		unit.has_length = false;
+		VectorNormalization unit{.has_length = false};
 		auto squared = unclamp_length(squared_length(id), unit.minimum);
 		if (auto source = dot_source(squared))
 			candidates.emplace(id, Candidate{unit, squared, *source});
@@ -2637,28 +2637,26 @@ std::optional<DxilOutputs::UnitVector> DxilOutputs::unit_vector() const
 			if (b == candidate.squared)
 				candidate.unit.has_length = true;
 			for (unsigned lane = 0; lane < 3; ++lane)
-				if (b == candidate.source[lane])
-					candidate.unit.components[lane] = id;
+				if (b == candidate.source[lane]) {
+					auto &component = candidate.components[lane];
+					if (!component.empty() && component != id)
+						return {};
+					component = id;
+				}
 		}
 	}
-	auto rank = [](const UnitVector &v) { return std::pair(v.has_length, v.packed); };
-	std::optional<UnitVector> result;
-	bool ambiguous = false;
+	ShaderCandidates<VectorNormalization, std::array<View, 3>> result;
 	for (auto &[scale, candidate] : candidates) {
 		auto &unit = candidate.unit;
-		if (std::ranges::contains(unit.components, View{}))
+		if (std::ranges::contains(candidate.components, View{}))
 			continue;
-		unit.packed = !unit.has_length && packs_vector(unit.components);
-		if (!result || rank(unit) > rank(*result)) {
-			result = unit;
-			ambiguous = false;
-		} else if (rank(unit) == rank(*result))
-			ambiguous = true;
+		unit.packed = !unit.has_length && packs_vector(candidate.components);
+		result.add(unit, candidate.components);
 	}
-	return ambiguous ? std::nullopt : result;
+	return result;
 }
 
-std::optional<DxilNormalTransform> DxilOutputs::normal_transform(const Dx12ShaderInfo &shader) const
+ShaderCandidates<ConstantBufferRow, DxilNormalTransform> DxilOutputs::normal_transforms(const Dx12ShaderInfo &shader) const
 {
 	struct Product {
 		ConstantBufferComponent coefficient;
@@ -2688,8 +2686,11 @@ std::optional<DxilNormalTransform> DxilOutputs::normal_transform(const Dx12Shade
 		}
 		return {};
 	};
-	std::optional<DxilNormalTransform> found;
-	unsigned lanes = 0;
+	struct Partial {
+		DxilNormalTransform transform;
+		unsigned lanes = 0;
+	};
+	std::map<std::pair<ConstantBufferRow, std::array<View, 3>>, Partial> products;
 	for (auto [id, op] : definitions) {
 		if (!op.starts_with("fadd ") && !op.starts_with("call float @dx.op.tertiary.f32("))
 			continue;
@@ -2719,21 +2720,26 @@ std::optional<DxilNormalTransform> DxilOutputs::normal_transform(const Dx12Shade
 			if (!axis(1) || !axis(2))
 				continue;
 			std::array normal{terms[0].normal, terms[1].normal, terms[2].normal};
-			if (found && (lanes & (1u << lane) || found->normal != normal || found->first != first))
+			auto &[found, lanes] = products[{first, normal}];
+			if (lanes & (1u << lane))
 				return {};
-			if (!found)
-				found.emplace(first, normal);
+			found.first = first;
+			found.normal = normal;
 			for (unsigned row = 0; row < 3; ++row) {
 				auto load = expression(buffer_source(expression(terms[row].value)));
-				if (lanes && found->loads[row] != load)
+				if (lanes && found.loads[row] != load)
 					return {};
-				found->loads[row] = load;
+				found.loads[row] = load;
 			}
 			lanes |= 1u << lane;
 			break;
 		}
 	}
-	return lanes == 3 ? found : std::nullopt;
+	ShaderCandidates<ConstantBufferRow, DxilNormalTransform> result;
+	for (auto &[transform, lanes] : products | std::views::values)
+		if (lanes == 3)
+			result.add(transform.first, std::move(transform));
+	return result;
 }
 
 static std::string dxil_row_load(std::string_view load, unsigned index)
@@ -2844,10 +2850,10 @@ std::optional<DxilOutputs::HalfNormal> DxilOutputs::encoded_half_normal() const
 		return false;
 	};
 	std::optional<HalfNormal> found;
-	for (unsigned index = 0; index < rgb.size(); ++index) {
-		const auto &target = rgb[index];
+	for (unsigned index = 0; index < colors.size(); ++index) {
+		const auto &target = colors[index];
 		std::array<View, 3> half;
-		std::ranges::transform(target, half.begin(), [&](View id) { return unbias(id, "fadd "); });
+		std::ranges::transform(target | std::views::take(3), half.begin(), [&](View id) { return unbias(id, "fadd "); });
 		if (std::ranges::contains(half, View{}))
 			continue;
 		auto [left, right] = binary(half[0], "fmul ");
@@ -3057,24 +3063,23 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, std::span<
 		if (std::ranges::contains(inferred, ShaderRegexGroup::GuardInstruction, &ShaderRegexGroup::inference) &&
 		    (outputs || outputs.emplace().read(original, *shader)))
 			guards = outputs->guard_sites(original, *shader);
-		std::optional<DxilNormalTransform> transform;
+		ShaderCandidates<ConstantBufferRow, DxilNormalTransform> transforms;
 		if (needs_transform && outputs) {
-			transform = outputs->normal_transform(*shader);
-			if (!transform && std::ranges::contains(inferred, ShaderRegexGroup::InitializeNormal, &ShaderRegexGroup::inference))
-				transform = outputs->view_transform(*shader, inferred, scratch);
+			transforms = outputs->normal_transforms(*shader);
+			if (transforms.shapes.empty() && std::ranges::contains(inferred, ShaderRegexGroup::InitializeNormal, &ShaderRegexGroup::inference))
+				if (auto view = outputs->view_transform(*shader, inferred, scratch))
+					transforms.add(view->first, std::move(*view));
 		}
-		auto unit = needs_unit && outputs ? outputs->unit_vector() : std::nullopt;
-		if (unit && !outputs->available_at_return(original, unit->components))
-			unit.reset();
-		if (transform && !outputs->available_at_return(original, transform->normal))
-			transform.reset();
+		ShaderCandidates<VectorNormalization, std::array<std::string_view, 3>> units;
+		if (needs_unit && outputs)
+			units = outputs->unit_vectors();
 		std::map<ConstantBufferRow, std::string_view> loads;
-		if (unit) {
+		if (!units.shapes.empty()) {
 			for (auto [id, op] : outputs->definitions)
 				if (auto row = outputs->buffer(*shader, id))
 					loads.try_emplace(*row, op);
 		}
-		inference_state.compose(*shader->declarations, contexts, sequence, aliases, guards, transform ? &transform->first : nullptr, unit ? &*unit : nullptr,
+		inference_state.compose(*shader->declarations, contexts, sequence, aliases, guards, transforms.shapes, units.shapes,
 			inferred, patched->groups, scratch,
 			[&](std::span<const ShaderPatch> programs) {
 				auto trial = text;
@@ -3093,7 +3098,8 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, std::span<
 						DxilNormalTransform basis{};
 						if (program.normalized_basis) {
 							basis.first = *program.normalized_basis;
-							basis.normal = unit->components;
+							const auto index = *program.normal_source;
+							basis.normal = units.sources[index];
 							for (const auto &value : program.values) {
 								if (value.op != ShaderPatch::Op::Buffer)
 									continue;
@@ -3102,7 +3108,7 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, std::span<
 									continue;
 								auto row = loads.find({value.a, value.b});
 								if (row == loads.end()) {
-									if (!unit->packed || value.a >= std::size(shader->cb_bytes) || value.b >= shader->cb_bytes[value.a] / 16)
+									if (!units.shapes[index].packed || value.a >= std::size(shader->cb_bytes) || value.b >= shader->cb_bytes[value.a] / 16)
 										return false;
 									row = loads.lower_bound({value.a, 0});
 									if (row == loads.end() || row->first.slot != value.a)
@@ -3111,8 +3117,10 @@ static DxilPatchOutcome DxilPatchShader(const Dx12ShaderInfo *shader, std::span<
 								load = dxil_row_load(row->second, value.b);
 							}
 							inputs.transform = &basis;
-						} else if (transform && std::ranges::contains(program.values, ShaderPatch::Op::Normal, &ShaderPatch::Value::op))
-							inputs.transform = &*transform;
+						} else if (program.normal_source)
+							inputs.transform = &transforms.sources[*program.normal_source];
+						if (inputs.transform && !outputs->available_at_return(original, inputs.transform->normal))
+							return false;
 						if (program.sample_update) {
 							auto source = outputs->sample_index->resolve(program.sample_update->source);
 							if (!source || !trial.contains(std::format("\n  {} = {}", source->id, outputs->expression(source->id))))

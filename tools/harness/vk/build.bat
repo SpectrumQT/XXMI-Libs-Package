@@ -46,6 +46,7 @@ set "glslang=%VULKAN_SDK%\Bin\glslangValidator.exe"
 "%glslang%" -V -Os -S frag -DMATERIAL_DITHER -o bin\ps_dither.spv shader.frag >nul || exit /b 1
 "%glslang%" -V -Os -S frag -DMATERIAL_LIMITS -o bin\ps_limits.spv shader.frag >nul || exit /b 1
 "%glslang%" -V -Os -S frag -DMATERIAL_UNIT -o bin\ps_unit.spv shader.frag >nul || exit /b 1
+"%glslang%" -V -Os -S frag -DMATERIAL_UNIT -DUNIT_PARTIAL_OUTPUT -o bin\ps_unit_partial_output.spv shader.frag >nul || exit /b 1
 "%glslang%" -V -Os -S frag -DMATERIAL_MATRIX=1 -o bin\ps_matrix.spv shader.frag >nul || exit /b 1
 "%glslang%" -V -Os -S frag -DMATERIAL_MATRIX=2 -o bin\ps_unnormalized.spv shader.frag >nul || exit /b 1
 "%glslang%" -V -S frag -DMATERIAL_MODULATED -o bin\ps_modulated.spv shader.frag >nul || exit /b 1

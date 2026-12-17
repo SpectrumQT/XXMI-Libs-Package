@@ -150,8 +150,10 @@ The selector must preserve the transform and produce the same color
 program with two different temporary register assignments. The insertion
 can reuse the transformed pair or compute it again from those operands.
 The patch reads each required row at the insertion point so it can
-use rows originally loaded inside a conditional branch. An ambiguous
-transform or an unrelated register or row prevents translation.
+use rows originally loaded inside a conditional branch. If several
+transforms exist, the pattern can distinguish them by buffer and row.
+[Candidate ranking](../../unified-shader.md#choosing-among-inferred-candidates)
+rejects tied transforms. Unrelated registers or rows prevent translation.
 
 When no native transform is available, a separate DX11 selector can
 supply the three rows relative to a camera position. The shader must
@@ -879,7 +881,9 @@ If any indexed lookup with the same texture, sampler and method cannot be
 reconstructed, automatic inference excludes that entire set. A missing
 candidate could otherwise make a broad pattern appear unique. Explicit
 projection mappings still require a unique native lookup for each binding
-and method.
+and method. For two different textures contributing to one output, a
+[matching D3D11 blend observation](../../unified-shader.md#choosing-among-inferred-candidates)
+can distinguish which lookup a single-lookup rule edited.
 
 For a single lookup, the translator also recognizes `uv + delta * scale`
 and `uv - delta * scale`. Both coordinates must use the same input row

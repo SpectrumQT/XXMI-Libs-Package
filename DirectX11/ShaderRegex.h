@@ -109,7 +109,8 @@ struct OriginalShaderInfo;
 
 std::string disassemble_shader_regex(const void *data, size_t size);
 bool apply_shader_regex_groups(std::string *asm_text, const wchar_t *shader_type, const std::string &shader_model,
-		std::span<const BYTE> bytecode, UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out = nullptr);
+		std::span<const BYTE> bytecode, UINT64 hash, std::wstring *tagline, std::vector<uint32_t> *match_ids_out = nullptr,
+		std::vector<uint64_t> *sample_sources = nullptr);
 bool unlink_shader_regex_command_lists_and_filter_index(UINT64 shader_hash);
 struct Dx12ShaderInfo;
 struct ShaderRegexLinks {
@@ -198,7 +199,8 @@ public:
 	bool named_group_overlaps(ShaderRegexTemps &other_set);
 	bool matches(const std::string &text, ShaderRegexScratch &scratch, bool partial = false) const;
 	// With the temps already substituted in that
-	bool patch_with(std::string *asm_text, const std::string &replace, ShaderRegexScratch &scratch) const;
+	bool patch_with(std::string *asm_text, const std::string &replace, ShaderRegexScratch &scratch,
+		std::string *before = nullptr) const;
 };
 
 // $temp and ${temp} in a replacement
@@ -375,6 +377,11 @@ public:
 	bool projection_provider = false;
 	enum Inference : uint8_t { NoInference, SelectTexture, UpdateSample, InsertAfterDeclarations, GuardInstruction, TransformNormal, InitializeNormal, NormalizeVector, TranslateVertex, TransformVertex, MatrixProduct, SelectSamples };
 	Inference inference = NoInference;
+	struct CandidatePolicy {
+		uint8_t min_score = 85;
+		uint8_t min_margin = 15;
+	};
+	CandidatePolicy candidate_policy;
 	struct IniComponent {
 		unsigned row;
 		char lane;
@@ -384,6 +391,20 @@ public:
 	std::optional<unsigned> inferred_ini_row;
 	std::vector<VertexSource> vertex_sources;
 	uint64_t guard_source = 0;
+	struct SampleObservation {
+		uint64_t context = 0;
+		uint64_t snapshot = 0;
+		uint64_t accumulated = 0;
+
+		void merge(uint64_t signature) {
+			if (signature)
+				accumulated = accumulated && accumulated != signature ? UINT64_MAX : signature;
+		}
+	};
+	SampleObservation sample_observation;
+	bool observes_sample() const {
+		return inference == UpdateSample || (inference == SelectTexture && spirv_declarations.size() == 1);
+	}
 	bool needs_guard_source() const;
 
 	ShaderRegexDeclarations declarations;
@@ -411,7 +432,7 @@ public:
 	bool spirv() const { return !spirv_patterns.empty(); }
 	bool dxil() const { return translated || pixel_map || dxil_atlas || !dxil_patterns.empty(); }
 	void apply_regex_patterns(std::string *asm_text, bool *match, bool *patch, ShaderRegexScratch &scratch, UINT texcoord,
-		std::span<const std::string> samples) const;
+		std::span<const std::string> samples, uint64_t *sample_source_out = nullptr) const;
 	void link_command_lists_and_filter_index(UINT64 shader_hash);
 	bool declaration_only() const;
 	Inference infer_patch() const;

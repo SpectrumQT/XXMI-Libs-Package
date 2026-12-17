@@ -90,6 +90,67 @@ replacement must preserve the order and count of projected operations
 between lookups. If it drops, duplicates or reorders those operations,
 the compiler skips the sequence replacement as a unit.
 
+### Choosing among inferred candidates
+
+DXIL and SPIR-V use the same integer ranking for automatic normal and
+sample edits. Ranking runs when building a patch. Draws reuse the selected
+result. A single eligible candidate follows the existing validation path.
+With several candidates, the leader must reach both thresholds in the
+`[Rendering]` section of `d3dx.ini`. The defaults are 85 points and a lead
+of 15 points over the runner-up.
+
+```ini
+[Rendering]
+unified_shader_min_score = 85
+unified_shader_min_margin = 15
+```
+
+Both settings accept integers from 0 to 100. Missing or out-of-range
+values use the corresponding default. Press **F10** to reload. A change
+to either threshold selects a separate cache entry for affected rules,
+including previously rejected matches.
+
+For example, scores of 95 and 85 give a lead of 10. Lowering
+`unified_shader_min_margin` to 10 allows that choice. Lower thresholds
+can select an unintended candidate. Ties are always rejected, even with
+both thresholds set to zero. Candidate order has no weight. Resource,
+control-flow and native patch validation still apply.
+
+| Evidence | Points |
+| --- | ---: |
+| Matching projected pattern | 60 |
+| Recovered length, packed normal output, complete two-axis transform or original sequence input declaration | +25 |
+| Lower bound recovered from a vector normalization | +10 |
+| Matching D3D11 observation of a direct two-texture blend, including its data flow | +40 |
+
+The blend bonus applies to a single texture substitution or sample update.
+The original D3D11 rule must have edited one of two implicit 2D reads with
+the same sampler and direct XY coordinates. The native shader must reproduce
+the texture pair, sampler, two distinct constant weights and full output
+target. With shader caching enabled, D3D11 records which lookup each rule
+edited after earlier rules ran. The record depends on the order and
+contents of preceding rules that can change the shader. Restoring those
+rules restores access to their previous observations.
+
+Each successfully patched DXBC cache entry retains its observations.
+If the rule record is evicted, a cache hit merges that evidence with the
+observations retained in memory. Conflicting observations disable the
+bonus for that configuration. Reload the configuration to pick up new
+evidence. A change in evidence changes the native patch cache key.
+
+A sequence competes as a complete edit. If the original input declaration
+and a projection restricted to XY produce the same edit on the same
+bindings, they count as one candidate. For distinct edits, the original
+declaration scores higher. Guard, discard and
+vertex operations keep their own control-flow and source checks. Explicit
+mappings retain their binding requirements.
+
+With shader cache statistics enabled, the log lists the rule, operation,
+candidate count, two leading scores, actual lead, thresholds and decision
+for competing matches.
+The cumulative report separates tied and weak matches from failures to
+emit a selected patch.
+
 ### Limits
 
 * The compiler supports a subset of D3D11 patch semantics. Bytecode

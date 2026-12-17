@@ -39,6 +39,7 @@ inline Metric validate, disassemble, reflect, driver, queue_wait, draw_wait, pen
 inline Metric jit, fit_wait, dxil_link, dxil_draw, dxil_prepare, dxil_wait;
 inline Metric game_draws, mod_batches, classifications, rejections, patch_probes, callback_evaluations, callback_plans, selections, variants;
 inline Metric pipeline_hits, queue_full, submit_failed;
+inline Metric inference, unique_matches, ranked_matches, ambiguous_matches, weak_matches, no_matches, invalid_matches, emission_failures;
 
 inline LONGLONG now()
 {

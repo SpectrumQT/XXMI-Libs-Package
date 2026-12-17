@@ -25,6 +25,9 @@ layout(set = 1, binding = 5) uniform texture2D secondTex;
 #endif
 layout(location = 0) in vec4 vs_COLOR0;
 layout(location = 0) out vec4 SV_Target0;
+#ifdef UNIT_PARTIAL_OUTPUT
+layout(location = 1) out vec2 direction;
+#endif
 #ifdef MATERIAL_MRT
 layout(location = 1) out vec4 SV_Target1;
 #endif
@@ -100,7 +103,14 @@ void main() {
     float d = dot(v, v);
     float scale = inversesqrt(max(d, 0.125));
     vec3 n = v * scale;
-    SV_Target0 = vec4(dot((basis * vec4(n, 0)).xyz, vec3(1)) - 16, d * scale + 8, 0, 1);
+    vec3 w = vec3(vs_COLOR0.xy * 0.01 + 2, vs_COLOR0.y * 0.01);
+#ifdef UNIT_PARTIAL_OUTPUT
+    direction = normalize(w).xy;
+#endif
+    float q = dot(w, w);
+    float s = inversesqrt(max(q, 0.5));
+    float other = dot((basis * vec4(w * s, 0)).xyz, vec3(1)) - q * s;
+    SV_Target0 = vec4(dot((basis * vec4(n, 0)).xyz, vec3(1)) - 16, d * scale + 8, other - 16, 1);
 #elif defined(MATERIAL_MATRIX)
     vec3 n = vec3(vs_COLOR0.xy * 0.01, texture(sampler2D(_MainTex, sampler_MainTex), vs_COLOR0.xy).z + 3);
 #if MATERIAL_MATRIX == 1
@@ -111,7 +121,10 @@ void main() {
         vec2 view = n.y * rows[1].xy;
         view = n.x * rows[0].xy + view;
         view = n.z * rows[2].xy + view;
-        color = vec4(view.x - 8, view.y + 8, 0, 1);
+        vec2 other = n.y * rows[0].xy;
+        other = n.x * tint.xy + other;
+        other = n.z * rows[1].xy + other;
+        color = vec4(view.x - 8, view.y + 8, other.x + other.y - 16, 1);
     }
     SV_Target0 = color;
 #elif defined(MATERIAL_PRIOR)

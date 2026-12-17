@@ -3333,7 +3333,7 @@ static bool parse_projection_provider(ShaderRegexGroup &group, bool unified_shad
 	return true;
 }
 
-static uint32_t ParseShaderRegexSections(bool unified_shader)
+static uint32_t ParseShaderRegexSections(bool unified_shader, ShaderRegexGroup::CandidatePolicy policy)
 {
 	const std::wstring *section_id;
 	std::wstring section_prefix, section_suffix;
@@ -3352,6 +3352,8 @@ static uint32_t ParseShaderRegexSections(bool unified_shader)
 	hash = crc32c_hw(hash, &G->patch_cb_offsets, sizeof(G->patch_cb_offsets));
 	const uint32_t settings = hash;
 	hash = crc32c_hw(hash, &unified_shader, sizeof(unified_shader));
+	if (unified_shader)
+		hash = crc32c_hw(hash, &policy, sizeof(policy));
 	hash = crc32c_hw(hash, &G->strict_shader_cache, sizeof(G->strict_shader_cache));
 
 	for (auto &entry : ActiveShaderRegexSections()) {
@@ -3495,6 +3497,11 @@ static uint32_t ParseShaderRegexSections(bool unified_shader)
 			if (group.translated)
 				group.dxil_declarations.assign_range(group.translated->resources | std::views::transform(PatchDxilDeclaration));
 			else if (parse_projection_provider(group, unified_shader)) {
+				if (group.infers_samples() || group.inference == ShaderRegexGroup::NormalizeVector ||
+				    group.inference == ShaderRegexGroup::TransformNormal) {
+					group.candidate_policy = policy;
+					group.text_hash = crc32c_hw(group.text_hash, &policy, sizeof(policy));
+				}
 				group.dxil_declarations.assign_range(group.spirv_declarations | std::views::transform(PatchDxilDeclaration));
 				if (group.inference) {
 					shader_regex_dxil_groups = true;
@@ -5910,6 +5917,16 @@ void LoadConfigFile(bool parallel_shaders)
 	G->texture_hash_version = GetIniInt(L"Rendering", L"texture_hash", 0, NULL);
 	G->extended_rendering = GetIniBool(L"Rendering", L"extended_rendering", true, NULL);
 	const bool unified_shader = GetIniBool(L"Rendering", L"unified_shader", true, NULL);
+	ShaderRegexGroup::CandidatePolicy candidate_policy;
+	auto read_threshold = [](const wchar_t *key, uint8_t &value) {
+		int setting = GetIniInt(L"Rendering", key, value, nullptr);
+		if (setting < 0 || setting > 100)
+			IniWarningW(L"[Rendering] %ls=%d is outside 0-100, using %u\n", key, setting, unsigned(value));
+		else
+			value = uint8_t(setting);
+	};
+	read_threshold(L"unified_shader_min_score", candidate_policy.min_score);
+	read_threshold(L"unified_shader_min_margin", candidate_policy.min_margin);
 	G->dx12_dump_hashes = GetIniBool(L"Hunting", L"dx12_dump_hashes", false, NULL);
 	Dx12ConfigureHashCollection(G->dx12_dump_hashes, gLogDebug);
 	G->vk_dump_hashes = GetIniBool(L"Hunting", L"vk_dump_hashes", false, NULL);
@@ -6201,7 +6218,7 @@ void LoadConfigFile(bool parallel_shaders)
 	ParseExplicitCommandListSections();
 
 	ParseShaderOverrideSections();
-	const auto shader_regex_settings = ParseShaderRegexSections(unified_shader);
+	const auto shader_regex_settings = ParseShaderRegexSections(unified_shader, candidate_policy);
 	ParseTextureOverrideSections();
 
 	// Build match_index_cound and match_vertex_count based cache for TextureOverride's

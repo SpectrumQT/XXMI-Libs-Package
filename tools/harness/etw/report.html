@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XXMI · Frame analysis</title>
+<style>
+:root{color-scheme:dark;font:15px/1.5 system-ui;background:#111720;color:#e5edf5}
+body{max-width:1240px;margin:30px auto;padding:0 22px}
+h1,h2,h3{font-weight:600;margin:1.2em 0 .45em}
+h1{font-size:26px}h2{font-size:21px}h3{font-size:16px}
+section,article{background:#192330;padding:8px 20px 20px;border:1px solid #324354;border-radius:10px;margin:18px 0}
+article{background:#111b27;margin-bottom:0}
+small,p{color:#b3c4d9}strong{color:#ffc478}b{color:#6cdac8}
+table{border-collapse:collapse;width:100%;font:13px/1.5 Consolas,monospace;font-variant-numeric:tabular-nums}
+td,th{padding:7px;text-align:right;border-bottom:1px solid #304050;overflow-wrap:anywhere}
+td:first-child,th:first-child{text-align:left}th{color:#b3c4d9}
+div{overflow:auto}button,select{padding:7px 11px;border-radius:5px;border:1px solid #475971;color:inherit;background:#202f40;cursor:pointer}
+button[aria-pressed=true]{background:#244f50;border-color:#6cdac8}
+button{margin:4px 4px 0 0}
+select{margin:6px 0}
+.legend{display:flex;gap:20px;margin-top:18px}
+canvas{display:block;width:100%;height:170px;margin:10px 0}
+.bar{position:relative;height:10px;background:#27364b;border-radius:2px;min-width:110px}
+.bar i{background:#6cdac8;position:absolute;height:100%;min-width:1px}
+</style>
+<main><h1>XXMI · Frame analysis</h1></main>
+<script>
+const data = /*DATA*/;
+const main = document.querySelector('main')
+function add(parent, tag, text) {
+    const node = document.createElement(tag)
+    if (text !== undefined) node.textContent = text
+    parent.append(node)
+    return node
+}
+function table(parent, headers, rows) {
+    const t = add(add(parent, 'div'), 'table')
+    const head = add(t, 'tr')
+    for (const h of headers) add(head, 'th', h)
+    for (const row of rows) {
+        const tr = add(t, 'tr')
+        for (const value of row) {
+            const cell = add(tr, 'td')
+            if (value instanceof Node) cell.append(value)
+            else cell.textContent = value
+        }
+    }
+}
+const ms = us => us == null ? '—' : (us / 1000).toFixed(3)
+document.title = data.trace + ' · XXMI'
+const identity = [data.trace, data.process, 'PID ' + data.pid, 'Swap chain ' + data.chain]
+if (data.sampleMs != null) identity.push('CPU sample period ' + data.sampleMs + ' ms')
+add(main, 'p', identity.join('   ·   '))
+for (const message of data.warnings) add(add(main, 'div'), 'strong', message)
+add(main, 'p', 'Times are in milliseconds from trace start. A display interval measures how long the preceding image remained visible. GPU busy and wait refer to the reported frame. They can overlap CPU work and other frames.')
+function plot(parent, series) {
+    const canvas = add(parent, 'canvas')
+    const ctx = canvas.getContext('2d')
+    const peak = series.reduce((m, r) => Math.max(m, ...r.slice(1)), 16667)
+    const start = series[0][0], span = series.at(-1)[0] - start || 1
+    let cursor
+    function draw() {
+        const w = canvas.width = canvas.clientWidth * 2
+        canvas.height = 380
+        ctx.font = '22px system-ui'
+        for (let i = 0; i <= 4; i++) {
+            const y = 310 - 70 * i
+            ctx.fillStyle = '#34445b'
+            ctx.fillRect(110, y, w - 110, 2)
+            ctx.fillStyle = '#afc4da'
+            ctx.fillText((peak * i / 4000).toFixed(1), 4, y + 6)
+        }
+        for (let i = 0; i <= 4; i++) {
+            ctx.textAlign = i === 0 ? 'left' : i === 4 ? 'right' : 'center'
+            ctx.fillText(((start + i * span / 4) / 1e6).toFixed(2) + ' s', 110 + (w-110) * i / 4, 361)
+        }
+        if (cursor != null) {
+            ctx.fillStyle = '#fff9'
+            ctx.fillRect(108 + (w - 110) * (cursor - start) / span, 20, 3, 300)
+        }
+        for (const [key, color] of [[1,'#6cdac8'], [2,'#ffc478'], [3,'#9fa6ff']]) {
+            ctx.strokeStyle = color
+            ctx.lineWidth = 2
+            ctx.beginPath()
+            let gap = true
+            for (const r of series) {
+                if (r[key] == null) { gap = true; continue }
+                const x = 110 + (w - 110) * (r[0] - start) / span
+                const y = 310 - 280 * r[key] / peak
+                if (gap) ctx.moveTo(x, y)
+                else ctx.lineTo(x, y)
+                gap = false
+            }
+            ctx.stroke()
+        }
+    }
+    new ResizeObserver(draw).observe(canvas)
+    return at => { cursor = at; draw() }
+}
+function detail(parent, f, interval) {
+    parent.replaceChildren()
+    const start = f.at - f.interval
+    add(parent,'h3','Present interval #' + interval + '   ·   ' + ms(start) + '–' + ms(f.at) + ' ms   ·   Present thread ' + (f.tid ?? 'unknown'))
+    table(parent, ['Mode','Interval','Display interval','Ending Present call','Render latency','Until display'],
+        [[f.mode, ...[f.interval,f.display,f.present,f.latency,f.until_display].map(ms)]])
+    table(parent, ['Frame metrics','CPU busy','CPU wait','GPU latency','GPU busy','GPU wait'],
+        [['PresentMon', ...[f.cpu_busy,f.cpu_wait,f.gpu_latency,f.busy,f.gpu_wait].map(ms)]])
+    if (f.matches.length) {
+        add(parent,'h3','D3D12 waits overlapping creation of the same PSO variant')
+        table(parent,['Waiting thread','Creating thread','PSO variant','Creation result'],f.matches)
+    }
+    add(parent,'p','Spans below overlap the interval between Present calls. Bars are clipped to the window. Nested spans and work on different threads can overlap. Queue delay ends on the worker thread. Overlap alone does not establish a cause.')
+    function spanRow(s) {
+        const bar = document.createElement('div')
+        bar.className = 'bar'
+        const fill = add(bar, 'i')
+        const left = Math.max(start,s.start)
+        fill.style.left = 100 * (left - start) / f.interval + '%'
+        fill.style.width = 100 * (Math.min(f.at,s.end) - left) / f.interval + '%'
+        return [s.name, s.tid, ms(s.start), ms(s.end - s.start), bar]
+    }
+    add(parent,'h3','XXMI spans · ' + f.total + (f.total > f.spans.length ? ' (longest 80 shown)' : ''))
+    if (f.total) table(parent,['Operation','Thread','Start','Duration','Window','Object','Value','Result'],
+        f.spans.map(s => [...spanRow(s),s.key,s.value,s.result]))
+    if (f.tid) {
+        add(parent,'h3','Present thread off CPU · includes scheduling delays')
+        if (f.off.length) table(parent,['Switch-out location','Thread','Start','Duration','Window'],f.off.map(spanRow))
+        else add(parent,'p','No complete off-CPU spans recorded for this window.')
+    }
+    if (f.samples.length) {
+        add(parent,'h3','Most frequent CPU samples across game threads')
+        table(parent,['Sample location','Thread','Samples'],f.samples.map(([tid,name,n])=>[name,tid,n]))
+    }
+}
+for (const p of data.phases) {
+    const panel = add(main,'section')
+    add(panel,'h2',p.name + '   ·   ' + ms(p.start) + '–' + ms(p.end) + ' ms')
+    if (!p.present) { add(panel,'p','No complete intervals in this phase.'); continue }
+    const rows = []
+    for (const [name,s] of [['Present',p.present],['Display',p.display]])
+        if (s) rows.push([name,s.count,...s.percentiles.map(ms),...s.over])
+    table(panel, ['Interval','Count','P50','P95','P99','P99.9','Worst','>25','>33⅓','>50'], rows)
+    const legend = add(panel,'div')
+    legend.className = 'legend'
+    add(legend,'b','Present interval')
+    if (p.display) add(legend,'strong','Display interval')
+    if (p.series.some(r => r[3] != null)) add(legend,'span','GPU busy').style.color = '#9fa6ff'
+    const selectFrame = plot(panel,p.series)
+    if (p.associated.length) {
+        add(panel,'h3','XXMI activity in Present intervals over 25 ms')
+        add(panel,'p','Each operation counts once per interval when a single span overlaps by at least 1 ms. An interval can appear in several rows.')
+        table(panel,['Operation','Intervals'],p.associated)
+    }
+    const mode = add(panel,'select')
+    mode.setAttribute('aria-label','Rank frames by interval')
+    add(mode,'option','Longest Present intervals').value = 'worst'
+    if (p.display) add(mode,'option','Longest display intervals').value = 'slowDisplay'
+    const buttons = add(panel,'div'), view = add(panel,'article')
+    mode.onchange = () => {
+        buttons.replaceChildren()
+        for (const at of p[mode.value]) {
+            const f = p.details[at]
+            const btn = add(buttons,'button',ms(mode.value === 'worst' ? f.interval : f.display))
+            btn.title = 'Present at ' + ms(at) + ' ms'
+            btn.onclick = () => {
+                selectFrame(at)
+                for (const other of buttons.children) other.setAttribute('aria-pressed',String(btn === other))
+                detail(view,f,p.series.findIndex(row => row[0] === at) + 1)
+            }
+        }
+        buttons.firstChild.click()
+    }
+    mode.onchange()
+}
+</script>
+</html>

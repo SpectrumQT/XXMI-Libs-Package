@@ -1,5 +1,6 @@
 #include "DxilPatch.h"
 #include "../ShaderStats.h"
+#include "../RenderTrace.h"
 #include "../ShaderPatch.h"
 #include "../DxbcAssembly.h"
 #include <ranges>
@@ -3443,7 +3444,7 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 	}
 	auto &recent = materials.any() ? plan->last : plan->base;
 	if (auto *hit = recent.load(); hit && *hit->materials == materials && !hit->retired.load()) {
-		ShaderStats::memory_hits.add();
+		RenderTrace::regex_memory_hit();
 		return hit;
 	}
 	std::call_once(plan->classified, classify_shader, shader, std::ref(*plan));
@@ -3464,7 +3465,9 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 		entry = retry ? first.retry.get() : &first;
 	}
 	bool reused = true;
-	const auto start = entry->complete.load(std::memory_order_relaxed) ? 0 : ShaderStats::now();
+	const bool complete = entry->complete.load(std::memory_order_relaxed);
+	const auto start = complete ? 0 : ShaderStats::now();
+	const auto trace_start = complete ? 0 : RenderTrace::now();
 	std::call_once(entry->ready, [&] {
 		reused = false;
 		entry->materials = key;
@@ -3487,6 +3490,8 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 		ShaderStats::Timer first_use(use == DxilPatchUse::Prepare ? ShaderStats::dxil_prepare :
 			use == DxilPatchUse::Link ? ShaderStats::dxil_link : ShaderStats::dxil_draw);
 		Dx12ShaderTimer processing(dx12_shader_stats.processing);
+		RenderTrace::Span first(use == DxilPatchUse::Prepare ? "DX12.PrepareShader" :
+			use == DxilPatchUse::Link ? "DX12.LinkShader" : "DX12.DrawShader", shader->hash, shader->stage);
 		DxilPatched patched;
 		// Use the same candidate set on cold and cached loads. Private SRVs
 		// cannot alias a game register or any other candidate declaration.
@@ -3514,6 +3519,7 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 		bool hit = false;
 		if (!retry && disk.file) {
 			Dx12ShaderTimer timer(dx12_shader_stats.cache_load);
+			RenderTrace::Span cache_read("DX12.ShaderCache", shader->hash, shader->stage);
 			hit = disk.load(entry->outcome, patched);
 			if (hit && entry->outcome == DxilPatchOutcome::PATCHED) {
 				patch_bindings(&patched);
@@ -3523,6 +3529,7 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 				if (hit)
 					entry->loaded_from = std::move(disk.file);
 			}
+			cache_read.result = hit ? "hit" : "miss";
 			if (hit)
 				ShaderStats::disk_hits.add();
 			if (hit && timer.active())
@@ -3533,6 +3540,7 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 			patched.raw_reads = entry->raw_reads;
 			{
 				ShaderStats::Timer patch_timer(ShaderStats::patch);
+				RenderTrace::Span patch("DX12.ShaderPatch", shader->hash, shader->stage);
 				Dx12ShaderTimer timer(dx12_shader_stats.patch);
 				if (shader->dxil) {
 					entry->outcome = DxilPatchShader(shader, std::span(candidates).first(explicit_count), inferred, materials.aliases(), &patched, &why);
@@ -3552,6 +3560,9 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 			if (!retry && disk.file && entry->outcome != DxilPatchOutcome::FAILED)
 				disk.save(patched);
 		}
+		first.result = entry->outcome == DxilPatchOutcome::PATCHED ? "patched" :
+			entry->outcome == DxilPatchOutcome::FAILED ? "failed" :
+			entry->outcome == DxilPatchOutcome::MATCH ? "match" : "no match";
 		if (entry->outcome == DxilPatchOutcome::FAILED && G->dx12_dump_hashes)
 			Dx12DumpNote("DXIL ShaderRegex patch failed for %016llx: %s\n", shader->hash, why.c_str());
 		if (entry->outcome == DxilPatchOutcome::PATCHED && G->dx12_dump_hashes)
@@ -3603,12 +3614,14 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 
 	if (!reused)
 		entry->complete.store(true, std::memory_order_relaxed);
-	else if (start)
+	else {
+		RenderTrace::record(trace_start, "DX12.ShaderWait", shader->hash, shader->stage);
 		ShaderStats::dxil_wait.elapsed(start);
+	}
 	if (entry->outcome != DxilPatchOutcome::FAILED) {
 		recent.store(entry);
 		if (reused)
-			ShaderStats::memory_hits.add();
+			RenderTrace::regex_memory_hit();
 	}
 	return entry;
 }

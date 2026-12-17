@@ -22,8 +22,8 @@ if start >= 0:
     memo_end = draw.index("// With the", memo_start)
     memo = draw[memo_start:memo_end]
     if scoped_images:
-        memo += draw[draw.index("static ID3D11ShaderResourceView* shown_texture(GameImage *"):
-                     draw.index("static ID3D11ShaderResourceView* shown_texture(VkImageView")]
+        shown = draw.index("static ID3D11ShaderResourceView* shown_texture(GameImage *")
+        memo += draw[shown:draw.index("\n}", shown) + 2] + "\n"
     formats = "#define ORIGINAL_FORMATS 1\n" + memo + draw[start:draw.index("bool VkDHashBindingMatches(")]
     formats += draw[draw.index("static GameImage* original_texture("):draw.index("MaterialMaps *VkScopeMaterialMaps(")]
     formats += draw[draw.index("DXGI_FORMAT VkScopeOriginalPixelFormat("):prefetch_start]

@@ -17,6 +17,7 @@
 #include "../HookSupport.h"
 #include "../Globals.h"
 #include "../profiling.h"
+#include "../RenderTrace.h"
 #include "../dx12/Bridge.h"
 #include "../dx12/Dxc.h"
 #include "../dx12/DrawPath.h"
@@ -1464,6 +1465,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 		semaphore && !Dx12ShimFenceReached(value), false);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
+		RenderTrace::Span submit("Vulkan.Submit", UINT64(queue), count);
 		result = next_QueueSubmit(queue)(queue, count, driver_submits, fence);
 	}
 	bool counted = false;
@@ -1519,6 +1521,7 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 	submits = VkGpuTimingSubmit2(queue, count, submits);
 	{
 		Profiling::Spike::Scope::Paused driver(spike);
+		RenderTrace::Span submit("Vulkan.Submit2", UINT64(queue), count);
 		result = next_QueueSubmit2(queue)(queue, count, submits, fence);
 	}
 	if (result == VK_SUCCESS && native_dispatch(queue)) {

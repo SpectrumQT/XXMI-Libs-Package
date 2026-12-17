@@ -7,6 +7,7 @@
 #include "vk/VkHooks.h"
 #include "desktop/Channel.h"
 #include "HookSupport.h"
+#include "RenderTrace.h"
 
 HINSTANCE migoto_handle;
 
@@ -361,10 +362,12 @@ BOOL WINAPI DllMain(
 
 			Dx12HookExports();
 			VkHookExports();
+			RenderTrace::attach();
 
 			break;
 
 		case DLL_PROCESS_DETACH:
+			RenderTrace::detach();
 			// At process exit wait hooks remain installed while other DLLs
 			// detach, even after the profiler's static storage is destroyed.
 			if (lpvReserved)

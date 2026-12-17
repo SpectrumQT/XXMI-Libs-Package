@@ -69,6 +69,7 @@ struct GameImage {
 	const GameFormat *format;
 	ID3D11ShaderResourceView *srv = nullptr;
 	ID3D11ShaderResourceView *object = nullptr;
+	IUnknownFixture *rtv = nullptr, *dsv = nullptr;
 #ifdef SCOPED_GAME_IMAGES
 	ID3D11ShaderResourceView *fixture_view = nullptr;
 #ifdef RESOURCE_STAMPS

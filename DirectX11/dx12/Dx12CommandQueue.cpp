@@ -1,5 +1,6 @@
 #include "../Globals.h"
 #include "../ShaderStats.h"
+#include "../RenderTrace.h"
 #include "Dx12CommandQueue.h"
 
 #include <algorithm>
@@ -319,6 +320,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		if (upload_list)
 			lists[-1] = upload_list;
 		Dx12TimedExecution timed(mOrig, false, upload_list ? lists - 1 : lists, NumCommandLists + (upload_list ? 1 : 0));
+		RenderTrace::Span submit("DX12.Submit", UINT64(mOrig), timed.count);
 		mOrig->ExecuteCommandLists(timed.count, timed.lists);
 	}
 	std::vector<Dx12DHashRequest> requests;

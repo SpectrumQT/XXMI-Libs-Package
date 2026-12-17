@@ -1,5 +1,6 @@
 #include "VkBlockSpace.h"
 #include "../ShaderStats.h"
+#include "../RenderTrace.h"
 #include "VkDrawPath.h"
 #include "VkTextureDHash.h"
 
@@ -6254,6 +6255,7 @@ static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<I
 
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_MOD_PIPELINE, L"vkCreateGraphicsPipelines");
 	ShaderStats::Timer timer(ShaderStats::driver);
+	RenderTrace::Span driver("Vulkan.DriverPSO", UINT64(recipe));
 	if (api.CreateGraphicsPipelines(mods_device, VK_NULL_HANDLE, 1, &info, NULL, &variant) != VK_SUCCESS)
 		return VK_NULL_HANDLE;
 	return variant;
@@ -8463,6 +8465,7 @@ static std::unordered_map<PatchedShaderKey, std::shared_ptr<PatchedShader>, Patc
 struct PatchJob {
 	std::shared_ptr<SpirvShaderPlan> plan;
 	LONGLONG queued;
+	LONGLONG trace_queued;
 	UINT generation;
 	unsigned config;
 	// Of the shader, or for a pipeline that of a patched shader of it
@@ -8569,15 +8572,21 @@ static void patch_shader_job(PatchJob &job)
 			// Cached shaders omit the text needed for vk_dump_hashes.
 			if (key.groups) {
 				cache = std::make_unique<SpirvPatchCache>(std::move(key));
-				if (!dump)
+				if (!dump) {
+					RenderTrace::Span cache_read("Vulkan.ShaderCache", job.hash, job.stage);
 					cached = cache->load(&outcome, &patched);
+					cache_read.result = cached ? "hit" : "miss";
+				}
 			}
 		}
 		if (!cached) {
 			ShaderStats::Timer timer(ShaderStats::patch);
+			RenderTrace::Span patch("Vulkan.ShaderPatch", job.hash, job.stage);
 			outcome = SpirvPatchShader(job.code->data(), job.code->size(), dx12_stage_names[job.stage],
 				job.entry.empty() ? NULL : job.entry.c_str(), candidates, &job.declarations, job.shader->materials, job.ini_params,
 				dump, &patched, &why);
+			patch.result = outcome == SpirvPatchOutcome::PATCHED ? "patched" :
+				outcome == SpirvPatchOutcome::FAILED ? "failed" : "no match";
 		}
 	}
 	if (dump)
@@ -8733,6 +8742,9 @@ static void CALLBACK patch_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 		patch_jobs.pop_front();
 		ReleaseSRWLockExclusive(&patch_lock);
 		ShaderStats::queue_wait.elapsed(job.queued);
+		RenderTrace::record(job.trace_queued, "Vulkan.QueueDelay", job.hash);
+		RenderTrace::Span worker(job.pipeline ? "Vulkan.PreparePSO" : "Vulkan.PrepareShader",
+			job.hash, job.pipeline ? UINT64(job.recipe.get()) : job.stage);
 		if (job.pipeline)
 			patch_pipeline_job(job);
 		else
@@ -8753,6 +8765,7 @@ static bool queue_patch_job(PatchJob &&job)
 		patch_worker_running = true;
 	}
 	job.queued = ShaderStats::now();
+	job.trace_queued = RenderTrace::now();
 	patch_jobs.push_back(std::move(job));
 	return true;
 }
@@ -8777,8 +8790,9 @@ static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, con
 	auto &recent = materials.any() ? plan->last : plan->base;
 	const bool single = !layout->single_entry.empty() && entry == layout->single_entry;
 	if (single && recent && recent->materials == materials && !recent->retired.load()) {
-		if (ShaderStats::enabled.load(std::memory_order_relaxed) && (recent->state == PATCH_READY || recent->state == PATCH_NO_MATCH))
-			ShaderStats::memory_hits.add();
+		if ((ShaderStats::enabled.load(std::memory_order_relaxed) || RenderTrace::enabled()) &&
+		    (recent->state == PATCH_READY || recent->state == PATCH_NO_MATCH))
+			RenderTrace::regex_memory_hit();
 		return recent;
 	}
 	ShaderStats::patch_probes.add();
@@ -8793,8 +8807,9 @@ static std::shared_ptr<PatchedShader> patched_shader(UINT64 hash, int stage, con
 	if (shader) {
 		if (single)
 			recent = shader;
-		if (ShaderStats::enabled.load(std::memory_order_relaxed) && (shader->state == PATCH_READY || shader->state == PATCH_NO_MATCH))
-			ShaderStats::memory_hits.add();
+		if ((ShaderStats::enabled.load(std::memory_order_relaxed) || RenderTrace::enabled()) &&
+		    (shader->state == PATCH_READY || shader->state == PATCH_NO_MATCH))
+			RenderTrace::regex_memory_hit();
 		return shader;
 	}
 

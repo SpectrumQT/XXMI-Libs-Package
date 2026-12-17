@@ -81,6 +81,9 @@ a changed key, eviction or an I/O error.
 
 ## Timing
 
+Use the [ETW frame analyzer](etw/README.md) to record CPU scheduling,
+GPU activity, display intervals and XXMI shader work in one trace.
+
 To profile shader work on D3D11, D3D12 or Vulkan, set `shader_cache_stats = 1`
 and `log_level = info` in `[Logging]`. The log gives cumulative counts and CPU
 times through frame 4 and every 300 frames. Patch time includes nested compiler

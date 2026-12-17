@@ -28,6 +28,7 @@
 #include "util.h"
 #include "globals.h"
 #include "profiling.h"
+#include "RenderTrace.h"
 #include <DirectXTex.h>
 #include "dx12/ShimDevice.h"
 #include "vk/VkDrawPath.h"
@@ -1871,10 +1872,12 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer, bool
 
 	FileContents file;
 	const wchar_t *kind = buffer ? L"buffer" : L"texture";
+	RenderTrace::Span load(buffer ? "Resource.Buffer" : "Resource.Texture");
 	if (!file.open(filename.c_str())) {
 		LogOverlayW(LOG_WARNING, L"Failed to load custom %ls resource %ls: %d\n", kind, strip_long_path_prefix(filename).c_str(), file.error);
 		return nullptr;
 	}
+	load.value = file.identity.size;
 	if (buffer && file.identity.size > UINT_MAX) {
 		LogOverlayW(LOG_WARNING, L"Custom buffer resource %ls is too large\n", strip_long_path_prefix(filename).c_str());
 		return nullptr;

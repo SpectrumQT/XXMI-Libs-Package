@@ -1,6 +1,7 @@
 #include "profiling.h"
 #include "ShaderCache.h"
 #include "ShaderStats.h"
+#include "RenderTrace.h"
 #include "globals.h"
 #include "dx12/Bridge.h"
 #include "WaitTiming.h"
@@ -11,6 +12,8 @@
 
 void ShaderStats::report(unsigned frame)
 {
+	if (auto start = RenderTrace::now())
+		RenderTrace::record(start, "Shader.MemoryHits", frame, RenderTrace::regex_hits.exchange(0, std::memory_order_relaxed));
 	if (!enabled.load(std::memory_order_relaxed) || (frame > 4 && frame % 300))
 		return;
 	LARGE_INTEGER frequency;

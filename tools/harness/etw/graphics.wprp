@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="XXMI">
+  <Profiles>
+    <EventCollector Id="RenderCollector" Name="XXMI render events">
+      <BufferSize Value="64"/>
+      <Buffers Value="128"/>
+    </EventCollector>
+    <EventProvider Id="Render" Name="d1bd9d26-2fd1-408a-9eaa-570ab0e3465c" Level="4"/>
+    <EventProvider Id="D3D9" Name="Microsoft-Windows-D3D9">
+      <Keywords>
+        <Keyword Value="0x2"/>
+      </Keywords>
+    </EventProvider>
+    <Profile Id="XXMI.Verbose.File" Name="XXMI" Description="XXMI render spans and D3D9 events" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <EventCollectorId Value="RenderCollector">
+          <EventProviders>
+            <EventProviderId Value="Render"/>
+            <EventProviderId Value="D3D9"/>
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

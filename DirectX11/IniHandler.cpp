@@ -1,5 +1,6 @@
 #include "IniSections.h"
 #include "ShaderStats.h"
+#include "RenderTrace.h"
 #include "ResourceLoading.h"
 #include "ShaderCache.h"
 
@@ -6620,6 +6621,7 @@ bool ReloadConfig(HackerDevice *device)
 {
 	auto start = std::chrono::high_resolution_clock::now();
 	Profiling::Spike::Scope spike(Profiling::Spike::CONFIG_RELOAD, L"ReloadConfig");
+	RenderTrace::Span reload("Config.Reload");
 
 	HackerContext *mHackerContext = device->GetHackerContext();
 
@@ -6674,7 +6676,9 @@ bool ReloadConfig(HackerDevice *device)
 
 		// Parse d3dx.ini and all includes.
 		const auto previous_cache_flags = G->cache_resource_data;
+		reload.id = shader_regex_hash;
 		LoadConfigFile(true);
+		reload.value = shader_regex_hash;
 		unsaved_user_config.reset();
 		if (previous_cache_flags != G->cache_resource_data) {
 			CriticalSectionGuard(&G->mResourcesLock);

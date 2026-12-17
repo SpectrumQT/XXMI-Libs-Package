@@ -138,6 +138,7 @@
     <ClCompile Include="Override.cpp" />
     <ClCompile Include="GpuWatch.cpp" />
     <ClCompile Include="profiling.cpp" />
+    <ClCompile Include="RenderTrace.cpp" />
     <ClCompile Include="SlotCache.cpp" />
     <ClCompile Include="BindHazards.cpp" />
     <ClCompile Include="ResourceHash.cpp" />
@@ -243,6 +244,7 @@
     <ClInclude Include="Override.h" />
     <ClInclude Include="GpuWatch.h" />
     <ClInclude Include="profiling.h" />
+    <ClInclude Include="RenderTrace.h" />
     <ClInclude Include="SlotCache.h" />
     <ClInclude Include="BindHazards.h" />
     <ClInclude Include="ResourceHash.h" />

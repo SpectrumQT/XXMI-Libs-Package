@@ -25,6 +25,7 @@
 #include "../profiling.h"
 #include "../ShaderCache.h"
 #include "../ShaderStats.h"
+#include "../RenderTrace.h"
 
 const char *const dx12_stage_names[DX12_STAGE_COUNT] = { "vs", "ps", "gs", "hs", "ds", "cs" };
 
@@ -1234,6 +1235,7 @@ struct PipelineJob {
 	ComPtr<ID3D12DeviceChild> owner;
 	unsigned generation;
 	LONGLONG queued;
+	LONGLONG trace_queued;
 };
 
 std::mutex prepare_lock;
@@ -1258,6 +1260,8 @@ void CALLBACK prepare_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 		auto info = job.info.lock();
 		if (!info)
 			continue;
+		RenderTrace::record(job.trace_queued, "DX12.QueueDelay", UINT64(info.get()));
+		RenderTrace::Span worker("DX12.Worker", UINT64(info.get()));
 		ShaderRegexConfigRead config;
 		if (job.generation != custom_shaders_generation.load() || !shader_regex_dxil_groups)
 			continue;
@@ -1286,7 +1290,7 @@ bool queue_pipeline(const std::shared_ptr<Dx12PipelineInfo> &info, ID3D12DeviceC
 	}
 	preparing_pipelines = true;
 	info->queued_generation = generation;
-	prepare_queue.push_back({info, owner, generation, ShaderStats::now()});
+	prepare_queue.push_back({info, owner, generation, ShaderStats::now(), RenderTrace::now()});
 	return true;
 }
 }
@@ -1733,6 +1737,7 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 		if (!failed) {
 			Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"a pipeline of the game with a mod's input layout");
 			Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
+			RenderTrace::Span driver("DX12.DriverPSO", UINT64(info));
 			hr = device->CreateGraphicsPipelineState(desc, IID_PPV_ARGS(&pipeline));
 		}
 	} else {
@@ -1844,6 +1849,7 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 
 			Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"a pipeline of the game with a mod's input layout");
 			Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
+			RenderTrace::Span driver("DX12.DriverPSO", UINT64(info));
 			hr = device2->CreatePipelineState(&desc, IID_PPV_ARGS(&pipeline));
 		}
 		if (device2)
@@ -1917,12 +1923,15 @@ ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Dev
 			return pipeline;
 		}
 		ShaderStats::Timer wait(ShaderStats::draw_wait);
+		RenderTrace::Span waiting("DX12.PipelineWait", UINT64(info), key);
 		SleepConditionVariableSRW(&info->variant_ready, &info->variants_lock, INFINITE, 0);
 	}
 	variants.push_back({key, nullptr, true});
 	ReleaseSRWLockExclusive(&info->variants_lock);
 
+	RenderTrace::Span creation(preparing ? "DX12.PreparePSO" : "DX12.DrawPSO", UINT64(info), key);
 	auto pipeline = make_variant(info, device, variant, why_failed, retry_patch, preparing);
+	creation.result = pipeline ? "created" : retry_patch ? "retry" : "failed";
 
 	AcquireSRWLockExclusive(&info->variants_lock);
 	auto entry = std::ranges::find(variants, key, &Dx12PipelineInfo::Variant::key);

@@ -11,6 +11,8 @@ threads and the GPU can limit a frame while a thread here is far from busy.
 """
 import argparse
 import collections
+import csv
+from dataclasses import dataclass, field
 import os
 import re
 import subprocess
@@ -129,17 +131,53 @@ def account_sample(thread, frames, count):
         thread.groups['other calls out in commands'] += count
 
 
-def parse(trace, process, pdb, symcache):
+@dataclass(slots=True)
+class Span:
+    start: int
+    end: int
+    tid: int
+    name: str
+    object_id: int = 0
+    value: int = 0
+    result: str = ''
+
+
+@dataclass
+class Timeline:
+    pid: int
+    spans: list[Span] = field(default_factory=list)
+    off_cpu: list[Span] = field(default_factory=list)
+    samples: list[tuple[int, int, str, int]] = field(default_factory=list)
+    presents: dict[tuple[int, int], int] = field(default_factory=dict)
+
+
+def parse(trace, process, pdb, symcache, timeline=None):
     env = dict(os.environ)
-    if pdb:
-        env['_NT_SYMBOL_PATH'] = pdb
+    env['_NT_SYMBOL_PATH'] = os.pathsep.join(filter(None, (str(pdb or symcache), env.get('_NT_SYMBOL_PATH'))))
     env['_NT_SYMCACHE_PATH'] = symcache
-    # -tle and -tti: a loaded system loses some events, which only thins the samples
-    xperf = subprocess.Popen([XPERF, '-tle', '-tti', '-i', trace, '-symbols', '-a', 'dumper', '-stacktimeshifting'],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
-    needle = (' ' + process + ' (').encode('ascii', 'replace')
+    command = [XPERF, '-tle', '-tti', '-i', trace, '-symbols', '-a', 'dumper', '-stacktimeshifting']
+    with subprocess.Popen(command, stdout=subprocess.PIPE, env=env) as xperf:
+        try:
+            data = read_events(xperf.stdout, process, timeline)
+        except BaseException:
+            xperf.kill()
+            raise
+        if xperf.wait():
+            raise subprocess.CalledProcessError(xperf.returncode, command)
+        return data
+
+
+def read_events(lines, process, timeline=None):
+    needle = (str(timeline.pid) + ')' if timeline else process + ' (').casefold()
+
+    def matches(name):
+        if timeline:
+            return name.rpartition('(')[2].strip() == needle
+        return name.strip().casefold().startswith(needle)
+
     phases = []
     current = None
+    marker = None
     state = None
     stack = []
     lost = None
@@ -149,24 +187,28 @@ def parse(trace, process, pdb, symcache):
         nonlocal state, stack
         if state is None:
             return
-        kind, phase, tid, extra, count = state
-        frames = [frame_parts(f) for f in stack]
-        thread = phase.thread(tid)
+        kind, phase, tid, at, count = state
+        location = next((f for f in stack if f.lower().startswith(OWN + '!')), None)
         if kind == 'sample':
-            account_sample(thread, frames, count)
-        elif frames:
-            for image, function in frames:
-                if image == OWN:
-                    extra[tid] = function
-                    break
+            if timeline:
+                leaf = stack[0] if stack else '(no stack)'
+                label = location + ' → ' + leaf if location and location != leaf else leaf
+                timeline.samples.append((at, tid, label, count))
             else:
-                extra[tid] = frames[0][0]
+                account_sample(phase.thread(tid), [frame_parts(f) for f in stack], count)
+        else:
+            switched_out[tid] = location or (stack[0] if stack else '(no stack)')
         state = None
         stack = []
 
     out_at = {}
     switched_out = {}
-    for raw in xperf.stdout:
+    present_events = (b'Microsoft-Windows-DXGI/Present/win:Start,',
+                      b'Microsoft-Windows-DXGI/PresentMultiplaneOverlay/win:Start,',
+                      b'Microsoft-Windows-D3D9/Present/win:Start,')
+    target = needle.encode('utf-8')
+    graphics = (b'XXMI.Render/RenderSpan/', *present_events)
+    for raw in lines:
         line = raw.lstrip()
         if line.startswith(b'Stack,'):
             if state is not None:
@@ -175,30 +217,46 @@ def parse(trace, process, pdb, symcache):
             continue
         if state is not None:
             flush()
-        if line.startswith(b'SampledProfile,'):
-            if current is None or needle not in raw:
+        if timeline and line.startswith(graphics):
+            if target not in raw:
+                continue
+            fields = next(csv.reader([line.decode('utf-8', 'replace')], skipinitialspace=True))
+            if not matches(fields[2]):
+                continue
+            at, tid = int(fields[1]), int(fields[3])
+            if line.startswith(b'XXMI.Render/'):
+                name, key, value, duration, result = fields[-5:]
+                timeline.spans.append(Span(at - int(duration), at, tid, name, int(key), int(value), result))
+            else:
+                timeline.presents[at, int(fields[9], 0)] = tid
+        elif line.startswith(b'SampledProfile,'):
+            if (not timeline and current is None) or target not in raw.lower():
                 continue
             fields = raw.decode('utf-8', 'replace').split(',', 4)
-            if fields[1].strip() == 'TimeStamp':
+            if not matches(fields[2]):
                 continue
-            state = ('sample', current, int(fields[3]), None, int(raw.rsplit(b',', 2)[1]))
+            state = ('sample', current, int(fields[3]), int(fields[1]), int(raw.rsplit(b',', 2)[1]))
             stack = []
         elif line.startswith(b'CSwitch,'):
-            if current is None or needle not in raw:
+            if (not timeline and current is None) or target not in raw.lower():
                 continue
             fields = raw.decode('utf-8', 'replace').split(',')
             if fields[1].strip() == 'TimeStamp':
                 continue
             at, new_process, new_tid = int(fields[1]), fields[2], int(fields[3])
             old_process, old_tid = fields[8], int(fields[9])
-            if process + ' (' in new_process and new_tid in out_at:
-                wait_us = at - out_at.pop(new_tid)
-                thread = current.thread(new_tid)
-                thread.wait_us += wait_us
-                thread.waits[switched_out.get(new_tid, '(no stack)')] += wait_us
-            if process + ' (' in old_process:
+            if matches(new_process) and new_tid in out_at:
+                start = out_at.pop(new_tid)
+                label = switched_out.pop(new_tid, '(no stack)')
+                if timeline:
+                    timeline.off_cpu.append(Span(start, at, new_tid, label))
+                else:
+                    thread = current.thread(new_tid)
+                    thread.wait_us += at - start
+                    thread.waits[label] += at - start
+            if matches(old_process):
                 out_at[old_tid] = at
-                state = ('switch', current, old_tid, switched_out, 0)
+                state = ('switch', current, old_tid, at, 0)
                 stack = []
         elif line.startswith(b'ProfileFreq-SetInterval,'):
             fields = raw.decode('utf-8', 'replace').split(',')
@@ -207,21 +265,27 @@ def parse(trace, process, pdb, symcache):
                 sample_ms = int(fields[5]) / 10000
         elif line.startswith(b'Mark,'):
             fields = raw.decode('utf-8', 'replace').split(',', 2)
-            found = re.search(r'xxmi-phase-(start|end) (\S+)', fields[2])
+            found = re.search(r'xxmi-phase-(start|end) ([\w.-]+)', fields[2])
             if found:
                 at = int(fields[1])
                 if found[1] == 'start':
-                    current = Phase(found[2])
-                    current.start = at
-                    phases.append(current)
-                elif current is not None:
-                    current.end = at
-                    current = None
+                    marker = Phase(found[2])
+                    marker.start = at
+                    phases.append(marker)
+                elif marker is not None and marker.name == found[2]:
+                    marker.end = at
+                    marker = None
+                elif timeline:
+                    raise ValueError(f'No matching start marker for phase {found[2]}. Check for dropped ETW events.')
+                if not timeline:
+                    current = marker
+                    out_at.clear()
+                    switched_out.clear()
         elif line.startswith(b'OS Version:'):
-            found = re.search(rb'Events Lost: (\d+)', raw)
-            if found:
-                lost = int(found[1])
-    xperf.wait()
+            losses = re.findall(rb'(?:Events Lost|Buffers lost): (\d+)', raw, re.I)
+            if losses:
+                lost = max(lost or 0, *map(int, losses))
+    flush()
     return phases, lost, sample_ms
 
 
@@ -276,11 +340,10 @@ def main():
     parser.add_argument('--frame-ms', default='', help='frame time of each phase from the spike log: on=12.4,off=8')
     args = parser.parse_args()
     frame_ms = {k: float(v) for k, v in (p.split('=') for p in args.frame_ms.split(',') if p)}
-    symcache = os.path.join(tempfile.gettempdir(), 'xxmi-etw-symcache')
-    os.makedirs(symcache, exist_ok=True)
-    phases, lost, sample_ms = parse(args.trace, args.process, args.pdb, symcache)
+    with tempfile.TemporaryDirectory(prefix='xxmi-etw-') as symcache:
+        phases, lost, sample_ms = parse(args.trace, args.process, args.pdb, symcache)
     if lost:
-        print('Events lost by the trace: %d' % lost)
+        print('Trace lost events or buffers (largest reported count: %d)' % lost)
     if not phases:
         print('no phases found: is this a trace of capture.ps1?', file=sys.stderr)
         return 1

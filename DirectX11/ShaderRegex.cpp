@@ -3,6 +3,7 @@
 #include "ShaderPatch.h"
 #include "ShaderCompatibility.generated.h"
 #include "ShaderStats.h"
+#include "RenderTrace.h"
 #include "CommandList.h"
 #include "IniHandler.h"
 #include "globals.h" // For ShaderOverride FIXME: This should be in a separate header
@@ -1106,6 +1107,8 @@ static bool load_shader_regex_cache(UINT64 hash, const wchar_t *type, ID3DBlob *
 		return false;
 	const auto &candidates = candidates_for(result->model);
 	auto file = shader_regex_file(hash, type, original->GetBufferPointer(), original->GetBufferSize(), candidates);
+	RenderTrace::Span cache_read("DX11.ShaderCache", hash);
+	cache_read.result = "miss";
 	if (!file.load(result->patched_bytecode, result->match_ids, candidates.groups.size()))
 		return false;
 	result->patched = !result->patched_bytecode.empty();
@@ -1133,6 +1136,7 @@ static bool load_shader_regex_cache(UINT64 hash, const wchar_t *type, ID3DBlob *
 			return group.inference == ShaderRegexGroup::MatrixProduct || (group.needs_guard_source() && !group.guard_source);
 		}))
 		observe_shader_sources(candidates, *result, original->GetBufferPointer(), original->GetBufferSize());
+	cache_read.result = "hit";
 	ShaderStats::disk_hits.add();
 	return true;
 }
@@ -1413,7 +1417,11 @@ static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *type, cons
 		ShaderRegexResult *result)
 {
 	const auto &candidates = candidates_for(result->model);
-	if (!build_shader_regex_result(hash, type, data, size, candidates, result))
+	const auto start = RenderTrace::now();
+	const bool success = build_shader_regex_result(hash, type, data, size, candidates, result);
+	RenderTrace::record(start, "DX11.ShaderPatch", hash, size,
+		!success ? "failed" : result->patched ? "patched" : "unchanged");
+	if (!success)
 		return false;
 	if (G->CACHE_SHADERS && G->SHADER_CACHE_PATH[0] && ShaderCache::fxc_identity()) {
 		std::vector<BYTE> code;
@@ -1493,6 +1501,7 @@ enum class ShaderRegexJobStatus {
 // every shader of that hash, until the ShaderRegex sections change:
 struct ShaderRegexJob {
 	LONGLONG queued = 0;
+	LONGLONG trace_queued = 0;
 	uint64_t id = 0;
 	ShaderRegexJobState state = ShaderRegexJobState::QUEUED;
 	bool urgent = false;
@@ -1657,6 +1666,7 @@ static DWORD WINAPI shader_regex_thread(void *param)
 				j.wake.wait(lock);
 
 			ShaderStats::queue_wait.elapsed(job->queued);
+			RenderTrace::record(job->trace_queued, "DX11.QueueDelay", hash);
 			job->state = ShaderRegexJobState::RUNNING;
 			id = job->id;
 			shader_type = job->shader_type;
@@ -1670,6 +1680,7 @@ static DWORD WINAPI shader_regex_thread(void *param)
 			device->AddRef();
 		}
 
+		RenderTrace::Span worker("DX11.Worker", hash);
 		if (!have_result) {
 			AcquireSRWLockShared(&shader_regex_config_lock);
 			have_result = prepare_shader_regex_result(hash, shader_type.c_str(), bytecode, cache_checked, &result);
@@ -1677,6 +1688,7 @@ static DWORD WINAPI shader_regex_thread(void *param)
 		}
 
 		if (have_result && result.patched) {
+			RenderTrace::Span driver("DX11.DriverShader", hash, result.patched_bytecode.size());
 			shader = create_patched_shader(device, shader_type, NULL, result.patched_bytecode);
 			if (!shader)
 				LogInfo("    *** Creating replacement shader for %S %016I64x failed\n", shader_type.c_str(), hash);
@@ -1737,6 +1749,7 @@ static bool queue_shader_regex_job(ShaderRegexJobs &j, UINT64 hash, const wchar_
 
 	ShaderRegexJob *job = &j.jobs[hash];
 	job->queued = ShaderStats::now();
+	job->trace_queued = RenderTrace::now();
 	job->id = j.next_id++;
 	job->urgent = urgent;
 	job->shader_type = shader_type;
@@ -1772,6 +1785,7 @@ static bool await_shader_regex_job(ShaderRegexJobs &j, std::unique_lock<std::mut
 	if (shader_regex_background_mode != 2)
 		return true;
 	ShaderStats::Timer timer(ShaderStats::draw_wait);
+	RenderTrace::Span waiting("DX11.ShaderWait", hash);
 
 	j.done.wait(lock, [&] {
 		auto i = j.jobs.find(hash);
@@ -1927,7 +1941,7 @@ static ShaderRegexResult* resolve_shader_regex(ID3D11Device *device, OriginalSha
 		if (stored != shader_regex_results.end()) {
 			ShaderRegexResult *r = &stored->second;
 			if (valid_shader_regex_result(*r, shader_type)) {
-				ShaderStats::memory_hits.add();
+				RenderTrace::regex_memory_hit();
 				return r;
 			}
 
@@ -2008,6 +2022,7 @@ static bool create_shader_regex_replacement(ID3D11Device *device, OriginalShader
 	if (!replacement) {
 		if (result->patched_bytecode.empty() && !restore_patched_bytecode(orig_info, result))
 			return false;
+		RenderTrace::Span driver("DX11.DriverShader", orig_info->hash, result->patched_bytecode.size());
 		replacement = create_patched_shader(device, orig_info->shaderType, orig_info->linkage, result->patched_bytecode);
 	}
 

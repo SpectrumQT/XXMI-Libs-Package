@@ -53,43 +53,28 @@ GIMI/
 
 Do not copy the DLLs into `Mods`, the game directory, or the launcher's package cache.
 
-#### RabbitFX material profiles
+#### DX11 mods on DX12 and Vulkan
 
-For [native RabbitFX compatibility](ini-language-extensions/materials/README.md#rabbitfx-compatibility),
-download one ZIP from the **same release** as `d3d11.dll`. This also works with a
-manually installed runtime in Nahida Desktop. Skip this step if you already
-have a managed copy or want to keep the original RabbitFX implementation.
+The x64 DLL translates supported D3D11 ShaderRegex replacements for
+ZZMI and WWMI on D3D12 and EFMI on Vulkan. Follow the runtime installation
+steps above and keep the importer Core and the character mod.
 
-| Importer | Release asset |
-| --- | --- |
-| EFMI | `NativeMaterials-EFMI.zip` |
-| WWMI | `NativeMaterials-WWMI.zip` |
-| ZZMI | `NativeMaterials-ZZMI.zip` |
+1. Install the original DX11 dependencies required by the mod, including
+   RabbitFX or KatFX when requested. Keep one enabled copy of each provider.
+   Restore the original if a previous installation used a virtual provider.
+2. Back up obsolete add-ons. Disable the old NativeMaterials directory
+   and remove any explicit include pointing to it. Disable the old ZZMI
+   DX12 Compatibility adapter as well. Skip the RabbitFX
+   replacements in API-specific packages. Preserve any unrelated files
+   your mod uses. The DLL no longer reads the adapter settings
+   `rabbitfx_compatibility` and `material_profile`.
+3. Restart the game after replacing the DLL or changing graphics APIs.
+   After changing an INI, reload with F10 and check the character again.
+   Toggle the mod off and on. Check that textures and effects stop on
+   other characters, in menus and on later draws.
 
-Extract directly into the importer's **Mods** directory. For EFMI the files are
-
-```text
-Mods/NativeMaterials/EFMI.ini
-Mods/NativeMaterials/RabbitFXProfiles.ini
-Mods/NativeMaterials/TexturePolicy.ini
-```
-
-Keep existing RabbitFX and character mods. Leave `material-profiles.json` on
-the release page. It is for installers. Press **F10** to reload INIs after
-changing only the profile. Restart the game after replacing the DLL.
-
-When updating, move the previous profile folder outside the included directories
-before extracting its replacement. Keep any custom rules separately. Install
-only one copy, including any profiles you previously copied from the source
-tree. To undo the manual installation, move that folder out of `Mods` and
-reload. If you have the original RabbitFX installed, setting
-`rabbitfx_compatibility = off` under `[Rendering]` also disables conversion.
-
-If textures are unchanged, inspect the `RabbitFX:` messages in the info log.
-Check that the importer matches the ZIP, the three INIs are enabled, and the
-installed RabbitFX version is supported. A successful conversion identifies
-the active profile. Individual shader passes can still require [local texture
-rules](ini-language-extensions/materials/README.md#per-mod-rabbitfx-textures).
+See [DX11 shader compatibility](unified-shader.md) for tested configurations,
+diagnostic steps and known limits.
 
 ### 4. Verify the loaded DLL
 

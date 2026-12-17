@@ -596,7 +596,8 @@ public:
 	CustomShader();
 	~CustomShader();
 
-	bool compile(char type, const wchar_t *filename, const wstring &namespace_path);
+	bool set_source(char type, const wchar_t *filename, const wstring &namespace_path);
+	static void compile_all(bool parallel, std::unordered_set<CustomShader*> &failed);
 	static void prune_compile_cache();
 	static void prepare_dxc_shaders();
 	void substantiate(ID3D11Device *mOrigDevice);

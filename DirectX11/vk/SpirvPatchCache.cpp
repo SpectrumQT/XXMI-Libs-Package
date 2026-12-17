@@ -69,7 +69,7 @@ SpirvPatchCache::SpirvPatchCache(SpirvPatchCacheKey input)
 		uint32_t(key.stage), key.source_size})
 {}
 
-bool SpirvPatchCache::load(SpirvPatchOutcome *outcome, SpirvPatched *patched, std::string *groups)
+bool SpirvPatchCache::load(SpirvPatchOutcome *outcome, SpirvPatched *patched)
 {
 	std::vector<BYTE> data;
 	std::vector<uint32_t> indices;
@@ -85,7 +85,7 @@ bool SpirvPatchCache::load(SpirvPatchOutcome *outcome, SpirvPatched *patched, st
 		return false;
 	payload = payload.subspan(header.entry_bytes);
 	if (header.outcome == uint32_t(SpirvPatchOutcome::NO_MATCH)) {
-		if (header.code_words || header.set_words || header.declaration_count)
+		if (header.code_words || header.set_words || header.declaration_count || header.groups_bytes)
 			return false;
 	} else if (header.outcome != uint32_t(SpirvPatchOutcome::PATCHED) || !header.code_words)
 		return false;
@@ -106,19 +106,30 @@ bool SpirvPatchCache::load(SpirvPatchOutcome *outcome, SpirvPatched *patched, st
 		uint32_t fields[2];
 		take(payload, std::span(fields));
 		auto kind = SpirvDeclarationKind(fields[0]);
-		if (!((kind == SpirvDeclarationKind::TEXTURE2D && fields[1] < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+		const SpirvDeclaration declaration{kind, fields[1]};
+		if (!((declaration.srv() && fields[1] < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			|| (kind == SpirvDeclarationKind::RAW_UAV_READ && fields[1] < D3D11_1_UAV_SLOT_COUNT)
 			|| (kind == SpirvDeclarationKind::SAMPLER && fields[1] < D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT)
 			|| (kind == SpirvDeclarationKind::INI_PARAMS && fields[1] == uint32_t(G->IniParamsReg))))
 			return false;
-		made.declarations.push_back({kind, fields[1]});
+		made.declarations.push_back(declaration);
 	}
-	groups->assign(reinterpret_cast<const char*>(payload.data()), header.groups_bytes);
+	while (!payload.empty()) {
+		uint32_t length;
+		if (payload.size() < sizeof(length))
+			return false;
+		take(payload, std::span(&length, 1));
+		if (!length || length > payload.size() / sizeof(wchar_t))
+			return false;
+		auto &name = made.groups.emplace_back(length, L'\0');
+		take(payload, std::span(name));
+	}
 	*outcome = SpirvPatchOutcome(header.outcome);
 	*patched = std::move(made);
 	return true;
 }
 
-std::vector<BYTE> SpirvPatchCache::encode(SpirvPatchOutcome outcome, const SpirvPatched &patched, const std::string &groups) const
+std::vector<BYTE> SpirvPatchCache::encode(SpirvPatchOutcome outcome, const SpirvPatched &patched) const
 {
 	std::vector<BYTE> data(sizeof(Header));
 	Header header = {};
@@ -127,7 +138,6 @@ std::vector<BYTE> SpirvPatchCache::encode(SpirvPatchOutcome outcome, const Spirv
 	header.ini_params = key.ini_params;
 	header.outcome = std::to_underlying(outcome);
 	header.entry_bytes = (uint32_t)key.entry.size();
-	header.groups_bytes = (uint32_t)groups.size();
 	append(data, std::span(key.entry));
 	if (outcome == SpirvPatchOutcome::PATCHED) {
 		header.code_words = (uint32_t)patched.code.size();
@@ -143,7 +153,13 @@ std::vector<BYTE> SpirvPatchCache::encode(SpirvPatchOutcome outcome, const Spirv
 			append(data, std::span(fields));
 		}
 	}
-	append(data, std::span(groups));
+	const auto start = data.size();
+	for (const auto &name : patched.groups) {
+		const auto length = static_cast<uint32_t>(name.size());
+		append(data, std::span(&length, 1));
+		append(data, std::span(name));
+	}
+	header.groups_bytes = static_cast<uint32_t>(data.size() - start);
 	memcpy(data.data(), &header, sizeof(header));
 	return data;
 }

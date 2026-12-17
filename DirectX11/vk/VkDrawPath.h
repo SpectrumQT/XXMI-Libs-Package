@@ -107,6 +107,8 @@ struct VkModsApi {
 	PFN_vkBindImageMemory BindImageMemory;
 	PFN_vkCreateImageView CreateImageView;
 	PFN_vkDestroyImageView DestroyImageView;
+	PFN_vkCreateBufferView CreateBufferView;
+	PFN_vkDestroyBufferView DestroyBufferView;
 	PFN_vkCreateCommandPool CreateCommandPool;
 	PFN_vkDestroyCommandPool DestroyCommandPool;
 	PFN_vkAllocateCommandBuffers AllocateCommandBuffers;
@@ -114,6 +116,10 @@ struct VkModsApi {
 	PFN_vkBeginCommandBuffer BeginCommandBuffer;
 	PFN_vkEndCommandBuffer EndCommandBuffer;
 	PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
+	PFN_vkCreateRenderPass CreateRenderPass;
+	PFN_vkDestroyRenderPass DestroyRenderPass;
+	PFN_vkCmdBeginRenderPass CmdBeginRenderPass;
+	PFN_vkCmdEndRenderPass CmdEndRenderPass;
 	PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage;
 	PFN_vkCmdFillBuffer CmdFillBuffer;
 	PFN_vkQueueSubmit QueueSubmit;
@@ -139,7 +145,7 @@ struct VkModsApi {
 // handle_properties is NULL for a device without VK_KHR_external_memory_win32,
 // which then shares no memory with the D3D12 device, and import_semaphore for
 // one without VK_KHR_external_semaphore_win32, which cannot wait for it
-void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api,
+void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api, bool fragment_stores,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore);
 void VkModsForgetDevice(VkDevice device);
 // Held shared by the thread that makes the pipelines of patched shaders while
@@ -194,6 +200,10 @@ void VkModsMemoryFreed(VkDeviceMemory memory);
 SRWLOCK* VkModsMapLock(VkDeviceMemory memory);
 
 void VkModsBeginCommands(VkCommandBuffer cmd);
+void VkModsRenderPass(VkDevice device, VkRenderPass pass, const VkRenderPassCreateInfo &info);
+void VkModsForgetRenderPass(VkDevice device, VkRenderPass pass);
+void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkSubpassContents contents);
+void VkModsDisablePassRestart(VkCommandBuffer cmd);
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds);
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline);
 bool VkSkipDispatch(VkCommandBuffer cmd);

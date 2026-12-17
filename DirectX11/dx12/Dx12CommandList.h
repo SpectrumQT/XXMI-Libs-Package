@@ -19,8 +19,10 @@ struct Dx12Transition {
 	LONG state;
 };
 
-struct Dx12RootConstant {
-	UINT parameter, offset, value;
+struct Dx12IndirectConstants {
+	static const GUID key;
+	UINT64 mask;
+	bool compute;
 };
 
 // Wraps every kind of list that is recorded through ID3D12GraphicsCommandList:
@@ -55,7 +57,6 @@ public:
 	UINT mResets;
 
 	Dx12CmdState mState;
-	std::vector<Dx12RootConstant> mComputeConstants;
 
 	// What mods had this list use, see Dx12ShimPin. Kept until the list is
 	// reset: a closed list may be executed more than once.

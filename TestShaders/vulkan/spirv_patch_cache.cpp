@@ -20,18 +20,17 @@ static void require(bool condition, const char *message)
 	}
 }
 
-static void save(const SpirvPatchCacheKey &key, SpirvPatchOutcome outcome, const SpirvPatched &patched, const std::string &groups)
+static void save(const SpirvPatchCacheKey &key, SpirvPatchOutcome outcome, const SpirvPatched &patched)
 {
 	SpirvPatchCache cache(key);
-	cache.file.save(cache.encode(outcome, patched, groups), {});
+	cache.file.save(cache.encode(outcome, patched), {});
 }
 
 static void require_rejected(const SpirvPatchCacheKey &key, const char *message)
 {
 	SpirvPatchOutcome outcome;
 	SpirvPatched patched;
-	std::string groups;
-	if (SpirvPatchCache(key).load(&outcome, &patched, &groups)) {
+	if (SpirvPatchCache(key).load(&outcome, &patched)) {
 		std::fprintf(stderr, "FAIL: %s\n", message);
 		std::exit(2);
 	}
@@ -41,17 +40,13 @@ static void require_round_trip(const SpirvPatchCacheKey &key, const SpirvPatched
 {
 	SpirvPatchOutcome outcome = SpirvPatchOutcome::FAILED;
 	SpirvPatched patched;
-	std::string groups;
-	save(key, SpirvPatchOutcome::PATCHED, expected, "fixture-group");
-	require(SpirvPatchCache(key).load(&outcome, &patched, &groups), "saved cache must load");
-	require(outcome == SpirvPatchOutcome::PATCHED && groups == "fixture-group",
+	save(key, SpirvPatchOutcome::PATCHED, expected);
+	require(SpirvPatchCache(key).load(&outcome, &patched), "saved cache must load");
+	require(outcome == SpirvPatchOutcome::PATCHED && patched.groups == expected.groups,
 		"outcome and group names must round-trip");
 	require(patched.code == expected.code && patched.set_words == expected.set_words,
 		"code and descriptor-set offsets must round-trip");
-	require(patched.declarations.size() == 1
-		&& patched.declarations[0].kind == expected.declarations[0].kind
-		&& patched.declarations[0].reg == expected.declarations[0].reg,
-		"declarations must round-trip");
+	require(patched.declarations == expected.declarations, "declarations must round-trip");
 }
 
 static void invalid_cache_path(const wchar_t *, const wchar_t *, const wchar_t *, unsigned, uintptr_t)
@@ -81,13 +76,12 @@ static void require_long_paths(const SpirvPatchCacheKey &key, const SpirvPatched
 		const auto &path = readable.file.filename();
 		HANDLE blocker = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
 		require(blocker != INVALID_HANDLE_VALUE, "block replacement at long path");
-		save(key, SpirvPatchOutcome::NO_MATCH, SpirvPatched(), "replacement");
+		save(key, SpirvPatchOutcome::NO_MATCH, SpirvPatched());
 		require(CloseHandle(blocker), "release replacement blocker");
 		SpirvPatchOutcome outcome;
 		SpirvPatched patched;
-		std::string groups;
-		require(readable.load(&outcome, &patched, &groups) && outcome == SpirvPatchOutcome::PATCHED
-			&& patched.code == expected.code && groups == "fixture-group", "failed save must preserve the existing cache");
+		require(readable.load(&outcome, &patched) && outcome == SpirvPatchOutcome::PATCHED
+			&& patched.code == expected.code && patched.groups == expected.groups, "failed save must preserve the existing cache");
 		readable.drop();
 		require(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES, "long cache path must remain deletable");
 		auto root = std::filesystem::path(path).parent_path().parent_path().parent_path();
@@ -121,7 +115,9 @@ int wmain(int argc, wchar_t **argv)
 	SpirvPatched expected;
 	expected.code = { 0x07230203, 0x00010000, 0, 5, 0 };
 	expected.set_words = { 3 };
-	expected.declarations = { { SpirvDeclarationKind::TEXTURE2D, 116 } };
+	expected.declarations = { { SpirvDeclarationKind::TEXTURE2D, 116 }, { SpirvDeclarationKind::FLOAT_BUFFER, 61 },
+		{ SpirvDeclarationKind::RAW_UAV_READ, 5 } };
+	expected.groups = { L"mapping", L"provider" };
 	require_round_trip(key, expected);
 	settings.IniParamsReg++;
 	require_rejected(key, "changing the IniParams register must invalidate the patch");
@@ -130,8 +126,7 @@ int wmain(int argc, wchar_t **argv)
 	auto prior = SpirvPatchCache(key);
 	SpirvPatchOutcome prior_outcome;
 	SpirvPatched old_patch;
-	std::string old_groups;
-	require(prior.load(&prior_outcome, &old_patch, &old_groups), "load prior revision");
+	require(prior.load(&prior_outcome, &old_patch), "load prior revision");
 	require_round_trip(key, expected);
 	prior.drop();
 	require(std::filesystem::is_regular_file(prior.file.filename()), "rejecting an older revision must preserve a concurrent replacement");
@@ -148,14 +143,13 @@ int wmain(int argc, wchar_t **argv)
 
 	SpirvPatched bad_index = expected;
 	bad_index.set_words = { bad_index.code.size() };
-	save(key, SpirvPatchOutcome::PATCHED, bad_index, "fixture-group");
+	save(key, SpirvPatchOutcome::PATCHED, bad_index);
 	require_rejected(key, "an entry with a descriptor-set word past the code must be rejected");
 
-	save(key, SpirvPatchOutcome::NO_MATCH, SpirvPatched(), "");
+	save(key, SpirvPatchOutcome::NO_MATCH, SpirvPatched());
 	SpirvPatchOutcome no_match;
 	SpirvPatched empty;
-	std::string no_groups;
-	require(SpirvPatchCache(key).load(&no_match, &empty, &no_groups) && no_match == SpirvPatchOutcome::NO_MATCH,
+	require(SpirvPatchCache(key).load(&no_match, &empty) && no_match == SpirvPatchOutcome::NO_MATCH,
 		"an entry with no patch must survive the round-trip");
 
 	HANDLE oversized = CreateFileW(path, FILE_APPEND_DATA, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -176,9 +170,8 @@ int wmain(int argc, wchar_t **argv)
 		"real cache deletion must fail with a sharing violation");
 	SpirvPatchOutcome outcome;
 	SpirvPatched patched;
-	std::string groups;
 	SpirvPatchCache readable(key);
-	require(readable.load(&outcome, &patched, &groups), "deletion blocker must still allow cache reads");
+	require(readable.load(&outcome, &patched), "deletion blocker must still allow cache reads");
 	std::puts("PASS: real deletion is denied while cache reads remain usable");
 	readable.drop();
 	require(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "Drop must leave the blocked file present");
@@ -188,7 +181,7 @@ int wmain(int argc, wchar_t **argv)
 	require_rejected(key, "Drop must reject a cache entry when DeleteFileW is denied");
 	std::puts("PASS: Drop rejects the remaining file before and after releasing the deletion blocker");
 	require(DeleteFileW(path) != 0, "remove rejected fixture before saving again");
-	save(key, SpirvPatchOutcome::PATCHED, expected, "fixture-group");
+	save(key, SpirvPatchOutcome::PATCHED, expected);
 	require(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES, "Save must recreate the rejected cache file");
 	require_rejected(key, "a successful Save must not re-enable a path rejected by Drop");
 	std::puts("PASS: successful Save does not re-enable the rejected path in this process");
@@ -199,9 +192,9 @@ int wmain(int argc, wchar_t **argv)
 	std::puts("PASS: rejecting one path leaves another cache entry usable");
 	require(DeleteFileW(path) != 0, "remove blocked fixture after verification");
 	SpirvPatchCache last(other);
-	require(last.load(&outcome, &patched, &groups), "load final entry");
+	require(last.load(&outcome, &patched), "load final entry");
 	last.drop();
-	require(!SpirvPatchCache(other).load(&outcome, &patched, &groups), "successful Drop must remove the other entry");
+	require(!SpirvPatchCache(other).load(&outcome, &patched), "successful Drop must remove the other entry");
 	auto user_file = std::filesystem::path(path).parent_path() / L"notes.bin";
 	require(CloseHandle(CreateFileW(user_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)),
 		"create an unmanaged file");

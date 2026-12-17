@@ -30,6 +30,9 @@
 #include "cursor.h"
 #include "dx12/Bridge.h"
 #include "dx12/DxilAtlas.h"
+#include "dx12/DxilPatch.h"
+#include "ShaderPatch.h"
+#include "DxbcAssembly.h"
 #include "dx12/HashDump.h"
 #include "dx12/PipelineRegistry.h"
 #include "vk/VkDrawPath.h"
@@ -85,8 +88,6 @@ static Section CommandListSections[] = {
 // and in this list if it is not:
 static Section RegularSections[] = {
 	{L"TextureLayout", true},
-	{L"RabbitFXProfile", true},
-	{L"RabbitFXTextures", true},
 	{L"TexturePolicy", false},
 	{L"Material", true},
 	{L"EmissionSource", true},
@@ -246,7 +247,7 @@ static void emit_ini_warning_tone()
 		BeepFailure();
 }
 
-static bool get_namespaced_section_name(const wstring *section, const wstring *ini_namespace, wstring *ret)
+bool get_namespaced_section_name(const wstring *section, const wstring *ini_namespace, wstring *ret)
 {
 	const wchar_t *section_prefix = SectionPrefix(section->c_str());
 	if (!section_prefix)
@@ -390,7 +391,7 @@ static bool get_section_path_keyed_name_lower(const wchar_t *section, wstring *r
 	return get_namespaced_section_name_lower(&bare_section, &entry->ini_path, ret);
 }
 
-static void ParseIniSectionLine(IniSections &sections, wstring *wline, wstring *section,
+static void ParseIniSectionLine(wstring *wline, wstring *section,
 		int *warn_duplicates, bool *warn_lines_without_equals,
 		IniSection **section_entry, const wstring *ini_namespace,
 		const wstring *ini_path, bool capture_diagnostics)
@@ -445,7 +446,7 @@ static void ParseIniSectionLine(IniSections &sections, wstring *wline, wstring *
 	// the behaviour of GetPrivateProfileString.
 	if (capture_diagnostics)
 		DesktopChannelSetParseSection(section->c_str());
-	std::pair<IniSections::iterator, bool> result = sections.emplace(*section, IniSection{});
+	std::pair<IniSections::iterator, bool> result = ini_sections.emplace(*section, IniSection{});
 
 	if (!result.second && !allow_duplicate_sections) {
 		IniWarningW(L"Duplicate section found\n - [%ls]\n", section->c_str());
@@ -597,13 +598,12 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 }
 
 static uint32_t loaded_ini_files_count = 0;
-static std::optional<RabbitFXProvider> rabbitfx_provider;
 
 struct DesktopParseContextGuard {
 	~DesktopParseContextGuard() { DesktopChannelSetParseFile(nullptr); }
 };
 
-static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, const wchar_t *source_path = nullptr, std::string_view source = {}, IniSections &sections = ini_sections)
+static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, const wchar_t *source_path = nullptr)
 {
 	DesktopParseContextGuard parse_context_guard;
 	bool capture_diagnostics = DesktopChannelCapturingDiagnostics();
@@ -622,8 +622,6 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, cons
 	bool warn_lines_without_equals = true;
 	wstring ini_namespace;
 	bool preamble = true;
-	uint64_t line_hash = 0;
-	bool provider = false;
 	// Set once the preamble ends if the file overrode its namespace:
 	const wstring *line_ini_path = NULL;
 
@@ -660,20 +658,16 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, cons
 		if (wline[0] == L';')
 			continue;
 
-		if (preamble || provider)
-			line_hash = fnv_64_buf(wline.c_str(), (wline.size() + 1) * sizeof(wchar_t), line_hash);
-
 		// Section?
 		if (wline[0] == L'[') {
 			if (preamble) {
 				preamble = false;
-				provider = !source.empty() && !_wcsicmp(ini_namespace.c_str(), L"RabbitFX");
 				// The namespace can only be renamed in the
 				// preamble, so the path override is final now:
 				if (ini_path != ini_namespace)
 					line_ini_path = &*overridden_ini_paths.insert(ini_path).first;
 			}
-			ParseIniSectionLine(sections, &wline, &section, &warn_duplicates,
+			ParseIniSectionLine(&wline, &section, &warn_duplicates,
 					    &warn_lines_without_equals,
 					    &section_entry, &ini_namespace,
 					    &ini_path, capture_diagnostics);
@@ -690,16 +684,6 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, cons
 				   warn_lines_without_equals, section_entry,
 				   &ini_namespace, line_ini_path);
 	}
-	if (provider)
-		rabbitfx_provider = rabbitfx_provider ? RabbitFXProvider{} : RabbitFXProvider{fnv_64_buf(source.data(), source.size()), line_hash};
-}
-
-IniSections ParseIniDefinitions(std::wstring text)
-{
-	IniSections sections;
-	std::wistringstream stream(std::move(text));
-	ParseIniStream(&stream, nullptr, nullptr, {}, sections);
-	return sections;
 }
 
 void ParseIniExcerpt(std::wstring text)
@@ -764,13 +748,12 @@ static void ParseNamespacedIniFile(const wchar_t *ini, const wstring *ini_namesp
 	const char *start = bytes.data() + Utf8BomLength(bytes);
 	std::wistringstream stream(utf8_to_wstring(start, bytes.data() + bytes.size()));
 	loaded_ini_files_count++;
-	ParseIniStream(&stream, ini_namespace, source_path, std::string_view(start, bytes.data() + bytes.size() - start));
+	ParseIniStream(&stream, ini_namespace, source_path);
 }
 
 static void ParseIniFile(const wchar_t *ini)
 {
 	ini_sections.clear();
-	rabbitfx_provider.reset();
 	overridden_ini_paths.clear();
 	loaded_ini_files_count = 0;
 
@@ -2940,6 +2923,12 @@ const wchar_t *const ShaderRegexIniKeys[] = {
 	L"shader_model",
 	L"temps",
 	L"filter_index",
+	L"dx12_fallback_for",
+	L"dx12_projection",
+	L"spirv_projection",
+	L"projection_normal",
+	L"projection_sample",
+	L"projection_uv",
 	L"dx12_match_registers",
 	L"dx12_match_render_targets",
 	L"dx12_match_cb0_size", L"dx12_match_cb1_size", L"dx12_match_cb2_size", L"dx12_match_cb3_size",
@@ -2992,10 +2981,9 @@ static void parse_shader_regex_dx12_matches(const wchar_t *section, ShaderRegexG
 		}
 	}
 }
-static bool parse_shader_regex_section_main(const std::wstring *section_id, ShaderRegexGroup *regex_group)
+static bool parse_shader_regex_header(const std::wstring *section_id, ShaderRegexGroup *regex_group)
 {
 	std::string setting;
-	std::vector<std::string> items;
 
 	if (!GetIniStringAndLog(section_id->c_str(), L"shader_model", NULL, &setting)) {
 		IniWarningW(L"RegEx section missing shader_model\n - [%ls]\n", section_id->c_str());
@@ -3007,9 +2995,15 @@ static bool parse_shader_regex_section_main(const std::wstring *section_id, Shad
 		regex_group->temp_regs = std::ranges::to<std::set<std::string>>(split_string(&setting, ' '));
 
 	regex_group->ini_section = *section_id;
-
-	regex_group->filter_index = GetIniFloat(section_id->c_str(), L"filter_index", FLT_MAX, NULL);
 	parse_shader_regex_dx12_matches(section_id->c_str(), regex_group);
+	return true;
+}
+
+static bool parse_shader_regex_section_main(const std::wstring *section_id, ShaderRegexGroup *regex_group)
+{
+	if (!parse_shader_regex_header(section_id, regex_group))
+		return false;
+	regex_group->filter_index = GetIniFloat(section_id->c_str(), L"filter_index", FLT_MAX, NULL);
 
 	ParseCommandList(section_id->c_str(), &regex_group->command_list, &regex_group->post_command_list, ShaderRegexIniKeys);
 	return true;
@@ -3054,15 +3048,12 @@ static bool parse_shader_regex_section_pattern(const std::wstring *section_id, c
 		return false;
 	}
 
-	// TODO: Also check for overlapping named capture groups between
-	// patterns in a single regex group.
-
 	// TODO: Log the final computed value of PCRE2_INFO_ALLOPTIONS
 
 	return true;
 }
 
-static bool parse_shader_regex_section_declarations(const std::wstring *section_id, const std::wstring *pattern_id, ShaderRegexGroup *regex_group)
+static bool parse_shader_regex_section_declarations(const std::wstring *section_id, ShaderRegexGroup *regex_group)
 {
 	IniSectionVector *section = NULL;
 	IniSectionVector::iterator entry;
@@ -3122,6 +3113,15 @@ static bool parse_shader_regex_section_replace(const std::wstring *section_id, c
 	return true;
 }
 
+static std::vector<std::string> shader_regex_lines(const IniSection &section)
+{
+	std::vector<std::string> lines;
+	lines.reserve(section.kv_vec.size());
+	for (const auto &line : section.kv_vec)
+		lines.emplace_back(line.raw_line.begin(), line.raw_line.end());
+	return lines;
+}
+
 static ShaderRegexGroup* get_regex_group(std::wstring *regex_id, bool allow_creation)
 {
 	if (allow_creation)
@@ -3176,8 +3176,7 @@ static bool parse_shader_regex_spirv_group(const std::wstring *section_id, Shade
 		SpirvDeclaration declaration;
 
 		if (!parse_spirv_declaration(line, G->IniParamsReg, &declaration)) {
-			IniWarningW(L"A SPIR-V shader can be given texture2d at a t register, texture1d at that of ini_params and "
-				L"samplers, not: %S\n - [%ls]\n", line.c_str(), section_id->c_str());
+			IniWarningW(L"Unsupported SPIR-V resource declaration %S\n - [%ls]\n", line.c_str(), section_id->c_str());
 			return false;
 		}
 		if (std::none_of(regex_group->spirv_declarations.begin(), regex_group->spirv_declarations.end(),
@@ -3232,9 +3231,103 @@ static bool parse_shader_regex_dxil_group(const std::wstring *section_id, Shader
 	return true;
 }
 
+static bool resolve_dxil_fallback(const wstring &target, ShaderRegexGroup &fallback)
+{
+	auto section = ini_sections.find(target);
+	if (section == ini_sections.end())
+		return false;
+	auto it = shader_regex_groups.find(section->first);
+	if (it == shader_regex_groups.end())
+		return false;
+	const auto &provider = it->second;
+	if (provider.dxil() || provider.spirv() || provider.dx12_match || provider.patterns.empty() ||
+	    std::ranges::none_of(provider.patterns, [](const auto &p) { return p.second.do_replace; }) || !std::ranges::includes(provider.shader_models, fallback.shader_models) ||
+	    provider.declarations != fallback.declarations)
+		return false;
+	if (auto code = GetIniWstring(fallback.ini_section.c_str(), L"dx12_projection")) {
+		if (code->empty() || !fallback.shader_models.contains("ps_5_0"))
+			return false;
+		fallback.projection.emplace(std::string(code->begin(), code->end()), std::vector{ &provider }, false);
+	}
+	return true;
+}
+
+static bool resolve_shared_projection(ShaderRegexGroup &mapping, const wstring &code)
+{
+	if (code.empty() || !mapping.dx12_match || !mapping.declarations.empty() ||
+	    mapping.shader_models.size() != 1 || !(mapping.shader_models.contains("ps_5_0") || mapping.shader_models.contains("vs_5_0"))) {
+		IniWarningW(L"Shared dx12_projection requires ps_5_0 or vs_5_0, DX12 match keys and no InsertDeclarations\n - [%ls]\n", mapping.ini_section.c_str());
+		return false;
+	}
+	auto &projection = mapping.projection.emplace();
+	projection.assembly.assign(code.begin(), code.end());
+	projection.shared = true;
+	for (auto &[name, provider] : shader_regex_groups) {
+		if (provider.projection_provider && provider.shader_models.contains(*mapping.shader_models.begin()))
+			projection.providers.push_back(&provider);
+	}
+	return !projection.providers.empty();
+}
+
+// Vulkan collects sources after D3D parsing. Both must see the same groups,
+// including the same set of pattern and replacement subsections.
+static auto ActiveShaderRegexSections()
+{
+	const wstring prefix = L"ShaderRegex";
+	return std::ranges::subrange(ini_sections.lower_bound(prefix), prefix_upper_bound(ini_sections, prefix));
+}
+
+static bool parse_projection_inputs(const wstring &id, ShaderRegexGroup::Projection &inputs)
+{
+	auto bind = [&](const wchar_t *key, std::optional<unsigned> &target) {
+		const auto *value = GetIniWstring(id.c_str(), key);
+		if (!value)
+			return true;
+		std::string reg(value->begin(), value->end());
+		auto slot = DxbcAssembly::binding(reg, 'r', 4096);
+		if (!slot || *value != L"r" + std::to_wstring(*slot) ||
+		    slot == inputs.normal || slot == inputs.sample || slot == inputs.uv) {
+			IniWarningW(L"%ls requires a distinct unmasked temporary register\n - [%ls]\n", key, id.c_str());
+			return false;
+		}
+		target = slot;
+		return true;
+	};
+	return bind(L"projection_normal", inputs.normal) && bind(L"projection_sample", inputs.sample) &&
+		bind(L"projection_uv", inputs.uv);
+}
+
+static bool parse_projection_provider(ShaderRegexGroup &group)
+{
+	auto reject = [&](const char *reason) {
+		if (G->vk_dump_hashes || G->dx12_dump_hashes)
+			LogInfo("ShaderProjectionReject [%S] %s\n", group.ini_section.c_str(), reason);
+		return false;
+	};
+	const bool pixel = group.shader_models.contains("ps_5_0") &&
+		std::ranges::all_of(group.shader_models, [](const auto &model) { return model.starts_with("ps_"); });
+	const bool vertex = group.shader_models.size() == 1 && group.shader_models.contains("vs_5_0");
+	if (group.dxil() || std::ranges::none_of(group.patterns, [](const auto &p) { return p.second.do_replace; }))
+		return false;
+	if (group.dx12_match)
+		return reject("dx12_match");
+	if (!(pixel || vertex))
+		return reject("shader_model");
+	std::vector<SpirvDeclaration> resources;
+	if (const auto *unsupported = ParsePatchResources(group, G->IniParamsReg, resources))
+		return reject(unsupported);
+	if (vertex && std::ranges::any_of(resources, [](auto resource) {
+			return resource.kind != SpirvDeclarationKind::INI_PARAMS && resource.kind != SpirvDeclarationKind::FLOAT_BUFFER;
+		}))
+		return reject("vertex_resources");
+	group.spirv_declarations = std::move(resources);
+	group.projection_provider = true;
+	group.prepare_inference();
+	return true;
+}
+
 static uint32_t ParseShaderRegexSections()
 {
-	IniSections::iterator lower, upper, i;
 	const std::wstring *section_id;
 	std::wstring section_prefix, section_suffix;
 	std::vector<std::wstring> subsection_names;
@@ -3253,14 +3346,12 @@ static uint32_t ParseShaderRegexSections()
 	const uint32_t settings = hash;
 	hash = crc32c_hw(hash, &G->strict_shader_cache, sizeof(G->strict_shader_cache));
 
-	lower = ini_sections.lower_bound(wstring(L"ShaderRegex"));
-	upper = prefix_upper_bound(ini_sections, wstring(L"ShaderRegex"));
-	for (i = lower; i != upper; i++) {
-		IniSectionScope scope(*i);
-		section_id = &i->first;
+	for (auto &entry : ActiveShaderRegexSections()) {
+		IniSectionScope scope(entry);
+		section_id = &entry.first;
 		LogInfo("[%S]\n", section_id->c_str());
 
-		const auto section_hash = hash_ini_section(*section_id, i->second.kv_vec);
+		const auto section_hash = hash_ini_section(*section_id, entry.second.kv_vec);
 		hash = crc32c_hw(hash, &section_hash, sizeof(section_hash));
 
 		// namespaced sections may have a dot in the namespace, so we
@@ -3289,14 +3380,7 @@ static uint32_t ParseShaderRegexSections()
 					continue;
 				break;
 			case 2:
-				if (!_wcsicmp(subsection_names[1].c_str(), L"Pattern")) {
-					// TODO: Allow multiple patterns per regex group, but not before
-					// our custom substitution logic is implemented to allow named capture
-					// groups matched in one pattern to be substituted into another, and
-					// ensure that identically named groups match in all patterns.
-					//
-					// Until then, the user will just have to write longer regex patterns
-					// and substitutions to match everything they need in one go.
+				if (!_wcsnicmp(subsection_names[1].c_str(), L"Pattern", 7)) {
 					if (parse_shader_regex_section_pattern(section_id, &subsection_names[1], regex_group, &regex_group->patterns))
 						continue;
 				} else if (!_wcsnicmp(subsection_names[1].c_str(), L"SpirvPattern", 12)) {
@@ -3306,7 +3390,7 @@ static uint32_t ParseShaderRegexSections()
 					if (parse_shader_regex_section_pattern(section_id, &subsection_names[1], regex_group, &regex_group->dxil_patterns))
 						continue;
 				} else if (!_wcsicmp(subsection_names[1].c_str(), L"InsertDeclarations")) {
-					if (parse_shader_regex_section_declarations(section_id, &subsection_names[1], regex_group))
+					if (parse_shader_regex_section_declarations(section_id, regex_group))
 						continue;
 				}
 				break;
@@ -3342,33 +3426,47 @@ static uint32_t ParseShaderRegexSections()
 		std::wstring regex_id = current->first;
 		bool valid = true;
 
-		if (current->second.spirv() && current->second.dxil()) {
+		const auto *spirv_projection = GetIniWstring(regex_id.c_str(), L"spirv_projection");
+		if ((current->second.shader_models.contains("vs_5_0") ||
+		    (!spirv_projection && !GetIniWstring(regex_id.c_str(), L"dx12_projection"))) &&
+		    (GetIniWstring(regex_id.c_str(), L"projection_normal") || GetIniWstring(regex_id.c_str(), L"projection_sample") ||
+		     GetIniWstring(regex_id.c_str(), L"projection_uv"))) {
+			IniWarningW(L"Normal, sample and UV mappings require a pixel shader with dx12_projection or spirv_projection\n - [%ls]\n", regex_id.c_str());
+			valid = false;
+		} else if (spirv_projection && (spirv_projection->empty() || !current->second.spirv() ||
+		    current->second.dx12_match || current->second.shader_models.size() != 1 ||
+		    !(current->second.shader_models.contains("ps_5_0") || current->second.shader_models.contains("vs_5_0")))) {
+			IniWarningW(L"spirv_projection requires ps_5_0 or vs_5_0 and a SpirvPattern without DX12 match keys\n - [%ls]\n", regex_id.c_str());
+			valid = false;
+		} else if ((GetIniWstring(regex_id.c_str(), L"dx12_projection") || GetIniWstring(regex_id.c_str(), L"dx12_fallback_for")) &&
+		    (current->second.dxil_patterns.empty() || !current->second.patterns.empty())) {
+			IniWarningW(L"dx12_projection and dx12_fallback_for require a DXIL-only group\n - [%ls]\n", regex_id.c_str());
+			valid = false;
+		} else if (current->second.spirv() && current->second.dxil()) {
 			IniWarningW(L"A ShaderRegex group cannot contain both SpirvPattern and DxilPattern subsections\n - [%ls]\n", regex_id.c_str());
 			valid = false;
 		} else if (current->second.spirv()) {
 			valid = parse_shader_regex_spirv_group(&regex_id, &current->second);
+			if (valid && spirv_projection) {
+				auto &projection = current->second.projection.emplace();
+				projection.assembly.assign(spirv_projection->begin(), spirv_projection->end());
+				projection.shared = true;
+			}
 		} else if (current->second.dxil()) {
 			valid = parse_shader_regex_dxil_group(&regex_id, &current->second);
-			if (valid) {
-				shader_regex_dxil_groups = true;
-				dx12_keep_shader_bytecode = true;
-			}
 			if (valid && !current->second.patterns.empty())
 				shader_regex_d3d_groups = true;
 		} else {
 			shader_regex_d3d_groups = true;
-			auto pattern = ini_sections.find(regex_id + L".Pattern");
+			const auto &patterns = current->second.patterns;
+			auto pattern = patterns.size() == 1 ? ini_sections.find(regex_id + L"." + patterns.begin()->first) : ini_sections.end();
 			if (pattern != ini_sections.end() && current->second.shader_models.count("ps_5_0")) {
-				std::vector<std::string> lines;
-				for (const auto &line : pattern->second.kv_vec)
-					lines.emplace_back(line.raw_line.begin(), line.raw_line.end());
+				auto lines = shader_regex_lines(pattern->second);
 				auto &group = current->second;
 				if (group.patterns.size() == 1 && !group.dx12_match && group.declarations.size() == 2) {
-					auto replacement = ini_sections.find(regex_id + L".Pattern.Replace");
+					auto replacement = ini_sections.find(pattern->first + L".Replace");
 					if (replacement != ini_sections.end()) {
-						std::vector<std::string> body;
-						for (const auto &line : replacement->second.kv_vec)
-							body.emplace_back(line.raw_line.begin(), line.raw_line.end());
+						auto body = shader_regex_lines(replacement->second);
 						group.pixel_map = ParseCutoutPatch(lines, body, group.declarations);
 						if (group.pixel_map && group.pixel_map->ini != static_cast<unsigned>(G->IniParamsReg))
 							group.pixel_map.reset();
@@ -3379,10 +3477,20 @@ static uint32_t ParseShaderRegexSections()
 						{group.pixel_map->mask, D3D_SRV_DIMENSION_TEXTURE2D} };
 				}
 				if (group.pixel_map || ParseDxilAtlas(lines, &group)) {
-					shader_regex_dxil_groups = true;
-					dx12_keep_shader_bytecode = true;
 					LogInfo("ShaderRegex: [%S] %s can be converted for DX12\n", regex_id.c_str(),
 						group.pixel_map ? "cutout mask" : "material atlas");
+				} else if (auto program = CompileShaderPatch(group, lines, G->IniParamsReg)) {
+					group.translated = std::move(program);
+				}
+			}
+			auto &group = current->second;
+			if (group.translated)
+				group.dxil_declarations.assign_range(group.translated->resources | std::views::transform(PatchDxilDeclaration));
+			else if (parse_projection_provider(group)) {
+				group.dxil_declarations.assign_range(group.spirv_declarations | std::views::transform(PatchDxilDeclaration));
+				if (group.inference) {
+					shader_regex_dxil_groups = true;
+					dx12_keep_shader_bytecode = true;
 				}
 			}
 		}
@@ -3390,6 +3498,31 @@ static uint32_t ParseShaderRegexSections()
 		if (!valid) {
 			IniWarningW(L"Disabling entire shader regex group\n - [%ls]\n", regex_id.c_str());
 			delete_regex_group(&regex_id);
+		}
+	}
+
+	// Resolve dependencies after automatic DXIL conversions, regardless of namespace order.
+	for (j = shader_regex_groups.begin(); j != shader_regex_groups.end();) {
+		auto current = j++;
+		auto &group = current->second;
+		if (!group.dxil() && !group.projection)
+			continue;
+		const auto *target = GetIniWstring(current->first.c_str(), L"dx12_fallback_for");
+		const auto *projection = GetIniWstring(current->first.c_str(), L"dx12_projection");
+		if (target ? !resolve_dxil_fallback(*target, current->second) :
+		    projection && !resolve_shared_projection(current->second, *projection)) {
+			auto id = current->first;
+			delete_regex_group(&id);
+			continue;
+		}
+		if (group.projection && !parse_projection_inputs(current->first, *group.projection)) {
+			auto id = current->first;
+			delete_regex_group(&id);
+			continue;
+		}
+		if (group.dxil()) {
+			shader_regex_dxil_groups = true;
+			dx12_keep_shader_bytecode = true;
 		}
 	}
 
@@ -3401,12 +3534,11 @@ static uint32_t ParseShaderRegexSections()
 void GetShaderRegexSources(std::vector<ShaderRegexSource> *groups, std::set<wstring> *files_with_vulkan_sections)
 {
 	std::map<wstring, size_t, WStringInsensitiveLess> by_id;
-	wstring prefix = L"ShaderRegex";
 
 	groups->clear();
 	files_with_vulkan_sections->clear();
 	for (auto &entry : ini_sections) {
-		const wstring &file = entry.second.ini_path.empty() ? entry.second.ini_namespace : entry.second.ini_path;
+		const wstring &file = ini_section_path(entry.second);
 		wstring lower = entry.first;
 		size_t pos;
 
@@ -3417,26 +3549,25 @@ void GetShaderRegexSources(std::vector<ShaderRegexSource> *groups, std::set<wstr
 		if (lower.find(L"vulkan") != lower.npos)
 			files_with_vulkan_sections->insert(file);
 	}
-	auto upper = prefix_upper_bound(ini_sections, prefix);
-	for (auto i = ini_sections.lower_bound(prefix); i != upper; i++) {
-		size_t namespace_endpos = get_section_namespace_endpos(i->first.c_str());
-		wstring suffix = i->first.substr(namespace_endpos);
+	for (const auto &[section_id, section] : ActiveShaderRegexSections()) {
+		size_t namespace_endpos = get_section_namespace_endpos(section_id.c_str());
+		wstring suffix = section_id.substr(namespace_endpos);
 		size_t dot = suffix.find(L'.');
 		wstring name = suffix.substr(0, dot);
-		wstring id = i->first.substr(0, namespace_endpos) + name;
+		wstring id = section_id.substr(0, namespace_endpos) + name;
 		wstring subsection = dot == suffix.npos ? L"" : suffix.substr(dot + 1);
 
 		auto found = by_id.find(id);
 		if (found == by_id.end()) {
 			found = by_id.emplace(id, groups->size()).first;
 			groups->emplace_back();
-			groups->back().prefix = i->first.substr(0, namespace_endpos);
+			groups->back().prefix = section_id.substr(0, namespace_endpos);
 			groups->back().name = name;
-			groups->back().file = ini_section_path(i->second);
+			groups->back().file = ini_section_path(section);
 		}
 		std::transform(subsection.begin(), subsection.end(), subsection.begin(), ::towlower);
 		std::vector<std::string> &lines = (*groups)[found->second].sections[subsection];
-		for (const IniLine &line : i->second.kv_vec)
+		for (const IniLine &line : section.kv_vec)
 			lines.push_back(std::string(line.raw_line.begin(), line.raw_line.end()));
 	}
 }
@@ -5339,79 +5470,51 @@ static void EnumerateCustomShaderSections()
 	upper = prefix_upper_bound(ini_sections, wstring(L"CustomShader"));
 	_EnumerateCustomShaderSections(lower, upper);
 }
-static void ParseCustomShaderSections()
+static void ParseCustomShaderSections(bool parallel)
 {
-	CustomShaders::iterator i;
-	const wstring *shader_id;
-	CustomShader *custom_shader;
 	wchar_t setting[MAX_PATH];
-	bool failed;
-	wstring namespace_path;
-
-	for (i = customShaders.begin(); i != customShaders.end(); i++) {
-		IniSectionScope scope(i->first);
-		shader_id = &i->first;
-		custom_shader = &i->second;
-
-		// FIXME: This will be logged in lower case. It would be better
-		// to use the original case, but not a big deal:
-		LogInfoW(L"[%s]\n", shader_id->c_str());
-
-		failed = false;
-
-		// Flags is currently just applied to every shader in the chain
-		// because it's so rarely needed and it doesn't really matter.
-		// We can add vs_flags and so on later if we really need to.
-		if (GetIniStringAndLog(shader_id->c_str(), L"flags", 0, setting, MAX_PATH)) {
-			custom_shader->compile_flags = parse_enum_option_string<const wchar_t *, D3DCompileFlags, wchar_t*>
+	std::unordered_set<CustomShader*> failed;
+	for (auto &[id, shader] : customShaders) {
+		IniSectionScope scope(id);
+		LogInfoW(L"[%s]\n", id.c_str());
+		if (GetIniStringAndLog(id.c_str(), L"flags", 0, setting, MAX_PATH)) {
+			shader.compile_flags = parse_enum_option_string<const wchar_t *, D3DCompileFlags, wchar_t*>
 				(D3DCompileFlagNames, setting, NULL);
 		}
+		const auto namespace_path = ini_section_directory(scope.section);
+		for (const auto *key : {L"vs", L"hs", L"ds", L"gs", L"ps", L"cs"})
+			if (GetIniString(id.c_str(), key, 0, setting, MAX_PATH) &&
+			    !shader.set_source(char(*key), setting, namespace_path))
+				failed.insert(&shader);
+	}
 
-		namespace_path = ini_section_directory(scope.section);
-
-		if (GetIniString(shader_id->c_str(), L"vs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('v', setting, namespace_path);
-		if (GetIniString(shader_id->c_str(), L"hs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('h', setting, namespace_path);
-		if (GetIniString(shader_id->c_str(), L"ds", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('d', setting, namespace_path);
-		if (GetIniString(shader_id->c_str(), L"gs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('g', setting, namespace_path);
-		if (GetIniString(shader_id->c_str(), L"ps", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('p', setting, namespace_path);
-		if (GetIniString(shader_id->c_str(), L"cs", 0, setting, MAX_PATH))
-			failed |= custom_shader->compile('c', setting, namespace_path);
-
-		if (failed) {
-			// Don't want to allow a shader to be run if it had an
-			// error since we are likely to call Draw or Dispatch.
-			// We used to erase this from the customShaders map, but
-			// now that the command list in [Constants] is parsed
-			// first there could still be a pointer to the erased
-			// section. Just skip further processing so the command
-			// list in this section is empty, and it will be
-			// removed during the optimise_command_lists() call.
+	CustomShader::compile_all(parallel, failed);
+	for (auto &[id, shader] : customShaders) {
+		// [Constants] can already reference the section. Leave a failed shader's lists empty.
+		if (failed.contains(&shader)) {
 			IniWarningBeep();
 			continue;
 		}
-
+		IniSectionScope scope(id);
+		const auto *shader_id = id.c_str();
+		auto *custom_shader = &shader;
 		// On D3D12 drawing with these takes making a pipeline of the game
 		// again. The built in ones only draw at present.
-		if (wcsncmp(shader_id->c_str(), L"builtincustomshader", 19)
+		if (wcsncmp(shader_id, L"builtincustomshader", 19)
 		    && (custom_shader->vs_override || custom_shader->hs_override || custom_shader->ds_override
 			|| custom_shader->gs_override || custom_shader->ps_override))
 			dx12_keep_shader_bytecode = true;
 
-		ParseBlendState(custom_shader, shader_id->c_str());
-		ParseDepthStencilState(custom_shader, shader_id->c_str());
-		ParseRSState(custom_shader, shader_id->c_str());
-		ParseTopology(custom_shader, shader_id->c_str());
-		ParseSamplerState(custom_shader, shader_id->c_str());
+		ParseBlendState(custom_shader, shader_id);
+		ParseDepthStencilState(custom_shader, shader_id);
+		ParseRSState(custom_shader, shader_id);
+		ParseTopology(custom_shader, shader_id);
+		ParseSamplerState(custom_shader, shader_id);
 
 		custom_shader->max_executions_per_frame =
-			GetIniInt(shader_id->c_str(), L"max_executions_per_frame", 0, NULL);
+			GetIniInt(shader_id, L"max_executions_per_frame", 0, NULL);
 
-		ParseCommandList(shader_id->c_str(), &custom_shader->command_list, &custom_shader->post_command_list, CustomShaderIniKeys);
+		ParseCommandList(shader_id, &custom_shader->command_list, &custom_shader->post_command_list, CustomShaderIniKeys);
 		custom_shader->find_sampler_slots();
 	}
 	CustomShader::prune_compile_cache();
@@ -5560,7 +5663,7 @@ void BuildTextureOverrideDrawMaps()
 	}
 }
 
-void LoadConfigFile()
+void LoadConfigFile(bool parallel_shaders)
 {
 	CriticalSectionGuard(&G->mCriticalSection);
 	G->pending_dxil_access_stages = 0;
@@ -5716,10 +5819,8 @@ void LoadConfigFile()
 	// Reuse exact file names from this load's directory enumeration only.
 	std::unordered_set<wstring> included_files;
 	const bool load_includes = G->gConfigInitialized || !G->gSkipEarlyIncludesLoad;
-	std::function<void()> apply_rabbitfx;
 	if (load_includes) {
 		ParseIncludedIniFiles(included_files);
-		apply_rabbitfx = PrepareRabbitFX(ini_sections, rabbitfx_provider);
 		// User config is loaded very last to allow it to override all other ini files.
 		ParsePersistentSettings();
 	}
@@ -6075,9 +6176,6 @@ void LoadConfigFile()
 			IniWarningW(L"Invalid material definition\n - [%ls]\n", it->first.c_str());
 	}
 
-	if (apply_rabbitfx)
-		apply_rabbitfx();
-
 	// Second pass for the Constants command list:
 	G->constants_command_list.clear();
 	G->post_constants_command_list.clear();
@@ -6089,7 +6187,7 @@ void LoadConfigFile()
 
 	// Used to have to do CustomShaders before other command lists in case
 	// any failed and had their sections erased, but no longer matters.
-	ParseCustomShaderSections();
+	ParseCustomShaderSections(parallel_shaders);
 	ParseExplicitCommandListSections();
 
 	ParseShaderOverrideSections();
@@ -6128,6 +6226,7 @@ void LoadConfigFile()
 	// Materials allocate their private IniParams after the last command list.
 	RegisterMaterialEffects(&shader_regex_hash);
 	index_shader_regex_groups(shader_regex_settings);
+	DxilCompilePatchRules();
 	LogInfo("ShaderRegex hash: %08x\n", shader_regex_hash);
 
 	// Every command list is parsed now, so bind flags can be resolved
@@ -6567,7 +6666,7 @@ bool ReloadConfig(HackerDevice *device)
 
 		// Parse d3dx.ini and all includes.
 		const auto previous_cache_flags = G->cache_resource_data;
-		LoadConfigFile();
+		LoadConfigFile(true);
 		unsaved_user_config.reset();
 		if (previous_cache_flags != G->cache_resource_data) {
 			CriticalSectionGuard(&G->mResourcesLock);
@@ -6647,7 +6746,7 @@ void LoadSkippedIncludes()
 	clear_command_list_profiling();
 	ResetUnknownSettingsCache();
 
-	LoadConfigFile();
+	LoadConfigFile(true);
 
 	// A temporary D3D11 device may have run only the initial [Constants],
 	// before the mod declarations and saved assignments were loaded.

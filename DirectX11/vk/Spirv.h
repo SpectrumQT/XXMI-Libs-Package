@@ -38,6 +38,13 @@ struct SpirvBinding {
 	// What the assembly of a D3D11 shader says of a constant buffer.
 	uint32_t used;
 	bool dynamic;
+	uint32_t sampler_variable;
+
+	bool is_view() const {
+		return kind == SPIRV_TEXTURE || kind == SPIRV_TEXTURE_SAMPLER || kind == SPIRV_TEXEL_BUFFER ||
+			(kind == SPIRV_SSBO && read_only);
+	}
+	bool is_sampler() const { return kind == SPIRV_SAMPLER || kind == SPIRV_TEXTURE_SAMPLER; }
 };
 
 // An input or an output of the stage that has a location
@@ -53,6 +60,7 @@ struct SpirvInfo {
 	uint32_t generator;
 	// VkShaderStageFlagBits of the first entry point, 0 if there is none
 	uint32_t stage;
+	uint32_t entry_count;
 	std::string entry;
 	// How many of the variables below still have a name
 	unsigned named, unnamed;
@@ -71,12 +79,21 @@ struct SpirvInfo {
 	std::vector<uint32_t> sampled;
 	struct Sample {
 		uint32_t binding, discards;
-		uint32_t result, sampler;
+		uint32_t result, sampler, sequence;
 		bool biased;
 		uint8_t direct_outputs = 0;
+		uint32_t sampler_binding = UINT32_MAX;
 	};
 	std::vector<Sample> samples;
 	uint32_t discard_count;
 };
 
-void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info);
+struct SpirvBufferAccess {
+	uint32_t pointer, binding, offset;
+	uint32_t matrix_type = 0;
+	uint32_t array_remaining = 0;
+	bool scalar_in_vec4 = false;
+	bool row_major = false;
+};
+
+void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses = nullptr);

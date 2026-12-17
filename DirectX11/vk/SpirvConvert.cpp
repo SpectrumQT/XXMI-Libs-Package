@@ -1,4 +1,5 @@
 #include "SpirvConvert.h"
+#include "../ShaderPatch.h"
 
 #include <algorithm>
 #include <charconv>
@@ -673,7 +674,8 @@ std::optional<PixelMapPatch> ParseCutoutPatch(const std::vector<std::string> &li
 // ShaderCache end Cutout
 
 void SpirvConvertSources(const std::vector<ShaderRegexSource> &sources, const std::set<std::wstring> &files_with_vulkan_sections,
-		std::vector<SpirvConverted> *converted, std::vector<std::pair<std::wstring, std::string>> *not_converted)
+		std::vector<SpirvConverted> *converted, std::vector<std::pair<std::wstring, std::string>> *not_converted, ShaderRegexGroups *programs,
+		std::vector<ShaderRegexGroup *> *providers)
 {
 	std::vector<std::wstring> files, spirv_folders;
 
@@ -711,11 +713,42 @@ void SpirvConvertSources(const std::vector<ShaderRegexSource> &sources, const st
 			std::vector<std::string> key;
 			const Recipe *recipe = NULL;
 
+			auto original = shader_regex_groups.find(id);
+			auto route_for = [](const ShaderRegexGroup &group) {
+				if (group.inference == ShaderRegexGroup::InsertAfterDeclarations)
+					return "header_candidate";
+				if (group.inference == ShaderRegexGroup::MatrixProduct)
+					return "vertex_matrix_candidate";
+				if (group.inference == ShaderRegexGroup::TransformVertex)
+					return "vertex_dot_candidate";
+				if (group.inference == ShaderRegexGroup::TranslateVertex)
+					return "vertex_translation_candidate";
+				if (group.inference == ShaderRegexGroup::NormalizeVector)
+					return "normalization_candidate";
+				if (group.inference == ShaderRegexGroup::TransformNormal || group.inference == ShaderRegexGroup::InitializeNormal)
+					return "transform_candidate";
+				if (group.inference == ShaderRegexGroup::GuardInstruction)
+					return "guard_candidate";
+				return group.inference ? "sample_candidate" : group.projection_provider ? "projection_candidate" : "unsupported";
+			};
+			auto plan = [&](const char *route) {
+				if (!G->vk_dump_hashes)
+					return;
+				const char *dxil = "invalid";
+				if (original != shader_regex_groups.end()) {
+					const auto &g = original->second;
+					dxil = g.translated ? "ir" : g.pixel_map ? "cutout" : g.dxil_atlas ? "atlas" :
+						g.dxil() ? "native" : route_for(g);
+				}
+				VkDumpNote("ShaderPatchPlan [%s] %s %s\n", narrow(id).c_str(), dxil, route);
+			};
 			if (own_sections) {
+				plan("native_file");
 				not_converted->push_back({ id, "its ini has sections of its own for Vulkan" });
 				continue;
 			}
 			if (own_spirv) {
+				plan("native_folder");
 				not_converted->push_back({ id, "its folder has a SPIR-V version of its own" });
 				continue;
 			}
@@ -726,9 +759,29 @@ void SpirvConvertSources(const std::vector<ShaderRegexSource> &sources, const st
 				}
 			}
 			if (!recipe) {
+				if (original != shader_regex_groups.end() && (original->second.translated || original->second.projection_provider)) {
+					auto &provider = original->second;
+					plan(provider.translated ? "ir" : route_for(provider));
+					if (providers && provider.projection_provider)
+						providers->push_back(&provider);
+					if (provider.translated || provider.inference) {
+						auto &dest = (*programs)[id];
+						dest.ini_section = id;
+						dest.text_hash = provider.text_hash;
+						dest.shader_models = provider.shader_models;
+						dest.translated = provider.translated;
+						dest.inference = provider.inference;
+						dest.spirv_declarations = dest.translated ? dest.translated->resources : provider.spirv_declarations;
+						continue;
+					}
+					if (providers)
+						continue;
+				} else
+					plan("unsupported");
 				not_converted->push_back({ id, "no conversion knows this patch" });
 				continue;
 			}
+			plan("recipe_candidate");
 			auto same = std::find_if(found.begin(), found.end(), [&](const Found &other) {
 				return other.recipe == recipe && other.key == key; });
 			if (same == found.end()) {
@@ -1083,7 +1136,12 @@ void VkConvertShaderRegexGroups()
 
 	QueryPerformanceCounter(&start);
 	GetShaderRegexSources(&sources, &vulkan_files);
-	SpirvConvertSources(sources, vulkan_files, &converted, &not_converted);
+	std::vector<ShaderRegexGroup *> providers;
+	std::vector<ShaderRegexGroup *> mappings;
+	for (auto &[name, group] : shader_regex_groups)
+		if (group.spirv() && group.projection)
+			mappings.push_back(&group);
+	SpirvConvertSources(sources, vulkan_files, &converted, &not_converted, &groups, mappings.empty() ? nullptr : &providers);
 
 	for (const SpirvConverted &one : converted) {
 		std::string why, from, to;
@@ -1109,5 +1167,13 @@ void VkConvertShaderRegexGroups()
 			(unsigned)sources.size(), (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart);
 
 	ShaderRegexConfigUpdate update;
+	std::ranges::sort(providers, {}, &ShaderRegexGroup::ini_section);
+	for (auto *mapping : mappings) {
+		auto &matched = mapping->projection->providers;
+		matched.clear();
+		for (auto *provider : providers)
+			if (provider->shader_models.contains(*mapping->shader_models.begin()))
+				matched.push_back(provider);
+	}
 	vk_converted_regex_groups.swap(groups);
 }

@@ -396,6 +396,7 @@ struct ShimView {
 		D3D12_RENDER_TARGET_VIEW_DESC rtv;
 		D3D12_DEPTH_STENCIL_VIEW_DESC dsv;
 	} desc12;
+	bool raw_words(UINT64 &first, UINT &count) const;
 };
 
 void ShimSetViewRange(ShimView *view);

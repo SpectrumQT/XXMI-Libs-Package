@@ -23,7 +23,11 @@ function Get-ShaderSource([string]$Path, [string]$Region) {
 
 $regex = (Get-ShaderSource 'DirectX11/IniHandler.cpp' Regex) +
     (Get-ShaderSource 'DirectX11/ShaderRegex.cpp' Regex) +
+    (Get-ShaderSource 'DirectX11/ShaderRegex.cpp' Inference) +
     (Get-ShaderSource 'DirectX11/ShaderRegex.h') + (Get-ShaderSource 'vcpkg.json')
+$translation = (Get-ShaderSource 'DirectX11/ShaderPatch.cpp') + (Get-ShaderSource 'DirectX11/ShaderPatch.h') +
+    (Get-ShaderSource 'DirectX11/DxbcAssembly.h') + (Get-ShaderSource 'DirectX11/ShaderControlFlow.h') +
+    (Get-ShaderSource 'DirectX11/vk/SpirvDeclaration.h')
 $dxc = (Get-ShaderSource 'DirectX11/dx12/Dxc.cpp') + (Get-ShaderSource 'DirectX11/dx12/Dxc.h')
 $compile = Get-ShaderSource 'DirectX11/ShaderCompiler.cpp'
 
@@ -34,13 +38,15 @@ $domains = [ordered]@{
         (Get-ShaderSource 'util.h' DXBC) + (Get-ShaderSource 'D3D_Shaders/Assembler.cpp') +
         (Get-ShaderSource 'D3D_Shaders/stdafx.h') + (Get-ShaderSource 'shader.h')
     Assembly = '1' + (Get-ShaderSource 'D3D_Shaders/SignatureParser.cpp')
-    DX12 = '1' + $regex + $dxc + (Get-ShaderSource 'DirectX11/dx12/DxilPatch.cpp') +
+    DX12 = '1' + $regex + $translation + $dxc + (Get-ShaderSource 'DirectX11/dx12/DxilPatch.cpp') +
+        (Get-ShaderSource 'DirectX11/dx12/DxilControlFlow.h') +
         (Get-ShaderSource 'DirectX11/vk/SpirvConvert.cpp' Cutout) +
         (Get-ShaderSource 'DirectX11/dx12/DxilPatch.h') + (Get-ShaderSource 'DirectX11/dx12/DxilPatchCache.cpp') +
         (Get-ShaderSource 'DirectX11/dx12/DxilAtlas.cpp') + (Get-ShaderSource 'DirectX11/dx12/DxilAtlas.h') +
         (Get-ShaderSource 'DirectX11/dx12/DxilMetadata.cpp') + (Get-ShaderSource 'DirectX11/dx12/DxilMetadata.h')
-    Vulkan = '1' + $regex + (Get-ShaderSource 'DirectX11/vk/SpirvPatch.cpp') +
+    Vulkan = '1' + $regex + $translation + (Get-ShaderSource 'DirectX11/vk/SpirvPatch.cpp') +
         (Get-ShaderSource 'DirectX11/vk/SpirvPatch.h') + (Get-ShaderSource 'DirectX11/vk/SpirvPatchCache.cpp') +
+        (Get-ShaderSource 'DirectX11/vk/Spirv.cpp') + (Get-ShaderSource 'DirectX11/vk/Spirv.h') +
         (Get-ShaderSource 'DirectX11/vk/SpirvConvert.cpp') + (Get-ShaderSource 'DirectX11/vk/SpirvConvert.h') +
         (Get-ShaderSource 'DirectX11/vk/SpirvTools.cpp') + (Get-ShaderSource 'DirectX11/vk/SpirvTools.h')
     DXBC = '1' + $compile

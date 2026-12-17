@@ -35,45 +35,12 @@ Without one of them only its feature is missing, and the log says so.
 * A release without `runtime-dependencies.json`, or with a `schema` above the one the launcher knows, is taken to need `dxcompiler.dll` and `dxil.dll`, as releases did before the manifest.
 * A file a later release no longer lists is removed when that release is installed.
 
-### Optional material profiles for launchers
+### Mod dependencies
 
-Look for the separate `material-profiles.json` asset in the **same release**
-as the runtime. Profiles are INI data and are independent of the DLL list in
-`runtime-dependencies.json`. Older releases may have no profile manifest.
-For manual installation see [RabbitFX material profiles](INSTALLATION.md#rabbitfx-material-profiles).
-
-| Schema 1 field | Meaning |
-| --- | --- |
-| `schema` | Integer `1` |
-| `dllSha256` | SHA-256 of the exact release `d3d11.dll` |
-| `profiles[]` | One entry per supported importer |
-| `profiles[].importer` | Uppercase importer ID such as `EFMI` |
-| `profiles[].asset` | Release asset name `NativeMaterials-<importer>.zip` |
-| `profiles[].size`, `profiles[].sha256` | Byte count and SHA-256 of the complete ZIP |
-| `profiles[].files[]` | Each file has a relative `path`, uncompressed byte `size` and `sha256` |
-
-Digests are lowercase hexadecimal over the file bytes. Paths use forward slashes.
-The DLL reads the INIs through its ordinary include mechanism. It does not
-require the manifest on disk. A launcher can use the following installation sequence.
-
-1. Verify the release tag, manifest, ZIP and DLL against the same build
-   provenance. Require the DLL digest to match `dllSha256` before managing
-   files automatically. Skip automatic profile installation on an absent or
-   unsupported schema, unknown importer or custom DLL mismatch.
-2. Select exactly one entry for the importer. Verify the asset name, size
-   and digest before unpacking. Require exactly the listed files, with no
-   duplicates, links or extra entries. Schema 1 uses only
-   `NativeMaterials/{RabbitFXProfiles,TexturePolicy,<importer>}.ini`.
-   Check each file's size and digest before installation. Preserve the UTF-8
-   bytes when writing the files.
-3. Stage outside enabled INI folders. Install the directory under `Mods`
-   or under a managed root such as `Core` with
-   `include_recursive = Core\NativeMaterials` in `[Include]`. Use only one
-   location. Check for existing manual installations and leave user modifications
-   intact. Track ownership and hashes of managed files separately.
-4. Switch the complete set with the runtime while the game is closed. Retain
-   the previous set for rollback and remove only unchanged launcher-owned files
-   on uninstall. Reloading INIs alone is supported through F10.
+Install the runtime from the matching release. The launcher can skip
+material profile discovery and extraction. When upgrading, preserve
+user-installed mods and restore any original DX11 providers that were
+disabled for the old profile. See [the migration steps](INSTALLATION.md#dx11-mods-on-dx12-and-vulkan).
 
 ## Releasing
 
@@ -96,15 +63,8 @@ If `master` moves while a release is waiting to be planned or tagged, start a ne
 
 Each annotated release tag records the ZIP assets selected from the latest published release when the tag was created. Uploads and draft checks use that tag's list. If a source asset is deleted before it reaches the draft, a retry reports the failed download for the recorded asset.
 
-The `NativeMaterials-*.zip` names are reserved. The build runs
-`python tools/package_materials.py release` after staging the DLL. It regenerates
-these archives and `material-profiles.json` from the tagged source before
-attestation. After each upload, the workflow compares the size and SHA-256
-of every uploaded asset with the staged file. For pending drafts with
-`tools/material-importers.json` in the tagged source, release planning
-checks the downloaded manifest against the tag's importer list and the
-uploaded DLL and profile ZIP digests. A mismatch blocks the next release.
-Other ZIP assets continue to follow the recorded carry-over list.
+The release workflow excludes retired NativeMaterials archives from ZIP
+carry-over. Providers are installed as ordinary mods.
 
 The `release.yml` workflow signs from `master` and attests the tag name through the `xxmi-release-tag` subject. Deploy a Nahida Desktop version that verifies this provenance before publishing the first release built by `release.yml`. The **Release workflow dispatch only** Actions policy for the old workflow also blocks `push` runs when a tag points to a historical commit with the old trigger.
 

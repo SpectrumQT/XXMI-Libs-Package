@@ -37,6 +37,7 @@ inline Metric fxc, dxil, spirv, spirv_probe, signature_fit, includes, dxc_source
 inline Metric prepare, prepared_hits, pipeline_prepare;
 inline Metric validate, disassemble, reflect, driver, queue_wait, draw_wait, pending_draws;
 inline Metric jit, fit_wait, dxil_link, dxil_draw, dxil_prepare, dxil_wait;
+inline Metric game_draws, mod_batches, classifications, rejections, patch_probes, callback_evaluations, callback_plans, selections, variants;
 inline Metric pipeline_hits, queue_full, submit_failed;
 
 inline LONGLONG now()

@@ -3,16 +3,15 @@
 import collections
 import os
 
-# Sections whose names are prefixes (SectionPrefix). In an included file these
-# are namespaced, so the DLL drops a repeat of one in the same file as it does
-# any repeated section of d3dx.ini. The other sections are global: repeats of
-# them in included files add to them, and their values override earlier ones.
-PREFIXES = ('textureoverride', 'commandlist', 'shaderoverride', 'customshader', 'shaderregex',
-            'builtincommandlist', 'builtincustomshader', 'pool', 'resource', 'key', 'include', 'preset', 'material', 'texturelayout', 'emissionsource', 'rabbitfxprofile')
 # Sections that keep their lines without '=' (DoesSectionAllowLinesWithoutEquals)
-LINE_PREFIXES = PREFIXES[:7]
+LINE_PREFIXES = ('textureoverride', 'commandlist', 'shaderoverride', 'customshader', 'shaderregex',
+                 'builtincommandlist', 'builtincustomshader')
 LINE_SECTIONS = ('constants', 'present', 'clearrendertargetview', 'cleardepthstencilview',
                  'clearunorderedaccessviewuint', 'clearunorderedaccessviewfloat', 'profile')
+
+# Prefix sections are namespaced in includes. Only global sections accept repeated headers.
+PREFIXES = LINE_PREFIXES + ('pool', 'resource', 'key', 'include', 'preset', 'material', 'texturelayout',
+                            'emissionsource')
 
 ASCII_LOWER = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 

@@ -108,9 +108,148 @@ handling = skip
         os.utime(entry, (1000000000, 1000000000))
     assert render() == baseline
     assert all(entry.stat().st_mtime == 1000000000 for entry in entries), "negative result was not reused"
+    fixture.write_text(r"""[ShaderRegexFallback]
+shader_model = ps_5_0
+dx12_fallback_for = ShaderRegex\Provider\Effect
+handling = skip
+
+[ShaderRegexFallback.DxilPattern]
+define void @ps\(\)
+""")
+    provider = mods / "provider.ini"
+    legacy = r"""namespace = Provider
+[ShaderRegexEffect]
+shader_model = ps_5_0
+
+[ShaderRegexEffect.Pattern]
+ret\n
+
+[ShaderRegexEffect.Pattern.Replace]
+ret\n
+"""
+    assert render() == baseline, "fallback ran without the provider"
+    provider.write_text(legacy)
+    assert render() == skipped, "fallback did not match the legacy effect"
+    provider.write_text(legacy + """
+[ShaderRegexEffect.InsertDeclarations]
+dcl_resource_texture2d (float,float,float,float) t125
+""")
+    assert render() == baseline, "cached fallback used incompatible resource declarations"
+    provider.write_text(legacy + r"""
+[ShaderRegexEffect.DxilPattern]
+define void @ps\(\)
+""")
+    assert render() == baseline, "cached fallback ran alongside a native DXIL effect"
+    fixture.write_text(r"""[ShaderRegexFallback]
+shader_model = ps_5_0
+dx12_fallback_for = ShaderRegex\Provider\Effect
+dx12_projection = mov r0.xyzw, v1.xyzw
+
+[ShaderRegexFallback.DxilPattern]
+define void @ps\(\)
+""")
+    effect = r"""namespace = Provider
+[ShaderRegexEffect]
+shader_model = ps_5_0
+
+[ShaderRegexEffect.Pattern]
+(?<op>mov r0\.xyzw, v1\.xyzw\n)(?<ret>ret\n)
+
+[ShaderRegexEffect.Pattern.Replace]
+${op}mov o0.xyzw, l(0.250000, 0.750000, 0.000000, 1.000000)\n${ret}
+"""
+    provider.write_text(effect)
+    color = render()
+    assert color != baseline, "projected provider did not change the frame"
+    provider.write_text(effect.replace("0.250000", "0.875000"))
+    edited = render()
+    assert edited not in (baseline, color), "provider edit reused a stale DXIL patch"
+    provider.write_text(effect.replace("${ret}", r"loop\n${ret}"))
+    assert render() == baseline, "unsupported instruction left a partial patch"
+    fixture.write_text(r"""[ShaderRegexView]
+shader_model = ps_5_0
+dx12_match_registers = t0 t1
+dx12_projection = mov r0.xyzw, v1.xyzw
+
+[ShaderRegexView.DxilPattern]
+define void @ps\(\)
+""")
+    provider.write_text(effect)
+    assert render() == color, "shared mapping required an explicit provider name"
+    second = mods / "second.ini"
+    second.write_text(effect.replace("Provider", "Second").replace(
+        "mov o0.xyzw, l(0.250000, 0.750000, 0.000000, 1.000000)", "mul o0.xyz, o0.xyzx, l(0.500000)"))
+    combined = render()
+    assert combined not in (color, baseline) and render() == combined, "shared effects did not compose"
+    second.write_text(second.read_text() + r"""
+[ShaderRegexEffect.PatternTail]
+(?<line>mul o0\.xyz, [^\n]+\n)(?<end>ret\n)
+[ShaderRegexEffect.PatternTail.Replace]
+${line}mov o0.xyzw, l(0.875000, 0.750000, 0.000000, 1.000000)\n${end}
+""")
+    assert render() == edited, "a subsequent pattern did not see the first insertion"
+    second.write_text(second.read_text().replace("${end}", r"loop\n${end}"))
+    assert render() == color, "failed provider affected a sibling effect"
+    second.unlink()
+    provider.unlink()
     before = {p: p.stat().st_mtime_ns for p in cache.glob("*.bin")}
     subprocess.run([*configure, "Rendering.dx12_cache_patched_shaders=0"], check=True)
     shutil.copyfile(here / "case/dxil-iniparams.ini", fixture)
     assert render() == patched
     assert before == {p: p.stat().st_mtime_ns for p in cache.glob("*.bin")}, "disabled cache wrote a patch"
+    assert render("rootconst") == patched, "extending the signature lost the patch or root constants"
+    assert render("rootconst", "bundle", "rootsig11") == patched, "bundle constants failed to merge with the parent list"
+    fixture.unlink()
+    untextured = render("no-srv")
+    assert render("shared-srv") == baseline
+    assert render("unset-srv-table") == untextured
+    fixture.write_text(r"""[ShaderRegexOptional]
+shader_model = ps_5_0
+temps = size
+[ShaderRegexOptional.InsertDeclarations]
+dcl_resource_texture2d (float,float,float,float) t2
+[ShaderRegexOptional.Pattern]
+(?<end>^ret\n?)
+[ShaderRegexOptional.Pattern.Replace]
+resinfo_indexable(texture2d)(float,float,float,float) $size.x, l(0), t2.xyzw\n
+discard_z $size.x\n${end}
+""")
+    assert render() != baseline and render("no-srv") != untextured, "the optional SRV did not read zero"
+    assert render("shared-srv") == baseline, "the optional PS texture displaced a VS texture"
+    assert render("unset-srv-table") == untextured, "the patch used an unset descriptor table"
+    fixture.write_text(fixture.read_text().replace("discard_z", "discard_nz") + r"""
+[ResourceBound]
+filename = mod\test.dds
+
+[ShaderRegexBind]
+shader_model = vs_5_0
+ps-t2 = ResourceBound
+""")
+    assert render() != baseline, "the patch did not read the bound PS texture"
+    assert render("shared-srv") == baseline, "the bound PS texture displaced a VS texture"
+    fixture.write_text(r"""[ShaderRegexStore]
+shader_model = ps_5_0
+[ShaderRegexStore.InsertDeclarations]
+dcl_uav_raw u4
+[ShaderRegexStore.Pattern]
+(?<end>^ret\n?)
+[ShaderRegexStore.Pattern.Replace]
+store_raw u4.x, l(0), l(1)\nmov o0.xyzw, l(0.0, 1.0, 0.0, 1.0)\n${end}
+""")
+    assert render("game-uav-root") != baseline, "the store patch did not run"
+    # The VS binding must run before harness.ini issues the mod draw.
+    (mods / "bind.ini").write_text("""[ResourceImage]
+type = RWTexture2D
+format = R8G8B8A8_UNORM
+width = 4
+height = 4
+mips = 1
+array = 1
+msaa = 1
+
+[ShaderRegexBind]
+shader_model = vs_5_0
+ps-u4 = ResourceImage
+""")
+    assert render("game-uav-root") == baseline, "rejecting a texture as a raw UAV lost the mod mesh or textures"
     print("dxil-cache: OK")

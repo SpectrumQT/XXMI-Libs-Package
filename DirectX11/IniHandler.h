@@ -5,7 +5,7 @@
 
 void FlagConfigReload(HackerDevice *device, void *private_data);
 void ToggleInput(HackerDevice *device, void *private_data);
-void LoadConfigFile();
+void LoadConfigFile(bool parallel_shaders = false);
 bool ReloadConfig(HackerDevice *device);
 void LoadSkippedIncludes();
 const std::wstring &migoto_directory();

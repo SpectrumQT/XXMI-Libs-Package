@@ -1,10 +1,14 @@
 #include "DxilPatchCache.h"
 
+#include <algorithm>
+
 #include "Dxc.h"
 #include "util.h"
 #include "../globals.h"
+#include "../ShaderPatch.h"
 
-DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<const ShaderRegexGroup*> &groups)
+DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<const ShaderRegexGroup*> &groups,
+		std::span<const MaterialAlias> aliases)
 	: candidates(groups)
 {
 	if (!shader.dxil || !G->dx12_cache_patched_shaders || !G->SHADER_CACHE_PATH[0])
@@ -12,10 +16,17 @@ DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<c
 	auto environment = Dx12DxcCacheIdentity();
 	if (!environment)
 		return;
-	uint32_t configuration = 0;
+	uint32_t configuration = aliases.empty() ? 0 : crc32c_hw(0, aliases.data(), aliases.size_bytes());
 	for (const auto *group : groups) {
+		// Reflection alone cannot establish the provenance of stores in a disk entry.
+		if (std::ranges::any_of(group->dxil_declarations, &DxilDeclaration::uav))
+			return;
 		configuration = crc32c_hw(configuration, group->ini_section.c_str(), (group->ini_section.size() + 1) * sizeof(wchar_t));
 		configuration = crc32c_hw(configuration, &group->text_hash, sizeof(group->text_hash));
+		if (group->translated || group->projection)
+			configuration = crc32c_hw(configuration, &ShaderPatch::cache_version, sizeof(ShaderPatch::cache_version));
+		if (group->inference)
+			configuration = crc32c_hw(configuration, &ShaderPatchInference::cache_version, sizeof(ShaderPatchInference::cache_version));
 		if (group->pixel_map) {
 			// The group's source hash covers the DXBC template, not DXIL control flow.
 			constexpr uint32_t material_version = 5;

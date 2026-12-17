@@ -575,6 +575,40 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource2(const D3D12_RESOUR
 	return hr;
 }
 
+const GUID Dx12IndirectConstants::key = { 0xa45585bb, 0xbf71, 0x4e0d, { 0xb2, 0x27, 0x28, 0x64, 0x03, 0xb2, 0x7a, 0x5b } };
+
+HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *pDesc,
+		ID3D12RootSignature *pRootSignature, REFIID riid, void **ppvCommandSignature)
+{
+	HRESULT hr = mOrig->CreateCommandSignature(pDesc, pRootSignature, riid, ppvCommandSignature);
+	if (FAILED(hr) || !ppvCommandSignature || !*ppvCommandSignature || !pRootSignature)
+		return hr;
+	const auto *signature = Dx12FindRootSignature(pRootSignature);
+	if (!signature)
+		return hr;
+	Dx12IndirectConstants reset{};
+	for (UINT i = 0; i < pDesc->NumArgumentDescs; ++i) {
+		const auto &arg = pDesc->pArgumentDescs[i];
+		if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT) {
+			const auto &write = arg.Constant;
+			if (write.RootParameterIndex < signature->parameters.size())
+				reset.mask |= signature->parameters[write.RootParameterIndex].constant_mask(
+					write.DestOffsetIn32BitValues, write.Num32BitValuesToSet);
+		} else if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT) {
+			const auto &write = arg.IncrementingConstant;
+			if (write.RootParameterIndex < signature->parameters.size())
+				reset.mask |= signature->parameters[write.RootParameterIndex].constant_mask(write.DestOffsetIn32BitValues, 1);
+		} else if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH || arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)
+			reset.compute = true;
+	}
+	ID3D12CommandSignature *command;
+	if (reset.mask && SUCCEEDED(static_cast<IUnknown*>(*ppvCommandSignature)->QueryInterface(IID_PPV_ARGS(&command)))) {
+		command->SetPrivateData(reset.key, sizeof(reset), &reset);
+		command->Release();
+	}
+	return hr;
+}
+
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateRootSignature(UINT nodeMask, const void *pBlobWithRootSignature, SIZE_T blobLengthInBytes, REFIID riid, void **ppvRootSignature)
 {
 	HRESULT hr = mOrig->CreateRootSignature(nodeMask, pBlobWithRootSignature, blobLengthInBytes, riid, ppvRootSignature);

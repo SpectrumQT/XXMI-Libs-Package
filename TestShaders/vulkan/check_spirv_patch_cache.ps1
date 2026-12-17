@@ -22,7 +22,7 @@ Copy-Item -LiteralPath (Join-Path $root 'LongPath.h') -Destination $fixture
 foreach ($header in @('ShaderCache.cpp', 'ShaderCache.h', 'ShaderStats.h')) {
     Copy-Item -LiteralPath (Join-Path $root "DirectX11/$header") -Destination (Join-Path $fixture 'DirectX11')
 }
-foreach ($header in @('SpirvPatchCache.h', 'SpirvPatch.h', 'SpirvTools.h')) {
+foreach ($header in @('SpirvDeclaration.h', 'SpirvPatchCache.h', 'SpirvPatch.h', 'SpirvTools.h')) {
     Copy-Item -LiteralPath (Join-Path $root "DirectX11/vk/$header") -Destination $vk
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'spirv_patch_cache_fixture.h') -Destination $fixture

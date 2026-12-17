@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <deque>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -41,13 +42,20 @@ enum : UINT16 {
 UINT16 Dx12BufferBinding(D3D_SHADER_INPUT_TYPE type, D3D_RESOURCE_RETURN_TYPE component, UINT stride);
 enum class ShaderResourceType : uint8_t;
 
+struct Dx12RawRead {
+	unsigned uav, srv;
+};
+
 // One per distinct bytecode, never freed
 struct Dx12ShaderInfo {
+	struct DxilPatchState *patch_state = nullptr;
 	UINT64 hash;
 	Dx12ShaderStage stage;
 	UINT32 size;
 	// DXIL (shader model 6) as opposed to the DXBC that D3D11 also takes
 	bool dxil;
+	bool optional_patch_textures = false;
+	std::span<const Dx12RawRead> raw_reads;
 	// Whether the registers below could be read from the shader: PSV0
 	// for DXIL, RDEF for DXBC
 	bool reflected;
@@ -105,6 +113,13 @@ struct Dx12RootParameter {
 	// Root descriptors and constants
 	UINT reg;
 	UINT space;
+	UINT constant_offset = 0, constant_count = 0;
+	UINT64 constant_mask(UINT offset, UINT count) const
+	{
+		if (!count || offset >= constant_count || count > constant_count - offset)
+			return 0;
+		return (UINT64_MAX >> (D3D12_MAX_ROOT_COST - count)) << (constant_offset + offset);
+	}
 	// Descriptor tables
 	std::vector<Dx12RootRange> ranges;
 };
@@ -163,9 +178,7 @@ struct Dx12RootSignatureInfo {
 };
 
 // Makes extended->signature from info and extended->extra, and sets
-// extended->parameters. Not where info has root constants, which a command
-// list does not record and so cannot be set again after the root signature
-// is changed, or where D3D12 refuses it.
+// extended->parameters. The original root parameters retain their indices.
 bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended);
 bool Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12ShaderStage stage, UINT reg);
 

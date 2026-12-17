@@ -21,6 +21,7 @@ enum {
 	OpTypePointer = 32,
 	OpConstant = 43,
 	OpVariable = 59,
+	OpFunctionCall = 57,
 	OpLoad = 61,
 	OpStore = 62,
 	OpAccessChain = 65,
@@ -32,6 +33,7 @@ enum {
 	OpImage = 100,
 	OpDecorate = 71,
 	OpMemberDecorate = 72,
+	OpLabel = 248,
 	OpKill = 252,
 	OpTerminateInvocation = 4416,
 	OpDemoteToHelperInvocation = 5380,
@@ -41,6 +43,7 @@ enum {
 enum {
 	DecorationBufferBlock = 3,
 	DecorationArrayStride = 6,
+	DecorationRowMajor = 4,
 	DecorationMatrixStride = 7,
 	DecorationNonWritable = 24,
 	DecorationLocation = 30,
@@ -75,7 +78,12 @@ struct Id {
 	uint32_t array_stride;
 	bool buffer_block, non_writable;
 	// By member, for a struct
-	std::vector<uint32_t> offsets, matrix_strides;
+	std::vector<uint32_t> offsets;
+	struct MatrixLayout {
+		uint32_t stride;
+		bool row_major;
+	};
+	std::vector<MatrixLayout> matrices;
 	// For a variable: which of SpirvInfo::bindings it is
 	uint32_t described;
 };
@@ -128,7 +136,7 @@ static uint32_t type_bytes(const std::vector<Id> &ids, uint32_t type, uint32_t m
 				if (i >= id->offsets.size() || id->offsets[i] == NONE)
 					continue;
 				member = type_bytes(ids, id->operands[i],
-					i < id->matrix_strides.size() ? id->matrix_strides[i] : 0, depth + 1);
+					i < id->matrices.size() ? id->matrices[i].stride : 0, depth + 1);
 				end = id->offsets[i] + member;
 				if (end > bytes)
 					bytes = end;
@@ -208,6 +216,8 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 			break;
 		case OpTypeSampler:
 			binding.kind = SPIRV_SAMPLER;
+			if (!depth)
+				binding.sampler_variable = variable->operands[1];
 			break;
 		case OpTypeAccelerationStructureKHR:
 			binding.kind = SPIRV_ACCELERATION_STRUCTURE;
@@ -246,10 +256,14 @@ static void describe_resource(const std::vector<Id> &ids, Id *variable, uint32_t
 }
 
 // Base, then the indexes: how far into its ubo an access chain reaches
-static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint32_t count, SpirvInfo *info)
+static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint32_t count, SpirvInfo *info,
+	uint32_t pointer, std::vector<SpirvBufferAccess> *accesses)
 {
 	const Id *variable, *type, *index;
-	uint32_t type_id, matrix_stride = 0, offset = 0, end, i;
+	Id::MatrixLayout matrix{};
+	uint32_t type_id, offset = 0, component = 0, end, i;
+	uint32_t array_remaining = 0;
+	bool scalar_in_vec4 = false;
 	SpirvBinding *binding;
 
 	if (!count || chain[0] >= ids.size())
@@ -276,7 +290,7 @@ static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint3
 			    || index->value >= type->offsets.size() || type->offsets[index->value] == NONE)
 				return;
 			offset += type->offsets[index->value];
-			matrix_stride = index->value < type->matrix_strides.size() ? type->matrix_strides[index->value] : 0;
+			matrix = index->value < type->matrices.size() ? type->matrices[index->value] : Id::MatrixLayout{};
 			type_id = type->operands[index->value];
 		} else if (type->op == OpTypeArray && type->count >= 1) {
 			// The whole array counts where the index is not known
@@ -284,18 +298,51 @@ static void note_access(const std::vector<Id> &ids, const uint32_t *chain, uint3
 				binding->dynamic = true;
 				break;
 			}
+			if (accesses && i + 1 == count && type->array_stride == 16 && type->count >= 2 && type->operands[1] < ids.size()) {
+				const auto &length = ids[type->operands[1]];
+				if (length.op == OpConstant && index->value < length.value)
+					array_remaining = length.value - index->value;
+			}
 			offset += index->value * (type->array_stride ? type->array_stride
-				: type_bytes(ids, type->operands[0], matrix_stride, 0));
+				: type_bytes(ids, type->operands[0], matrix.stride, 0));
 			type_id = type->operands[0];
 		} else {
-			// A column or a component of what is counted as a whole
+			// Declaration sizes count the whole vector even for a scalar load.
+			if (type->op == OpTypeVector && type->count >= 2 && i + 1 == count && index->op == OpConstant &&
+			    index->value < type->operands[1] && type_bytes(ids, type->operands[0], 0, 0) == sizeof(float)) {
+				component = index->value;
+				scalar_in_vec4 = type->operands[1] == 4;
+				++i;
+			}
 			break;
 		}
 	}
 
-	end = offset + type_bytes(ids, type_id, matrix_stride, 0);
+	end = offset + type_bytes(ids, type_id, matrix.stride, 0);
 	if (end > binding->used)
 		binding->used = end;
+	if (accesses && i + 1 == count && type_id < ids.size() && ids[type_id].op == OpTypeMatrix &&
+	    !matrix.row_major && matrix.stride == 16 && ids[type_id].count == 2 &&
+	    index->op == OpConstant && index->value < ids[type_id].operands[1]) {
+		offset += index->value * matrix.stride;
+		type_id = ids[type_id].operands[0];
+		++i;
+	}
+	if (!accesses || i != count || offset % 16 || end > binding->bytes || type_id >= ids.size())
+		return;
+	SpirvBufferAccess access{pointer, variable->described, offset + component * 4};
+	access.scalar_in_vec4 = scalar_in_vec4;
+	access.array_remaining = array_remaining;
+	const auto &value = ids[type_id];
+	if (value.op == OpTypeMatrix && matrix.stride == 16 && value.count == 2 && value.operands[1] == 4 && value.operands[0] < ids.size()) {
+		const auto &column = ids[value.operands[0]];
+		if (column.op == OpTypeVector && column.count == 2 && column.operands[1] == 4 &&
+		    type_bytes(ids, column.operands[0], 0, 0) == 4) {
+			access.matrix_type = type_id;
+			access.row_major = matrix.row_major;
+		}
+	}
+	accesses->push_back(access);
 }
 
 static void describe_varying(const std::vector<Id> &ids, const Id *variable, std::vector<SpirvVarying> *list)
@@ -318,7 +365,7 @@ static void describe_varying(const std::vector<Id> &ids, const Id *variable, std
 	list->push_back(varying);
 }
 
-void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
+void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info, std::vector<SpirvBufferAccess> *accesses)
 {
 	static const uint32_t stages[] = {
 		VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
@@ -332,6 +379,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 	std::vector<uint32_t> origins;
 	std::vector<uint32_t> sampled;
 	uint32_t output_values[8]{};
+	uint32_t sequence = 0;
 	size_t pos;
 	char text[32];
 
@@ -355,8 +403,13 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 			return;
 		pos += count;
 
+		// Keep gaps for control flow and image operations that reflection
+		// may discard. Only adjacent lookups can form a projected pair.
+		if (op == OpLabel || op == OpFunctionCall || (op >= OpImageSampleImplicitLod && op <= OpImageDrefGather))
+			++sequence;
 		switch (op) {
 			case OpEntryPoint:
+				++info->entry_count;
 				if (count >= 4 && !info->stage && ins[1] < ARRAYSIZE(stages)) {
 					info->stage = stages[ins[1]];
 					info->entry = literal_string(&ins[3], count - 3);
@@ -387,16 +440,20 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 			case OpMemberDecorate:
 				if (count >= 4 && ins[1] < ids.size() && ins[3] == DecorationNonWritable)
 					ids[ins[1]].non_writable = true;
-				if (count < 5 || ins[1] >= ids.size() || ins[2] >= 4096)
+				if (count < 4 || ins[1] >= ids.size() || ins[2] >= 4096)
 					break;
-				if (ins[3] == DecorationOffset) {
+				if (ins[3] == DecorationOffset && count >= 5) {
 					if (ids[ins[1]].offsets.size() <= ins[2])
 						ids[ins[1]].offsets.resize(ins[2] + 1, NONE);
 					ids[ins[1]].offsets[ins[2]] = ins[4];
-				} else if (ins[3] == DecorationMatrixStride) {
-					if (ids[ins[1]].matrix_strides.size() <= ins[2])
-						ids[ins[1]].matrix_strides.resize(ins[2] + 1, 0);
-					ids[ins[1]].matrix_strides[ins[2]] = ins[4];
+				} else if (ins[3] == DecorationRowMajor || (ins[3] == DecorationMatrixStride && count >= 5)) {
+					auto &matrices = ids[ins[1]].matrices;
+					if (matrices.size() <= ins[2])
+						matrices.resize(ins[2] + 1);
+					if (ins[3] == DecorationRowMajor)
+						matrices[ins[2]].row_major = true;
+					else
+						matrices[ins[2]].stride = ins[4];
 				}
 				break;
 			case OpTypeBool:
@@ -457,7 +514,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 				if (op == OpImageSampleImplicitLod || op == OpImageSampleExplicitLod) {
 					const auto &image = ids[ins[3]];
 					const uint32_t sampler = image.op == OpSampledImage ? image.operands[1] : 0;
-					info->samples.push_back({first, info->discard_count, ins[2], sampler,
+					info->samples.push_back({first, info->discard_count, ins[2], sampler, sequence,
 						op == OpImageSampleImplicitLod && count >= 7 && (ins[5] & 1u)});
 				}
 				if (first != NONE && std::find(sampled.begin(), sampled.end(), first) == sampled.end())
@@ -514,7 +571,7 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 	}
 
 	for (const uint32_t *chain : chains)
-		note_access(ids, &chain[3], (chain[0] >> 16) - 3, info);
+		note_access(ids, &chain[3], (chain[0] >> 16) - 3, info, chain[2], accesses);
 	for (uint32_t variable : sampled) {
 		if (ids[variable].described != NONE)
 			info->sampled.push_back(ids[variable].described);
@@ -527,6 +584,8 @@ void SpirvReflect(const uint32_t *code, size_t words, SpirvInfo *info)
 			break;
 		}
 		variable = ids[variable].described;
+		if (sample.sampler < origins.size() && origins[sample.sampler] < ids.size())
+			sample.sampler_binding = ids[origins[sample.sampler]].described;
 		for (const auto &output : info->out)
 			if (output.components == 4 && output.location < ARRAYSIZE(output_values) && output_values[output.location] == sample.result)
 				sample.direct_outputs |= static_cast<uint8_t>(1u << output.location);

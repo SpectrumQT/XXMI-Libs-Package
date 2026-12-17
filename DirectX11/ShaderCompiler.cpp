@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <d3dcompiler.h>
 #include <deque>
+#include <exception>
 #include <map>
 #include <set>
 #include <mutex>
@@ -235,10 +236,10 @@ static bool unchanged(const Request &request, const Compilation &result)
 {
 	return std::ranges::all_of(result.includes, [&](const ShaderIncludeFile &file) {
 		auto path = ShaderIncludeRead::resolve_path(file.path);
-		// Only the serial INI parser shares reads for the duration of a reload.
+		// DXC jobs may outlive the current reload.
 		std::optional<ShaderIncludeRead> local;
 		const auto &read = request.kind == Kind::DXBC
-			? reload_include_reads.try_emplace(path, path).first->second : local.emplace(path);
+			? reload_include_reads.get(path) : local.emplace(path);
 		if (!file.contents)
 			return !read.opened;
 		return read.data && read.size == file.contents->size()
@@ -485,39 +486,99 @@ void CustomShader::prune_compile_cache()
 	});
 }
 
-bool CustomShader::compile(char type, const wchar_t *filename, const wstring &namespace_path)
+bool CustomShader::set_source(char type, const wchar_t *filename, const wstring &namespace_path)
 {
 	LogInfo("  %cs=%S\n", type, filename);
 	auto stage = std::ranges::find_if(stages, [type](const Stage &stage) { return stage.model[0] == type; });
-	if (stage == std::end(stages)) {
-		LogOverlay(LOG_DIRE, "CustomShader::compile: invalid shader type\n");
-		return true;
-	}
+	if (stage == std::end(stages))
+		return false;
 	this->*stage->enabled = true;
 	if (!_wcsicmp(filename, L"null"))
+		return true;
+	if (!ResolveConfigFilePath(namespace_path, filename, &(this->*stage->source))) {
+		LogOverlay(LOG_DIRE, "CustomShader: cannot find the 3DMigoto directory\n");
 		return false;
-	auto &source = this->*stage->source;
-	if (!ResolveConfigFilePath(namespace_path, filename, &source)) {
-		LogOverlay(LOG_DIRE, "CustomShader::compile: cannot find the 3DMigoto directory\n");
-		return true;
 	}
-	auto result = compile_shader({source, Dx12ShaderStage(stage - stages), Kind::DXBC, UINT(compile_flags),
-		G->recursive_include, compiled_shader_directory()}, custom_shaders_generation.load());
-	if (!result) {
-		LogOverlayW(LOG_WARNING, L"Shader not found: %ls\n", strip_long_path_prefix(source).c_str());
-		return true;
+	return true;
+}
+
+void CustomShader::compile_all(bool parallel, std::unordered_set<CustomShader*> &failed)
+{
+	struct Task {
+		vector<CustomShader*> targets;
+		std::shared_ptr<Compilation> result;
+		std::exception_ptr error;
+	};
+	using Tasks = std::map<Request, Task>;
+	Tasks tasks;
+	struct Batch {
+		vector<Tasks::value_type*> order;
+		std::atomic<size_t> next{};
+		unsigned generation = custom_shaders_generation.load();
+
+		void run()
+		{
+			for (;;) {
+				const auto i = next.fetch_add(1, std::memory_order_relaxed);
+				if (i >= order.size())
+					return;
+				auto &[request, task] = *order[i];
+				try {
+					task.result = compile_shader(request, generation);
+				} catch (...) {
+					// Neither a worker nor the caller may unwind past the join.
+					task.error = std::current_exception();
+				}
+			}
+		}
+	} batch;
+	const auto directory = compiled_shader_directory();
+	for (auto &[name, shader] : customShaders) {
+		for (const auto &stage : stages) {
+			const auto &source = shader.*stage.source;
+			if (source.empty())
+				continue;
+			auto [it, inserted] = tasks.try_emplace(Request{source, Dx12ShaderStage(&stage - stages), Kind::DXBC,
+				UINT(shader.compile_flags), G->recursive_include, directory});
+			if (inserted)
+				batch.order.push_back(&*it);
+			it->second.targets.push_back(&shader);
+		}
 	}
-	if (result->messages) {
-		LogInfo("--------------------------------------------- BEGIN ---------------------------------------------\n");
-		LogOverlay(LOG_NOTICE, "%*s\n", (int)result->messages->GetBufferSize(), (char*)result->messages->GetBufferPointer());
-		LogInfo("---------------------------------------------- END ----------------------------------------------\n");
+
+	// The initial configuration can run under the loader lock. Only frame-time
+	// loads may wait for workers. The caller can drain the whole queue alone.
+	const auto threads = parallel ? (std::min<size_t>)({4, batch.order.size(), GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)}) : 1;
+	auto work = threads > 1 ? CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void *context, PTP_WORK) {
+		static_cast<Batch*>(context)->run();
+	}, &batch, nullptr) : nullptr;
+	for (size_t i = 1; work && i < threads; ++i)
+		SubmitThreadpoolWork(work);
+	batch.run();
+	if (work) {
+		WaitForThreadpoolWorkCallbacks(work, TRUE);
+		CloseThreadpoolWork(work);
 	}
-	if (!result->bytecode) {
-		LogOverlayW(LOG_WARNING, L"Error compiling custom shader %ls\n", strip_long_path_prefix(source).c_str());
-		return true;
+
+	for (const auto *item : batch.order) {
+		const auto &[request, task] = *item;
+		if (task.error)
+			std::rethrow_exception(task.error);
+		const auto &result = task.result;
+		if (result && result->messages) {
+			LogInfo("--------------------------------------------- BEGIN ---------------------------------------------\n");
+			LogOverlay(LOG_NOTICE, "%*s\n", (int)result->messages->GetBufferSize(), (char*)result->messages->GetBufferPointer());
+			LogInfo("---------------------------------------------- END ----------------------------------------------\n");
+		}
+		if (!result || !result->bytecode) {
+			LogOverlayW(LOG_WARNING, result ? L"Error compiling custom shader %ls\n" : L"Shader not found: %ls\n",
+				strip_long_path_prefix(request.path).c_str());
+			failed.insert(task.targets.begin(), task.targets.end());
+			continue;
+		}
+		for (auto *shader : task.targets)
+			result->bytecode.CopyTo(&(shader->*stages[request.stage].bytecode));
 	}
-	result->bytecode.CopyTo(&(this->*stage->bytecode));
-	return false;
 }
 
 // A D3D12 game may create its first DXIL pipeline after a mod shader has already run.

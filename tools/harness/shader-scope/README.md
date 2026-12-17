@@ -5,6 +5,9 @@
 Build this harness and the D3D12 and Vulkan harnesses in their default
 locations. Use a fresh output directory. The material check needs the
 DLL dependencies under `Dependencies` and a Vulkan device for `vk`.
+For `dxil` and `vk`, build the solution's x64 Release `cmd_Decompiler`
+target or supply `--assembler PATH`. The harness assembles DXBC fixtures
+with fixed temporary register layouts that an HLSL compiler may change.
 
 ```bat
 python -B tools\harness\shader-scope\check_material.py --exe tools\harness\shader-scope\bin\harness.exe --dll x64\Release\d3d11.dll --output C:\temp\material-results
@@ -14,12 +17,7 @@ Use `--api dx11 dxbc dxil vk` with any subset to limit the run. This compares
 captured pixels or checksums against direct bindings, a skipped draw and the
 original scene. It checks automatic slot selection, restoration, conditional
 resource selection, cutout thresholds, emission, alpha, tint, HSV, blend modes,
-output selection, unavailable UVs and occupied effect slots. A custom
-profile maps an additional resource, pass and slot query. The package
-profile case resolves a pass guard through a nested call. Separate cases
-keep unrelated numeric comparisons intact and reject an invalid generated
-emission material before rewriting its guard. The Vulkan layout rejection
-case uses an alternate helper without a fallback condition. The direct
+output selection, unavailable UVs and occupied effect slots. The direct
 output fixture compares the inferred slot with an explicit binding.
 The DXIL case also declares target 3 before target 0 to check both the
 sample query and emission routing. D3D11 checks numeric pass aliases,
@@ -29,6 +27,260 @@ between two dynamic sample selectors with the same candidate range.
 Arithmetic outputs and disabled automatic selection must retain the
 original image. On D3D12 and Vulkan the same pipeline switches from
 cutout to emission between draws.
+The Vulkan projection cases feed a legacy replacement a calculated scale
+and a sampler. They compare its pixels with a direct texture binding and
+check that an unresolved register restores the original output store.
+The inference cases use the game's sampler. DXIL encodes a normalized
+vector in a secondary RGB output and Vulkan projects a normal onto two
+axes. A second candidate must leave the original pixels intact on both
+backends. In the unique case a provider uses its shader filter index and
+pre-draw command list to bind the sampled texture. The tint case reads a value
+saved by a post-draw command on the previous draw. Both cases compare images
+across two launches in the same cache directory.
+
+The sample projection cases resample a gradient using the original UV and
+gate the replacement on the original sample alpha. A shader that multiplies
+all channels by 0.25 catches use of the final alpha in place of the sample
+alpha. A shader blending several lookups must retain its unpatched output.
+
+The conditional replacement cases compare a translated lookup against direct
+binding before a 0.25 color multiplier, both with a mapping and with only
+the legacy provider. The automatic cases reject the wrong input register
+and a pattern tied to a synthetic temporary number. Cold and warm launches
+must produce the same pixels. A second shader contains two biased
+lookups and one explicit LOD lookup of the same texture. Only the explicit
+LOD lookup may change. An unbound alternate view, a change to the UV operand
+or an ambiguous bias match must preserve the original pixels.
+
+The `modulated_update` cases edit a captured sample before the game's
+0.25 multiplier. A disabled flag or a fixed temporary must preserve
+the original color. The order case swaps red and green before cycling
+the channels. Either edit alone produces green, both in DX11 insertion
+order produce blue, and reversing that order produces red. The exclusive
+case checks a pattern that no longer matches after the first insertion.
+The conflict case rejects a third provider that treats a texture slot as
+a typed buffer. The alias case edits the sample supplied by a native
+material. These comparisons also run with a warm cache.
+
+The `pair_update` cases use the same arithmetic
+before a two-texture blend. Matching both lookups must leave the blend
+unchanged. The `direct_update_gradient` case samples an additional
+texture with the captured coordinates and sampler. Both the blend and
+gradient comparisons repeat with a warm shader cache.
+
+The `pair_repeat` cases use two biased reads with one texture and sampler,
+first with ZY and then with XY from the same input. The checks compare a
+channel edit on the first read, a substitution on the second, both operations
+together and an ordered two-slot replacement against direct bindings.
+A pattern accepting either coordinate pair must preserve the original image.
+
+The `pair_scaled` cases combine a conditional coordinate choice with XY
+scaled by a uniform Z component. They compare an ordered substitution
+and a separate edit of the scaled lookup against direct bindings. A rule
+requiring the Y component must leave both reads unchanged.
+
+The `guard_` cases compare a shader containing a discard and a scalar
+minimum with solid red, solid green and a skipped draw. They exercise
+the two conditions independently and together. The threshold selector
+requires a constant offset, an ordered comparison and a Boolean AND.
+A mismatched reference or an implicit previous destination must preserve
+the original pixels. The checks repeat after a second launch.
+
+The `limits_` cases compare two scalar minima from different uniform
+rows. The shader lists the higher row first and the rule checks a lane
+of the first row in FXC order. Independent flags and integer counters select the replacement
+for each result. Updating both produces red. Updating only one discards
+the pixel. Disabled flags and an unbound row in the second update must
+both leave the original green output intact.
+
+The `predicate_` cases render a shader with two consecutive conditional
+discards. A static uniform comparison identifies the first. Red passes
+when the corresponding flag is set. Magenta still triggers the second
+discard. A cleared flag, a different uniform lane or a bare discard
+selector must reproduce the skipped draw.
+
+The `combined_` cases use a single rule to replace a scalar limit and
+gate a second calculation that can discard the pixel. With a red texture,
+a complete replacement yields red, an isolated discard edit yields green
+and an isolated limit edit leaves the pixel discarded. A magenta texture
+keeps the original green result visible when the flag is cleared or the
+discard calculation has the wrong bound. A mismatched first comparison
+and a replacement that drops the intervening test must remain inactive.
+
+The `unit_` cases capture a direction from a shared length calculation.
+The result must use the correct vector components and matrix orientation.
+Changing the minimum squared length or referencing a row outside the
+basis must leave the original color unchanged.
+
+The `matrix_` cases capture a transformed normal or repeat the transform
+in the replacement. The shader reads the matrix inside a conditional
+branch. Its local loads cannot be reused at the merged color output.
+The cases exercise mask UVs, cube dimensions and mip counts.
+An unnormalized vector, a different row or an unrelated buffer read must
+preserve green. A nested branch reads an undefined temporary component.
+Only pixels taking that branch must keep the incoming green color.
+
+The `view_` cases pair a camera-relative initializer with a color
+selector. Both a packed position and three separate W inputs must
+produce red. Reusing the same position for length and direction must
+also work. Conflicting positions, an absent initializer, an unmatched
+output, a wrong axis or nonconsecutive rows must preserve green.
+
+The `prior_` cases run the D3D11 and native harnesses in one cache
+directory. Two D3D11 shaders retain different inputs when the same
+limit is skipped. Both must produce red with their respective inputs.
+A missing record, a changed replacement, conflicting D3D11 observations
+or a cleared flag must preserve green.
+
+The `modulated_chain_` cases use three distinct direct bindings as
+references. They check a later pattern that wraps a successful automatic
+or mapped replacement. Binding only the second view must still select it.
+A missing first match must leave the original sample intact. An invalid
+second UV or an unbound second view must preserve the first replacement.
+The reverse cases put the consumer before the producer in namespace
+order, including a chain of three groups. The middle group binds its view
+in a callback. Both launches must reproduce the direct binding reference.
+
+The `modulated_vertex` cases compare a DX11 register insertion against a
+native vertex position offset. The cold and warm runs must match the
+native result. A mapping to the wrong lane and two competing providers
+must both leave the geometry unchanged.
+
+The `modulated_translate` cases render a position that depends on both the
+local and translated Y values. With the rule enabled, the result must match
+the native position offset on both launches. Disabling the rule or selecting
+a different buffer row must preserve the original position.
+
+The chain and parallel cases average two positions. In the chain, the
+second transform consumes the first result. Editing only the second
+position would produce half the expected displacement. The parallel case
+uses independent positions and must remain unchanged. A selector requiring
+an immediate return must also leave the repeated sequence unchanged.
+
+The `modulated_dot` cases read a uniform row before a conditional branch
+and update a transformed position after the merge. The position must match
+the native offset on cold and warm launches. Reversing the XYZ inputs to
+the next dot product or requesting an unavailable row must preserve the
+original geometry. In `modulated_dot_shared` the original DXIL shader and
+the translated update read different components of the configured IniParams
+texture. Both offsets must contribute to the final position.
+
+The `modulated_product` cases seed the shader cache through DX11. Packed
+XYZ and split Z layouts must match a reference displacement with different
+contributions from Z. Missing, conflicting or mismatched observations and
+a split Z read that contributes to Y must leave the image unchanged.
+Conditional products use the selected coordinates on both native backends.
+The DXIL indexed cases distinguish a Y-only edit that preserves the
+fourth dot product from a YZ edit that moves its row reads out of range.
+
+The `modulated_rotate` cases compare a conditional XY rotation with native
+position edits. They cover a swizzled vector write reading the configured
+IniParams slot without a local declaration and two registers listed in
+reverse order with an explicit constant buffer input. A different IniParams
+slot, a disabled rotation, a missing marker or a duplicate component must
+preserve the original geometry.
+
+The `modulated_alias` cases bind a native fabric material through a
+computed texture slot. A dependent pattern must select its own view on
+cold and warm launches. A different condition component or an unbound
+view must keep the native result. Overwriting the physical view or
+clearing the material must deactivate the alias. A direct replacement
+must still match when it also sees the original sample in a projected
+branch. The callback cases select the replacement from a conditional
+command list using the projected group's filter. An explicit draw must
+run the paired post command before the caller clears the material. The
+following draw must see the original texture and no projected filter.
+
+The `translated_cube` and `translated_array` cases put green on the +Z
+face or layer 1 and red everywhere else. They exercise explicit and
+implicit LOD sampling on DXIL and Vulkan, including a second launch.
+`translated_dead` verifies that a discarded sample using occupied slots
+and an unused raw UAV declaration leave the color insertion usable.
+
+`translated_buffer` selects the green element of a float4 buffer with a
+converted, swizzled index. `modulated_vertex_buffer` binds a float4 position
+offset and a scalar color multiplier at the same register number in different
+stages. Its output must match the constant vertex offset on cold and warm runs.
+
+The `translated_raw` cases read a swizzled vector from a byte offset
+using literal and computed addresses. A misaligned literal and an atomic
+operation must preserve the original color. On DXIL and Vulkan the first draw of
+`translated_raw_write` stores the green vector in a separate range and
+keeps the original output. Only the second draw reads that range back
+for color. `translated_raw_preserve` leaves the write branch inactive.
+`translated_raw_clear` clears the buffer between draws and shows green
+only when both the initial red and stored green components read as zero.
+
+`direct_flow_raw` passes a component from a raw load through a shared
+projection that also uses a typed buffer at t127. It checks the resulting
+bits before selecting the green texture.
+
+`direct_projected_write` and `direct_projected_read` use the same
+conditional replacement with two input mappings. The first captures
+the sampled red value, swaps its first two lanes and stores it. The
+second draw reads the stored green value. The other mapping selects a
+read-only branch that swaps the lanes of the initial red buffer on load.
+Both must match `direct_reference` on the first and second launches.
+
+The `direct_flow` cases compare a shared projection with a direct green
+texture binding on DXIL and Vulkan. A producer scales the sampled alpha,
+a second group copies it to blue and an overlay tests that value. The
+producer's filter selects the binding through a callback. A consumer
+that reads only red must leave that callback inactive. A write to an
+undefined UV lane must roll back the preceding alpha edit in the same
+group. A pattern requiring the original return must still match on its
+own. The resource cases multiply a texture's green channel by an
+IniParams value and test the result against 0.25. They cover a declared
+sampler, an inherited game sampler, an unused result and an overwritten
+sample whose bindings overlap the game's slots.
+
+The `direct_flow_branch` cases query the size of one texture and read
+color from another. A nested condition yields 0.25 when the first
+texture is bound. The fallback produces 0.5 when it is absent. Reading
+only an unchanged lane must leave the producer filter inactive. An
+unterminated update between the producer and consumer must preserve the
+previous result.
+
+The `direct_flow_type` cases pass an unsigned texture width and a copied
+comparison mask between providers. A third provider reads a mixed branch
+result as integer bits when the texture is bound and as a float when it
+is absent. Both results must select the green reference. All `direct_flow`
+cases run twice with caching enabled.
+
+The `outputs_` cases use a shader with two float4 outputs. The first
+rule reads one output and writes both without a callback. A missing
+output must preserve the original image. The capture cases exchange RGB
+through private temporaries after a vector normalization. Changing a
+captured source must reject the entire edit. Vulkan also checks the
+second color attachment directly. The packed cases distinguish the
+direction stored in RGB from another normalized vector used in lighting.
+The conflict cases preserve the original image when the output does
+not identify one direction. The DXIL fixture switches encodings across
+a branch and checks both unused in-range and out-of-range uniform rows.
+
+The `ir_chain` cases on DXIL and Vulkan read a texture into alpha,
+test that alpha in a separate discard-only group and select green in
+a third group if alpha still equals 0.25. The two discard conditions
+must match the skipped draw and the green reference respectively.
+Replacing the middle group with a read from an unavailable input must
+preserve both surrounding edits. Each case checks cold and warm launches.
+
+The UV cases use a gradient texture to distinguish displaced coordinates
+from the direct input. The reference binds the gradient at the original
+slot. Automatic replacement must match that reference on both launches.
+An unbound alternate view, a pattern with the wrong offset sign or a
+replacement that changes the coordinate must preserve the original image.
+
+The normal map cases compare a red-times-alpha decode with direct
+texture substitution. They check fallback with an unbound view and
+reject the same calculation using blue in place of alpha.
+
+The paired lookup cases weight the samples by 25% and 75% so that a
+swapped binding changes the image. They compare automatic replacement
+against direct binding of both textures and of the first texture alone
+when the second replacement is unbound. A UV change in the second
+rewrite must preserve the entire original image.
+
 On all four paths, a separate case overwrites the emission view with a
 blue texture before drawing and compares the result with the original
 scene. Masked color checks compare a hue
@@ -58,20 +310,31 @@ bloom when legacy texture, array and buffer declarations reserve t87–t89,
 t126 and t127. The D3D12 and Vulkan cases compile a two-output shader and
 route either emission or bloom to the visible attachment for comparison
 with a single-output reference.
+The pair fixture combines two lookups with weights of 0.25 and 0.75.
+The blend cases edit the sum or read both original samples in the edit.
+An incorrect weight or a fixed destination register must preserve the
+unmodified image.
 The missing-output case checks that an unsupported emission layout leaves
 the independent cutout active. Rebuild the Vulkan fixtures to generate
-`ps_mrt.spv`, `ps_signal.spv`, `ps_bias.spv`, `ps_direct.spv` and `ps_branch.spv`. The branch
+`ps_mrt.spv`, `ps_signal.spv`, `ps_bias.spv`, `ps_direct.spv`, `ps_pair.spv`,
+`ps_dynamic.spv`, `ps_repeat.spv`, `ps_scaled.spv`, `ps_guard.spv`, `ps_predicate.spv`,
+`ps_combined.spv`, `ps_prior.spv`, `ps_matrix.spv`, `ps_unnormalized.spv`,
+`ps_unit.spv`, `ps_outputs.spv`, `ps_view.spv`, `ps_view_packed.spv`,
+`ps_view_ambiguous.spv`, `vs_view.spv`, `ps_limits.spv`, `ps_offset.spv`, `ps_dither.spv`, `ps_decode.spv`,
+`ps_decode_blue.spv`, `ps_uv.spv` and `ps_branch.spv`.
+The dynamic fixture uses independent XY or ZW choices and a shared
+bias from two uniform rows. It checks both texture substitutions and
+an edit reading the bias. A wrong row, a requirement for a shared
+condition or a replacement that changes the bias must preserve the
+original image. The branch
 fixture writes to the same color output from two branches and checks
 emission across the image. The bias fixture compares
 repeated biased samples, an explicit LOD lookup after the discard and a
 material pass guard with a direct texture binding. The D3D11 shadow fixture
-checks the shadow pass against the supplied EFMI profile and compares
-the discard mask with a direct binding. A skipped draw checks the EFMI pass
-condition after selecting a glow map. A second EFMI
-fixture checks the diffuse slot after two discards with earlier mask samples
-and a later detail texture. The WWMI
-eye fixture checks that repeated mask samples select the iris texture
-through the shared profile's pass query. Split sample
+compares the discard mask with a direct binding. The clipped and eye
+fixtures use local layouts to select samples after discards and repeated
+mask lookups. A skipped draw checks the pass after selecting a glow map.
+Split sample
 cases use two biased reads and an explicit LOD read of the same texture.
 They compare a partial override, a two-map discard and restoration with
 direct bindings. The D3D11 case inserts a legacy sample before the game's
@@ -95,39 +358,12 @@ buffers, including a dynamic Vulkan offset and a delayed D3D11 read after
 unbinding the buffer. They compare captured RGB, brightness-only sync,
 maximum blending, reset, a missing producer and expiration after capture.
 
-Native cases use explicit INIs like those in the
-[RabbitFX migration guide](../../../docs/ini-language-extensions/materials/rabbitfx-migration.md).
-Compatibility cases leave the original INIs in place and compare directly
-with the same rendered references. They cover immediate and shared texture
-selection, unknown provider preservation, repeated direct helpers, slot
-reads after restoration, optional effect maps, WWMI brightness reset, and
-the supplied WWMI eye and EFMI shadow layouts with a stale provider setting.
-All four paths compare local RabbitFX slots and layouts against rendered
-references, including partial texture selections in direct and shared calls
-and invalid slot expressions in a second namespace. Vulkan also checks that
-an unmatched local layout leaves explicit `SetTexturesVulkan` calls active.
-D3D11 also checks omitted policies, registries and layouts, conflicting Core
-namespaces, an INI-defined provider fingerprint and a custom role with a
-second format candidate. The timing runs explicitly
-disable automatic compatibility so the legacy reference remains independent.
-
-For a Vulkan timing comparison, add
-`--api vk --benchmark-vulkan "C:\reference\RabbitFX.ini"` with the EFMI
-Vulkan adapter that implements `SetTextures`. The harness copies the adapter
-and compares it to a native material that replaces one diffuse map.
-
-For D3D12 use `--api dxil --benchmark-dxil "C:\reference\RabbitFX.ini"`
-with the WWMI DX12 adapter. This calls its `SetTexturesDX12` directly.
-On this synthetic shader the helper routes the lightmap to both RGBA slots.
-The native material references a shared layout that checks the
-output count and texture dimensions before routing one lightmap to both
-slots. This excludes the game's pass filter and multi-format rules.
-
-Each run uses 200 draws per frame over 150 frames, including 30 warmup frames.
-Five pairs alternate which implementation starts first. The benchmark
-requires equal picture checksums that differ from the unmodified draw.
-The reported CPU times cover recording and submission. This scene cannot
-measure game FPS or the cost of emission on a game's pixel shader.
+The paired sample tests translate a guarded two-texture replacement.
+The harness compares rendered images with direct overrides, including
+an unbound second texture, an inactive switch, alpha rejection and
+conditional color. Altering a UV or testing the dimensions of a different
+texture must leave both samples intact. The second launch uses the same
+cache and must produce the same pixels.
 
 ## Callback ordering
 
@@ -237,3 +473,92 @@ tools\harness\dx12\build.bat
 tools\harness\vk\build.bat
 python tools\harness\shader-scope\check_mark.py
 ```
+
+## Shader replacement inventory
+
+Run the inventory against one or more Mods folders. Use a new path for the report.
+
+```powershell
+python -B tools/harness/cpu/shader_inventory.py C:\ModsA C:\ModsB --output inventory.json
+```
+
+The tool reads INI files with the harness parser. It skips files and directories
+starting with `DISABLED` unless `--include-disabled` is set. It records legacy
+replacement groups, shader models, declared resource kinds and instruction
+counts. `groups_by_opcode` counts a group once per opcode, including separate
+copies in different files. The report contains local paths.
+
+The default scan records the presence of `run`, `pre run`, `post run` and
+`filter_index`. The `restrictions` field describes the shape of the source.
+
+For compiler decisions, build the Vulkan harness and supply a local DLL.
+This mode requires a Vulkan device and uses `ini_params = 120`.
+
+```powershell
+tools/harness/vk/build.bat
+python -B tools/harness/cpu/shader_inventory.py C:\ModsA C:\ModsB --dll x64/Release/d3d11.dll --output routes.json
+```
+
+The probe creates temporary INIs with synthetic names. It passes shader models,
+temporary names, DX12 match keys, declarations and legacy patterns to the DLL.
+It omits mod commands, includes, resource files and native patch bodies. Empty
+markers preserve Vulkan precedence by file and folder. Native groups that
+also contain legacy replacements are reported separately.
+
+| Route | Meaning |
+| --- | --- |
+| `ir` | The shared compiler accepted a direct insertion. |
+| `cutout`, `atlas`, `recipe_candidate` | A specialized converter recognized the pattern. |
+| `sample_candidate` | The provider can be tested against reconstructed texture samples and shared mappings. The full pattern and replacement must still match a specific shader. |
+| `header_candidate` | The provider can insert a discard after the declarations. Its pattern must preserve the entire header and its input and sampler references must resolve on the selected shader. |
+| `normalization_candidate` | The selector may capture a length and direction. The native shader must supply a unique self dot product and scale pair, accessible direction and compatible constant buffer rows. |
+| `transform_candidate` | The selector describes a possible normal transform. The native transform or a camera-relative initializer must provide three verified rows to a matching consumer. |
+| `guard_candidate` | The template can be tested against a scalar limit or an existing discard. The full selector, original operation and both alternatives still have to match. |
+| `vertex_matrix_candidate` | The selector may capture a matrix product. Translation requires a matching DX11 register observation and a unique native product that satisfies the selector. |
+| `vertex_dot_candidate` | The selector may capture a four-component transform. A unique native site must consume its XYZ results in order with three consecutive uniform weights. |
+| `vertex_translation_candidate` | The vertex rule may insert an update between a vector offset and a multiply. Both rows and the source component must match. Repeated sites require a dependency on the first translated position and a selector that edits only the first occurrence. |
+| `projection_candidate` | A shared mapping can consider this group. Vertex insertions require a native operand for every mapped register component. A candidate alone does not establish a match. |
+| `unsupported`, `invalid` | The compiler found no applicable path or rejected the group. |
+| `native_file`, `native_folder` | Vulkan gives a native file or folder precedence. |
+| `native_declared`, `not_probed` | The source declares a native pattern. The probe skips that group. |
+
+`ir_rejection` identifies the direct compiler check that failed when it ran.
+`projection_rejection` records the rejected declaration or group restriction
+for a shared mapping. The two checks run independently. A failed direct
+selector may still have an eligible mapping. The `rejections` summary counts
+each reason separately for the two stages.
+The inventory does not evaluate include conditions or test game shaders.
+Counts include separate copies of a group. Use a rendering test to check
+actual shader matches, resource bindings and command timing.
+
+### Captured shader reports
+
+Pass one Mods root and the matching report directory from a single run.
+
+```powershell
+python -B tools/harness/cpu/shader_inventory.py C:\Capture\Mods --runtime C:\Capture --output observed.json
+```
+
+The tool reads the available `dx12_report.txt`, `vk_report.txt` and
+`d3d11_log.txt` files. Enable the corresponding hash dump for patch records
+and info logging for section sources. Each group's runtime entry lists
+observed shader hashes by backend. Source records distinguish groups
+with the same qualified name across files.
+If the same name has multiple source files across reloads, the report
+marks the attribution ambiguous. Use one configuration per capture.
+
+`runtime.ir_rejections` and `runtime.projection_rejections` list reasons
+observed during loading. A direct compiler rejection can coexist with a
+successful inferred patch. A section name alone proves only registration.
+An empty entry means no evidence was found. Shader failures remain at report level
+because a failed shader can include several groups. Patch records describe
+shader generation. Pipeline creation, draw execution and visual equivalence
+require separate checks. Use `--dll` with `--runtime` to compare compiler
+routes and observations without running commands from the original mods.
+
+To check an automatic legacy patch against a captured
+fragment module, use `VkSpirvPatchFile` mode 3 with the same declaration and pattern
+record format as mode 2. Supply the original pixel shader model, temps and
+legacy Pattern and Replace records without a SpirvPattern. The return
+values are 0 for a validated patch, 1 for no match and 2 for failure.
+This check does not execute mod commands or render a frame.

@@ -4,6 +4,7 @@
 
 #include "HackerDevice.h"
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 
@@ -16,7 +17,19 @@ struct ShaderIncludeRead {
 	std::unique_ptr<char[]> data;
 };
 
-using ShaderIncludeReads = std::unordered_map<std::wstring, ShaderIncludeRead>;
+class ShaderIncludeReads {
+	std::mutex mutex;
+	std::unordered_map<std::wstring, ShaderIncludeRead> files;
+public:
+	// Entries are immutable until the loading thread joins all compilers.
+	const ShaderIncludeRead &get(const std::wstring &path)
+	{
+		std::lock_guard lock(mutex);
+		return files.try_emplace(path, path).first->second;
+	}
+	size_t size() const { return files.size(); }
+	void clear() { files.clear(); }
+};
 
 struct ShaderIncludeFile {
 	std::wstring path;

@@ -3,21 +3,12 @@
 #include <windows.h>
 #include <stdint.h>
 
-// Only the cache module's external dependencies are substituted. Its source,
-// public header, SpirvPatch.h and SpirvTools.h are copied without changes.
-enum class SpirvDeclarationKind {
-	TEXTURE2D,
-	INI_PARAMS,
-	SAMPLER,
-};
+#include "DirectX11/vk/SpirvDeclaration.h"
 
-struct SpirvDeclaration {
-	SpirvDeclarationKind kind;
-	unsigned reg;
-};
-
+struct ShaderRegexScratch;
 class ShaderRegexGroup;
 struct MaterialSlots;
+struct TextureSlots;
 
 enum Dx12ShaderStage {
 	DX12_STAGE_VS,

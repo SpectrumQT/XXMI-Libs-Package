@@ -35,7 +35,7 @@ public:
 	SpirvPatchCacheKey key;
 	ShaderCache::File file;
 	explicit SpirvPatchCache(SpirvPatchCacheKey key);
-	bool load(SpirvPatchOutcome *outcome, SpirvPatched *patched, std::string *groups);
-	std::vector<BYTE> encode(SpirvPatchOutcome outcome, const SpirvPatched &patched, const std::string &groups) const;
+	bool load(SpirvPatchOutcome *outcome, SpirvPatched *patched);
+	std::vector<BYTE> encode(SpirvPatchOutcome outcome, const SpirvPatched &patched) const;
 	void drop() const;
 };

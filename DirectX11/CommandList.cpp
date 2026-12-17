@@ -2,6 +2,7 @@
 // version of LockResourceCreationMode:
 #include "lock.h"
 #include "ShaderStats.h"
+#include "ShaderRegex.h"
 
 #include "CommandList.h"
 #include "CommandSimd.h"
@@ -2750,6 +2751,9 @@ void DrawCommand::run(CommandListState *state)
 	if (dx12_override)
 		Dx12SetSkinDrawOverride(saved_override);
 
+	if (state->resolved_count && mHackerContext->IsDx12ShimContext())
+		invalidate_resolved_resources(state);
+
 	if (GpuWatch::enabled) {
 		UINT64 hashes[5];
 		state->mHackerContext->GetShaderHashes(hashes);
@@ -4673,10 +4677,15 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 			}
 		}
 
-		ShaderOverrideMap::iterator override = lookup_shaderoverride(hash);
-		if (override == G->mShaderOverrideMap.end())
-			return 0.0;
-		return override->second.filter_index != FLT_MAX ? override->second.filter_index : 1.0f;
+		const auto *override = mHackerContext->LookupShaderOverride(hash);
+		if (override && override->filter_index != FLT_MAX)
+			return override->filter_index;
+		if (shader_target.shader_type == L'p') {
+			const auto filter = MaterialCallbackFilter();
+			if (filter != FLT_MAX)
+				return filter;
+		}
+		return override ? 1.0f : 0.0f;
 	}
 
 	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::SHADER)
@@ -7717,8 +7726,6 @@ static __forceinline float apply_operator(const ExpressionStep &step, float lhs,
 	return step.op->evaluate(lhs, rhs);
 }
 
-// The value of a step that is a plain operand, as the loop of evaluate() reads
-// it into the stack. Calls and operators require the evaluation loop.
 static inline const float *expression_operand(const ExpressionStep &step)
 {
 	if (step.kind == ExpressionStep::Kind::VALUE)
@@ -7787,20 +7794,19 @@ float CommandListExpression::evaluate(CommandListState *state, HackerDevice *dev
 	if (steps.empty() || !(state || device))
 		return evaluate_operand_or_call(evaluatable.get(), state, device);
 
-	// Nearly every condition a mod writes compares two plain operands, most
-	// often a variable with a constant. That needs neither the stack nor the
-	// loop:
-	float stack[MAX_EXPRESSION_STACK], lhs, rhs;
+	auto operand = [&](const ExpressionStep &step) {
+		if (const float *value = expression_operand(step))
+			return *value;
+		return step.evaluatable->evaluate(state, device);
+	};
 	if (steps.size() == 3 && steps[2].kind == ExpressionStep::Kind::BINARY) {
-		const float *right = expression_operand(steps[0]), *left = expression_operand(steps[1]);
-		if (right && left)
-			return apply_operator(steps[2], *left, *right);
+		const float right = operand(steps[0]);
+		return apply_operator(steps[2], operand(steps[1]), right);
 	}
-	if (steps.size() == 2 && steps[1].kind == ExpressionStep::Kind::UNARY) {
-		if (const float *right = expression_operand(steps[0]))
-			return apply_operator(steps[1], std::numeric_limits<float>::quiet_NaN(), *right);
-	}
+	if (steps.size() == 2 && steps[1].kind == ExpressionStep::Kind::UNARY)
+		return apply_operator(steps[1], std::numeric_limits<float>::quiet_NaN(), operand(steps[0]));
 
+	float stack[MAX_EXPRESSION_STACK], lhs, rhs;
 	size_t top = 0;
 	for (const ExpressionStep &step : steps) {
 		switch (step.kind) {
@@ -13180,8 +13186,7 @@ static void SetUnorderedAccessViewsBatch(CommandListState *state, wchar_t shader
 				state->mOrigContext1->CSSetUnorderedAccessViews(first, count, views, initial_counts);
 			break;
 		case L'p':
-			// Other UAV slots keep their bindings, but render targets do not:
-			// with NumRTVs = KEEP, D3D11 still unbinds every render target in a slot >= UAVStartSlot,
+			// With NumRTVs = KEEP, D3D11 still unbinds every render target in a slot >= UAVStartSlot,
 			// along with anything sharing a subresource with these views
 			// (render target, shader resource, stream output target).
 			// Binding ps-u2 therefore drops o2 and above.
@@ -15294,7 +15299,7 @@ static D3D11_SHADER_RESOURCE_VIEW_DESC* FillOutTex2DDesc(
 	view_desc->Format = MakeNonDSVFormat(format);
 
 	if (resource_desc->MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) {
-		if (resource_desc->ArraySize == 1) {
+		if (resource_desc->ArraySize == 6) {
 			view_desc->ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
 			view_desc->TextureCube.MostDetailedMip = 0;
 			view_desc->TextureCube.MipLevels = -1;
@@ -17277,6 +17282,8 @@ void CommandProgram::draw(const Instruction &instruction, CommandListState *stat
 		VkScopeDraw(indexed_draw(draw.type), {&args, 1});
 	else
 		VkShimDraw(bindings, indexed_draw(draw.type), args.count, args.instances, args.start, args.base_vertex, args.start_instance);
+	if (state->resolved_count)
+		invalidate_resolved_resources(state);
 }
 
 // Only the draw scope under the shim lock uses this cache. The bindings are
@@ -17291,6 +17298,8 @@ bool CommandProgram::try_draw_batch(const Instruction &instruction,
 	} else if (!state->shim || !state->input_layout_overrides.empty() || !Dx12CanBatchDraws()) {
 		return false;
 	}
+	if (MaterialCallbacksPending())
+		return false;
 	auto &batch = batches[instruction.batch - 1];
 	const unsigned control = expression_control();
 	bool changed = !batch.next || batch.control != control;

@@ -40,6 +40,8 @@
 //                             (OpAccessChain %zz_ptr_Uniform_v4float %IniParams
 //                             <int 0> <index>)
 //   %t<N>                     a 2D float texture
+//   %ta<N>, %tc<N>            a 2D array or cube texture
+//   %tb<N>                    a float texel buffer in this shader stage
 //   %s<N>                     a sampler
 //
 // The ${name} of a temps name is %zz<group>_<name>, the group being the place
@@ -47,7 +49,20 @@
 // leaves the shader as it was.
 
 // The binding a declaration has in the set of the patched shader
-uint32_t SpirvPatchBinding(const SpirvDeclaration &declaration);
+uint32_t SpirvPatchBinding(const SpirvDeclaration &declaration, bool vertex = false);
+void SpirvCollectLoadAlphaSlots(const ShaderRegexGroup &group, TextureSlots &slots);
+
+bool SpirvGroupMatches(const ShaderRegexGroup &group, const char *stage, const std::string *declarations, ShaderRegexScratch &scratch);
+
+struct SpirvPatchCandidate {
+	unsigned ordinal;
+	const ShaderRegexGroup *group;
+};
+
+using SpirvPatchCandidates = std::vector<SpirvPatchCandidate>;
+
+SpirvPatchCandidates SpirvStageGroups(const char *stage);
+SpirvPatchCandidates SpirvShaderGroups(const SpirvPatchCandidates &groups, const std::string &declarations);
 
 struct SpirvPatched {
 	std::vector<uint32_t> code;
@@ -56,7 +71,7 @@ struct SpirvPatched {
 	// What it was given, without duplicates
 	std::vector<SpirvDeclaration> declarations;
 	// The groups that were applied, by their sections
-	std::vector<const ShaderRegexGroup*> groups;
+	std::vector<std::wstring> groups;
 	// The text the patterns were applied to and what they made of it, if
 	// asked for
 	std::string before, after;
@@ -79,13 +94,11 @@ enum class SpirvPatchOutcome {
 // ini_params: how many there are. Call with the ShaderRegex sections kept from
 // changing.
 SpirvPatchOutcome SpirvPatchShader(const uint32_t *code, size_t words, const char *stage, const char *entry,
-		const std::string *declarations, MaterialSlots materials, unsigned ini_params, bool keep_text,
+		const SpirvPatchCandidates &candidates, const std::string *declarations, MaterialSlots materials, unsigned ini_params, bool keep_text,
 		SpirvPatched *patched, std::string *why);
 
-// Of the groups SpirvPatchShader would try on a shader of that stage and
-// declarations, as they are and in the order it would: 0 if there are none.
-// Call with the ShaderRegex sections kept from changing.
-uint64_t SpirvPatchGroupsKey(const char *stage, const std::string *declarations, MaterialSlots materials);
+// Zero disables disk caching, including for candidates with raw UAV writes.
+uint64_t SpirvPatchGroupsKey(const SpirvPatchCandidates &candidates, MaterialSlots materials);
 
 // The code of a patched shader with its set at that number
 std::vector<uint32_t> SpirvPatchedCode(const SpirvPatched &patched, uint32_t set);

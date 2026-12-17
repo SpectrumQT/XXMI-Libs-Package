@@ -244,6 +244,13 @@ int wmain(int argc, wchar_t **argv) { try {
         compile(ps_source, "ps_5_0", out / "ps.bin");
         compile("struct V { float2 uv:TEXCOORD0; float4 pos:SV_Position; }; V main(uint id:SV_VertexID) { float2 p[3]={float2(-1,-1),float2(-1,3),float2(3,-1)}; V v; v.uv=p[id]; v.pos=float4(v.uv,0.5,1); return v; }",
                 "vs_5_0", out / "material-vs.bin");
+        for (bool bounded : {false, true}) {
+            std::string source = "Texture2D t:register(t3); SamplerState s:register(s0); float4 main(sample float2 uv:TEXCOORD0):SV_Target0 {"
+                                 "float4 c=t.Sample(s,uv); float a=";
+            source += bounded ? "min(c.r,1.0); float m=min(a,c.g);" : "min(c.g,1.0); float m=min(a,c.r);";
+            source += "float q=(m-0.333 >= 0.000667) ? 1.0 : 0.0; return float4(q,1-q,0,1); }";
+            compile(source.c_str(), "ps_5_0", out / (bounded ? "prior-bounded.bin" : "prior-free.bin"));
+        }
         compile("Texture2D t:register(t3); SamplerState s:register(s0); float4 main(sample float2 uv:TEXCOORD0, out float4 second:SV_Target1):SV_Target0 { second=float4(1,0,0,1); return t.SampleLevel(s,frac(uv),0)*float4(0.75,0.5,0.25,1); }",
                 "ps_5_0", out / "material-color.bin");
         compile("Texture2D t:register(t3); SamplerState s:register(s0); float4 main(sample float2 uv:TEXCOORD0):SV_Target0 {"

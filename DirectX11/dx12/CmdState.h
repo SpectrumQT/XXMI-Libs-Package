@@ -8,8 +8,8 @@
 // draw uses and, later, to put back what we change.
 //
 // Recording has to stay cheap as it is paid on every bind call: the methods
-// store what they were given and nothing is looked up until someone asks, see
-// Dx12ResolveRegister.
+// store descriptor handles and addresses for Dx12ResolveRegister. Constants
+// use the packed offsets of the currently bound signature.
 
 const UINT DX12_MAX_ROOT_ARGUMENTS = 64;
 
@@ -18,8 +18,11 @@ struct Dx12RootArguments {
 	// Bit per root parameter that has been set since the signature was
 	UINT64 set;
 	// GPU descriptor handle for a table, GPU virtual address for a root
-	// descriptor. Root constants are not recorded.
+	// descriptor.
 	UINT64 values[DX12_MAX_ROOT_ARGUMENTS];
+	// The root cost bounds the total across all constant parameters.
+	UINT constants[D3D12_MAX_ROOT_COST];
+	UINT64 constants_set;
 	// Bits of set from before the first signature set on a bundle, which
 	// were set on the signature it inherited: still bound if the signature
 	// it sets is that one

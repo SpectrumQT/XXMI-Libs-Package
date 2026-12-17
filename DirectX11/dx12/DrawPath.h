@@ -5,6 +5,7 @@
 #include <span>
 
 #include "Dx12CommandList.h"
+#include "../DrawCallInfo.h"
 
 struct ShimResource;
 
@@ -226,6 +227,13 @@ struct ModDraw {
 	UINT count, instances, start;
 	INT base_vertex;
 	UINT start_instance;
+
+	DrawCallInfo call_info(bool indexed) const
+	{
+		return {indexed ? DrawCall::DrawIndexedInstanced : DrawCall::DrawInstanced,
+			indexed ? 0 : count, indexed ? count : 0, instances, indexed ? base_vertex : start,
+			indexed ? start : 0, start_instance, nullptr, 0};
+	}
 };
 
 bool Dx12CanBatchDraws();

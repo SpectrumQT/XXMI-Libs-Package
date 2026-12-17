@@ -1,6 +1,7 @@
 #include "../Globals.h"
 #include "Dx12CommandList.h"
 
+#include <bit>
 #include <vector>
 
 #include "Bridge.h"
@@ -170,7 +171,6 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mBundleWritesUnknown = false;
 	mResets++;
 	Dx12ResetCmdState(&mState, pInitialState);
-	mComputeConstants.clear();
 	mInRenderPass = false;
 	mShimReads.clear();
 	ForgetInfo();
@@ -197,7 +197,6 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearState(ID3D12PipelineState *pPipelineState)
 {
 	Dx12ResetCmdState(&mState, pPipelineState);
-	mComputeConstants.clear();
 	ForgetInfo();
 	mOrig->ClearState(pPipelineState);
 }
@@ -237,14 +236,21 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX,
 		Dx12GameDispatched(this);
 }
 
-// What an indirect call executes depends on its command signature, which is
-// not tracked yet. Counted with the draws.
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset)
 {
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "indirect", MaxCommandCount, 0, 0, 0);
 	mDraws++;
 	mOrig->ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset);
+	// ExecuteIndirect leaves the constants its command signature writes at zero.
+	Dx12IndirectConstants reset;
+	UINT size = sizeof(reset);
+	if (SUCCEEDED(pCommandSignature->GetPrivateData(Dx12IndirectConstants::key, &size, &reset))) {
+		auto &arguments = reset.compute ? mState.compute : mState.graphics;
+		arguments.constants_set |= reset.mask;
+		for (auto mask = reset.mask; mask; mask &= mask - 1)
+			arguments.constants[std::countr_zero(mask)] = 0;
+	}
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
@@ -271,17 +277,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BuildRaytracingAccelerationStruc
 
 static inline void set_root_signature(Dx12RootArguments *arguments, ID3D12RootSignature *signature);
 
-static void set_compute_constant(std::vector<Dx12RootConstant> &constants, const Dx12RootConstant &value)
-{
-	auto found = std::find_if(constants.begin(), constants.end(), [&](const Dx12RootConstant &entry) {
-		return entry.parameter == value.parameter && entry.offset == value.offset;
-	});
-	if (found == constants.end())
-		constants.push_back(value);
-	else
-		found->value = value.value;
-}
-
 static void merge_root_arguments(Dx12RootArguments *list, const Dx12RootArguments *bundle)
 {
 	UINT64 set = bundle->set;
@@ -290,10 +285,16 @@ static void merge_root_arguments(Dx12RootArguments *list, const Dx12RootArgument
 	// A bundle starts with the list's signature, which it has as none
 	if (bundle->signature == list->signature && !bundle->switched)
 		set |= bundle->inherited;
-	else if (bundle->signature == list->signature)
+	else if (bundle->signature == list->signature) {
 		list->set = 0;
-	else if (bundle->signature)
+		list->constants_set = 0;
+	} else if (bundle->signature)
 		set_root_signature(list, bundle->signature);
+	list->constants_set |= bundle->constants_set;
+	for (auto mask = bundle->constants_set; mask; mask &= mask - 1) {
+		const auto word = std::countr_zero(mask);
+		list->constants[word] = bundle->constants[word];
+	}
 	list->set |= set;
 	while (_BitScanForward64(&i, set)) {
 		set &= set - 1;
@@ -342,11 +343,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsComm
 		if (!bundle->mPins.empty())
 			Dx12ShimPinsInherited(this, bundle);
 		bundle->mQueue = mQueue;
-		if (bundle->mState.compute.switched
-		    || (bundle->mState.compute.signature && bundle->mState.compute.signature != mState.compute.signature))
-			mComputeConstants.clear();
-		for (const auto &constant : bundle->mComputeConstants)
-			set_compute_constant(mComputeConstants, constant);
 		merge_bundle_state(&mState, &bundle->mState);
 		if (dx12_standins_live && (bundle->mBundleWritesUnknown || !bundle->mBundleWrites.empty()))
 			Dx12BundleExecuted(bundle);
@@ -493,6 +489,7 @@ static inline void set_root_signature(Dx12RootArguments *arguments, ID3D12RootSi
 	arguments->switched |= !!arguments->signature;
 	arguments->signature = signature;
 	arguments->set = 0;
+	arguments->constants_set = 0;
 }
 
 static inline void set_root_argument(Dx12RootArguments *arguments, UINT index, UINT64 value)
@@ -507,6 +504,33 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootSignature(ID3D12R
 {
 	set_root_signature(&mState.graphics, pRootSignature);
 	mOrig->SetGraphicsRootSignature(pRootSignature);
+}
+
+static void set_root_constants(Dx12GraphicsCommandList *list, bool compute, UINT index, UINT offset, UINT count, const void *data)
+{
+	const auto *signature = Dx12ListRootSignature(list, compute);
+	if (!signature || index >= signature->parameters.size())
+		return;
+	const auto &parameter = signature->parameters[index];
+	const auto mask = parameter.constant_mask(offset, count);
+	if (!mask)
+		return;
+	auto &arguments = compute ? list->mState.compute : list->mState.graphics;
+	memcpy(arguments.constants + parameter.constant_offset + offset, data, count * sizeof(UINT));
+	arguments.constants_set |= mask;
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRoot32BitConstant(UINT RootParameterIndex, UINT SrcData, UINT DestOffsetIn32BitValues)
+{
+	set_root_constants(this, false, RootParameterIndex, DestOffsetIn32BitValues, 1, &SrcData);
+	mOrig->SetGraphicsRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet,
+		const void *pSrcData, UINT DestOffsetIn32BitValues)
+{
+	set_root_constants(this, false, RootParameterIndex, DestOffsetIn32BitValues, Num32BitValuesToSet, pSrcData);
+	mOrig->SetGraphicsRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootDescriptorTable(UINT RootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
@@ -535,24 +559,20 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootUnorderedAccessVi
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRootSignature(ID3D12RootSignature *pRootSignature)
 {
-	if (mState.compute.signature != pRootSignature)
-		mComputeConstants.clear();
 	set_root_signature(&mState.compute, pRootSignature);
 	mOrig->SetComputeRootSignature(pRootSignature);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRoot32BitConstant(UINT RootParameterIndex, UINT SrcData, UINT DestOffsetIn32BitValues)
 {
-	set_compute_constant(mComputeConstants, { RootParameterIndex, DestOffsetIn32BitValues, SrcData });
+	set_root_constants(this, true, RootParameterIndex, DestOffsetIn32BitValues, 1, &SrcData);
 	mOrig->SetComputeRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet,
 		const void *pSrcData, UINT DestOffsetIn32BitValues)
 {
-	const UINT *values = static_cast<const UINT*>(pSrcData);
-	for (UINT i = 0; i < Num32BitValuesToSet; i++)
-		set_compute_constant(mComputeConstants, { RootParameterIndex, DestOffsetIn32BitValues + i, values[i] });
+	set_root_constants(this, true, RootParameterIndex, DestOffsetIn32BitValues, Num32BitValuesToSet, pSrcData);
 	mOrig->SetComputeRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues);
 }
 

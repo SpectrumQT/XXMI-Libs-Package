@@ -1,4 +1,5 @@
 #include "VkShimInternal.h"
+#include "../../ShaderStats.h"
 #include "../../dx12/FrameBoundary.h"
 #include "../../dx12/FrameDriver.h"
 #include "../../dx12/PresentTimeline.h"
@@ -238,6 +239,7 @@ void VkShimSubmitDraws(unsigned draws, bool signals_or_shown)
 {
 	if (!draws)
 		return;
+	ShaderStats::game_draws.add(draws);
 	const DWORD thread = GetCurrentThreadId();
 	const uint64_t now = GetSystemTicks();
 	AcquireSRWLockExclusive(&owner_lock);

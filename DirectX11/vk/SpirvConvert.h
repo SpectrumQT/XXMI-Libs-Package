@@ -33,4 +33,5 @@ struct SpirvConverted {
 	std::vector<std::string> lines;
 };
 void SpirvConvertSources(const std::vector<ShaderRegexSource> &sources, const std::set<std::wstring> &files_with_vulkan_sections,
-		std::vector<SpirvConverted> *converted, std::vector<std::pair<std::wstring, std::string>> *not_converted);
+		std::vector<SpirvConverted> *converted, std::vector<std::pair<std::wstring, std::string>> *not_converted, ShaderRegexGroups *programs,
+		std::vector<ShaderRegexGroup *> *providers);

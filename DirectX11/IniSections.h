@@ -1,9 +1,7 @@
 #pragma once
 
 #include "IniHandler.h"
-#include <functional>
 #include <map>
-#include <optional>
 
 // Case insensitive version of less comparitor. This is used to create case
 // insensitive sets of section names in the ini so we can detect duplicate
@@ -62,13 +60,6 @@ struct IniSection {
 // std::map is used so this is sorted for iterating over a prefix:
 typedef std::map<wstring, IniSection, WStringInsensitiveLess> IniSections;
 
+bool get_namespaced_section_name(const wstring *section, const wstring *ini_namespace, wstring *ret);
 void ParseIniExcerpt(std::wstring text);
-struct RabbitFXProvider {
-	uint64_t file;
-	uint64_t lines;
-};
-
 void ResetMaterials(const IniSectionMap &settings);
-IniSections ParseIniDefinitions(std::wstring text);
-bool RegisterMaterialBatch(const IniSections &definitions);
-std::function<void()> PrepareRabbitFX(IniSections &sections, std::optional<RabbitFXProvider> provider);

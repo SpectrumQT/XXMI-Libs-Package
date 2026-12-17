@@ -75,7 +75,7 @@ jobs:
           }
         } else {
           $previous = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" | ConvertFrom-Json
-          # NativeMaterials archives are built from the tagged source and attested with the DLL.
+          # Exclude retired profiles when carrying ZIPs forward from older releases.
           $zipAssets = @($previous.assets | Where-Object { $_.name -clike '*.zip' -and $_.name -notlike 'NativeMaterials-*.zip' })
           $incompleteZips = @($zipAssets | Where-Object { $_.state -cne 'uploaded' -or $_.size -le 0 })
           if ($incompleteZips) {
@@ -136,7 +136,6 @@ jobs:
         $assets = @(./tools/release-assets.ps1)
         New-Item -ItemType Directory release | Out-Null
         Copy-Item -LiteralPath ($assets + @('x64/Release/d3d11.pdb', 'x64/Release/3dmloader.pdb')) -Destination release
-        python tools/package_materials.py release
 
     - name: Upload release files and symbols
       id: upload
@@ -194,14 +193,6 @@ jobs:
         $subjects = $verified.verificationResult.statement.subject
         if (-not ($subjects | Where-Object { $_.name -ceq 'xxmi-release-tag' -and $_.digest.sha256 -ceq $tagDigest })) {
           throw "The build provenance does not attest the release tag $env:RELEASE_TAG as xxmi-release-tag."
-        }
-        $profiles = Get-Content -LiteralPath release/material-profiles.json -Raw | ConvertFrom-Json
-        foreach ($name in @('material-profiles.json') + $profiles.profiles.asset) {
-          $file = Get-Item -LiteralPath (Join-Path release $name)
-          $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          if (-not ($subjects | Where-Object { $_.name -ceq $file.Name -and $_.digest.sha256 -ceq $digest })) {
-            throw "The build provenance does not attest $($file.Name)."
-          }
         }
 
   release:

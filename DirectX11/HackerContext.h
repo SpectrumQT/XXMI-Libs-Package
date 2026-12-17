@@ -262,7 +262,6 @@ private:
 		struct ShaderOverride *shader_override;
 		unsigned generation;
 	} mShaderOverrideCache[1 << SHADER_OVERRIDE_CACHE_BITS];
-	struct ShaderOverride* LookupShaderOverride(UINT64 hash);
 
 	// What mShaders and mReloadedShaders have for a shader the game binds,
 	// which it does about as often as it draws. Entries are only valid
@@ -468,6 +467,7 @@ public:
 	// that is being handled, which has no D3D11 object to look up. 0 if
 	// there is none or this is not D3D12.
 	UINT64 Dx12CurrentShader(wchar_t shader_type);
+	struct ShaderOverride* LookupShaderOverride(UINT64 hash);
 	// What that shader declares at its registers, where that is known
 	// without a D3D11 object: for a draw of a Vulkan game. NULL otherwise.
 	const struct ShaderBindings* Dx12CurrentShaderBindings(wchar_t shader_type);

@@ -1052,23 +1052,60 @@ void STDMETHODCALLTYPE ShimContext::ClearDepthStencilView(ID3D11DepthStencilView
 
 // Clearing through an unordered access view takes its descriptor both ways:
 // as it is, and in a heap that is set on the list.
-static bool prepare_uav_clear(ShimView *view, D3D12_GPU_DESCRIPTOR_HANDLE *gpu)
+template<class T>
+static void clear_uav(ShimView *view, const T *values, const D3D12_UNORDERED_ACCESS_VIEW_DESC *words = nullptr)
 {
-	D3D12_CPU_DESCRIPTOR_HANDLE cpu;
-
 	if (!view || !view->resource->resource)
-		return false;
+		return;
 
-	cpu = Dx12ShimAllocViews(1, gpu);
-	if (!cpu.ptr)
-		return false;
-	// Before the descriptor is read: the transition may write it again
-	if (!Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-		return false;
-	dx12_shim->device->CopyDescriptorsSimple(1, cpu, view->handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+	D3D12_CPU_DESCRIPTOR_HANDLE shown;
+	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+	ID3D12DescriptorHeap *heap = nullptr;
+	auto *game = Dx12ScopePostSkinList(view->resource);
+	std::optional<Dx12GameListResources> resources;
+	if (game) {
+		if (!Dx12ScopeBeginPostSkinDispatch())
+			return;
+		resources.emplace(game);
+		if (!Dx12ScopeComputeDescriptors(type, 1, &shown, &gpu, &heap) ||
+		    !resources->TransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
+			Dx12ScopePostSkinFailed();
+			return;
+		}
+	} else {
+		shown = Dx12ShimAllocViews(1, &gpu);
+		if (!shown.ptr || !Dx12ShimTransitionView(view, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+			return;
+	}
 
-	Dx12ShimBindHeaps();
-	return true;
+	// The transition can rename the backing and recreate the view.
+	auto cpu = view->handle;
+	if (words) {
+		cpu = Dx12ShimAllocDescriptor(type);
+		if (!cpu.ptr) {
+			if (game)
+				Dx12ScopePostSkinFailed();
+			return;
+		}
+		dx12_shim->device->CreateUnorderedAccessView(view->resource->resource, nullptr, words, cpu);
+	}
+	dx12_shim->device->CopyDescriptorsSimple(1, shown, cpu, type);
+	auto *list = game ? game->mOrig : Dx12ShimList();
+	if (game)
+		list->SetDescriptorHeaps(1, &heap);
+	else
+		Dx12ShimBindHeaps();
+	if constexpr (std::is_same_v<T, UINT>)
+		list->ClearUnorderedAccessViewUint(gpu, cpu, view->resource->resource, values, 0, nullptr);
+	else
+		list->ClearUnorderedAccessViewFloat(gpu, cpu, view->resource->resource, values, 0, nullptr);
+	if (words)
+		Dx12ShimFreeDescriptor(type, cpu);
+	if (game) {
+		resources->CommitWrites();
+		Dx12ScopeEndPostSkinDispatch();
+	}
 }
 
 void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11UnorderedAccessView *pUnorderedAccessView, const UINT Values[4])
@@ -1077,18 +1114,10 @@ void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11Unordered
 		return VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, true);
 	ShimView *view = ShimViewOf(pUnorderedAccessView);
 	D3D12_UNORDERED_ACCESS_VIEW_DESC words = {};
-	D3D12_CPU_DESCRIPTOR_HANDLE cpu, shown;
-	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
 	UINT stride;
 
-	if (!view || !view->resource->resource)
-		return;
-
-	if (view->resource->dimension != D3D11_RESOURCE_DIMENSION_BUFFER || view->format != DXGI_FORMAT_UNKNOWN) {
-		if (prepare_uav_clear(view, &gpu))
-			Dx12ShimList()->ClearUnorderedAccessViewUint(gpu, view->handle, view->resource->resource, Values, 0, NULL);
-		return;
-	}
+	if (!view || view->resource->dimension != D3D11_RESOURCE_DIMENSION_BUFFER || view->format != DXGI_FORMAT_UNKNOWN)
+		return clear_uav(view, Values);
 
 	// D3D12 does not clear through the view of a structured buffer, where
 	// D3D11 writes the first value to every 32 bits of it
@@ -1101,27 +1130,14 @@ void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewUint(ID3D11Unordered
 	words.Buffer.FirstElement = (UINT64)buffer.FirstElement * stride / 4;
 	words.Buffer.NumElements = buffer.NumElements * (stride / 4);
 
-	cpu = Dx12ShimAllocDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-	shown = Dx12ShimAllocViews(1, &gpu);
-	if (cpu.ptr && shown.ptr && Dx12ShimTransition(view->resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)) {
-		dx12_shim->device->CreateUnorderedAccessView(view->resource->resource, NULL, &words, cpu);
-		dx12_shim->device->CopyDescriptorsSimple(1, shown, cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-		Dx12ShimBindHeaps();
-		Dx12ShimList()->ClearUnorderedAccessViewUint(gpu, cpu, view->resource->resource, Values, 0, NULL);
-	}
-	if (cpu.ptr)
-		Dx12ShimFreeDescriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, cpu);
+	clear_uav(view, Values, &words);
 }
 
 void STDMETHODCALLTYPE ShimContext::ClearUnorderedAccessViewFloat(ID3D11UnorderedAccessView *pUnorderedAccessView, const FLOAT Values[4])
 {
 	if (ShimNative())
 		return VkShimClearColor(ShimViewOf(pUnorderedAccessView), Values, false);
-	ShimView *view = ShimViewOf(pUnorderedAccessView);
-	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-
-	if (prepare_uav_clear(view, &gpu))
-		Dx12ShimList()->ClearUnorderedAccessViewFloat(gpu, view->handle, view->resource->resource, Values, 0, NULL);
+	clear_uav(ShimViewOf(pUnorderedAccessView), Values);
 }
 
 // -----------------------------------------------------------------------------

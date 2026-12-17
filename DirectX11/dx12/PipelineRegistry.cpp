@@ -447,6 +447,7 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 }
 
 struct GameShader : Dx12ShaderInfo {
+	DxilPatchState patch;
 	ShaderBindings declared;
 	std::string text;
 };
@@ -688,6 +689,7 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 		return existing;
 
 	auto *info = new GameShader();
+	info->patch_state = &info->patch;
 	info->hash = hash;
 	info->stage = stage;
 	info->size = (UINT32)bytecode->BytecodeLength;
@@ -793,6 +795,7 @@ static bool parse_root_signature(Blob rts, Dx12RootSignatureInfo *info)
 	info->flags = (D3D12_ROOT_SIGNATURE_FLAGS)signature_flags;
 	range_size = version >= 2 ? 24 : 20;
 
+	UINT constants = 0;
 	info->parameters.resize(count);
 	for (i = 0, pos = offset; i < count; i++, pos += 12) {
 		Dx12RootParameter *parameter = &info->parameters[i];
@@ -806,6 +809,13 @@ static bool parse_root_signature(Blob rts, Dx12RootSignatureInfo *info)
 		if (type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
 			if (!read32(rts, payload, &parameter->reg) || !read32(rts, (size_t)payload + 4, &parameter->space))
 				return false;
+			if (type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+				if (!read32(rts, (size_t)payload + 8, &parameter->constant_count) ||
+				    parameter->constant_count > D3D12_MAX_ROOT_COST - constants)
+					return false;
+				parameter->constant_offset = constants;
+				constants += parameter->constant_count;
+			}
 			continue;
 		}
 
@@ -1160,10 +1170,6 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 		extended->parameters[stage] = -1;
 	if (info->blob.empty())
 		return false;
-	for (const Dx12RootParameter &parameter : info->parameters) {
-		if (parameter.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
-			return false;
-	}
 
 	if (!loaded) {
 		// Not linked against, see Dx12ShimPipelineInit
@@ -1262,7 +1268,7 @@ void CALLBACK prepare_worker(PTP_CALLBACK_INSTANCE instance, void *module)
 bool patch_candidate(const Dx12PipelineInfo &info)
 {
 	return info.shaders_known && !info.creation.empty() && info.shaders[DX12_STAGE_VS]
-		&& info.shaders[DX12_STAGE_VS]->dxil;
+		&& info.shaders[DX12_STAGE_VS]->dxil && std::ranges::any_of(info.shaders, DxilMayPatchBase);
 }
 
 bool queue_pipeline(const std::shared_ptr<Dx12PipelineInfo> &info, ID3D12DeviceChild *owner, unsigned limit)

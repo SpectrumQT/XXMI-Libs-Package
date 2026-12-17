@@ -17,6 +17,10 @@ void ShaderStats::report(unsigned frame)
 	QueryPerformanceFrequency(&frequency);
 	LogInfo("Shader cache at frame %u: memory hits %llu, disk hits %llu, pending draws %llu\n",
 		frame, memory_hits.count.load(), disk_hits.count.load(), pending_draws.count.load());
+	LogInfo("  Shader selection: game draws %llu, mod batches %llu, classifications %llu, rejections %llu, probes %llu, callbacks %llu, callback plans %llu, selections %llu, variants %llu\n",
+		game_draws.count.load(), mod_batches.count.load(), classifications.count.load(), rejections.count.load(),
+		patch_probes.count.load(), callback_evaluations.count.load(), callback_plans.count.load(),
+		selections.count.load(), variants.count.load());
 	LogInfo("  Shader cache misses: unavailable %llu, invalid file %llu, DXBC assembly mismatch %llu\n",
 		unavailable.count.load(), invalid_files.count.load(), assembly_mismatch.count.load());
 	LogInfo("  Shader cache bytes: retained %llu, peak %llu, queued peak %llu, merged %llu, dropped %llu, evicted %llu\n",

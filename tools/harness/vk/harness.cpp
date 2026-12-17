@@ -208,7 +208,7 @@ int main(int argc, char **argv)
 	// --lowmip: the texture is filled by vkCmdCopyImage from the second level
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
-	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false;
+	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false, material_pair = false;
 	bool material_secondary = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
 	bool aux_queue = false;
@@ -348,6 +348,8 @@ int main(int argc, char **argv)
 			bc7_fixture = true;
 		else if (!strcmp(argv[i], "--lowmip"))
 			lowmip = true;
+		else if (!strcmp(argv[i], "--material-pair"))
+			material_pair = true;
 		else if (!strcmp(argv[i], "--material-array"))
 			material_array = true;
 		else if (!strcmp(argv[i], "--material-secondary"))
@@ -793,13 +795,8 @@ int main(int argc, char **argv)
 	pass_info.pAttachments = &attachment;
 	pass_info.subpassCount = 1;
 	pass_info.pSubpasses = &subpass;
-	CHECK(vk.CreateRenderPass(device, &pass_info, NULL, &pass));
-	// For the submissions of --submits after the first, which draw over what
-	// those before drew; compatible with pass, as only the load operation, the
-	// initial layout and the dependency differ. The dependency orders the
-	// drawing after that of earlier submissions of the queue that no
-	// semaphore orders (--unsignalled-parts).
-	VkRenderPass load_pass;
+	// Order the initial layout transition after acquire and later loads
+	// after submissions without a semaphore (--unsignalled-parts).
 	VkSubpassDependency after_parts = {};
 	after_parts.srcSubpass = VK_SUBPASS_EXTERNAL;
 	after_parts.dstSubpass = 0;
@@ -807,10 +804,12 @@ int main(int argc, char **argv)
 	after_parts.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 	after_parts.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	after_parts.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-	attachment.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	pass_info.dependencyCount = 1;
 	pass_info.pDependencies = &after_parts;
+	CHECK(vk.CreateRenderPass(device, &pass_info, NULL, &pass));
+	VkRenderPass load_pass;
+	attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	attachment.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	CHECK(vk.CreateRenderPass(device, &pass_info, NULL, &load_pass));
 
 	VkImageView views[16];
@@ -887,7 +886,7 @@ int main(int argc, char **argv)
 	texture_bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	texture_bindings[2] = texture_bindings[0];
 	texture_bindings[2].binding = 5;
-	const uint32_t texture_count = material_array ? 3 : 2;
+	const uint32_t texture_count = material_array || material_pair ? 3 : 2;
 	set_layout_info.bindingCount = texture_count;
 	set_layout_info.pBindings = texture_bindings;
 	CHECK(vk.CreateDescriptorSetLayout(device, &set_layout_info, NULL, &set_layouts[1]));
@@ -1304,9 +1303,12 @@ int main(int argc, char **argv)
 		auto array_view = texture_view_info;
 		array_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 		CHECK(vk.CreateImageView(device, &array_view, NULL, &array_image.imageView));
+	}
+	if (material_array || material_pair) {
 		texture_writes[2] = texture_writes[0];
 		texture_writes[2].dstBinding = 5;
-		texture_writes[2].pImageInfo = &array_image;
+		if (material_array)
+			texture_writes[2].pImageInfo = &array_image;
 	}
 	vk.UpdateDescriptorSets(device, texture_count, texture_writes, 0, NULL);
 
@@ -1366,6 +1368,9 @@ int main(int argc, char **argv)
 	std::vector<EfmiPart> efmi_parts;
 	const VkDeviceSize EFMI_CBS = 8 << 20, EFMI_IB = 16 << 20, EFMI_VB = 12 << 20, EFMI_SMALL = 15 << 20, EFMI_SIZE = 64 << 20;
 	VkPipeline efmi_pipeline = VK_NULL_HANDLE;
+	VkDescriptorSetLayout efmi_set_layouts[3];
+	VkDescriptorPool efmi_pool;
+	VkDeviceMemory efmi_memory;
 	VkPipelineLayout efmi_layout = VK_NULL_HANDLE;
 	VkDescriptorSet efmi_sets[3] = {};
 	VkBuffer efmi_buffer = VK_NULL_HANDLE;
@@ -1390,7 +1395,6 @@ int main(int argc, char **argv)
 			return ~c;
 		};
 
-		VkDeviceMemory efmi_memory;
 		efmi_buffer = make_buffer(EFMI_SIZE, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
 			| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &efmi_memory);
@@ -1458,7 +1462,6 @@ int main(int argc, char **argv)
 
 		VkDescriptorSetLayoutBinding frame_bindings[2] = {}, material_bindings[24] = {}, instance_binding = {};
 		VkDescriptorSetLayoutCreateInfo efmi_set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-		VkDescriptorSetLayout efmi_set_layouts[3];
 		frame_bindings[0] = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT };
 		frame_bindings[1] = { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT };
 		for (uint32_t n = 0; n < 22; n++)
@@ -1479,7 +1482,6 @@ int main(int argc, char **argv)
 		VkDescriptorPoolSize efmi_pool_size[5] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 },
 			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 22 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
 		VkDescriptorPoolCreateInfo efmi_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-		VkDescriptorPool efmi_pool;
 		efmi_pool_info.maxSets = 3;
 		efmi_pool_info.poolSizeCount = 5;
 		efmi_pool_info.pPoolSizes = efmi_pool_size;
@@ -2106,6 +2108,35 @@ int main(int argc, char **argv)
 	}
 
 	vk.DeviceWaitIdle(device);
+	if (efmi_pipeline) {
+		vk.DestroyPipeline(device, efmi_pipeline, NULL);
+		vk.DestroyPipelineLayout(device, efmi_layout, NULL);
+		vk.DestroyDescriptorPool(device, efmi_pool, NULL);
+		for (auto efmi_set_layout : efmi_set_layouts)
+			vk.DestroyDescriptorSetLayout(device, efmi_set_layout, NULL);
+		vk.DestroyBuffer(device, efmi_buffer, NULL);
+		vk.FreeMemory(device, efmi_memory, NULL);
+	}
+	vk.DestroyBuffer(device, shot, NULL);
+	vk.FreeMemory(device, shot_memory, NULL);
+	vk.DestroyBuffer(device, pool_buffer, NULL);
+	vk.FreeMemory(device, pool_memory, NULL);
+	vk.DestroySampler(device, sampler, NULL);
+	if (material_array)
+		vk.DestroyImageView(device, array_image.imageView, NULL);
+	vk.DestroyImageView(device, texture_view, NULL);
+	vk.DestroyImage(device, texture, NULL);
+	vk.FreeMemory(device, texture_memory, NULL);
+	vk.DestroyBuffer(device, texels, NULL);
+	vk.FreeMemory(device, texels_memory, NULL);
+	if (texels_source) {
+		vk.DestroyBuffer(device, texels_source, NULL);
+		vk.FreeMemory(device, texels_source_memory, NULL);
+	}
+	if (full) {
+		vk.DestroyImage(device, full, NULL);
+		vk.FreeMemory(device, full_memory, NULL);
+	}
 	vk.DestroyBuffer(device, staging, NULL);
 	vk.DestroyBuffer(device, vb, NULL);
 	vk.DestroyBuffer(device, ib, NULL);
@@ -2120,6 +2151,7 @@ int main(int argc, char **argv)
 	vk.DestroyPipelineLayout(device, layout, NULL);
 	vk.DestroyDescriptorPool(device, descriptor_pool, NULL);
 	vk.DestroyDescriptorSetLayout(device, set_layout, NULL);
+	vk.DestroyDescriptorSetLayout(device, set_layouts[1], NULL);
 	vk.DestroySemaphore(device, acquired, NULL);
 	vk.DestroySemaphore(device, rendered, NULL);
 	vk.DestroySemaphore(device, spare, NULL);

@@ -2,6 +2,8 @@
 #include "HackerContext.h"
 #include "IniSections.h"
 #include "ShaderRegex.h"
+#include "ShaderStats.h"
+#include "DxbcAssembly.h"
 #include "dx12/Bridge.h"
 #include "dx12/PipelineRegistry.h"
 #include "dx12/ShimContext.h"
@@ -72,6 +74,12 @@ private:
 };
 
 struct TextureLayout {
+	struct Alias {
+		uint8_t slot;
+		char lane;
+	};
+	std::array<Alias, MaterialSlots::role_limit> aliases{};
+	bool has_aliases = false;
 	std::vector<TextureLayoutGroup> groups;
 	size_t base_count = 0;
 
@@ -279,7 +287,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using View = ID3D11ShaderResourceView;
 
-enum Role { Cutout = 29, Emission, ColorMask, Count };
+enum Role { Cutout = MaterialSlots::role_limit, Emission, ColorMask, Count };
 static_assert(Count == std::numeric_limits<unsigned long>::digits);
 constexpr std::wstring_view effect_names[] = { L"cutout", L"emission", L"color_mask" };
 std::vector<std::wstring> texture_names;
@@ -405,6 +413,10 @@ struct TexturePolicy {
 	}
 };
 TexturePolicy policy;
+bool material_aliases = false;
+std::vector<ShaderRegexGroup *> alias_callbacks;
+// The shim lock serializes draws. Nested draws inherit the outer bindings.
+std::vector<ShaderRegexGroup *> active_callbacks;
 const PixelMapPatch *effects[Count]{};
 UINT material_param_start;
 struct SampleOverride {
@@ -981,23 +993,90 @@ void HackerContext::RestoreMaterial(CommandListState *state, MaterialPart part)
 MaterialSlots ActiveMaterialSlots(const ShimStageState &pixel)
 {
 	MaterialSlots active;
-	if (!material_effects)
+	if (!material_effects && !material_aliases)
 		return active;
-	const auto *context = dx12_shim->hacker_context;
+	auto *context = dx12_shim->hacker_context;
+	const auto &selection = context->material_selection;
+	const auto *layout = selection.layout;
+	const bool project = material_aliases && layout && layout->has_aliases && selection.shader == context->Dx12CurrentShaderBindings(L'p');
+	if (!material_effects && !project)
+		return active;
+	std::array<uint8_t, MaterialSlots::role_limit> physical_slots;
+	unsigned bound = 0, repeated = 0;
 	for (const auto *slots : { &context->effect_slots, &context->color_slots, &context->material_slots }) {
 		for (const auto &saved : *slots) {
-			if (saved.param_index == UINT_MAX)
+			if (pixel.srvs[saved.slot] != saved.replacement.Get())
 				continue;
-			if (pixel.srvs[saved.slot] == saved.replacement.Get())
+			if (saved.param_index != UINT_MAX) {
 				active.include(saved.slot);
+			} else if (project && layout->aliases[saved.role].lane) {
+				const auto bit = 1u << saved.role;
+				repeated |= bound & bit;
+				bound |= bit;
+				physical_slots[saved.role] = static_cast<uint8_t>(saved.slot);
+			}
 		}
 	}
+	for (auto roles = bound & ~repeated; roles; roles &= roles - 1) {
+		const auto role = std::countr_zero(roles);
+		const auto alias = layout->aliases[role];
+		if (selection.shader->resources[alias.slot].type == ShaderResourceType::NONE && !pixel.srvs[alias.slot])
+			active.projections[active.count++] = {physical_slots[role], alias.slot, alias.lane};
+	}
 	return active;
+}
+
+bool MaterialCallbacksPending()
+{
+	if (alias_callbacks.empty() || !active_callbacks.empty())
+		return false;
+	const auto *layout = dx12_shim->hacker_context->material_selection.layout;
+	const auto &pixel = dx12_shim->shim_context->mState->stages[DX12_STAGE_PS];
+	return layout && layout->has_aliases && !pixel.shader && !pixel.shader_unbound;
+}
+
+float MaterialCallbackFilter()
+{
+	for (const auto *group : active_callbacks)
+		if (group->filter_index != FLT_MAX)
+			return group->filter_index;
+	return active_callbacks.empty() ? FLT_MAX : 1.f;
+}
+
+void MaterialDrawCallbacks::compile(std::vector<ShaderRegexGroup*> &commands, std::span<const std::wstring> base,
+		std::span<const std::wstring> matched)
+{
+	ShaderStats::callback_plans.add();
+	commands.clear();
+	// The base matches already run through the shader's permanent links.
+	for (auto *group : alias_callbacks)
+		if (std::ranges::contains(matched, group->ini_section) && !std::ranges::contains(base, group->ini_section))
+			commands.push_back(group);
+}
+
+void MaterialDrawCallbacks::run(DrawCallInfo &info, const std::vector<ShaderRegexGroup*> &commands)
+{
+	if (commands.empty())
+		return;
+	active_callbacks = commands;
+	call = &info;
+	for (auto *group : active_callbacks)
+		RunCommandListInScope(dx12_shim->hacker_device, dx12_shim->hacker_context, &group->command_list, call, false);
+}
+
+MaterialDrawCallbacks::~MaterialDrawCallbacks()
+{
+	if (!call)
+		return;
+	for (auto *group : active_callbacks)
+		RunCommandListInScope(dx12_shim->hacker_device, dx12_shim->hacker_context, &group->post_command_list, call, true);
+	active_callbacks.clear();
 }
 
 void ResetMaterials(const IniSectionMap &settings)
 {
 	materials.clear();
+	alias_callbacks.clear();
 	texture_names.clear();
 	policy = {};
 	sources.clear();
@@ -1070,7 +1149,18 @@ bool ParseTextureLayout(const std::wstring &id)
 		std::ranges::transform(key, key.begin(), ascii_tolower);
 		std::ranges::transform(value, value.begin(), ::towlower);
 		auto &rules = layout.groups.back().rules;
-		if (key == L"condition" || key == L"supplement" || key == L"match") {
+		if (key.starts_with(L"alias.")) {
+			const auto role = roles.add(key.substr(6));
+			const auto operand = to_utf8(value);
+			const auto slot = DxbcAssembly::binding(operand, 't', D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+			const auto lane = DxbcAssembly::swizzle(operand);
+			if (role < 0 || layout.aliases[role].lane || !slot || lane.size() != 1 ||
+			    !std::string_view("xyzw").contains(lane) ||
+			    std::ranges::any_of(layout.aliases, [&](auto alias) { return alias.lane && alias.slot == *slot; }))
+				return false;
+			layout.aliases[role] = {static_cast<uint8_t>(*slot), lane.front()};
+			layout.has_aliases = true;
+		} else if (key == L"condition" || key == L"supplement" || key == L"match") {
 			if (!rules.empty() && rules.back().destinations.empty())
 				return false;
 			if (key != L"match") {
@@ -1355,7 +1445,6 @@ bool ParseMaterial(const std::wstring &id)
 	Material material;
 	if (!registration.parse(id, *lines, material))
 		return false;
-	// Only generated RabbitFX batches share slot expressions across calls with different sources.
 	for (const auto &texture : material.textures)
 		if (!texture.source && texture.slot.evaluatable)
 			return false;
@@ -1364,26 +1453,6 @@ bool ParseMaterial(const std::wstring &id)
 	auto name = id;
 	std::ranges::transform(name, name.begin(), ::towlower);
 	materials.emplace(std::move(name), std::move(material));
-	return true;
-}
-
-bool RegisterMaterialBatch(const IniSections &definitions)
-{
-	if (definitions.empty())
-		return true;
-	MaterialRegistration registration;
-	decltype(materials) pending;
-	for (const auto &[id, section] : definitions) {
-		auto name = id;
-		std::ranges::transform(name, name.begin(), ::towlower);
-		if (materials.contains(name) || !registration.parse(id, section.kv_vec, pending[name]))
-			return false;
-	}
-	// Pool-wide flag propagation can modify sibling resources before reporting a conflict.
-	if (std::ranges::any_of(registration.resources, [](auto *resource) { return resource->pool != nullptr; }) ||
-	    !registration.commit())
-		return false;
-	materials.merge(pending);
 	return true;
 }
 
@@ -1630,6 +1699,12 @@ uint64_t MaterialSampleMask(const ShaderBindings &bindings)
 
 void RegisterMaterialEffects(uint32_t *hash)
 {
+	material_aliases = std::ranges::any_of(layouts, [](const auto &item) { return item.second.has_aliases; }) &&
+		std::ranges::any_of(shader_regex_groups, [](const auto &item) { return item.second.inference; });
+	if (material_aliases)
+		for (auto &[name, group] : shader_regex_groups)
+			if (group.inference && group.has_callbacks())
+				alias_callbacks.push_back(&group);
 	material_param_start = G->iniParamsReserved;
 	if (G->IniParamsReg < 0 || G->IniParamsReg >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT || materials.empty())
 		return;

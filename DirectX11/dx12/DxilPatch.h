@@ -15,6 +15,7 @@ enum class DxilPatchOutcome {
 };
 
 struct DxilPatched {
+	std::span<const Dx12RawRead> raw_reads;
 	std::vector<BYTE> bytecode;
 	UINT64 srv[2] = {};
 	BYTE srv_dimension[128] = {};
@@ -24,6 +25,14 @@ struct DxilPatched {
 	std::vector<const ShaderRegexGroup*> groups;
 };
 
+struct DxilPatchState {
+	std::atomic<struct DxilShaderPlan*> plan{};
+	std::atomic<bool> base_possible{true};
+};
+
+void DxilCompilePatchRules();
+bool DxilMayPatchBase(const Dx12ShaderInfo *shader);
+
 enum class DxilPatchUse { Draw, Link, Prepare };
 
 // The patched shader for a game draw, if a matching DXIL group made one.
@@ -31,6 +40,7 @@ enum class DxilPatchUse { Draw, Link, Prepare };
 const Dx12ShaderInfo* DxilGameShader(const Dx12ShaderInfo *shader, DxilPatchUse use, const UINT64 **added_srv = NULL,
 		MaterialSlots materials = {});
 std::span<const std::wstring> DxilMatchedGroups(const Dx12ShaderInfo *shader);
+void DxilBeginMaterialCallbacks(const Dx12ShaderInfo *shader, MaterialSlots materials, MaterialDrawCallbacks &callbacks, DrawCallInfo &info);
 bool DxilRetryCachedShader(const Dx12ShaderInfo *original, const Dx12ShaderInfo *patched);
 // Frees the patches of earlier configurations. With the shim lock held and
 // no draw scope open, which is all that holds them.

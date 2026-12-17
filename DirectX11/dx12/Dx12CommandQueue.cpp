@@ -1,4 +1,5 @@
 #include "../Globals.h"
+#include "../ShaderStats.h"
 #include "Dx12CommandQueue.h"
 
 #include <algorithm>
@@ -340,8 +341,10 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			requests.insert(requests.end(), proxy->mDHashRequests.begin(), proxy->mDHashRequests.end());
 		}
 	}
-	if (draws)
+	if (draws) {
+		ShaderStats::game_draws.add(draws);
 		mDevice->mSubmittedDraws.fetch_add(draws, std::memory_order_relaxed);
+	}
 	if (upload_context)
 		Dx12UploadHashesSubmitted(mOrig, upload_context);
 	if (locked)

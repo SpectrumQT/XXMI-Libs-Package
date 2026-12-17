@@ -65,16 +65,3 @@ the resource currently bound by the game or a mod.
 
 This query requires a DLL containing this extension; INI files using it must be
 distributed with a compatible DLL.
-
-## RabbitFX Vulkan integration
-
-In the Vulkan material detector's `[CommandListCandidateVulkan]`, replace
-`$vk_format = ps-t[$vk_candidate]->format` with:
-
-```ini
-$vk_format = ps->srv_original_format($vk_candidate)
-```
-
-The original game's format determines the material slot even if
-`EFMIv1\OverrideTextures` has already assigned a mod texture of another format.
-Individual mods can keep their existing RabbitFX calls.

@@ -1,5 +1,6 @@
 #include "../vk/shim/VkShimBridge.h"
 #include "ShimObjects.h"
+#include "util.h"
 
 #include <algorithm>
 
@@ -203,6 +204,24 @@ static void mip_range(ShimView::Range &range, const View &view)
 {
 	range.mip = view.MostDetailedMip;
 	range.mips = view.MipLevels;
+}
+
+bool ShimView::raw_words(UINT64 &first, UINT &count) const
+{
+	if (kind != UAV || desc12.uav.ViewDimension != D3D12_UAV_DIMENSION_BUFFER || resource->foreign)
+		return false;
+	const auto &buffer = desc12.uav.Buffer;
+	const auto stride = buffer.StructureByteStride ? buffer.StructureByteStride : dxgi_format_size(desc12.uav.Format);
+	if (!stride || !buffer.NumElements || buffer.FirstElement >= resource->byte_width / stride ||
+	    buffer.NumElements > resource->byte_width / stride - buffer.FirstElement)
+		return false;
+	const UINT bytes = buffer.NumElements * stride;
+	const UINT64 offset = buffer.FirstElement * stride;
+	if ((offset | bytes) % 4)
+		return false;
+	first = offset / 4;
+	count = bytes / 4;
+	return true;
 }
 
 void ShimSetViewRange(ShimView *view)

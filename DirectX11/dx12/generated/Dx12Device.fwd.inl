@@ -101,11 +101,6 @@ HRESULT STDMETHODCALLTYPE Dx12Device::SetStablePowerState(BOOL Enable)
 	return mOrig->SetStablePowerState(Enable);
 }
 
-HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *pDesc, ID3D12RootSignature *pRootSignature, REFIID riid, void **ppvCommandSignature)
-{
-	return mOrig->CreateCommandSignature(pDesc, pRootSignature, riid, ppvCommandSignature);
-}
-
 void STDMETHODCALLTYPE Dx12Device::GetResourceTiling(ID3D12Resource *pTiledResource, UINT *pNumTilesForEntireResource, D3D12_PACKED_MIP_INFO *pPackedMipDesc, D3D12_TILE_SHAPE *pStandardTileShapeForNonPackedMips, UINT *pNumSubresourceTilings, UINT FirstSubresourceTilingToGet, D3D12_SUBRESOURCE_TILING *pSubresourceTilingsForNonPackedMips)
 {
 	mOrig->GetResourceTiling(pTiledResource, pNumTilesForEntireResource, pPackedMipDesc, pStandardTileShapeForNonPackedMips, pNumSubresourceTilings, FirstSubresourceTilingToGet, pSubresourceTilingsForNonPackedMips);

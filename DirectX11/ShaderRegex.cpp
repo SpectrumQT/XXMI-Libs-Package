@@ -1,8 +1,10 @@
 #include "ShaderRegex.h"
 #include "ShaderCache.h"
+#include "ShaderPatch.h"
 #include "ShaderCompatibility.generated.h"
 #include "ShaderStats.h"
 #include "CommandList.h"
+#include "IniHandler.h"
 #include "globals.h" // For ShaderOverride FIXME: This should be in a separate header
 #include "log.h"
 #include "Overlay.h"
@@ -10,6 +12,7 @@
 #include "dx12/DxilPatch.h"
 #include "dx12/HashDump.h"
 #include "ByteCodeReader.h"
+#include <Shlwapi.h>
 
 #include <algorithm>
 #include <bitset>
@@ -204,6 +207,22 @@ ShaderRegexPattern::~ShaderRegexPattern()
 
 bool ShaderRegexPattern::compile(std::string *pattern)
 {
+	mentions_sample = StrStrIA(pattern->c_str(), "sample") != nullptr;
+	const auto multiply = StrStrIA(pattern->c_str(), "mul");
+	const auto returns = StrStrIA(pattern->c_str(), "ret");
+	mentions_normalization = multiply && returns &&
+		StrStrIA(pattern->c_str(), "dp3") && StrStrIA(pattern->c_str(), "rsq");
+	mentions_dot_transform = StrStrIA(pattern->c_str(), "dp4") && StrStrIA(pattern->c_str(), "mov") && StrStrIA(pattern->c_str(), "cb");
+	mentions_matrix_product = multiply && StrStrIA(pattern->c_str(), "cb");
+	mentions_translation = mentions_matrix_product && StrStrIA(pattern->c_str(), "add");
+	mentions_transform = multiply && returns && StrStrIA(pattern->c_str(), "mad") && StrStrIA(pattern->c_str(), "cb");
+	mentions_limit = StrStrIA(pattern->c_str(), "min") || StrStrIA(pattern->c_str(), "max");
+	mentions_discard = StrStrIA(pattern->c_str(), "discard") != nullptr;
+	const auto mad = StrStrIA(pattern->c_str(), "mad");
+	mentions_discard_offset = mentions_discard && mad && StrStrIA(mad + 3, "discard") && StrStrIA(pattern->c_str(), "and");
+	mentions_dither = mentions_discard && mentions_sample && StrStrIA(pattern->c_str(), "dcl_immediateConstantBuffer") &&
+		StrStrIA(pattern->c_str(), "ftou") && StrStrIA(pattern->c_str(), "bfi");
+	mentions_temps = StrStrIA(pattern->c_str(), "dcl_temps") != nullptr;
 	uint32_t name_table_entry_size;
 	uint32_t name_table_count;
 	uint32_t i;
@@ -263,15 +282,18 @@ pcre2_match_data *ShaderRegexScratch::match_data(pcre2_code *pattern)
 	return data.get();
 }
 
-bool ShaderRegexPattern::matches(const std::string &text, ShaderRegexScratch &scratch) const
+bool ShaderRegexPattern::matches(const std::string &text, ShaderRegexScratch &scratch, bool partial) const
 {
 	auto data = scratch.match_data(regex);
 	if (!data)
 		return false;
 	auto input = reinterpret_cast<PCRE2_SPTR>(text.data());
-	int rc = pcre2_match(regex, input, text.size(), 0, 0, data, nullptr);
+	const auto options = partial ? PCRE2_PARTIAL_SOFT : 0;
+	int rc = pcre2_match(regex, input, text.size(), 0, options, data, nullptr);
 	if (rc == PCRE2_ERROR_JIT_STACKLIMIT)
-		rc = pcre2_match(regex, input, text.size(), 0, PCRE2_NO_JIT, data, nullptr);
+		rc = pcre2_match(regex, input, text.size(), 0, options | PCRE2_NO_JIT, data, nullptr);
+	if (partial && rc == PCRE2_ERROR_PARTIAL)
+		return true;
 	if (rc < 0 && rc != PCRE2_ERROR_NOMATCH)
 		log_pcre2_error_nonl(rc, "  WARNING: regex match error");
 	return rc >= 0;
@@ -346,14 +368,22 @@ bool parse_spirv_declaration(const std::string &line, int ini_params_reg, SpirvD
 	unsigned reg;
 	int len = 0;
 
-	if (sscanf_s(line.c_str(), "dcl_resource_texture2d (float,float,float,float) t%u%n", &reg, &len) == 1
-	    && (size_t)len == line.size() && reg < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) {
-		*declaration = { SpirvDeclarationKind::TEXTURE2D, reg };
-		return true;
+	static constexpr std::pair<const char *, SpirvDeclarationKind> resources[] = {
+		{"dcl_resource_buffer (float,float,float,float) t%u%n", SpirvDeclarationKind::FLOAT_BUFFER},
+		{"dcl_resource_texture2d (float,float,float,float) t%u%n", SpirvDeclarationKind::TEXTURE2D},
+		{"dcl_resource_texture2darray (float,float,float,float) t%u%n", SpirvDeclarationKind::TEXTURE2DARRAY},
+		{"dcl_resource_texturecube (float,float,float,float) t%u%n", SpirvDeclarationKind::TEXTURECUBE},
+	};
+	for (const auto &[format, kind] : resources) {
+		if (sscanf_s(line.c_str(), format, &reg, &len) == 1 && (size_t)len == line.size() &&
+		    reg < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) {
+			*declaration = { kind, reg };
+			return true;
+		}
 	}
 	len = 0;
 	if (sscanf_s(line.c_str(), "dcl_resource_texture1d (float,float,float,float) t%u%n", &reg, &len) == 1
-	    && (size_t)len == line.size() && (int)reg == ini_params_reg) {
+	    && (size_t)len == line.size() && reg < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT && (int)reg == ini_params_reg) {
 		*declaration = { SpirvDeclarationKind::INI_PARAMS, reg };
 		return true;
 	}
@@ -507,6 +537,12 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 		}
 	}
 
+	std::string original;
+	const bool multiple = patterns.size() > 1 && std::ranges::any_of(patterns, [](const auto &entry) {
+		return entry.second.do_replace;
+	});
+	if (multiple)
+		original = *asm_text;
 	if (!temp_regs.empty())
 		dcl_temps = get_dcl_temps(asm_text);
 
@@ -528,6 +564,8 @@ void ShaderRegexGroup::apply_regex_patterns(std::string *asm_text, bool *match, 
 		}
 
 		if (!*match) {
+			if (multiple)
+				asm_text->swap(original);
 			*patch = false;
 			return;
 		}
@@ -570,7 +608,7 @@ void ShaderRegexGroup::link_command_lists_and_filter_index(UINT64 shader_hash)
 	// because this will create ShaderOverride sections for shaders that
 	// don't already have one, adding more work in the draw calls.
 
-	if (command_list.noop() && post_command_list.noop() && filter_index == FLT_MAX)
+	if (!has_callbacks())
 		return;
 
 	LogDebug("ShaderRegex: %016I64x callback [%S]\n", shader_hash, ini_section.c_str());
@@ -650,6 +688,137 @@ bool ShaderRegexGroup::dx12_matches(const Dx12ShaderInfo *shader) const
 	return true;
 }
 
+bool ShaderRegexGroup::has_callbacks()
+{
+	return filter_index != FLT_MAX || !command_list.noop() || !post_command_list.noop();
+}
+
+// ShaderCache begin Inference
+ShaderRegexGroup::Inference ShaderRegexGroup::infer_patch() const
+{
+	if (shader_models.size() == 1 && shader_models.contains("vs_5_0") && patterns.size() == 1) {
+		const auto &pattern = patterns.begin()->second;
+		if (pattern.do_replace && pattern.mentions_dot_transform)
+			return TransformVertex;
+		if (pattern.do_replace && pattern.mentions_translation)
+			return TranslateVertex;
+		if (pattern.do_replace && pattern.mentions_matrix_product)
+			return MatrixProduct;
+	}
+	if (!shader_models.contains("ps_5_0"))
+		return NoInference;
+	if (patterns.size() == 1 && patterns.begin()->second.do_replace && patterns.begin()->second.mentions_dither &&
+	    std::ranges::contains(spirv_declarations, SpirvDeclarationKind::INI_PARAMS, &SpirvDeclaration::kind) &&
+	    std::ranges::all_of(spirv_declarations, [](auto resource) {
+		    return resource.kind == SpirvDeclarationKind::TEXTURE2D || resource.kind == SpirvDeclarationKind::INI_PARAMS;
+	    }))
+		return GuardInstruction;
+	if (patterns.size() == 1 && patterns.begin()->second.do_replace && patterns.begin()->second.mentions_sample &&
+	    std::ranges::count(spirv_declarations, SpirvDeclarationKind::TEXTURE2D, &SpirvDeclaration::kind) >= 2 &&
+	    spirv_declarations.size() > 2 && patterns.begin()->second.replace.contains("resinfo_indexable(texture2d)") &&
+	    patterns.begin()->second.replace.contains(R"(else\n)"))
+		return SelectSamples;
+	if (patterns.size() == 1 && patterns.begin()->second.do_replace && patterns.begin()->second.mentions_temps &&
+	    patterns.begin()->second.replace.contains("discard_") &&
+	    std::ranges::all_of(spirv_declarations, [](auto resource) {
+		    return resource.srv() || resource.kind == SpirvDeclarationKind::INI_PARAMS;
+	    }))
+		return InsertAfterDeclarations;
+	if ((spirv_declarations.size() == 1 || (spirv_declarations.size() == 2 && spirv_declarations[0].reg != spirv_declarations[1].reg)) &&
+	    std::ranges::all_of(spirv_declarations, [](auto d) { return d.kind == SpirvDeclarationKind::TEXTURE2D; }) &&
+	    std::ranges::any_of(patterns, [](const auto &p) {
+		    const auto &body = p.second.replace;
+		    return p.second.do_replace && body.contains("resinfo_indexable(texture2d)") &&
+		           body.contains("if_nz ") && body.contains(R"(else\n)") && body.contains(R"(endif\n)");
+	    }))
+		return SelectTexture;
+	if (patterns.size() == 1 && patterns.begin()->second.do_replace && patterns.begin()->second.mentions_sample &&
+	    !patterns.begin()->second.replace.contains("discard_nz ") && !patterns.begin()->second.replace.contains("discard_z ") &&
+	    std::ranges::all_of(spirv_declarations, [](auto resource) {
+		    return resource.kind == SpirvDeclarationKind::INI_PARAMS || resource.kind == SpirvDeclarationKind::TEXTURE2D ||
+		           resource.kind == SpirvDeclarationKind::FLOAT_BUFFER;
+	    }))
+		return UpdateSample;
+	if (patterns.size() == 1 && spirv_declarations.size() == 1 && spirv_declarations.front().kind == SpirvDeclarationKind::INI_PARAMS) {
+		const auto &pattern = patterns.begin()->second;
+		const auto &body = pattern.replace;
+		const bool alternate = body.contains(R"(else\n)");
+		if (pattern.do_replace && pattern.mentions_discard_offset && alternate && body.contains(R"(\nif_)"))
+			return GuardInstruction;
+		if (pattern.do_replace && pattern.guards_buffer_limits() && body.contains(R"(\nif_)"))
+			return GuardInstruction;
+		if (pattern.do_replace && body.ends_with(R"(endif\n)") && body.contains(R"(\nif_)") &&
+		    (alternate ? pattern.mentions_limit : pattern.mentions_discard || pattern.mentions_limit))
+			return GuardInstruction;
+	}
+	if (patterns.size() == 1 && patterns.begin()->second.do_replace) {
+		const auto &pattern = patterns.begin()->second;
+		if (pattern.mentions_transform)
+			return TransformNormal;
+		if (spirv_declarations.empty() && pattern.replace.contains("iadd ") &&
+		    pattern.replace.contains("mul ") && pattern.replace.contains("mad "))
+			return InitializeNormal;
+		if (pattern.mentions_normalization)
+			return NormalizeVector;
+	}
+	return NoInference;
+}
+
+bool ShaderRegexPattern::guards_buffer_limits() const
+{
+	return mentions_limit && !mentions_discard && !replace.contains(R"(else\n)") && replace.contains(R"(\nmov )");
+}
+
+bool ShaderRegexGroup::needs_guard_source() const
+{
+	if (inference != GuardInstruction)
+		return false;
+	const auto &pattern = patterns.begin()->second;
+	return pattern.mentions_limit && !pattern.replace.contains(R"(\nmov )") &&
+		(!pattern.mentions_discard || pattern.replace.contains(R"(else\n)"));
+}
+
+bool ShaderRegexGroup::inference_matches(const std::string &header, ShaderRegexScratch &scratch) const
+{
+	if (inference == MatrixProduct)
+		return !vertex_sources.empty() && patterns.begin()->second.matches(header + "mul r", scratch, true);
+	if (inference == TransformVertex)
+		return header.contains("dcl_constantbuffer ") && patterns.begin()->second.matches(header + "dp4 r", scratch, true);
+	if (inference == TranslateVertex)
+		return header.contains("dcl_constantbuffer ") && patterns.begin()->second.matches(header + "add r", scratch, true);
+	if (inference == NormalizeVector)
+		return header.contains("dcl_constantbuffer ") && patterns.begin()->second.matches(header + "dp3 r", scratch, true);
+	if (inference == InitializeNormal)
+		return header.contains("dcl_constantbuffer ") && patterns.begin()->second.matches(header + "mov r", scratch, true);
+	if (inference == TransformNormal)
+		return header.contains("dcl_constantbuffer ") && patterns.begin()->second.matches(header + "mul r", scratch, true);
+	if (inference == InsertAfterDeclarations)
+		return patterns.begin()->second.matches(header, scratch);
+	if (inference == GuardInstruction) {
+		if (patterns.begin()->second.mentions_dither)
+			return header.contains("dcl_constantbuffer ") && header.contains("dcl_input_ps linear ") &&
+				header.contains("dcl_resource_texture2d ") && header.contains("dcl_sampler ");
+		if (patterns.begin()->second.mentions_discard_offset)
+			return patterns.begin()->second.matches(header + "and r0.x, r1.x, r2.x\ndiscard_nz r0.x\nmad r", scratch, true);
+		if (patterns.begin()->second.guards_buffer_limits())
+			return header.contains("dcl_constantbuffer ") &&
+				(patterns.begin()->second.matches(header + "min r0.x, cb", scratch, true) ||
+				 patterns.begin()->second.matches(header + "max r0.x, cb", scratch, true));
+		const auto &pattern = patterns.begin()->second;
+		const bool prior = needs_guard_source();
+		if (prior && (!guard_source || guard_source == UINT64_MAX))
+			return false;
+		if (!prior && !pattern.replace.contains(R"(else\n)"))
+			return pattern.matches(header + "discard_nz r0.x\n", scratch) ||
+			       pattern.matches(header + "ge r0.x, cb", scratch, true);
+		// A lookahead may need the dependent arithmetic from the native instructions.
+		return pattern.matches(header + "min r0.x, r1.x, r2.x\n", scratch, true) ||
+		       pattern.matches(header + "max r0.x, r1.x, r2.x\n", scratch, true);
+	}
+	return header.contains("dcl_resource_texture2d ") && header.contains("dcl_sampler ");
+}
+
+// ShaderCache end Inference
 bool ShaderRegexGroup::declaration_only() const
 {
 	return !patterns.empty() && declarations.empty() && !dx12_match &&
@@ -657,7 +826,7 @@ bool ShaderRegexGroup::declaration_only() const
 }
 
 ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, const std::string *declarations,
-	const Dx12ShaderInfo *shader)
+	const Dx12ShaderInfo *shader, std::span<const std::wstring> matches)
 {
 	static uint32_t reported_hash;
 	static std::unordered_set<std::wstring> reported_legacy;
@@ -666,7 +835,6 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 	size_t length = stage.size();
 	ShaderRegexLinks result;
 	ShaderRegexScratch scratch;
-	const auto dxil_groups = DxilMatchedGroups(shader);
 	std::unique_lock<std::mutex> report_guard(reported_mutex, std::defer_lock);
 	if (shader && shader->dxil && G->dx12_dump_hashes)
 		report_guard.lock();
@@ -683,14 +851,17 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 		if (std::none_of(group.shader_models.begin(), group.shader_models.end(), [&](const std::string &model) {
 			return model.size() > length && model.starts_with(stage) && model[length] == '_'; }))
 			continue;
-		if (report_guard.owns_lock() && !group.dxil() && std::any_of(group.patterns.begin(), group.patterns.end(),
+		if (report_guard.owns_lock() && !group.dxil() && !group.inference && !std::ranges::contains(matches, name) && std::any_of(group.patterns.begin(), group.patterns.end(),
 			    [](const auto &pattern) { return pattern.second.do_replace; }) && reported_legacy.insert(name).second)
-			Dx12DumpNote("DXIL does not apply legacy Pattern/Replace in [%S]; a DxilPattern is required for shader changes.\n", name.c_str());
-		if (group.command_list.noop() && group.post_command_list.noop() && group.filter_index == FLT_MAX)
+			if (std::ranges::none_of(shader_regex_groups, [&](const auto &item) {
+				    return item.second.dxil() && item.second.projection && std::ranges::contains(item.second.projection->providers, &group);
+			    }))
+				Dx12DumpNote("No DXIL translation or projection for legacy Pattern/Replace in [%S].\n", name.c_str());
+		if (!group.has_callbacks())
 			continue;
 
-		if (group.dxil() && shader) {
-			if (!std::ranges::contains(dxil_groups, name))
+		if ((group.dxil() && shader) || group.translated || group.projection_provider) {
+			if (!std::ranges::contains(matches, name))
 				continue;
 		} else if (group.dx12_match) {
 			if (!shader || !group.dx12_matches(shader))
@@ -773,10 +944,116 @@ static void order_dxbc_patches(auto &groups)
 	});
 }
 
+static ShaderCache::File shader_source_file(const ShaderRegexGroup &group)
+{
+	uint64_t variant = 0;
+	for (const auto &model : group.shader_models)
+		variant = fnv_64_buf(model.c_str(), model.size() + 1, variant);
+	for (const auto &temp : group.temp_regs)
+		variant = fnv_64_buf(temp.c_str(), temp.size() + 1, variant);
+	const bool vertex = group.inference == ShaderRegexGroup::MatrixProduct;
+	return {G->SHADER_CACHE_PATH, ShaderCache::Kind::DX11,
+		{group.dx11_hash, ShaderCache::fxc_identity(), ShaderPatchInference::cache_version, variant,
+			uint32_t(vertex ? 'VMUL' : 'GARD'), uint32_t(vertex ? sizeof(VertexSource) : sizeof(uint64_t))}};
+}
+
+static uint64_t load_guard_source(ShaderCache::File &file)
+{
+	std::vector<BYTE> bytes;
+	std::vector<uint32_t> groups;
+	uint64_t source = 0;
+	if (file.load(bytes, groups, 0) && bytes.size() == sizeof(source))
+		memcpy(&source, bytes.data(), sizeof(source));
+	return source;
+}
+
+static std::vector<VertexSource> load_vertex_sources(ShaderCache::File &file)
+{
+	static_assert(std::has_unique_object_representations_v<VertexSource>);
+	std::vector<BYTE> bytes;
+	std::vector<uint32_t> groups;
+	if (!file.load(bytes, groups, 0) || bytes.empty() || bytes.size() % sizeof(VertexSource))
+		return {};
+	std::vector<VertexSource> sources(bytes.size() / sizeof(VertexSource));
+	memcpy(sources.data(), bytes.data(), bytes.size());
+	for (size_t i = 0; i < sources.size(); ++i)
+		if (sources[i].lanes > VertexSource::Lanes::IndexedZ ||
+		    sources[i].index_slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT ||
+		    (i && sources[i - 1].key >= sources[i].key))
+			return {};
+	return sources;
+}
+
+static void observe_shader_sources(const ShaderRegexCandidates &candidates, const ShaderRegexResult &result,
+	const void *data, size_t size)
+{
+	std::string assembly;
+	for (auto index : result.match_ids) {
+		auto &group = *candidates.groups[index];
+		const bool vertex = group.inference == ShaderRegexGroup::MatrixProduct;
+		if (!vertex && (!group.needs_guard_source() || group.guard_source == UINT64_MAX))
+			continue;
+		if (assembly.empty())
+			assembly = disassemble_shader_regex(data, size);
+		if (assembly.empty())
+			return;
+		// Several DX11 analysis jobs can finish for one rule. A conflict must survive later matches.
+		static std::mutex mutex;
+		auto file = shader_source_file(group);
+		if (vertex) {
+			auto source = ShaderPatchInference::observe_vertex(assembly, group, data, size);
+			if (!source)
+				continue;
+			std::lock_guard lock(mutex);
+			auto sources = load_vertex_sources(file);
+			auto it = std::ranges::lower_bound(sources, source->key, {}, &VertexSource::key);
+			if (it == sources.end() || it->key != source->key)
+				sources.insert(it, *source);
+			else if (*it == *source || it->lanes == VertexSource::Lanes::Conflict)
+				continue;
+			else
+				it->lanes = VertexSource::Lanes::Conflict;
+			file.save({reinterpret_cast<const BYTE *>(sources.data()), sources.size() * sizeof(VertexSource)}, {});
+			continue;
+		}
+		auto source = ShaderPatchInference::observe_guard(assembly, group);
+		if (!source)
+			continue;
+		std::lock_guard lock(mutex);
+		auto stored = load_guard_source(file);
+		if (stored == source || stored == UINT64_MAX)
+			continue;
+		if (stored)
+			source = UINT64_MAX;
+		file.save({reinterpret_cast<const BYTE *>(&source), sizeof(source)}, {});
+	}
+}
+
 void index_shader_regex_groups(uint32_t settings)
 {
 	shader_regex_candidates.clear();
 	for (auto &[name, group] : shader_regex_groups) {
+		if (name.starts_with(L"ShaderRegex\\"))
+			LogInfoW(L"ShaderRegex: [%ls] source %ls\n", name.c_str(), GetIniSectionSource(name.c_str()).c_str());
+		// Keep one immutable snapshot for all native pipelines in this configuration.
+		if ((group.needs_guard_source() || group.inference == ShaderRegexGroup::MatrixProduct) &&
+		    G->CACHE_SHADERS && G->SHADER_CACHE_PATH[0] && ShaderCache::fxc_identity()) {
+			auto file = shader_source_file(group);
+			auto include = [&](const void *data, size_t bytes) {
+				group.text_hash = crc32c_hw(group.text_hash, data, bytes);
+				shader_regex_hash = crc32c_hw(shader_regex_hash, data, bytes);
+			};
+			if (group.inference == ShaderRegexGroup::MatrixProduct) {
+				group.vertex_sources = load_vertex_sources(file);
+				if (!group.vertex_sources.empty())
+					include(group.vertex_sources.data(), group.vertex_sources.size() * sizeof(VertexSource));
+			} else {
+				group.guard_source = load_guard_source(file);
+				include(&group.guard_source, sizeof(group.guard_source));
+			}
+		}
+		if ((group.dxil() && group.projection) || group.translated || group.inference)
+			G->pending_dxil_access_stages |= 1u << (group.shader_models.contains("vs_5_0") ? DX12_STAGE_VS : DX12_STAGE_PS);
 		if (group.spirv() || (group.dxil() && group.patterns.empty()))
 			continue;
 		const bool needs_access = group.pixel_map || (!group.dxil() && group.declaration_only());
@@ -851,6 +1128,11 @@ static bool load_shader_regex_cache(UINT64 hash, const wchar_t *type, ID3DBlob *
 		for (uint32_t id : result->match_ids)
 			result->tagline += L"[" + candidates.groups[id]->ini_section + L"]";
 	}
+	if (result->patched && std::ranges::any_of(result->match_ids, [&](auto index) {
+			auto &group = *candidates.groups[index];
+			return group.inference == ShaderRegexGroup::MatrixProduct || (group.needs_guard_source() && !group.guard_source);
+		}))
+		observe_shader_sources(candidates, *result, original->GetBufferPointer(), original->GetBufferSize());
 	ShaderStats::disk_hits.add();
 	return true;
 }
@@ -1136,6 +1418,7 @@ static bool analyse_shader_regex_bytecode(UINT64 hash, const wchar_t *type, cons
 	if (G->CACHE_SHADERS && G->SHADER_CACHE_PATH[0] && ShaderCache::fxc_identity()) {
 		std::vector<BYTE> code;
 		if (result->patched) {
+			observe_shader_sources(candidates, *result, data, size);
 			const auto revision = ShaderCache::Compatibility::Assembly;
 			code.resize(result->patched_bytecode.size() + sizeof(revision));
 			memcpy(code.data(), result->patched_bytecode.data(), result->patched_bytecode.size());

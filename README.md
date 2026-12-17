@@ -10,7 +10,7 @@ This fork builds on upstream XXMI DLL with experimental DirectX 12 and Vulkan mo
 
 * **XXMI Launcher users** — Follow the [manual installation guide](docs/INSTALLATION.md) to choose files from the [latest release](https://github.com/myparsleycat/XXMI-Libs-Package-Forked/releases/latest), verify the loaded DLL, or restore the original runtime.
 * **Nahida Desktop users** — Install and update the runtime through Nahida Desktop.
-* **RabbitFX users** — Extract the matching [material profile](docs/INSTALLATION.md#rabbitfx-material-profiles) from the DLL release into your importer's `Mods` folder.
+* **DX11 mod dependencies** — Keep original RabbitFX and KatFX installations. Follow the [DX12 and Vulkan migration steps](docs/INSTALLATION.md#dx11-mods-on-dx12-and-vulkan) when upgrading from NativeMaterials.
 * **Launcher developers** — See [Runtime Dependencies](docs/runtime-dependencies.md) for automated installation.
 
 ## What's New in This Fork
@@ -24,7 +24,8 @@ This fork builds on upstream XXMI DLL with experimental DirectX 12 and Vulkan mo
 
 ### Extended INI Language
 See [Extended INI Language](docs/ini-language-extensions/README.md) for the complete reference. Notable additions in this fork include:
-* [Native materials](docs/ini-language-extensions/materials/README.md) support draw-scoped texture binding, emission, cutout, color adjustment and per-mod RabbitFX texture overrides.
+* [DX11 shader compatibility](docs/unified-shader.md) translates supported sample replacements, masks and color operations for DXIL and SPIR-V.
+* [Explicit materials](docs/ini-language-extensions/materials/README.md) support draw-scoped texture binding, emission, cutout and color adjustment.
 * **Video textures (`type = Video`)**: Hardware-accelerated Media Foundation video playback directly into a `Texture2D` across D3D11, D3D12, and Vulkan ([Video Textures](docs/ini-language-extensions/resources/video-textures.md)).
 * **Sampler states (`type = SamplerState`)**: Declare custom sampler states as INI resources and bind them to `<stage>-s<slot>` ([Sampler States](docs/ini-language-extensions/resources/sampler-states.md)).
 * **Shader draw scope & shader resources**: Fine-grained control over shader draw callbacks and custom shader bindings ([Shader Draw Scope](docs/ini-language-extensions/command-lists/shader-draw-scope.md)).

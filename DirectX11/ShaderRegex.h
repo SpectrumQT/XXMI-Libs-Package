@@ -1,7 +1,9 @@
 #pragma once
 
 #include "CommandList.h"
+#include "vk/SpirvDeclaration.h"
 
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -115,7 +117,7 @@ struct ShaderRegexLinks {
 	bool classified = false;
 };
 ShaderRegexLinks link_shader_regex_groups(const char *stage, UINT64 hash, const std::string *declarations,
-	const Dx12ShaderInfo *dx12 = nullptr);
+	const Dx12ShaderInfo *dx12 = nullptr, std::span<const std::wstring> matches = {});
 
 // Works out and applies the ShaderRegex outcome for one shader registered in
 // G->mReloadedShaders: links the command lists of the matched groups to its
@@ -170,6 +172,18 @@ public:
 	std::string replace;
 
 	bool do_replace;
+	bool mentions_sample = false;
+	bool mentions_transform = false;
+	bool mentions_translation = false;
+	bool mentions_matrix_product = false;
+	bool mentions_dot_transform = false;
+	bool mentions_normalization = false;
+	bool mentions_limit = false;
+	bool guards_buffer_limits() const;
+	bool mentions_discard = false;
+	bool mentions_discard_offset = false;
+	bool mentions_temps = false;
+	bool mentions_dither = false;
 
 	// These will be used later when we implement our own advanced
 	// substitution to allow matches to be used between multiple patterns
@@ -182,7 +196,7 @@ public:
 
 	bool compile(std::string *pattern);
 	bool named_group_overlaps(ShaderRegexTemps &other_set);
-	bool matches(const std::string &text, ShaderRegexScratch &scratch) const;
+	bool matches(const std::string &text, ShaderRegexScratch &scratch, bool partial = false) const;
 	// With the temps already substituted in that
 	bool patch_with(std::string *asm_text, const std::string &replace, ShaderRegexScratch &scratch) const;
 };
@@ -195,19 +209,6 @@ void substitute_shader_regex_temp(std::string &replacement, const std::string &t
 typedef std::map<std::wstring, ShaderRegexPattern> ShaderRegexPatterns;
 typedef std::vector<std::string> ShaderRegexDeclarations;
 
-// What the InsertDeclarations of a group with SpirvPattern subsections add to
-// a SPIR-V shader, see vk/SpirvPatch.h
-enum class SpirvDeclarationKind {
-	TEXTURE2D,
-	INI_PARAMS,
-	SAMPLER,
-};
-
-struct SpirvDeclaration {
-	SpirvDeclarationKind kind;
-	unsigned reg;
-};
-
 // A line of InsertDeclarations, as a D3D11 shader would have it
 bool parse_spirv_declaration(const std::string &line, int ini_params_reg, SpirvDeclaration *declaration);
 
@@ -219,20 +220,83 @@ struct DxilDeclaration {
 	bool uav;
 	bool sampler;
 	bool uint_buffer;
+	bool raw_read = false;
 };
 
 bool parse_dxil_declaration(const std::string &line, DxilDeclaration *declaration);
 
-struct MaterialSlots {
+struct TextureSlots {
 	std::array<uint64_t, 2> words{};
-	auto operator<=>(const MaterialSlots &) const = default;
+	auto operator<=>(const TextureSlots &) const = default;
 	bool any() const { return words[0] || words[1]; }
 	void include(unsigned slot) { words[slot / 64] |= 1ull << (slot % 64); }
 	bool contains(unsigned slot) const { return words[slot / 64] & (1ull << (slot % 64)); }
 };
 
+struct ShaderPatchEligibility {
+	TextureSlots slots;
+	bool unconditional = false;
+
+	bool accepts(const TextureSlots &materials) const
+	{
+		return unconditional || (slots.words[0] & materials.words[0]) || (slots.words[1] & materials.words[1]);
+	}
+};
+
+struct MaterialAlias {
+	uint8_t texture, slot;
+	char lane;
+	auto operator<=>(const MaterialAlias &) const = default;
+};
+
+struct MaterialSlots : TextureSlots {
+	static constexpr unsigned role_limit = 29;
+	std::array<MaterialAlias, role_limit> projections{};
+	uint8_t count = 0;
+	auto operator<=>(const MaterialSlots &) const = default;
+	bool any() const { return count || TextureSlots::any(); }
+	std::span<const MaterialAlias> aliases() const { return std::span(projections).first(count); }
+};
+
 struct ShimStageState;
 MaterialSlots ActiveMaterialSlots(const ShimStageState &pixel);
+
+bool MaterialCallbacksPending();
+float MaterialCallbackFilter();
+
+class ShaderRegexGroup;
+
+template<class Program>
+struct MaterialCallbackPlan {
+	Program base, variant;
+	std::vector<ShaderRegexGroup*> commands;
+};
+
+class MaterialDrawCallbacks {
+	DrawCallInfo *call = nullptr;
+	static void compile(std::vector<ShaderRegexGroup*> &commands, std::span<const std::wstring> base,
+		std::span<const std::wstring> matched);
+	void run(DrawCallInfo &info, const std::vector<ShaderRegexGroup*> &commands);
+public:
+	MaterialDrawCallbacks() = default;
+	MaterialDrawCallbacks(const MaterialDrawCallbacks &) = delete;
+	MaterialDrawCallbacks &operator=(const MaterialDrawCallbacks &) = delete;
+	template<class Program>
+	void begin(DrawCallInfo &info, std::unique_ptr<MaterialCallbackPlan<Program>> &plan,
+			const Program &base, const Program &variant, std::span<const std::wstring> base_groups,
+			std::span<const std::wstring> matched)
+	{
+		if (!plan || plan->base != base || plan->variant != variant) {
+			if (!plan)
+				plan = std::make_unique<MaterialCallbackPlan<Program>>();
+			plan->base = base;
+			plan->variant = variant;
+			compile(plan->commands, base_groups, matched);
+		}
+		run(info, plan->commands);
+	}
+	~MaterialDrawCallbacks();
+};
 
 struct PixelMapPatch {
 	unsigned ini, index, mask, input, channel;
@@ -257,6 +321,25 @@ std::optional<PixelMapPatch> ParseCutoutPatch(const std::vector<std::string> &pa
 	const std::vector<std::string> &replacement, const ShaderRegexDeclarations &declarations);
 
 struct DxilAtlas;
+struct ShaderPatch;
+
+struct ConstantBufferRow {
+	unsigned slot, index;
+	auto operator<=>(const ConstantBufferRow &) const = default;
+};
+
+struct VertexSource {
+	struct Key {
+		std::array<uint8_t, 32> inputs{};
+		ConstantBufferRow scale;
+		auto operator<=>(const Key &) const = default;
+	};
+	enum class Lanes : uint32_t { Conflict, XY, XYZ, SelectedXYZ, IndexedZ };
+	Key key;
+	Lanes lanes;
+	unsigned index_slot = 0;
+	bool operator==(const VertexSource &) const = default;
+};
 
 class ShaderRegexGroup {
 public:
@@ -280,7 +363,28 @@ public:
 	ShaderRegexPatterns dxil_patterns;
 	std::vector<DxilDeclaration> dxil_declarations;
 	std::shared_ptr<const DxilAtlas> dxil_atlas;
+	std::shared_ptr<const ShaderPatch> translated;
+	struct Projection {
+		std::string assembly;
+		std::vector<const ShaderRegexGroup *> providers;
+		bool shared;
+		std::optional<unsigned> normal, sample, uv;
+	};
+	std::optional<Projection> projection;
 	std::optional<PixelMapPatch> pixel_map;
+	bool projection_provider = false;
+	enum Inference : uint8_t { NoInference, SelectTexture, UpdateSample, InsertAfterDeclarations, GuardInstruction, TransformNormal, InitializeNormal, NormalizeVector, TranslateVertex, TransformVertex, MatrixProduct, SelectSamples };
+	Inference inference = NoInference;
+	struct IniComponent {
+		unsigned row;
+		char lane;
+		bool operator==(const IniComponent &) const = default;
+	};
+	std::optional<IniComponent> guard_input;
+	std::optional<unsigned> inferred_ini_row;
+	std::vector<VertexSource> vertex_sources;
+	uint64_t guard_source = 0;
+	bool needs_guard_source() const;
 
 	ShaderRegexDeclarations declarations;
 	ShaderRegexModels shader_models;
@@ -305,11 +409,16 @@ public:
 	std::shared_ptr<RunLinkedCommandList> post_link;
 
 	bool spirv() const { return !spirv_patterns.empty(); }
-	bool dxil() const { return pixel_map || dxil_atlas || !dxil_patterns.empty(); }
+	bool dxil() const { return translated || pixel_map || dxil_atlas || !dxil_patterns.empty(); }
 	void apply_regex_patterns(std::string *asm_text, bool *match, bool *patch, ShaderRegexScratch &scratch, UINT texcoord,
 		std::span<const std::string> samples) const;
 	void link_command_lists_and_filter_index(UINT64 shader_hash);
 	bool declaration_only() const;
+	Inference infer_patch() const;
+	void prepare_inference();
+	bool infers_samples() const { return inference == SelectTexture || inference == UpdateSample || inference == SelectSamples; }
+	bool inference_matches(const std::string &header, ShaderRegexScratch &scratch) const;
+	bool has_callbacks();
 	bool dx12_matches(const Dx12ShaderInfo *shader) const;
 
 	ShaderRegexGroup() :

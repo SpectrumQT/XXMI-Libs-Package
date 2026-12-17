@@ -462,9 +462,9 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 	wpath = utf8_to_wstring(apath);
 
 	std::optional<ShaderIncludeRead> local;
-	auto open = [&]() -> ShaderIncludeRead * {
+	auto open = [&]() -> const ShaderIncludeRead * {
 		auto path = ShaderIncludeRead::resolve_path(wpath);
-		return reads ? &reads->try_emplace(path, path).first->second : &local.emplace(path);
+		return reads ? &reads->get(path) : &local.emplace(path);
 	};
 	auto read = open();
 	if (!read->opened && !G->recursive_include && apath != pFileName) {
@@ -522,7 +522,7 @@ STDMETHODIMP MigotoIncludeHandler::Open(D3D_INCLUDE_TYPE IncludeType, LPCSTR pFi
 		memcpy(copy, read->data.get(), read->size);
 		*ppData = copy;
 	} else {
-		*ppData = read->data.release();
+		*ppData = local->data.release();
 	}
 	LogDebug("       -> %p\n", *ppData);
 

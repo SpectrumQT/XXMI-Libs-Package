@@ -6481,12 +6481,16 @@ static void note_upload(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes
 	}
 	std::map<VkDeviceSize, IndexUpload> &map = found->second;
 	auto i = map.lower_bound(offset);
+	if (hash && i != map.end() && i->first == offset && i->second.bytes == bytes) {
+		i->second.hash = hash;
+		return;
+	}
 	if (i != map.begin() && std::prev(i)->first + std::prev(i)->second.bytes > offset)
 		--i;
 	while (i != map.end() && i->first < offset + bytes)
 		i = map.erase(i);
 	if (hash)
-		map[offset] = { bytes, hash };
+		map.emplace_hint(i, offset, IndexUpload{ bytes, hash });
 }
 
 static bool index_buffer(VkBuffer buffer, VkDeviceSize *size)

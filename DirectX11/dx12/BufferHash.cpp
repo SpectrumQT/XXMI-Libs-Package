@@ -37,7 +37,7 @@ struct BufferRange {
 	UINT64 check;
 };
 
-static SRWLOCK lock = SRWLOCK_INIT;
+static SRWLOCK buffer_lock = SRWLOCK_INIT;
 // Ranges of one resource by their offset. They do not overlap.
 static std::unordered_map<ID3D12Resource*, std::map<UINT64, BufferRange>> buffer_ranges;
 static UINT64 range_versions;
@@ -205,9 +205,9 @@ static bool note_write(ID3D12Resource *resource, UINT64 offset, UINT64 bytes, bo
 {
 	bool hash_it;
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&buffer_lock);
 	hash_it = write_range(resource, offset, bytes, unmapped, version);
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&buffer_lock);
 
 	return hash_it;
 }
@@ -474,7 +474,7 @@ void Dx12BufferWritesExecuted(Dx12ListBufferWrites *list, ID3D12CommandQueue *qu
 			hash_upload_scoped(&write, hash_ticks);
 	}
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&buffer_lock);
 	for (Dx12BufferWrite &write : *writes) {
 		bool first = !write.executed, hashed, changed = false;
 
@@ -511,9 +511,9 @@ void Dx12BufferWritesExecuted(Dx12ListBufferWrites *list, ID3D12CommandQueue *qu
 		// may have been from the same upload buffer written again since:
 		// what the GPU copies is what it holds now
 		if (first && write.upload && (write.hashed || write.deferred)) {
-			ReleaseSRWLockExclusive(&lock);
+			ReleaseSRWLockExclusive(&buffer_lock);
 			hash_upload_scoped(&write, hash_ticks);
-			AcquireSRWLockExclusive(&lock);
+			AcquireSRWLockExclusive(&buffer_lock);
 		}
 		if (!write.src)
 			hashed = write.hashed;
@@ -527,7 +527,7 @@ void Dx12BufferWritesExecuted(Dx12ListBufferWrites *list, ID3D12CommandQueue *qu
 		else if (write.upload && hashed)
 			note_dump(&write, &rehashed, dx12_frame);
 	}
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&buffer_lock);
 
 	InterlockedAdd64(&dx12_buffer_stats.copy_propagated, (LONG64)moved.size());
 	for (const MovedHash &hash : moved)
@@ -542,7 +542,7 @@ void Dx12BufferHashDone(const Dx12BufferUpload *upload, const uint32_t *data_has
 	std::vector<MovedHash> done;
 	bool copy = false, first_hash = false;
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&buffer_lock);
 	while (!work.empty()) {
 		MovedRange at = work.back();
 		auto map = buffer_ranges.find(at.resource);
@@ -579,7 +579,7 @@ void Dx12BufferHashDone(const Dx12BufferUpload *upload, const uint32_t *data_has
 		}
 		copy = true;
 	}
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&buffer_lock);
 
 	// Not for the checks of executions after the first, which are not
 	// counted without dx12_defer_upload_hash either
@@ -622,10 +622,16 @@ void Dx12AbandonBufferWrites(Dx12ListBufferWrites *writes)
 // What the list's draws recorded after it read there, see Dx12ListBufferWrites
 static void add_write(Dx12ListBufferWrites *list, Dx12BufferWrite *write)
 {
-	std::map<UINT64, Dx12ListBufferWrites::Recorded> &map = list->recorded[write->dst];
+	auto &map = list->recorded[write->dst];
 	UINT64 start = write->dst_offset, end = write->dst_offset + write->bytes;
+	const Dx12ListBufferWrites::Recorded recorded = { write->bytes, list->writes.size(), true };
+	list->writes.push_back(std::move(*write));
 	auto i = map.lower_bound(start);
 
+	if (i != map.end() && i->first == start && i->second.bytes == recorded.bytes) {
+		i->second = recorded;
+		return;
+	}
 	if (i != map.begin() && std::prev(i)->first + std::prev(i)->second.bytes > start)
 		--i;
 	while (i != map.end() && i->first < end) {
@@ -638,8 +644,7 @@ static void add_write(Dx12ListBufferWrites *list, Dx12BufferWrite *write)
 		if (after > end)
 			map[end] = { after - end, earlier.write, false };
 	}
-	map[start] = { write->bytes, list->writes.size(), true };
-	list->writes.push_back(std::move(*write));
+	map.emplace_hint(i, start, recorded);
 }
 
 void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src,
@@ -665,9 +670,9 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 		return;
 	if (!src_info.cpu_accessible || src_info.heap_type == D3D12_HEAP_TYPE_READBACK) {
 		write.src = src;
-		AcquireSRWLockExclusive(&lock);
+		AcquireSRWLockExclusive(&buffer_lock);
 		note_move(&write);
-		ReleaseSRWLockExclusive(&lock);
+		ReleaseSRWLockExclusive(&buffer_lock);
 		InterlockedIncrement64(&dx12_buffer_stats.not_mappable);
 		add_write(writes, &write);
 		return;
@@ -695,7 +700,7 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 		return;
 	}
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&buffer_lock);
 	auto resource = buffer_ranges.find(dst);
 	if (resource != buffer_ranges.end()) {
 		auto range = resource->second.find(dst_offset);
@@ -710,7 +715,7 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 			}
 		}
 	}
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&buffer_lock);
 
 	write.placed_hashed = placed;
 	hashed = write.hashed;
@@ -745,7 +750,7 @@ bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash 
 	if (!*with_ranges(resource))
 		return false;
 
-	AcquireSRWLockShared(&lock);
+	AcquireSRWLockShared(&buffer_lock);
 	auto i = buffer_ranges.find(resource);
 	if (i != buffer_ranges.end()) {
 		auto range = i->second.find(offset);
@@ -756,7 +761,7 @@ bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash 
 			found = true;
 		}
 	}
-	ReleaseSRWLockShared(&lock);
+	ReleaseSRWLockShared(&buffer_lock);
 
 	return found;
 }
@@ -810,7 +815,7 @@ bool Dx12FindListBufferHash(const Dx12ListBufferWrites *writes, ID3D12Resource *
 
 void Dx12DescribeBufferRange(ID3D12Resource *resource, UINT64 offset, char *text, size_t size)
 {
-	AcquireSRWLockShared(&lock);
+	AcquireSRWLockShared(&buffer_lock);
 	auto i = buffer_ranges.find(resource);
 	if (i == buffer_ranges.end()) {
 		_snprintf_s(text, size, _TRUNCATE, "no copy into the buffer was seen");
@@ -847,15 +852,15 @@ void Dx12DescribeBufferRange(ID3D12Resource *resource, UINT64 offset, char *text
 			_snprintf_s(text, size, _TRUNCATE, "no copy covers it or follows it");
 		}
 	}
-	ReleaseSRWLockShared(&lock);
+	ReleaseSRWLockShared(&buffer_lock);
 }
 
 void Dx12ForgetBufferHashes(ID3D12Resource *resource)
 {
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&buffer_lock);
 	if (buffer_ranges.erase(resource)) {
 		InterlockedDecrement(with_ranges(resource));
 		InterlockedIncrement64(resource_stamp(resource));
 	}
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&buffer_lock);
 }

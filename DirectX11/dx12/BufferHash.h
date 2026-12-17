@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <memory_resource>
 #include <unordered_map>
 #include <vector>
 
@@ -102,7 +103,8 @@ struct Dx12ListBufferWrites {
 		size_t write;
 		bool whole;
 	};
-	std::unordered_map<ID3D12Resource*, std::map<UINT64, Recorded>> recorded;
+	std::pmr::unsynchronized_pool_resource pool;
+	std::pmr::unordered_map<ID3D12Resource*, std::pmr::map<UINT64, Recorded>> recorded{&pool};
 
 	bool empty() const { return writes.empty(); }
 	void clear() { writes.clear(); recorded.clear(); }

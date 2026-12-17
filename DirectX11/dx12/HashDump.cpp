@@ -96,7 +96,7 @@ static const char *const csv_headers[CSV_COUNT] = {
 };
 
 // Guards file and sample data and serializes changes to the atomic flags.
-static SRWLOCK lock = SRWLOCK_INIT;
+static SRWLOCK dump_lock = SRWLOCK_INIT;
 static FILE *csv_files[CSV_COUNT];
 static bool csv_failed[CSV_COUNT];
 static bool collection_paused;
@@ -150,7 +150,7 @@ static void flush_csv()
 
 void Dx12ConfigureHashCollection(bool dump, bool debug_log)
 {
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&dump_lock);
 	unsigned previous = hash_collection.load(std::memory_order_relaxed);
 	if ((previous & COLLECT_DUMP) && !dump) {
 		flush_csv();
@@ -164,17 +164,17 @@ void Dx12ConfigureHashCollection(bool dump, bool debug_log)
 	if (debug_log)
 		collection |= COLLECT_DEBUG_LOG;
 	set_hash_collection(collection);
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 }
 
 static bool lock_hash_collection()
 {
 	if (!hash_collection.load(std::memory_order_relaxed))
 		return false;
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&dump_lock);
 	if (hash_collection.load(std::memory_order_relaxed))
 		return true;
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 	return false;
 }
 
@@ -215,13 +215,13 @@ static void note(bool always, const char *format, va_list args)
 
 	Dx12LogInfo("%s", line);
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&dump_lock);
 	report = csv(CSV_REPORT, always);
 	if (report) {
 		fputs(line, report);
 		fflush(report);
 	}
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 }
 
 void Dx12DumpNote(const char *format, ...)
@@ -246,14 +246,14 @@ void Dx12DumpReportLineIfFree(const char *line)
 {
 	FILE *report;
 
-	if (!TryAcquireSRWLockExclusive(&lock))
+	if (!TryAcquireSRWLockExclusive(&dump_lock))
 		return;
 	report = csv(CSV_REPORT);
 	if (report) {
 		fputs(line, report);
 		fflush(report);
 	}
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 }
 
 void Dx12DumpShader(Dx12ShaderStage stage, const Dx12ShaderInfo *info)
@@ -285,7 +285,7 @@ void Dx12DumpShader(Dx12ShaderStage stage, const Dx12ShaderInfo *info)
 		fputc('\n', file);
 	}
 
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 }
 
 void Dx12DumpTexture(ID3D12Resource *texture, const char *source)
@@ -316,7 +316,7 @@ void Dx12DumpTexture(ID3D12Resource *texture, const char *source)
 			hashes[DX12_FORMAT_UNREAL]);
 	}
 
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 }
 
 void Dx12DumpBuffer(ID3D12Resource *buffer, UINT64 offset, const Dx12BufferHash *hash)
@@ -344,7 +344,7 @@ void Dx12DumpBuffer(ID3D12Resource *buffer, UINT64 offset, const Dx12BufferHash 
 			hashes[0], hashes[1], hashes[2], hashes[3]);
 	}
 
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 }
 
 // -----------------------------------------------------------------------------
@@ -446,9 +446,9 @@ void Dx12DumpDraw(Dx12GraphicsCommandList *list, const char *type, UINT count, U
 			vb_hashed = Dx12FindListBufferHash(&list->mBufferWrites, vb, vb_offset, &vb_hash, &own);
 	}
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&dump_lock);
 	if (!dx12_dump_draws.load(std::memory_order_relaxed)) {
-		ReleaseSRWLockExclusive(&lock);
+		ReleaseSRWLockExclusive(&dump_lock);
 		return;
 	}
 
@@ -475,7 +475,7 @@ void Dx12DumpDraw(Dx12GraphicsCommandList *list, const char *type, UINT count, U
 			state->render_target_count, state->has_depth_stencil, bindings.c_str());
 	}
 
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 }
 
 void Dx12DumpFramePresented()
@@ -485,7 +485,7 @@ void Dx12DumpFramePresented()
 	if (!dx12_dump_draws.load(std::memory_order_relaxed) && !sample_requested.load(std::memory_order_relaxed))
 		return;
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&dump_lock);
 	if (dx12_dump_draws.load(std::memory_order_relaxed)) {
 		dx12_dump_draws.store(false, std::memory_order_relaxed);
 		sample_finished = true;
@@ -495,7 +495,7 @@ void Dx12DumpFramePresented()
 		sample.frame = dx12_frame;
 		dx12_dump_draws.store(true, std::memory_order_relaxed);
 	}
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 }
 
 // -----------------------------------------------------------------------------
@@ -589,10 +589,10 @@ void Dx12HashReport(bool info, bool last_startup_report)
 	if (dumping_hashes())
 		report_shader_times();
 
-	AcquireSRWLockExclusive(&lock);
+	AcquireSRWLockExclusive(&dump_lock);
 	if (output)
 		report_hashes(info, pipeline_count, signature_count, shader_count);
 	if (last_startup_report)
 		set_hash_collection(hash_collection.load(std::memory_order_relaxed) & ~COLLECT_STARTUP);
-	ReleaseSRWLockExclusive(&lock);
+	ReleaseSRWLockExclusive(&dump_lock);
 }

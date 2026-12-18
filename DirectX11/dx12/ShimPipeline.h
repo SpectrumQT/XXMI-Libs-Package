@@ -42,6 +42,7 @@ struct ShimState {
 
 	ID3D11RenderTargetView *rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
 	ID3D11DepthStencilView *dsv;
+	UINT game_rtv_limit;
 	ID3D11BlendState *blend;
 	FLOAT blend_factor[4];
 	UINT sample_mask;

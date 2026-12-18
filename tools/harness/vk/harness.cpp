@@ -11,6 +11,7 @@
 //               [--markers] [--aux-queue | --aux-queue2] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail] [--occlusion]
+//               [--material-secondary | --extra-target]
 //               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
@@ -40,6 +41,7 @@
 #include <map>
 #include <string>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <xmmintrin.h>
 #include <limits.h>
@@ -144,6 +146,20 @@ static VkBuffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemor
 	return buffer;
 }
 
+static VkImage make_image(const VkImageCreateInfo &info, VkDeviceMemory *memory)
+{
+	VkImage image;
+	VkMemoryRequirements needs;
+	VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+	CHECK(vk.CreateImage(device, &info, NULL, &image));
+	vk.GetImageMemoryRequirements(device, image, &needs);
+	allocate.allocationSize = needs.size;
+	allocate.memoryTypeIndex = std::countr_zero(needs.memoryTypeBits);
+	CHECK(vk.AllocateMemory(device, &allocate, NULL, memory));
+	CHECK(vk.BindImageMemory(device, image, *memory, 0));
+	return image;
+}
+
 struct Vertex {
 	float pos[3];
 	float color[4];
@@ -210,7 +226,7 @@ int main(int argc, char **argv)
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
 	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false, material_pair = false;
-	bool material_secondary = false;
+	bool material_secondary = false, extra_target = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
 	bool aux_queue = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
@@ -357,6 +373,8 @@ int main(int argc, char **argv)
 			material_array = true;
 		else if (!strcmp(argv[i], "--material-secondary"))
 			material_secondary = true;
+		else if (!strcmp(argv[i], "--extra-target"))
+			extra_target = true;
 		else if (!strcmp(argv[i], "--wide"))
 			wide = true;
 		else if (!strcmp(argv[i], "--upload") && i + 1 < argc && (!strcmp(argv[i + 1], "late")
@@ -429,6 +447,10 @@ int main(int argc, char **argv)
 
 	if (rotate && generated) {
 		printf("--rotate does not go with --generated\n");
+		return 1;
+	}
+	if (material_secondary && extra_target) {
+		printf("--material-secondary cannot be combined with --extra-target\n");
 		return 1;
 	}
 	if (cbring < 0 || cbring > 32) {
@@ -775,10 +797,11 @@ int main(int argc, char **argv)
 	uint32_t image_count = ARRAYSIZE(images);
 	CHECK(vk.GetSwapchainImagesKHR(device, swapchain, &image_count, images));
 
-	VkAttachmentDescription attachment = {};
+	VkAttachmentDescription attachments[2] = {};
+	auto &attachment = attachments[0];
 	VkAttachmentReference references[] = {
 		{ material_secondary ? VK_ATTACHMENT_UNUSED : 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
-		{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
+		{ extra_target ? 1u : 0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL },
 	};
 	VkSubpassDescription subpass = {};
 	VkRenderPassCreateInfo pass_info = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
@@ -798,11 +821,16 @@ int main(int argc, char **argv)
 	attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 	attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	if (extra_target) {
+		attachments[1] = attachment;
+		attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		attachments[1].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	}
 	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-	subpass.colorAttachmentCount = material_secondary ? 2 : 1;
+	subpass.colorAttachmentCount = material_secondary || extra_target ? 2 : 1;
 	subpass.pColorAttachments = references;
-	pass_info.attachmentCount = 1;
-	pass_info.pAttachments = &attachment;
+	pass_info.attachmentCount = extra_target ? 2 : 1;
+	pass_info.pAttachments = attachments;
 	pass_info.subpassCount = 1;
 	pass_info.pSubpasses = &subpass;
 	// Order the initial layout transition after acquire and later loads
@@ -822,7 +850,9 @@ int main(int argc, char **argv)
 	attachment.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	CHECK(vk.CreateRenderPass(device, &pass_info, NULL, &load_pass));
 
-	VkImageView views[16];
+	VkImageView views[16][2];
+	VkImage targets[16];
+	VkDeviceMemory target_memory[16];
 	VkFramebuffer framebuffers[16];
 	auto create_framebuffers = [&]() {
 		for (uint32_t n = 0; n < image_count; n++) {
@@ -832,10 +862,22 @@ int main(int argc, char **argv)
 			view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
 			view_info.format = formats[0].format;
 			view_info.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-			CHECK(vk.CreateImageView(device, &view_info, NULL, &views[n]));
+			CHECK(vk.CreateImageView(device, &view_info, NULL, &views[n][0]));
+			if (extra_target) {
+				// The D3D12 fallback tracks vkCreateImage attachments but not swapchain images.
+				VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+				info.imageType = VK_IMAGE_TYPE_2D;
+				info.format = attachment.format;
+				info.extent = { capabilities.currentExtent.width, capabilities.currentExtent.height, 1 };
+				info.mipLevels = info.arrayLayers = 1;
+				info.samples = attachment.samples;
+				info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+				view_info.image = targets[n] = make_image(info, &target_memory[n]);
+				CHECK(vk.CreateImageView(device, &view_info, NULL, &views[n][1]));
+			}
 			framebuffer_info.renderPass = pass;
-			framebuffer_info.attachmentCount = 1;
-			framebuffer_info.pAttachments = &views[n];
+			framebuffer_info.attachmentCount = pass_info.attachmentCount;
+			framebuffer_info.pAttachments = views[n];
 			framebuffer_info.width = capabilities.currentExtent.width;
 			framebuffer_info.height = capabilities.currentExtent.height;
 			framebuffer_info.layers = 1;
@@ -848,7 +890,12 @@ int main(int argc, char **argv)
 			printf("image %u presents: %u\n", n, image_presents[n]);
 			image_presents[n] = 0;
 			vk.DestroyFramebuffer(device, framebuffers[n], NULL);
-			vk.DestroyImageView(device, views[n], NULL);
+			vk.DestroyImageView(device, views[n][0], NULL);
+			if (extra_target) {
+				vk.DestroyImageView(device, views[n][1], NULL);
+				vk.DestroyImage(device, targets[n], NULL);
+				vk.FreeMemory(device, target_memory[n], NULL);
+			}
 		}
 	};
 	create_framebuffers();
@@ -1094,10 +1141,8 @@ int main(int argc, char **argv)
 	VkImageCreateInfo texture_info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	VkImageViewCreateInfo texture_view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	VkSamplerCreateInfo sampler_info = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-	VkMemoryAllocateInfo texture_allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
 	VkImageMemoryBarrier texture_barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
 	VkBufferImageCopy texture_copy = {};
-	VkMemoryRequirements texture_needs;
 	VkDeviceMemory texture_memory, texels_memory;
 	VkImage texture;
 	VkImageView texture_view;
@@ -1150,13 +1195,7 @@ int main(int argc, char **argv)
 	texture_info.arrayLayers = 1;
 	texture_info.samples = VK_SAMPLE_COUNT_1_BIT;
 	texture_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-	CHECK(vk.CreateImage(device, &texture_info, NULL, &texture));
-	vk.GetImageMemoryRequirements(device, texture, &texture_needs);
-	texture_allocate.allocationSize = texture_needs.size;
-	for (texture_allocate.memoryTypeIndex = 0; !(texture_needs.memoryTypeBits & (1u << texture_allocate.memoryTypeIndex));
-	     texture_allocate.memoryTypeIndex++);
-	CHECK(vk.AllocateMemory(device, &texture_allocate, NULL, &texture_memory));
-	CHECK(vk.BindImageMemory(device, texture, texture_memory, 0));
+	texture = make_image(texture_info, &texture_memory);
 	texture_view_info.image = texture;
 	texture_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	texture_view_info.format = texture_info.format;
@@ -1175,8 +1214,6 @@ int main(int argc, char **argv)
 	UINT full_height = wide ? 1 : 4;
 	if (lowmip || block_copy) {
 		VkImageCreateInfo full_info = texture_info;
-		VkMemoryRequirements full_needs;
-		VkMemoryAllocateInfo full_allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
 
 		full_info.extent = { 4, full_height, 1 };
 		if (block_copy) {
@@ -1185,13 +1222,7 @@ int main(int argc, char **argv)
 		}
 		full_info.mipLevels = 2;
 		full_info.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-		CHECK(vk.CreateImage(device, &full_info, NULL, &full));
-		vk.GetImageMemoryRequirements(device, full, &full_needs);
-		full_allocate.allocationSize = full_needs.size;
-		for (full_allocate.memoryTypeIndex = 0; !(full_needs.memoryTypeBits & (1u << full_allocate.memoryTypeIndex));
-		     full_allocate.memoryTypeIndex++);
-		CHECK(vk.AllocateMemory(device, &full_allocate, NULL, &full_memory));
-		CHECK(vk.BindImageMemory(device, full, full_memory, 0));
+		full = make_image(full_info, &full_memory);
 	}
 
 	texture_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

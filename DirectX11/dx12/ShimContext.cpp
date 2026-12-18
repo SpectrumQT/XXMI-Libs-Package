@@ -153,6 +153,7 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 	// The stages are as ResetState would leave them by now, and they are
 	// most of the state: this runs after every draw a mod changed
 	memset(&mState->cs_uavs, 0, sizeof(*mState) - offsetof(ShimState, cs_uavs));
+	mState->game_rtv_limit = ARRAYSIZE(mState->rtvs);
 	for (FLOAT &factor : mState->blend_factor)
 		factor = 1.0f;
 	mState->sample_mask = 0xffffffff;
@@ -162,6 +163,7 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 void ShimContext::ResetState()
 {
 	memset(mState, 0, sizeof(*mState));
+	mState->game_rtv_limit = ARRAYSIZE(mState->rtvs);
 	for (FLOAT &factor : mState->blend_factor)
 		factor = 1.0f;
 	mState->sample_mask = 0xffffffff;
@@ -694,14 +696,18 @@ void STDMETHODCALLTYPE ShimContext::OMSetRenderTargetsAndUnorderedAccessViews(UI
 
 	mState->om_uavs_set = true;
 	if (keep_targets && NumUAVs && !mState->targets_set) {
-		for (UINT i = 0; i < min(UAVStartSlot, (UINT)ARRAYSIZE(mState->rtvs)); i++)
-			assign(mState->rtvs[i], Dx12ScopeRenderTarget(i));
-		assign(mState->dsv, Dx12ScopeDepthStencil());
-		mState->targets_set = true;
-	}
-	if (keep_targets && NumUAVs)
+		mState->game_rtv_limit = min(mState->game_rtv_limit, UAVStartSlot);
+		// Vulkan exposes game attachments for queries only. Offscreen UAV draws need their own framebuffer.
+		if (!VkInDrawScope()) {
+			for (UINT i = 0; i < mState->game_rtv_limit; i++)
+				assign(mState->rtvs[i], Dx12ScopeRenderTarget(i));
+			assign(mState->dsv, Dx12ScopeDepthStencil());
+			mState->targets_set = true;
+		}
+	} else if (keep_targets && NumUAVs) {
 		for (UINT i = UAVStartSlot; i < ARRAYSIZE(mState->rtvs); i++)
 			assign(mState->rtvs[i], (ID3D11RenderTargetView*)NULL);
+	}
 	for (UINT i = 0; i < SHIM_UAV_SLOTS; i++) {
 		auto *uav = i >= UAVStartSlot && i - UAVStartSlot < NumUAVs && ppUnorderedAccessViews
 			? ppUnorderedAccessViews[i - UAVStartSlot] : NULL;
@@ -719,8 +725,9 @@ void STDMETHODCALLTYPE ShimContext::OMSetRenderTargetsAndUnorderedAccessViews(UI
 
 void STDMETHODCALLTYPE ShimContext::OMGetRenderTargets(UINT NumViews, ID3D11RenderTargetView **ppRenderTargetViews, ID3D11DepthStencilView **ppDepthStencilView)
 {
+	const UINT limit = mState->targets_set ? ARRAYSIZE(mState->rtvs) : mState->game_rtv_limit;
 	for (UINT i = 0; i < NumViews && ppRenderTargetViews; i++)
-		get(i >= ARRAYSIZE(mState->rtvs) ? nullptr : mState->targets_set ? mState->rtvs[i] : Dx12ScopeRenderTarget(i),
+		get(i >= limit ? nullptr : mState->targets_set ? mState->rtvs[i] : Dx12ScopeRenderTarget(i),
 			&ppRenderTargetViews[i]);
 	if (ppDepthStencilView)
 		get(mState->targets_set ? mState->dsv : Dx12ScopeDepthStencil(), ppDepthStencilView);

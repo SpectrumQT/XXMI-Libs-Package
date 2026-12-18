@@ -64,7 +64,7 @@
 #          times, and with Reflex markers): $frames and FRAME_NUMBER have to
 #          go up once per frame of the game, and the last picture has to be
 #          that of a run without generated presents
-#   native-draw  vertex-less draws into mod render targets, compared with D3D12
+#   native-draw  mod render targets and repeated UAV-only draws on both backends
 #   native resource creation, copies, clears and staging reads in [Constants],
 #          checked against the expected values on both shim backends
 #   video  filter_leak with its texture a type = Video one (../video/case/frames.mp4,
@@ -487,13 +487,19 @@ run_queues() {
 }
 
 run_native() {
-	local fixture=${1:-resources} group=resource-check backend dir
+	local fixture=${1:-resources} group=resource-check backend dir got
 	[ "$fixture" = draw ] && group=draw-check
 	for backend in d3d12 native; do
 		dir="$here/run/$group/$backend"
 		bash "$here/setup.sh" "run/$group/$backend" "$here/run/d3d11.dll" Rendering.vk_backend="$backend" Logging.log_level=debug || return 1
-		cp "$here/case/tests/native_$fixture.ini" "$dir/Mods/test.ini" || return 1
 		if [ "$fixture" = draw ]; then
+			cp "$here/case/tests/test_crossib.ini" "$dir/Mods/test.ini" || return 1
+			got=$(cd "$dir" && picture --pool --extra-target)
+			if [[ "$got" != *"exit 0" ]] || ! grep -Eqf "$here/case/tests/test_crossib.want" <<<"$got"; then
+				echo "DIFF crossib $backend: $got"
+				return 1
+			fi
+			echo "same crossib $backend: $got"
 			cp "$here"/case/tests/native_draw_*.hlsl "$dir/Mods/" || return 1
 		else
 			cp "$here/case/tests/native_read.hlsl" "$dir/Mods/" || return 1
@@ -520,6 +526,7 @@ pixels = rgba[128:128 + height * pitch]
 texture.write_bytes(rgba[:128] + bytes(len(pixels)) + rgba[128 + len(pixels):])
 PY
 		fi
+		cp "$here/case/tests/native_$fixture.ini" "$dir/Mods/test.ini" || return 1
 		: > "$dir/d3d11_log.txt" || return 1
 		(cd "$dir" && timeout 115 ./harness.exe --pool --frames 2 --min-seconds 0) || return 1
 		python - "$dir/d3d11_log.txt" "$backend" "$dir/values.txt" "$fixture" <<'PY' || return 1

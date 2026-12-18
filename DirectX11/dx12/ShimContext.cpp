@@ -1686,6 +1686,11 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		dst->set_texture_incomplete(false);
 		return;
 	}
+	CopyTextureOnShimList(dst, src);
+}
+
+void ShimContext::CopyTextureOnShimList(ShimResource *dst, ShimResource *src)
+{
 	if (!Dx12ShimTransition(src, D3D12_RESOURCE_STATE_COPY_SOURCE)
 	    || !Dx12ShimTransition(dst, D3D12_RESOURCE_STATE_COPY_DEST, true))
 		return dst->set_texture_incomplete(true);

@@ -29,6 +29,7 @@
 #include "log.h"
 #include "profiling.h"
 #include "dx12/Bridge.h"
+#include "dx12/ShimContext.h"
 #include "dx12/ShimDevice.h"
 #include "dx12/ShimObjects.h"
 #include "vk/shim/VkShimBridge.h"
@@ -1469,7 +1470,8 @@ void copy_frame(VideoStream *s, ID3D11DeviceContext *context, int index)
 		context->UpdateSubresource(s->texture.Get(), 0, NULL, slot.pixels.data(), s->width * 4, 0);
 	} else if (s->shim) {
 		Dx12ShimWaitFence(s->fence12, slot.ready_value);
-		context->CopyResource(s->texture.Get(), slot.source);
+		// The decoder's wait, copy and release fence must be ordered on the same queue.
+		ShimContext::CopyTextureOnShimList(ShimResourceOf(s->texture.Get()), ShimResourceOf(slot.source));
 		// For the decoding device to write it again
 		Dx12ShimTransition(ShimResourceOf(slot.source), D3D12_RESOURCE_STATE_COMMON);
 		slot.release_value = Dx12ShimPendingFence();

@@ -23,6 +23,7 @@ public:
 	bool DrawApart(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance,
 		Dx12GameListResources *game = nullptr);
 	void RecordDispatch(UINT x, UINT y, UINT z);
+	static void CopyTextureOnShimList(ShimResource *dst, ShimResource *src);
 	static void CopyBuffer(ShimBuffer *target, UINT64 dst_offset, ShimBuffer *source, UINT64 src_offset, UINT64 size);
 
 	ShimContext();

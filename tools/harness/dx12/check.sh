@@ -1,5 +1,5 @@
 #!/bin/bash
-# check.sh [test] [game-targets] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
+# check.sh [test] [outputs] [game-targets] [decay] [refetch] [draw-batch] [fold] [move] [lowmip] [srv-type] [filter] [present] [shape-keys] [wic-cache] [rename] [rename-uav] [ref]
 # Checks the D3D12 shim in the run folder setup.sh makes (default: test decay refetch draw-batch fold
 # move lowmip srv-type filter present shape-keys wic-cache rename rename-uav).
 # Exits with 1 when one fails.
@@ -7,6 +7,7 @@
 #   reshade  test with ReShade injected before the DLL, hooking the same exports
 #          of dxgi.dll and d3d12.dll, and with ReShade as the dxgi.dll the
 #          harness imports; RESHADE_DLL names a ReShade64.dll
+#   outputs  isolated draw failures and depth-sorted MRT captures (requires Graphics Tools)
 #   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
 #          decay): the same meshes hidden, and every index reach worked out
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
@@ -1495,6 +1496,7 @@ for what in ${@:-test decay refetch draw-batch fold move lowmip srv-type filter 
 	present-fg-var) run_present_fg $what var ;;
 	blend-stream) run_blend_stream ;;
 	game-targets) run_game_targets ;;
+	outputs) python check_outputs.py run || ok=0 ;;
 	bb-scope) run_bb_scope ;;
 	side) run_side ;;
 	rename) run_rename ;;

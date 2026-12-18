@@ -104,21 +104,28 @@ static bool same_string(Blob blob, UINT32 a, UINT32 b)
 // The output signature: a count, 4 bytes that are not used, and an element for
 // each output that starts with the offset of its semantic name. OSG1, which
 // DXIL has, puts a stream number before that and is 8 bytes longer.
-static UINT32 count_targets(Blob part, bool wide)
+UINT Dx12ReadPixelTargets(const void *bytecode, size_t size, UINT &mask)
 {
 	static const char name[] = "SV_Target";
-	UINT32 count, offset, i, targets = 0;
-	size_t size = wide ? 32 : 24;
-
-	if (!read32(part, 0, &count) || count > 64)
+	Blob container = { (const BYTE*)bytecode, size }, part;
+	const bool wide = find_part(container, "OSG1", &part);
+	mask = 0xff;
+	UINT32 count, offset, index, targets = 0, slots = 0;
+	if ((!wide && !find_part(container, "OSGN", &part)) || !read32(part, 0, &count) || count > 64)
 		return 0;
 
-	for (i = 0; i < count; i++) {
-		if (!read32(part, 8 + i * size + (wide ? 4 : 0), &offset))
+	for (UINT i = 0; i < count; i++) {
+		const size_t base = 8 + i * (wide ? 32 : 24) + (wide ? 4 : 0);
+		if (!read32(part, base, &offset) || offset >= part.size || !read32(part, base + 4, &index))
 			return 0;
-		if (offset < part.size && part.size - offset >= sizeof(name) && !_stricmp((const char*)part.data + offset, name))
+		if (part.size - offset >= sizeof(name) && !_strnicmp((const char*)part.data + offset, name, sizeof(name))) {
+			if (index >= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)
+				return 0;
+			slots |= 1u << index;
 			targets++;
+		}
 	}
+	mask = slots;
 	return targets;
 }
 
@@ -707,12 +714,8 @@ static const Dx12ShaderInfo* shader_info(Dx12ShaderStage stage, const D3D12_SHAD
 			}
 		}
 	}
-	if (stage == DX12_STAGE_PS) {
-		if (find_part(container, "OSG1", &part))
-			info->targets = count_targets(part, true);
-		else if (find_part(container, "OSGN", &part))
-			info->targets = count_targets(part, false);
-	}
+	if (stage == DX12_STAGE_PS)
+		info->targets = Dx12ReadPixelTargets(container.data, container.size, info->target_mask);
 	{
 		Dx12ShaderTimer timer(dx12_shader_stats.reflection);
 		ShaderSamplers samplers;
@@ -1467,6 +1470,9 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_
 	info->shaders[DX12_STAGE_GS] = shader_info(DX12_STAGE_GS, &desc->GS);
 	info->shaders[DX12_STAGE_HS] = shader_info(DX12_STAGE_HS, &desc->HS);
 	info->shaders[DX12_STAGE_DS] = shader_info(DX12_STAGE_DS, &desc->DS);
+	info->depth_stencil = Dx12DepthStencilAccess::From(desc->DepthStencilState);
+	info->color_writes = Dx12ColorWriteMask(desc->BlendState);
+	info->sample_mask = desc->SampleMask;
 	set_input_layout(info.get(), &desc->InputLayout);
 	set_input_slots_read(info.get(), &desc->VS);
 	keep_creation(info.get(), desc, sizeof(*desc), false, desc->pRootSignature);
@@ -1543,6 +1549,12 @@ template <class T>
 static T* stream_value(BYTE *subobject)
 {
 	return &reinterpret_cast<StreamSubobject<T>*>(subobject)->value;
+}
+
+template <class T>
+static const T* stream_value(const BYTE *subobject)
+{
+	return &reinterpret_cast<const StreamSubobject<T>*>(subobject)->value;
 }
 
 // 0 for a subobject this code does not know
@@ -1645,6 +1657,16 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 			set_input_layout(info.get(), (const D3D12_INPUT_LAYOUT_DESC*)value);
 		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)
 			signature = *(ID3D12RootSignature *const*)value;
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND)
+			info->color_writes = Dx12ColorWriteMask(*stream_value<D3D12_BLEND_DESC>(stream + pos));
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK)
+			info->sample_mask = *stream_value<UINT>(stream + pos);
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)
+			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC>(stream + pos));
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
+			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC1>(stream + pos));
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
+			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC2>(stream + pos));
 		pos += size;
 	}
 	info->stream_bytes = (UINT)desc->SizeInBytes;
@@ -1694,9 +1716,27 @@ static const char* stage_list(UINT stages, char *text, size_t size)
 	return text;
 }
 
+template<class T>
+static void patch_rasterizer(T &dst, const D3D12_RASTERIZER_DESC &src)
+{
+	dst.FillMode = src.FillMode;
+	dst.CullMode = src.CullMode;
+	dst.FrontCounterClockwise = src.FrontCounterClockwise;
+	dst.DepthBias = static_cast<decltype(dst.DepthBias)>(src.DepthBias);
+	dst.DepthBiasClamp = src.DepthBiasClamp;
+	dst.SlopeScaledDepthBias = src.SlopeScaledDepthBias;
+	dst.DepthClipEnable = src.DepthClipEnable;
+	if constexpr (requires { dst.MultisampleEnable; }) {
+		dst.MultisampleEnable = src.MultisampleEnable;
+		dst.AntialiasedLineEnable = src.AntialiasedLineEnable;
+	}
+}
+
 static UINT64 variant_key(const Dx12PipelineVariantDesc *variant)
 {
 	UINT64 key = variant->layout_hash;
+	if (variant->topology)
+		key = key * 0x9e3779b97f4a7c15ull ^ (UINT64(variant->topology) << 32) ^ variant->strip_cut;
 	if (variant->targets)
 		key = key * 0x9e3779b97f4a7c15ull ^ fnv_64_buf(variant->targets, sizeof(*variant->targets));
 	for (auto shader : variant->shaders)
@@ -1876,7 +1916,7 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 	size_t pos, size;
 	bool has_signature = false;
 	const bool cache = G->CACHE_SHADERS && G->dx12_cache_pipelines && G->SHADER_CACHE_PATH[0];
-	bool changed_states = variant->blend_override || variant->sample_mask_override || variant->depth_stencil_override;
+	bool changed_states = variant->targets || variant->topology || variant->blend_override || variant->sample_mask_override || variant->depth_stencil_override;
 	HRESULT hr = S_OK;
 
 	for (stage = DX12_STAGE_VS; stage < DX12_STAGE_COUNT; stage = (Dx12ShaderStage)(stage + 1)) {
@@ -1919,13 +1959,17 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 			desc->SampleMask = variant->sample_mask;
 		if (variant->depth_stencil_override)
 			desc->DepthStencilState = variant->depth_stencil;
+		if (variant->topology) {
+			desc->PrimitiveTopologyType = variant->topology;
+			desc->IBStripCutValue = variant->strip_cut;
+		}
 		if (const auto *targets = variant->targets) {
 			desc->NumRenderTargets = targets->colors.NumRenderTargets;
 			memcpy(desc->RTVFormats, targets->colors.RTFormats, sizeof(desc->RTVFormats));
-			desc->DSVFormat = DXGI_FORMAT_UNKNOWN;
+			desc->DSVFormat = targets->depth;
 			desc->SampleDesc = targets->samples;
-			if (targets->cull)
-				desc->RasterizerState.CullMode = targets->cull;
+			if (targets->rasterizer.FillMode)
+				patch_rasterizer(desc->RasterizerState, targets->rasterizer);
 		}
 		desc->InputLayout.pInputElementDescs = elements;
 		desc->InputLayout.NumElements = count;
@@ -1938,7 +1982,8 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 		}
 	} else {
 		bool blend_patched = false, sample_mask_patched = false, depth_stencil_patched = false;
-		bool colors_patched = false, samples_patched = false, rasterizer_patched = false;
+		bool colors_patched = false, depth_format_patched = false, samples_patched = false, rasterizer_patched = false;
+		bool topology_patched = false, strip_cut_patched = false;
 		size_t cached_offset = SIZE_MAX;
 		const auto *targets = variant->targets;
 
@@ -1963,22 +2008,29 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 				if (variant->root_signature)
 					*(ID3D12RootSignature**)value = variant->root_signature;
 				has_signature = true;
+			} else if (variant->topology && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY) {
+				*stream_value<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(subobject) = variant->topology;
+				topology_patched = true;
+			} else if (variant->topology && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE) {
+				*stream_value<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>(subobject) = variant->strip_cut;
+				strip_cut_patched = true;
 			} else if (targets && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) {
 				*stream_value<D3D12_RT_FORMAT_ARRAY>(subobject) = targets->colors;
 				colors_patched = true;
 			} else if (targets && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
-				*stream_value<DXGI_FORMAT>(subobject) = DXGI_FORMAT_UNKNOWN;
+				*stream_value<DXGI_FORMAT>(subobject) = targets->depth;
+				depth_format_patched = true;
 			} else if (targets && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC) {
 				*stream_value<DXGI_SAMPLE_DESC>(subobject) = targets->samples;
 				samples_patched = true;
-			} else if (targets && targets->cull && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) {
-				stream_value<D3D12_RASTERIZER_DESC>(subobject)->CullMode = targets->cull;
+			} else if (targets && targets->rasterizer.FillMode && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER) {
+				patch_rasterizer(*stream_value<D3D12_RASTERIZER_DESC>(subobject), targets->rasterizer);
 				rasterizer_patched = true;
-			} else if (targets && targets->cull && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1) {
-				stream_value<D3D12_RASTERIZER_DESC1>(subobject)->CullMode = targets->cull;
+			} else if (targets && targets->rasterizer.FillMode && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1) {
+				patch_rasterizer(*stream_value<D3D12_RASTERIZER_DESC1>(subobject), targets->rasterizer);
 				rasterizer_patched = true;
-			} else if (targets && targets->cull && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2) {
-				stream_value<D3D12_RASTERIZER_DESC2>(subobject)->CullMode = targets->cull;
+			} else if (targets && targets->rasterizer.FillMode && type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2) {
+				patch_rasterizer(*stream_value<D3D12_RASTERIZER_DESC2>(subobject), targets->rasterizer);
 				rasterizer_patched = true;
 			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND && variant->blend_override) {
 				*stream_value<D3D12_BLEND_DESC>(subobject) = variant->blend;
@@ -2018,18 +2070,19 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, variant->sample_mask);
 		if (!failed && variant->depth_stencil_override && !depth_stencil_patched)
 			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, variant->depth_stencil);
+		if (!failed && variant->topology && !topology_patched)
+			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, variant->topology);
+		if (!failed && variant->strip_cut && !strip_cut_patched)
+			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, variant->strip_cut);
 		if (!failed && targets) {
 			if (!colors_patched)
 				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets->colors);
+			if (!depth_format_patched && targets->depth != DXGI_FORMAT_UNKNOWN)
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, targets->depth);
 			if (!samples_patched)
 				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, targets->samples);
-			if (!rasterizer_patched && targets->cull) {
-				D3D12_RASTERIZER_DESC rasterizer = {};
-				rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
-				rasterizer.CullMode = targets->cull;
-				rasterizer.DepthClipEnable = TRUE;
-				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, rasterizer);
-			}
+			if (!rasterizer_patched && targets->rasterizer.FillMode)
+				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, targets->rasterizer);
 			if (mod_stages & ~patched & (1u << DX12_STAGE_GS)) {
 				const auto *gs = shaders[DX12_STAGE_GS];
 				append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE{gs->bytecode, gs->size});

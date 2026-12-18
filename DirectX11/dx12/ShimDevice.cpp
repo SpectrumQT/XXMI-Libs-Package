@@ -1301,6 +1301,66 @@ static std::span<const UINT32> dxbc_instructions(const ShimShader &shader)
 	return {code + 2, code[1] - 2};
 }
 
+// Dispatch dimensions alone do not prove coverage. Require a straight-line
+// shader with no UAV reads and a full store at SV_DispatchThreadID.xy.
+bool ShimOverwritesTexture2D(const ShimShader &shader, const ShimView &view, UINT x, UINT y, UINT z)
+{
+	const UINT output = std::countr_zero(shader.uav_used);
+	if (view.desc12.uav.ViewDimension != D3D12_UAV_DIMENSION_TEXTURE2D
+	    || shader.uav_dimension[output] != D3D12_UAV_DIMENSION_TEXTURE2D || z != 1)
+		return false;
+
+	const auto &desc = view.resource->desc;
+	bool covered = false, stored = false;
+	auto code = dxbc_instructions(shader);
+	while (!code.empty()) {
+		const UINT length = DECODE_D3D10_SB_TOKENIZED_INSTRUCTION_LENGTH(code[0]);
+		if (!length || length > code.size())
+			return false;
+		const auto op = code.first(length);
+		code = code.subspan(length);
+		switch (DECODE_D3D10_SB_OPCODE_TYPE(op[0])) {
+		case D3D11_SB_OPCODE_DCL_THREAD_GROUP:
+			covered = length == 4 && op[3] == 1 && UINT64(x) * op[1] >= max(1ull, desc.Width >> view.range.mip)
+				&& UINT64(y) * op[2] >= max(1u, desc.Height >> view.range.mip);
+			break;
+		case D3D11_SB_OPCODE_STORE_UAV_TYPED:
+			if (length < 5 || DECODE_IS_D3D10_SB_OPCODE_EXTENDED(op[0]) || DECODE_IS_D3D10_SB_OPERAND_EXTENDED(op[1])
+			    || DECODE_D3D10_SB_OPERAND_TYPE(op[1]) != D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW
+			    || DECODE_D3D10_SB_OPERAND_4_COMPONENT_MASK(op[1]) != D3D10_SB_OPERAND_4_COMPONENT_MASK_ALL
+			    || op[2] != output || DECODE_IS_D3D10_SB_OPERAND_EXTENDED(op[3])
+			    || DECODE_D3D10_SB_OPERAND_TYPE(op[3]) != D3D11_SB_OPERAND_TYPE_INPUT_THREAD_ID
+			    || DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(op[3]) != D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE
+			    || DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(op[3], 0) != D3D10_SB_4_COMPONENT_X
+			    || DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_SOURCE(op[3], 1) != D3D10_SB_4_COMPONENT_Y)
+				return false;
+			stored = true;
+			break;
+		case D3D10_SB_OPCODE_RET:
+			return covered && stored && code.empty();
+		case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS:
+		case D3D10_SB_OPCODE_DCL_INPUT:
+		case D3D10_SB_OPCODE_DCL_TEMPS:
+		case D3D10_SB_OPCODE_DCL_CONSTANT_BUFFER:
+		case D3D10_SB_OPCODE_DCL_RESOURCE:
+		case D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED:
+		case D3D10_SB_OPCODE_LD:
+		case D3D10_SB_OPCODE_MOV:
+		case D3D10_SB_OPCODE_MOVC:
+		case D3D10_SB_OPCODE_ADD:
+		case D3D10_SB_OPCODE_MUL:
+		case D3D10_SB_OPCODE_MAD:
+		case D3D10_SB_OPCODE_DIV:
+		case D3D10_SB_OPCODE_MIN:
+		case D3D10_SB_OPCODE_MAX:
+			break;
+		default:
+			return false;
+		}
+	}
+	return false;
+}
+
 // A reset makes the previous contents irrelevant only if no thread can
 // observe another thread's writes. Accept direct per-element accesses and
 // literal IniParams loads. Unknown instructions leave the dispatch intact.
@@ -1510,24 +1570,16 @@ static void reflect_declarations(ShimShader *shader)
 
 // The reflection of DXBC and that of DXIL have the same methods on different
 // interfaces. False if the reflection could not be read.
-template <class Reflection, class ShaderDesc, class BindDesc, class ParameterDesc>
+template <class Reflection, class ShaderDesc, class BindDesc>
 static bool reflect_bindings(Reflection *reflection, ShimShader *shader)
 {
 	BindDesc bind;
-	ParameterDesc output;
 	ShaderDesc desc;
 	UINT i, reg;
 
 	if (FAILED(reflection->GetDesc(&desc)))
 		return false;
 	shader->reflected = true;
-
-	if (shader->stage == DX12_STAGE_PS) {
-		for (i = 0; i < desc.OutputParameters; i++) {
-			if (SUCCEEDED(reflection->GetOutputParameterDesc(i, &output)) && !_stricmp(output.SemanticName, "SV_Target"))
-				shader->targets++;
-		}
-	}
 
 	for (i = 0; i < desc.BoundResources; i++) {
 		if (FAILED(reflection->GetResourceBindingDesc(i, &bind)))
@@ -1620,17 +1672,17 @@ static void reflect_shader(ShimShader *shader)
 	bool read = false;
 
 	shader->dxil = Dx12BytecodeIsDxil(shader->bytecode.data(), shader->bytecode.size());
+	if (shader->stage == DX12_STAGE_PS)
+		shader->targets = Dx12ReadPixelTargets(shader->bytecode.data(), shader->bytecode.size(), shader->target_mask);
 	if (!shader->dxil)
 		reflect_declarations(shader);
 	if (shader->dxil) {
 		if (Dx12DxcReflect(shader->bytecode.data(), shader->bytecode.size(), &reflection12)) {
-			read = reflect_bindings<ID3D12ShaderReflection, D3D12_SHADER_DESC, D3D12_SHADER_INPUT_BIND_DESC,
-				D3D12_SIGNATURE_PARAMETER_DESC>(reflection12, shader);
+			read = reflect_bindings<ID3D12ShaderReflection, D3D12_SHADER_DESC, D3D12_SHADER_INPUT_BIND_DESC>(reflection12, shader);
 			reflection12->Release();
 		}
 	} else if (SUCCEEDED(D3DReflect(shader->bytecode.data(), shader->bytecode.size(), IID_PPV_ARGS(&reflection11)))) {
-		read = reflect_bindings<ID3D11ShaderReflection, D3D11_SHADER_DESC, D3D11_SHADER_INPUT_BIND_DESC,
-			D3D11_SIGNATURE_PARAMETER_DESC>(reflection11, shader);
+		read = reflect_bindings<ID3D11ShaderReflection, D3D11_SHADER_DESC, D3D11_SHADER_INPUT_BIND_DESC>(reflection11, shader);
 		reflection11->Release();
 	}
 	if (!read) {

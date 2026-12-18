@@ -3604,6 +3604,8 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 			entry->shader.hash = fnv_64_buf(entry->bytecode.data(), entry->bytecode.size());
 			entry->shader.size = (UINT32)entry->bytecode.size();
 			entry->shader.bytecode = entry->bytecode.data();
+			if (shader->stage == DX12_STAGE_PS)
+				entry->shader.targets = Dx12ReadPixelTargets(entry->shader.bytecode, entry->shader.size, entry->shader.target_mask);
 			entry->shader.uav |= patched.uav;
 			entry->shader.samplers |= patched.samplers;
 			// A declaration of a register the game's shader has only names it

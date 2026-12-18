@@ -47,6 +47,9 @@ struct Dx12RawRead {
 	unsigned uav, srv;
 };
 
+// Returns the target count, with all slots marked writable if the signature is missing.
+UINT Dx12ReadPixelTargets(const void *bytecode, size_t size, UINT &mask);
+
 // One per distinct bytecode, never freed
 struct Dx12ShaderInfo {
 	struct DxilPatchState *patch_state = nullptr;
@@ -88,6 +91,7 @@ struct Dx12ShaderInfo {
 	UINT32 cb_bytes[DX12_CB_SIZES];
 	// How many render targets a pixel shader writes
 	UINT32 targets;
+	UINT target_mask = 0xff;
 	DxilInputRows input_rows;
 	DxilTargetIds target_ids;
 	// A copy of the shader as the game gave it, size bytes. Only kept
@@ -220,8 +224,58 @@ struct Dx12DrawFilter {
 	UINT dxil_patched_stages;
 };
 
+struct Dx12DepthStencilAccess {
+	UINT tests = D3D12_CLEAR_FLAG_DEPTH;
+	UINT writes = D3D12_CLEAR_FLAG_DEPTH;
+	bool blocks_color = false;
+
+	static Dx12DepthStencilAccess From(const auto &desc)
+	{
+		Dx12DepthStencilAccess access = {0, 0};
+		access.blocks_color = desc.DepthEnable && (D3D12_COMPARISON_FUNC)desc.DepthFunc == D3D12_COMPARISON_FUNC_NEVER;
+		if (desc.DepthEnable && !access.blocks_color) {
+			access.tests |= D3D12_CLEAR_FLAG_DEPTH;
+			if (desc.DepthWriteMask)
+				access.writes |= D3D12_CLEAR_FLAG_DEPTH;
+		}
+		if (desc.StencilEnable) {
+			access.tests |= D3D12_CLEAR_FLAG_STENCIL;
+			auto writes_stencil = [&](const decltype(desc.FrontFace) &face) {
+				if constexpr (requires { desc.StencilWriteMask; }) {
+					if (!desc.StencilWriteMask)
+						return false;
+				} else if (!face.StencilWriteMask)
+					return false;
+				const auto func = (D3D12_COMPARISON_FUNC)face.StencilFunc;
+				if (func != D3D12_COMPARISON_FUNC_ALWAYS && (D3D12_STENCIL_OP)face.StencilFailOp != D3D12_STENCIL_OP_KEEP)
+					return true;
+				if (func == D3D12_COMPARISON_FUNC_NEVER)
+					return false;
+				const bool depth_can_fail = desc.DepthEnable && (D3D12_COMPARISON_FUNC)desc.DepthFunc != D3D12_COMPARISON_FUNC_ALWAYS;
+				return (depth_can_fail && (D3D12_STENCIL_OP)face.StencilDepthFailOp != D3D12_STENCIL_OP_KEEP)
+					|| (!access.blocks_color && (D3D12_STENCIL_OP)face.StencilPassOp != D3D12_STENCIL_OP_KEEP);
+			};
+			if (writes_stencil(desc.FrontFace) || writes_stencil(desc.BackFace))
+				access.writes |= D3D12_CLEAR_FLAG_STENCIL;
+		}
+		return access;
+	}
+};
+
+inline UINT Dx12ColorWriteMask(const auto &blend)
+{
+	UINT mask = 0;
+	for (UINT i = 0; i < ARRAYSIZE(blend.RenderTarget); ++i)
+		if (blend.RenderTarget[blend.IndependentBlendEnable ? i : 0].RenderTargetWriteMask)
+			mask |= 1u << i;
+	return mask;
+}
+
 struct Dx12PipelineInfo {
 	const Dx12ShaderInfo *shaders[DX12_STAGE_COUNT];
+	Dx12DepthStencilAccess depth_stencil;
+	UINT color_writes = 0xff;
+	UINT sample_mask = UINT_MAX;
 	// Whether those are all the shaders it has. Not so with a mesh shader,
 	// or where the description could not be read to its end.
 	bool shaders_known = true;
@@ -280,11 +334,14 @@ const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline);
 struct Dx12VariantTargets {
 	D3D12_RT_FORMAT_ARRAY colors;
 	DXGI_SAMPLE_DESC samples;
-	D3D12_CULL_MODE cull;
+	DXGI_FORMAT depth;
+	D3D12_RASTERIZER_DESC rasterizer;
 };
 
 struct Dx12PipelineVariantDesc {
 	const Dx12VariantTargets *targets;
+	D3D12_PRIMITIVE_TOPOLOGY_TYPE topology;
+	D3D12_INDEX_BUFFER_STRIP_CUT_VALUE strip_cut;
 	// An input layout of a mod, hashed by the caller
 	UINT64 layout_hash;
 	const D3D12_INPUT_ELEMENT_DESC *elements;

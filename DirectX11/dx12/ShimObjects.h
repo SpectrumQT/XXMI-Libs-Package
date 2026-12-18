@@ -215,6 +215,10 @@ struct ShimResource {
 	UINT64 skin_va;
 	// One plus the frame in which a game command list wrote this resource.
 	UINT64 game_write_frame = 0;
+	// One plane mask per D3D11 subresource, allocated on the first failed write.
+	std::unique_ptr<BYTE[]> incomplete_planes;
+	UINT incomplete_count = 0;
+	void set_texture_incomplete(bool failed);
 
 	// The views made of the resource, for ShimRenameResource to make them
 	// again. Not referenced: a view goes before its resource.
@@ -396,6 +400,8 @@ struct ShimView {
 		D3D12_RENDER_TARGET_VIEW_DESC rtv;
 		D3D12_DEPTH_STENCIL_VIEW_DESC dsv;
 	} desc12;
+	bool incomplete(UINT planes = UINT_MAX) const;
+	void set_incomplete(bool failed, UINT planes = UINT_MAX) const;
 	bool raw_words(UINT64 &first, UINT &count) const;
 };
 
@@ -513,6 +519,7 @@ struct ShimShader {
 	std::shared_ptr<ShimShader> dxil_form;
 	// How many render targets a pixel shader writes
 	UINT targets;
+	UINT target_mask = 0xff;
 	UINT cbv_count;
 	// Number of set bits in srv_used, for reserving the packed table.
 	UINT srv_count;

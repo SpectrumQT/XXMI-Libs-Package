@@ -3,6 +3,7 @@
 #include "ShimObjects.h"
 
 bool ShimAnalyzeElementwiseCompute(const ShimShader &shader, std::vector<UINT> &param_rows);
+bool ShimOverwritesTexture2D(const ShimShader &shader, const ShimView &view, UINT x, UINT y, UINT z);
 HRESULT ShimCreateBuffer(const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *data, ID3D11Buffer **out,
 		bool prefer_mapped);
 

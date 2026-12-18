@@ -76,6 +76,11 @@ struct ShimState {
 };
 
 bool Dx12ShimPipelineInit();
+D3D12_PRIMITIVE_TOPOLOGY_TYPE Dx12ShimTopologyType(D3D11_PRIMITIVE_TOPOLOGY topology);
+D3D12_INDEX_BUFFER_STRIP_CUT_VALUE Dx12ShimStripCut(D3D11_PRIMITIVE_TOPOLOGY topology, DXGI_FORMAT format);
+D3D12_RASTERIZER_DESC Dx12ShimRasterizer(const D3D11_RASTERIZER_DESC &state);
+struct Dx12CmdState;
+void Dx12ShimSetViewports(ID3D12GraphicsCommandList *list, const ShimState &state, const Dx12CmdState *game);
 bool Dx12ShimSupportsShaderBindings(const ShimShader *shader);
 
 // Record everything a draw or dispatch with this state needs up to the call
@@ -83,7 +88,7 @@ bool Dx12ShimSupportsShaderBindings(const ShimShader *shader);
 // and the call has to be dropped.
 class Dx12GameListResources;
 bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed, Dx12GameListResources *game = nullptr);
-bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game = nullptr);
+bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game = nullptr, const ShimView *overwrite = nullptr);
 
 // Under the shim lock, once a frame: after a config load, has the compute
 // pipelines of its CustomShader sections made on another thread

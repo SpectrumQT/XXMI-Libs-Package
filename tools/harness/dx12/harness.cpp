@@ -1117,6 +1117,24 @@ static void draw_probe_shader(ID3D12GraphicsCommandList *list)
 // the way Unreal Engine 4 lays out its own, with subobjects whose values are
 // not pointer aligned (blend, depth/stencil, sample mask) followed by others
 static bool stream_pipelines;
+static bool layers;
+static DXGI_FORMAT layer_depth = DXGI_FORMAT_D32_FLOAT;
+
+// Two overlapping surfaces, a half-screen occluder and a strip drawn after the capture.
+static const char layer_shader[] = R"(
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float x = id & 1 ? 1 : -1;
+    float y = id & 2 ? 1 : -1;
+    uint quad = id / 4;
+    if (quad == 2) x = x * 0.5 - 0.5;
+    if (quad == 3) x = x * 0.125 + 0.875;
+    return float4(x, y, quad == 0 ? 0.75 : quad == 1 ? 0.25 : quad == 2 ? 0.5 : 1, 1);
+}
+float4 ps(float4 p : SV_Position, out float4 second : SV_Target1) : SV_Target0 {
+    second = float4(0, 1 - p.z, 0, 1);
+    return float4(p.z, 0, p.z == 0.5, 1);
+}
+)";
 
 template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, class T>
 struct alignas(void*) StreamPart {
@@ -1269,7 +1287,8 @@ static void create_pipelines()
 		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
 
-	const std::string source = material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :
+	const std::string source = layers ? layer_shader :
+		material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :
 		material_ambiguous ? std::string("#define MATERIAL_AMBIGUOUS\n") + shader_source :
 		material_normal ? std::string("#define MATERIAL_NORMAL\n") + shader_source :
 		material_outputs ? "#define MATERIAL_MATRIX 1\n#define MATERIAL_MRT\n#define MATERIAL_OUTPUTS " + std::to_string(material_outputs) + "\n" + shader_source :
@@ -1351,6 +1370,12 @@ static void create_pipelines()
 		desc.NumRenderTargets = 1;
 		desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 		desc.SampleDesc.Count = 1;
+		if (layers) {
+			desc.DSVFormat = layer_depth;
+			desc.DepthStencilState.DepthEnable = TRUE;
+			desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+			desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+		}
 		create_game_pipeline(desc, &pipelines[i]);
 		vs->Release();
 		ps->Release();
@@ -1863,6 +1888,12 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strcmp(argv[a], "layers") || !strcmp(argv[a], "layers-d24")) {
+			layers = true;
+			if (!strcmp(argv[a], "layers-d24"))
+				layer_depth = DXGI_FORMAT_D24_UNORM_S8_UINT;
+			continue;
+		}
 		if (!strcmp(argv[a], "bc5-clamp")) { bc5_fixture = clamp_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-streamed")) { bc5_fixture = streamed_fixture = true; continue; }
 		if (!strcmp(argv[a], "dhash-rt")) { rt_fixture = true; continue; }
@@ -2221,6 +2252,22 @@ int main(int argc, char **argv)
 	for (i = 0; i < BACK_BUFFERS; i++) {
 		CHECK(swap_chain->GetBuffer(i, IID_PPV_ARGS(&back_buffers[i])));
 		device->CreateRenderTargetView(back_buffers[i], NULL, { rtv.ptr + i * rtv_size });
+	}
+	D3D12_CPU_DESCRIPTOR_HANDLE depth_handle = {};
+	if (layers) {
+		ID3D12DescriptorHeap *depth_heap;
+		D3D12_DESCRIPTOR_HEAP_DESC depth_views = { D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1 };
+		CHECK(device->CreateDescriptorHeap(&depth_views, IID_PPV_ARGS(&depth_heap)));
+		depth_handle = depth_heap->GetCPUDescriptorHandleForHeapStart();
+		D3D12_RESOURCE_DESC desc = back_buffers[0]->GetDesc();
+		desc.Format = layer_depth == DXGI_FORMAT_D32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
+		desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+		D3D12_HEAP_PROPERTIES heap = { D3D12_HEAP_TYPE_DEFAULT };
+		ID3D12Resource *depth;
+		CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+			nullptr, IID_PPV_ARGS(&depth)));
+		D3D12_DEPTH_STENCIL_VIEW_DESC view = { layer_depth, D3D12_DSV_DIMENSION_TEXTURE2D };
+		device->CreateDepthStencilView(depth, &view, depth_handle);
 	}
 	if (side_test || scene_queue_mode || interleave) {
 		D3D12_RESOURCE_DESC desc = back_buffers[0]->GetDesc();
@@ -2923,6 +2970,8 @@ int main(int argc, char **argv)
 		else
 			transition(lists[0], back_buffers[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		lists[0]->ClearRenderTargetView(target, clear, 0, NULL);
+		if (layers)
+			lists[0]->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
 
 		auto record_pass = [&](UINT pass) {
 			UINT which = pass < first_list_passes ? 0 : 1;
@@ -2930,7 +2979,7 @@ int main(int argc, char **argv)
 			ID3D12PipelineState *pipeline = NULL;
 			UINT m;
 
-			list->OMSetRenderTargets(1, &target, FALSE, NULL);
+			list->OMSetRenderTargets(1, &target, FALSE, layers ? &depth_handle : nullptr);
 			for (m = draw_from; m < mesh_count; m++) {
 				Mesh *mesh = &meshes[m];
 				if (appear_frames && m < scene_parts.size() && scene_parts[m].group != visible_group)

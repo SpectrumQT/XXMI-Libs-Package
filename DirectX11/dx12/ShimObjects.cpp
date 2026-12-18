@@ -296,6 +296,54 @@ void ShimSetViewRange(ShimView *view)
 	}
 }
 
+void ShimResource::set_texture_incomplete(bool failed)
+{
+	if (foreign)
+		return;
+	if (!failed) {
+		incomplete_planes.reset();
+		incomplete_count = 0;
+		return;
+	}
+	incomplete_count = desc.MipLevels * ShimTextureArraySize(desc);
+	if (!incomplete_planes)
+		incomplete_planes = std::make_unique_for_overwrite<BYTE[]>(incomplete_count);
+	std::fill_n(incomplete_planes.get(), incomplete_count, BYTE((1u << ShimPlaneCount(this)) - 1));
+}
+
+bool ShimView::incomplete(UINT planes) const
+{
+	planes &= range.planes;
+	if (!resource->incomplete_count || !planes)
+		return false;
+	for (UINT slice = range.slice; slice < range.slice + range.slices; ++slice) {
+		const UINT first = slice * resource->desc.MipLevels + range.mip;
+		for (UINT i = first; i < first + range.mips; ++i)
+			if (resource->incomplete_planes[i] & planes)
+				return true;
+	}
+	return false;
+}
+
+void ShimView::set_incomplete(bool failed, UINT planes) const
+{
+	planes &= range.planes & ~read_only_planes;
+	if (resource->foreign || resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER || !planes || (!failed && !resource->incomplete_count))
+		return;
+	const auto &desc = resource->desc;
+	if (!resource->incomplete_planes)
+		resource->incomplete_planes = std::make_unique<BYTE[]>(desc.MipLevels * ShimTextureArraySize(desc));
+	for (UINT slice = range.slice; slice < range.slice + range.slices; ++slice) {
+		const UINT first = slice * desc.MipLevels + range.mip;
+		for (UINT i = first; i < first + range.mips; ++i) {
+			auto &mask = resource->incomplete_planes[i];
+			const bool was_incomplete = mask != 0;
+			mask = BYTE(failed ? mask | planes : mask & ~planes);
+			resource->incomplete_count += (mask != 0) - was_incomplete;
+		}
+	}
+}
+
 bool ShimViewsOverlap(const ShimView *a, const ShimView *b, UINT planes)
 {
 	return a && b && a->resource == b->resource && (a->range.planes & b->range.planes & planes)

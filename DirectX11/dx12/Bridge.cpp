@@ -1863,11 +1863,12 @@ bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATE
 	if (std::any_of(accesses.begin(), accesses.end(), [&](const auto &access) { return access.resource == old; }))
 		return false;
 
-	// An earlier draw may have promoted the old backing to one or more read
-	// states. COPY_SOURCE can be promoted alongside those reads. Copying on
-	// this list also preserves writes already recorded here.
-	if (list->mShimReads.contains(old) || game_list_uses(old, list)) {
-		if (!ShimRenameResource(resource, false))
+	// Promoted texture reads allow a preserving copy. Depth reads instead
+	// transition back to COMMON on this list and cannot rely on promotion
+	// for a preserving copy across lists.
+	const bool depth = resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+	if ((!depth && list->mShimReads.contains(old)) || game_list_uses(old, list)) {
+		if ((depth && !overwrite) || !ShimRenameResource(resource, false))
 			return false;
 		if (!overwrite) {
 			pin_game_read(list, old);

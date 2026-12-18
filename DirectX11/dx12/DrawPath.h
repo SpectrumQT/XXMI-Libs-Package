@@ -164,6 +164,8 @@ bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage);
 bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, void *data, UINT bytes);
 // Whether the game's pipeline has a shader for the stage
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);
+UINT Dx12DrawColorWrites(const ShimState &mod, bool inherit_pipeline);
+struct Dx12DepthStencilAccess Dx12DrawDepthStencilAccess(const ShimState &mod, bool inherit_pipeline);
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
 // Once a command depends on the current scene or a game-list write,
 // subsequent commands in the scope must follow it on the same list.
@@ -171,6 +173,7 @@ Dx12GraphicsCommandList* Dx12ScopeGameList(const ShimResource *resource = nullpt
 Dx12GraphicsCommandList* Dx12ScopeShaderList(const ShimState &state, Dx12ShaderStage index);
 bool Dx12ScopeGameListReady();
 void Dx12ScopeGameListFailed();
+void Dx12ScopeFailedUavs(ID3D11UnorderedAccessView *const *uavs, UINT64 used, bool on_game_list);
 ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes);
 bool Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
 		D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu, ID3D12DescriptorHeap **heap);

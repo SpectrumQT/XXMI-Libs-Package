@@ -701,7 +701,7 @@ run_dxil_legacy() {
 	(cd run && ./harness.exe dxil frames=60 >/dev/null 2>&1); status=$?
 	rm -f run/Mods/dxil-legacy.ini
 	mv run/d3dx.ini.legacy-backup run/d3dx.ini
-	count=$(grep -ic '^DXIL does not apply legacy.*LegacyDiagnostic' run/dx12_report.txt || true)
+	count=$(grep -ic '^No DXIL translation or projection for legacy Pattern/Replace in .*LegacyDiagnostic' run/dx12_report.txt || true)
 	if [ "$status" = 0 ] && [ "$count" = 1 ]; then
 		echo 'dxil-legacy: OK'
 	else

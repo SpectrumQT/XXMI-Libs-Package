@@ -74,21 +74,13 @@ jobs:
             throw "$env:RELEASE_TAG already points to $tagCommit. Re-run the original workflow to retry that release."
           }
         } else {
-          $previous = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" | ConvertFrom-Json
-          # Exclude retired profiles when carrying ZIPs forward from older releases.
-          $zipAssets = @($previous.assets | Where-Object { $_.name -clike '*.zip' -and $_.name -notlike 'NativeMaterials-*.zip' })
-          $incompleteZips = @($zipAssets | Where-Object { $_.state -cne 'uploaded' -or $_.size -le 0 })
-          if ($incompleteZips) {
-            $names = $incompleteZips.name -join ', '
-            throw "Release $($previous.tag_name) has incomplete ZIP uploads for $names. Repair those uploads before starting a new Release run."
-          }
           $masterCommit = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/master" --jq '.object.sha'
           if ($masterCommit -cne $env:GITHUB_SHA) {
             throw "master moved from $env:GITHUB_SHA to $masterCommit. Start a new Release run from master."
           }
           $tagObject = @{
             tag = $env:RELEASE_TAG
-            message = @{ zipAssets = @($zipAssets | Select-Object id, name, size, digest) } | ConvertTo-Json -Depth 4 -Compress
+            message = "Release $env:RELEASE_TAG"
             object = $env:GITHUB_SHA
             type = 'commit'
             tagger = @{ name = 'github-actions[bot]'; email = '41898282+github-actions[bot]@users.noreply.github.com' }
@@ -236,47 +228,9 @@ jobs:
           throw "$env:RELEASE_TAG is already published."
         }
 
-        $tagEndpoint = "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:RELEASE_TAG"
-        $missingPlan = "Release tag $env:RELEASE_TAG has no recorded ZIP list. See docs/runtime-dependencies.md for recovery."
-        $tagRef = gh api $tagEndpoint | ConvertFrom-Json
-        if ($tagRef.object.type -cne 'tag') {
-          throw $missingPlan
-        }
-        $tag = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$($tagRef.object.sha)" | ConvertFrom-Json
-        if ($tag.object.sha -cne $env:GITHUB_SHA) {
-          throw "$env:RELEASE_TAG now points to $($tag.object.sha) instead of the build commit $env:GITHUB_SHA."
-        }
-        try {
-          $plan = ConvertFrom-Json -InputObject $tag.message
-        } catch {
-          throw $missingPlan
-        }
-        if ($plan.zipAssets -isnot [array]) {
-          throw $missingPlan
-        }
-
-        New-Item -ItemType Directory carry | Out-Null
-        foreach ($zip in $plan.zipAssets) {
-          if ($zip.name -like 'NativeMaterials-*.zip') { continue }
-          if ($zip.name -cnotmatch '^[^/\\#\x00-\x1f]*\.zip\z' -or $zip.id -notmatch '^[1-9][0-9]*\z' -or $zip.size -le 0) {
-            throw "Invalid ZIP entry in release tag $env:RELEASE_TAG."
-          }
-          if ($zip.digest -and ($existing.assets | Where-Object {
-            $_.state -ceq 'uploaded' -and $_.name -ceq $zip.name -and $_.size -eq $zip.size -and $_.digest -ceq $zip.digest
-          })) { continue }
-
-          $path = Join-Path carry $zip.name
-          gh api -H 'Accept: application/octet-stream' "repos/$env:GITHUB_REPOSITORY/releases/assets/$($zip.id)" > $path
-          if ((Get-Item -LiteralPath $path).Length -ne $zip.size -or
-              ($zip.digest -and ('sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()) -cne $zip.digest)) {
-            throw "ZIP $($zip.name) does not match the asset recorded in $env:RELEASE_TAG."
-          }
-          $assets += $path
-        }
-
-        $currentTag = gh api $tagEndpoint --jq '.object.sha'
-        if ($currentTag -cne $tagRef.object.sha) {
-          throw "Release tag $env:RELEASE_TAG moved after the ZIP list was loaded."
+        $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs/tags/$env:RELEASE_TAG" --jq '.sha'
+        if ($tagCommit -cne $env:GITHUB_SHA) {
+          throw "$env:RELEASE_TAG now points to $tagCommit instead of the build commit $env:GITHUB_SHA."
         }
 
         if ($existing) {

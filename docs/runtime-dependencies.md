@@ -61,20 +61,17 @@ If a run fails or leaves a tag without its draft or required assets, re-run the 
 
 If `master` moves while a release is waiting to be planned or tagged, start a new **Release** run from `master`. A retry for a tag that was already created uses its original commit.
 
-Each annotated release tag records the ZIP assets selected from the latest published release when the tag was created. Uploads and draft checks use that tag's list. If a source asset is deleted before it reaches the draft, a retry reports the failed download for the recorded asset.
-
-The release workflow excludes retired NativeMaterials archives from ZIP
-carry-over. Providers are installed as ordinary mods.
+The workflow uploads only the runtime files listed above. It does not copy ZIP archives from previous releases. Install [shader providers as ordinary mods](INSTALLATION.md#dx11-mods-on-dx12-and-vulkan).
 
 The `release.yml` workflow signs from `master` and attests the tag name through the `xxmi-release-tag` subject. Deploy a Nahida Desktop version that verifies this provenance before publishing the first release built by `release.yml`. The **Release workflow dispatch only** Actions policy for the old workflow also blocks `push` runs when a tag points to a historical commit with the old trigger.
 
 ### Resetting an unfinished release
 
-GitHub Actions allows reruns for [30 days after the initial run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs). Use this procedure when that window has closed or an unfinished tag has no recorded ZIP list.
+GitHub Actions allows reruns for [30 days after the initial run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs). Use this procedure when that window has closed.
 
 1. In **Releases**, confirm the version has either a draft or no release, and in **Actions**, confirm there is no active run for that release. If the release was published, keep its tag and use the next release for any changes.
 2. Check for higher release version tags. If any exist, compare the later drafts or published releases and their release notes with the changes intended for the unfinished version. Resolve any omissions through a later draft or a follow-up release before deciding whether to remove the older tag. Continue with the reset below only when there are no later release tags.
 3. Record the tag, its commit SHA and its annotation. Save any draft notes or assets you need. Delete the draft in **Releases** if it exists, then [delete only the unpublished tag](https://docs.github.com/en/get-started/using-git/pushing-commits-to-a-remote-repository#deleting-a-remote-branch-or-tag) from the fork. For example, if `origin` points to this fork and the unfinished tag is `v2.1.1`, run `git push origin --delete refs/tags/v2.1.1`.
-4. Start **Release** from `master`. The workflow recalculates the version and notes from the current history and records the ZIP assets for the new tag. Check the new draft before publishing it.
+4. Start **Release** from `master`. The workflow recalculates the version and notes from the current history. Check the new draft before publishing it.
 
 A new library goes into `Dependencies` and into the manifest in the same commit as the code that loads it.

@@ -131,6 +131,7 @@ void VkShimDestroySampler(ShimSamplerState *s);
 struct VkShimShaderInfo;
 struct ShimState;
 bool VkShimAttachShader(ShimShader *shader, const std::vector<uint32_t> &code, const VkShimShaderInfo &info);
+VkPipelineColorBlendAttachmentState VkShimBlendAttachment(const D3D11_RENDER_TARGET_BLEND_DESC &desc);
 bool VkShimDraw(const ShimState &state, bool indexed, UINT count, UINT instances, UINT first, INT base, UINT first_instance);
 bool VkShimDispatch(const ShimState &state, ShimShader *shader, UINT x, UINT y, UINT z);
 void VkShimDestroyShader(ShimShader *s);

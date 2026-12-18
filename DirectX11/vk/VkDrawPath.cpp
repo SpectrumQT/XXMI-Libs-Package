@@ -8,6 +8,7 @@
 #include <DirectXTex.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <bitset>
@@ -17,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -217,6 +219,12 @@ struct ShaderLayout {
 	int stage;
 };
 
+struct BlendTargets {
+	std::array<VkFormat, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> formats{};
+	UINT count = 0;
+	UINT checked = 0, supported = 0;
+};
+
 // What a pipeline was created from, with everything it points at
 struct PipelineRecipe {
 	std::vector<std::unique_ptr<BYTE[]>> memory;
@@ -224,18 +232,31 @@ struct PipelineRecipe {
 	// Of the input layout the engine made of its vertex input, once it
 	// did: see VkScopeLayoutHash
 	volatile UINT64 layout_hash;
+	bool dynamic_blend_constants = false;
+	bool dynamic_blend_state = false;
+	std::shared_ptr<BlendTargets> targets;
 };
 
-// A pipeline made of that for a mod: by the input layout the mod has set, 0
-// for the game's, and the strides of its vertex buffers. No pipeline if none
-// could be made.
-//
-// Or one with the vertex or pixel shader or both as the ShaderRegex sections
-// of patch_generation patched them, which the patch worker makes: none
-// while pending.
+struct BlendOverride {
+	std::array<VkPipelineColorBlendAttachmentState, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> attachments{};
+	VkSampleMask sample_mask;
+	bool coverage;
+	bool logic_op;
+	bool constants = false;
+
+	bool operator==(const BlendOverride &other) const
+	{
+		return sample_mask == other.sample_mask && coverage == other.coverage && logic_op == other.logic_op
+			&& !memcmp(attachments.data(), other.attachments.data(), sizeof(attachments));
+	}
+};
+
+// The unpatched variant owns the canonical blend state for this vertex input.
+// Patch jobs and their variants share that identity across different blend constants.
 struct PipelineVariant {
 	UINT64 layout;
 	UINT strides[MAX_VBS];
+	std::shared_ptr<const BlendOverride> blend;
 	VkPipeline pipeline;
 	// A bit for each Dx12ShaderStage that has the patched shader
 	UINT patched;
@@ -623,6 +644,20 @@ static bool keep_recipe_parts(PipelineRecipe *recipe, const VkGraphicsPipelineCr
 		dynamic->pDynamicStates = keep(recipe, dynamic->pDynamicStates, dynamic->dynamicStateCount);
 		for (i = 0; i < dynamic->dynamicStateCount; i++) {
 			switch (dynamic->pDynamicStates[i]) {
+				case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
+					recipe->dynamic_blend_constants = true;
+					break;
+				case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT:
+				case VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT:
+				case VK_DYNAMIC_STATE_COLOR_BLEND_ADVANCED_EXT:
+				case VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT:
+				case VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT:
+				case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT:
+				case VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT:
+				case VK_DYNAMIC_STATE_SAMPLE_MASK_EXT:
+				case VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT:
+					recipe->dynamic_blend_state = true;
+					break;
 				case VK_DYNAMIC_STATE_VIEWPORT:
 				case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
 					dynamic_viewports = true;
@@ -708,6 +743,8 @@ void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInf
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
+static std::shared_ptr<BlendTargets> pipeline_targets(VkRenderPass pass);
+
 void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateInfo *info)
 {
 	const VkGraphicsPipelineLibraryCreateInfoEXT *library = (const VkGraphicsPipelineLibraryCreateInfoEXT*)
@@ -745,9 +782,10 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	}
 
 	AcquireSRWLockExclusive(&registry_lock);
-	if (recipe)
+	if (recipe) {
+		recipe->targets = pipeline_targets(info->renderPass);
 		recipes_kept++;
-	else
+	} else
 		recipes_failed++;
 
 	for (i = 0; has_shaders && info->pStages && i < info->stageCount; i++) {
@@ -2307,7 +2345,9 @@ static VkPhysicalDeviceLimits device_limits;
 // See VkModsNullDescriptor
 static bool null_descriptor;
 static bool fragment_stores;
+static bool independent_blend;
 struct RenderPass {
+	std::shared_ptr<BlendTargets> targets;
 	std::vector<VkAttachmentDescription> attachments;
 	std::vector<VkAttachmentReference> colors;
 	std::optional<VkAttachmentReference> depth;
@@ -2365,6 +2405,14 @@ struct RenderPass {
 	}
 };
 static std::unordered_map<VkRenderPass, RenderPass> render_passes;
+
+// A compatible pass can outlive the one used to create the pipeline. Registry
+// mutations take both locks so pipeline creation needs only registry_lock.
+static std::shared_ptr<BlendTargets> pipeline_targets(VkRenderPass pass)
+{
+	auto found = render_passes.find(pass);
+	return found == render_passes.end() ? nullptr : found->second.targets;
+}
 static std::unordered_map<VkFramebuffer, std::vector<VkImageView>> framebuffers;
 
 void VkModsFramebuffer(VkDevice device, VkFramebuffer framebuffer, const VkFramebufferCreateInfo *info)
@@ -2386,13 +2434,24 @@ void VkModsRenderPass(VkDevice device, VkRenderPass pass, const VkRenderPassCrea
 	const auto &subpass = info.pSubpasses[0];
 	RenderPass description;
 	description.colors.assign_range(std::span(subpass.pColorAttachments, subpass.colorAttachmentCount));
+	if (subpass.colorAttachmentCount && subpass.colorAttachmentCount <= D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+		description.targets = std::make_shared<BlendTargets>();
+		description.targets->count = subpass.colorAttachmentCount;
+		for (UINT i = 0; i < subpass.colorAttachmentCount; ++i) {
+			auto index = description.colors[i].attachment;
+			if (index != VK_ATTACHMENT_UNUSED)
+				description.targets->formats[i] = info.pAttachments[index].format;
+		}
+	}
 	if (subpass.pDepthStencilAttachment)
 		description.depth = *subpass.pDepthStencilAttachment;
 	Dx12ShimLock();
 	if (device == mods_device) {
 		if (fragment_stores)
 			description.prepare_restart(info);
+		AcquireSRWLockExclusive(&registry_lock);
 		render_passes.emplace(pass, std::move(description));
+		ReleaseSRWLockExclusive(&registry_lock);
 	}
 	Dx12ShimUnlock();
 }
@@ -2401,7 +2460,9 @@ void VkModsForgetRenderPass(VkDevice device, VkRenderPass pass)
 {
 	Dx12ShimLock();
 	if (device == mods_device) {
+		AcquireSRWLockExclusive(&registry_lock);
 		auto load = render_passes.extract(pass);
+		ReleaseSRWLockExclusive(&registry_lock);
 		if (load && load.mapped().handle)
 			api.DestroyRenderPass(device, load.mapped().handle, nullptr);
 	}
@@ -4246,7 +4307,7 @@ static void destroy_variants(bool all);
 static void destroy_fences();
 static void forget_patching();
 
-void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *functions, bool stores,
+void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *functions, bool stores, bool independent,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties_function, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore_function)
 {
 	const void *const *function = (const void *const *)functions;
@@ -4270,6 +4331,7 @@ void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkMod
 		device_limits = properties.limits;
 		null_descriptor = false;
 		fragment_stores = stores;
+		independent_blend = independent;
 		mods_physical_device = physical_device;
 		mods_device_key = *(void**)device;
 		mods_device = device;
@@ -4294,7 +4356,9 @@ void VkModsForgetDevice(VkDevice device)
 		for (const auto &[pass, load] : render_passes)
 			if (load.handle)
 				api.DestroyRenderPass(device, load.handle, nullptr);
+		AcquireSRWLockExclusive(&registry_lock);
 		render_passes.clear();
+		ReleaseSRWLockExclusive(&registry_lock);
 		framebuffers.clear();
 		for (auto &mirror : mirrors) {
 			mirror.first->mirrored = false;
@@ -5278,6 +5342,8 @@ void VkModsCopyImage(VkImage src, VkImage dst, uint32_t count, const VkImageCopy
 
 struct CmdState {
 	VkRenderPassBeginInfo pass;
+	std::optional<std::array<float, 4>> blend_constants;
+	bool blend_constants_unknown;
 	bool restart_disabled;
 	Pipeline *pipeline;
 	VkPipeline compute_pipeline;
@@ -5428,6 +5494,8 @@ static void make_pending(CmdState *state, UINT first_frame);
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds)
 {
 	CmdState *primary = cmd_state(cmd), *secondary;
+	primary->blend_constants.reset();
+	primary->blend_constants_unknown = false;
 	uint32_t i;
 
 	for (i = 0; i < count; i++) {
@@ -5768,9 +5836,23 @@ void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkP
 	auto found = pipelines.find(pipeline);
 	if (found != pipelines.end())
 		entry = found->second;
+	const bool known = entry && entry->recipe;
+	const bool dynamic_constants = known && entry->recipe->dynamic_blend_constants;
 	ReleaseSRWLockShared(&registry_lock);
 
-	cmd_state(cmd)->pipeline = entry;
+	auto *state = cmd_state(cmd);
+	state->pipeline = entry;
+	if (!dynamic_constants) {
+		state->blend_constants.reset();
+		state->blend_constants_unknown = !known;
+	}
+}
+
+void VkModsSetBlendConstants(VkCommandBuffer cmd, const float constants[4])
+{
+	auto *state = cmd_state(cmd);
+	std::copy_n(constants, 4, state->blend_constants.emplace().begin());
+	state->blend_constants_unknown = false;
 }
 
 bool VkSkipDispatch(VkCommandBuffer cmd)
@@ -6188,6 +6270,7 @@ static std::vector<InputElement> input_elements(const ShimInputLayout *layout)
 // given, and the vertex shader, the pixel shader and the layout, if a shader
 // is
 static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<InputElement> *elements, const UINT *strides,
+		const BlendOverride *blend,
 		VkShaderModule vertex = VK_NULL_HANDLE, VkShaderModule fragment = VK_NULL_HANDLE, VkPipelineLayout layout = VK_NULL_HANDLE)
 {
 	VkGraphicsPipelineCreateInfo info = recipe->info;
@@ -6195,8 +6278,33 @@ static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<I
 	std::vector<VkVertexInputBindingDescription> bindings;
 	std::vector<VkVertexInputAttributeDescription> attributes;
 	std::vector<VkPipelineShaderStageCreateInfo> stages;
+	VkPipelineColorBlendStateCreateInfo colors;
+	VkPipelineMultisampleStateCreateInfo samples;
+	VkPipelineDynamicStateCreateInfo dynamic = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+	std::vector<VkDynamicState> states;
 	VkPipeline variant = VK_NULL_HANDLE;
 	size_t i;
+
+	if (blend) {
+		colors = *info.pColorBlendState;
+		colors.logicOpEnable = blend->logic_op;
+		colors.pAttachments = blend->attachments.data();
+		info.pColorBlendState = &colors;
+		samples = *info.pMultisampleState;
+		samples.alphaToCoverageEnable = blend->coverage;
+		samples.pSampleMask = &blend->sample_mask;
+		info.pMultisampleState = &samples;
+		if (blend->constants && !recipe->dynamic_blend_constants) {
+			if (info.pDynamicState && info.pDynamicState->dynamicStateCount) {
+				dynamic = *info.pDynamicState;
+				states.assign(dynamic.pDynamicStates, dynamic.pDynamicStates + dynamic.dynamicStateCount);
+			}
+			states.push_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
+			dynamic.dynamicStateCount = (UINT)states.size();
+			dynamic.pDynamicStates = states.data();
+			info.pDynamicState = &dynamic;
+		}
+	}
 
 	if (strides) {
 		if (!info.pVertexInputState)
@@ -6261,7 +6369,7 @@ static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<I
 	return variant;
 }
 
-static VkPipeline pipeline_variant(Pipeline *pipeline, const ShimInputLayout *layout, const UINT *strides)
+static PipelineVariant pipeline_variant(Pipeline *pipeline, const ShimInputLayout *layout, const UINT *strides, const BlendOverride *blend)
 {
 	UINT64 layout_id = layout ? layout->mId : 0;
 	std::shared_ptr<PipelineRecipe> recipe;
@@ -6271,7 +6379,8 @@ static VkPipeline pipeline_variant(Pipeline *pipeline, const ShimInputLayout *la
 
 	AcquireSRWLockShared(&registry_lock);
 	for (const PipelineVariant &variant : pipeline->variants) {
-		if (!variant.patched && variant.layout == layout_id && !memcmp(variant.strides, strides, sizeof(variant.strides))) {
+		if (!variant.patched && variant.layout == layout_id && !memcmp(variant.strides, strides, sizeof(variant.strides))
+		    && (blend ? variant.blend && *variant.blend == *blend : !variant.blend)) {
 			made = variant;
 			found = true;
 			break;
@@ -6280,7 +6389,7 @@ static VkPipeline pipeline_variant(Pipeline *pipeline, const ShimInputLayout *la
 	recipe = pipeline->recipe;
 	ReleaseSRWLockShared(&registry_lock);
 	if (found || !recipe)
-		return made.pipeline;
+		return made;
 
 	start = ticks();
 	made.layout = layout_id;
@@ -6288,7 +6397,10 @@ static VkPipeline pipeline_variant(Pipeline *pipeline, const ShimInputLayout *la
 	std::vector<InputElement> elements;
 	if (layout)
 		elements = input_elements(layout);
-	made.pipeline = make_variant(recipe.get(), layout ? &elements : NULL, strides);
+	if (blend)
+		made.blend = std::make_shared<BlendOverride>(*blend);
+	const bool changed_input = layout || memcmp(strides, pipeline->vb_strides, sizeof(made.strides));
+	made.pipeline = make_variant(recipe.get(), layout ? &elements : NULL, changed_input ? strides : nullptr, blend);
 	stats.variants_made++;
 	stats.variants_failed += !made.pipeline;
 	stats.variant_ticks += ticks() - start;
@@ -6303,7 +6415,7 @@ static VkPipeline pipeline_variant(Pipeline *pipeline, const ShimInputLayout *la
 		made.pipeline = VK_NULL_HANDLE;
 	}
 	ReleaseSRWLockExclusive(&registry_lock);
-	return made.pipeline;
+	return made;
 }
 
 static void destroy_variants(bool all)
@@ -6844,6 +6956,8 @@ struct Scope {
 };
 
 struct ModDrawBatch {
+	std::shared_ptr<const BlendOverride> blend;
+	std::array<float, 4> blend_constants;
 	VkRenderPass load_pass;
 	UINT vbs_set;
 	VkBuffer vbs[MAX_VBS];
@@ -7772,9 +7886,98 @@ static void note_mod_bindings(const ModDrawBatch *draw, Mirror *const *replaced)
 		VkDumpNote("Mods: a draw of a mod with the vertex bindings%s\n", text);
 }
 
-// The vertex and index buffers the mod has set, in place of the game's. The
-// pipeline stays the game's: a buffer is read the way the game's in its place
-// would be.
+static bool uses_blend_constants(const VkPipelineColorBlendAttachmentState &state)
+{
+	if (!state.blendEnable)
+		return false;
+	for (auto factor : {state.srcColorBlendFactor, state.dstColorBlendFactor, state.srcAlphaBlendFactor, state.dstAlphaBlendFactor})
+		if (factor >= VK_BLEND_FACTOR_CONSTANT_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA)
+			return true;
+	return false;
+}
+
+static const char *prepare_blend(const ShimState &mod, BlendOverride &blend, std::array<float, 4> &constants)
+{
+	const auto &game = scope->state;
+	AcquireSRWLockShared(&registry_lock);
+	auto recipe = game.pipeline->recipe;
+	ReleaseSRWLockShared(&registry_lock);
+	if (!recipe)
+		return "pipeline description unavailable";
+	if (recipe->dynamic_blend_state)
+		return "dynamic blend or sample state";
+	if (!recipe->targets)
+		return "color attachment formats unavailable";
+	const auto *colors = recipe->info.pColorBlendState;
+	const auto *samples = recipe->info.pMultisampleState;
+	auto &targets = *recipe->targets;
+	if (!colors || colors->pNext || !colors->pAttachments || colors->attachmentCount != targets.count)
+		return "unsupported color blend state";
+	if (!samples || samples->rasterizationSamples > VK_SAMPLE_COUNT_32_BIT)
+		return "unsupported multisample state";
+
+	const auto &state = *static_cast<const ShimBlendState*>(mod.blend);
+	const auto &desc = state.mDesc;
+	blend.sample_mask = state.mInheritSamples ? (samples->pSampleMask ? *samples->pSampleMask : ~0u) : mod.sample_mask;
+	blend.coverage = state.mInherit.AlphaToCoverageEnable ? samples->alphaToCoverageEnable : desc.AlphaToCoverageEnable;
+	blend.logic_op = colors->logicOpEnable && state.mInherit.RenderTarget[0].BlendEnable;
+	bool game_uses_constants = false;
+	for (UINT i = 0; i < colors->attachmentCount; ++i) {
+		const auto &original = colors->pAttachments[i];
+		const auto &mask = state.mInherit.RenderTarget[i];
+		auto &dst = blend.attachments[i];
+		dst = VkShimBlendAttachment(desc.RenderTarget[desc.IndependentBlendEnable ? i : 0]);
+		if (mask.BlendEnable)
+			dst.blendEnable = original.blendEnable;
+		if (mask.RenderTargetWriteMask)
+			dst.colorWriteMask = original.colorWriteMask;
+		if (original.blendEnable && mask.BlendOp) {
+			dst.srcColorBlendFactor = original.srcColorBlendFactor;
+			dst.dstColorBlendFactor = original.dstColorBlendFactor;
+			dst.colorBlendOp = original.colorBlendOp;
+		}
+		if (original.blendEnable && mask.BlendOpAlpha) {
+			dst.srcAlphaBlendFactor = original.srcAlphaBlendFactor;
+			dst.dstAlphaBlendFactor = original.dstAlphaBlendFactor;
+			dst.alphaBlendOp = original.alphaBlendOp;
+		}
+		if (i && !independent_blend && memcmp(&dst, &blend.attachments[0], sizeof(dst)))
+			return "independent blending disabled";
+		if (targets.formats[i] == VK_FORMAT_UNDEFINED)
+			continue;
+		if (colors->logicOpEnable && blend.logic_op != !!mask.BlendEnable)
+			return "mixed logic and blend operations";
+		game_uses_constants |= uses_blend_constants(original);
+		if (!dst.blendEnable)
+			continue;
+		const UINT bit = 1u << i;
+		if (!(targets.checked & bit)) {
+			VkFormatProperties properties;
+			api.GetPhysicalDeviceFormatProperties(mods_physical_device, targets.formats[i], &properties);
+			if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)
+				targets.supported |= bit;
+			targets.checked |= bit;
+		}
+		if (!(targets.supported & bit))
+			return "format does not support blending";
+		for (auto factor : {dst.srcColorBlendFactor, dst.dstColorBlendFactor, dst.srcAlphaBlendFactor, dst.dstAlphaBlendFactor})
+			if (factor >= VK_BLEND_FACTOR_SRC1_COLOR)
+				return "dual-source blending";
+		blend.constants |= uses_blend_constants(dst);
+	}
+	if (blend.constants) {
+		const float *original = colors->blendConstants;
+		if (recipe->dynamic_blend_constants) {
+			if (game.blend_constants_unknown || (game_uses_constants && !game.blend_constants))
+				return "game blend constants unavailable";
+			original = game.blend_constants ? game.blend_constants->data() : nullptr;
+		}
+		for (UINT i = 0; i < constants.size(); ++i)
+			constants[i] = original && (state.mInheritFactors & (1u << i)) ? original[i] : mod.blend_factor[i];
+	}
+	return nullptr;
+}
+
 static bool bind_for_mod(const ShimState *mod, ModDrawBatch *draw)
 {
 	const CmdState *game = &scope->state;
@@ -7861,8 +8064,25 @@ static bool bind_for_mod(const ShimState *mod, ModDrawBatch *draw)
 	}
 	draw->input_layout = layout;
 	memcpy(draw->strides, strides, sizeof(strides));
-	if (layout || memcmp(strides, pipeline->vb_strides, sizeof(strides))) {
-		draw->pipeline = pipeline_variant(game->pipeline, layout, strides);
+	if (mod->blend) {
+		BlendOverride blend;
+		const char *failure = prepare_blend(*mod, blend, draw->blend_constants);
+		if (!failure) {
+			auto variant = pipeline_variant(game->pipeline, layout, strides, &blend);
+			if (variant.pipeline) {
+				draw->pipeline = variant.pipeline;
+				draw->blend = std::move(variant.blend);
+			} else
+				failure = "pipeline creation failed";
+		}
+		if (failure) {
+			static std::unordered_set<std::string_view> reported;
+			if (reported.emplace(failure).second)
+				VkDumpNote("*** Mods: blend override unavailable for pipeline %p: %s, using the game's blend state\n", pipeline->handle, failure);
+		}
+	}
+	if (!draw->pipeline && (layout || memcmp(strides, pipeline->vb_strides, sizeof(strides)))) {
+		draw->pipeline = pipeline_variant(game->pipeline, layout, strides, nullptr).pipeline;
 		if (!draw->pipeline) {
 			mod_draw_failed("the vertex buffers have other strides or another layout than the game's pipeline reads, "
 				"and no pipeline could be made of the game's that reads them");
@@ -7929,8 +8149,16 @@ static bool record_mod_draws()
 	unsigned long slot;
 
 	size_t first = 0;
+	bool restore_constants = false;
 	for (const ModDrawBatch &batch : mod_batches) {
 		bind_pipeline(batch.pipeline ? batch.pipeline : game->pipeline->handle);
+		if (batch.blend && batch.blend->constants) {
+			api.CmdSetBlendConstants(scope->cmd, batch.blend_constants.data());
+			restore_constants = game->blend_constants.has_value();
+		} else if (restore_constants) {
+			api.CmdSetBlendConstants(scope->cmd, game->blend_constants->data());
+			restore_constants = false;
+		}
 		bind_vbs(&batch);
 		if (batch.ib_set)
 			bind_ib(batch.ib, batch.ib_offset, batch.index_type);
@@ -7994,6 +8222,8 @@ static bool record_mod_draws()
 		first = end;
 	}
 	restore_bindings();
+	if (restore_constants)
+		api.CmdSetBlendConstants(scope->cmd, game->blend_constants->data());
 	return true;
 }
 
@@ -8467,6 +8697,7 @@ struct PatchedShaderKeyHash {
 static std::unordered_map<PatchedShaderKey, std::shared_ptr<PatchedShader>, PatchedShaderKeyHash> patched_shaders;
 
 struct PatchJob {
+	std::shared_ptr<const BlendOverride> blend;
 	std::shared_ptr<SpirvShaderPlan> plan;
 	LONGLONG queued;
 	LONGLONG trace_queued;
@@ -8636,6 +8867,8 @@ static void patch_pipeline_job(PatchJob &job)
 	VkShaderModule modules[ARRAYSIZE(shaders)] = {};
 	VkPipeline made = VK_NULL_HANDLE;
 	bool alive, placed = false, ready = true, retry = false;
+	const PatchedShader *failed_module = nullptr;
+	bool retry_cached = false;
 	UINT64 start = ticks();
 	size_t i;
 
@@ -8661,12 +8894,25 @@ static void patch_pipeline_job(PatchJob &job)
 		info.codeSize = code.size() * sizeof(uint32_t);
 		info.pCode = code.data();
 		ready = api.CreateShaderModule(mods_device, &info, NULL, &modules[i]) == VK_SUCCESS;
-		if (!ready)
+		if (!ready) {
+			failed_module = shaders[i]->get();
 			modules[i] = VK_NULL_HANDLE;
+		}
 	}
 	if (alive && !retry && ready) {
-		made = make_variant(job.recipe.get(), job.has_elements ? &job.elements : NULL, job.vertex_input ? job.strides : NULL,
-			modules[0], modules[1], job.layout);
+		auto create = [&](const BlendOverride *blend) {
+			return make_variant(job.recipe.get(), job.has_elements ? &job.elements : NULL, job.vertex_input ? job.strides : NULL,
+				blend, modules[0], modules[1], job.layout);
+		};
+		made = create(job.blend.get());
+		if (!made && ((job.vertex && job.vertex->cached) || (job.fragment && job.fragment->cached))) {
+			// Only reject shared shader cache entries if the same patch fails without the blend override.
+			VkPipeline probe = job.blend ? create(nullptr) : VK_NULL_HANDLE;
+			if (probe)
+				api.DestroyPipeline(mods_device, probe, nullptr);
+			else
+				retry_cached = true;
+		}
 	}
 	for (VkShaderModule module : modules) {
 		if (module)
@@ -8683,10 +8929,10 @@ static void patch_pipeline_job(PatchJob &job)
 		VkDumpNote("*** ShaderRegex: no pipeline could be made with the patched %s shader %016llx\n",
 			job.vertex ? "vertex" : "pixel", job.hash);
 
-	// What was kept may not be what patching makes now: the shaders are
-	// patched again, and the next draw that wants them makes this again
-	if (!made && !retry) {
+	if (failed_module || retry_cached) {
 		for (const std::shared_ptr<PatchedShader> *shader : shaders) {
+			if (failed_module && shader->get() != failed_module)
+				continue;
 			const SpirvPatchCache *cached = *shader ? (*shader)->cached.get() : NULL;
 
 			if (!cached)
@@ -8711,7 +8957,7 @@ static void patch_pipeline_job(PatchJob &job)
 
 		for (auto variant = variants.begin(); variant != variants.end(); variant++) {
 			if (variant->patched == job.patched && variant->materials == (job.fragment ? job.fragment->materials : MaterialSlots{})
-			    && variant->pending && variant->generation == job.generation && variant->layout == job.layout_id
+			    && variant->pending && variant->generation == job.generation && variant->layout == job.layout_id && variant->blend == job.blend
 			    && !memcmp(variant->strides, job.strides, sizeof(variant->strides))) {
 				if (retry) {
 					variants.erase(variant);
@@ -9022,7 +9268,7 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 	*pending = false;
 	auto matches = [&](const PipelineVariant &variant) {
 		return variant.patched == patched && variant.materials == materials && variant.generation == generation && variant.layout == layout_id
-			&& !memcmp(variant.strides, draw->strides, sizeof(variant.strides));
+			&& variant.blend == draw->blend && !memcmp(variant.strides, draw->strides, sizeof(variant.strides));
 	};
 
 	AcquireSRWLockShared(&registry_lock);
@@ -9050,6 +9296,7 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 	recipe = pipeline->recipe;
 	if (!found && recipe) {
 		placeholder.layout = layout_id;
+		placeholder.blend = draw->blend;
 		memcpy(placeholder.strides, draw->strides, sizeof(placeholder.strides));
 		placeholder.patched = patched;
 		placeholder.materials = materials;
@@ -9073,6 +9320,7 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 	job.pipeline = pipeline;
 	job.recipe = recipe;
 	job.layout_id = layout_id;
+	job.blend = draw->blend;
 	job.vertex_input = draw->input_layout || memcmp(draw->strides, pipeline->vb_strides, sizeof(draw->strides));
 	job.has_elements = !!draw->input_layout;
 	if (draw->input_layout)
@@ -10110,7 +10358,7 @@ static void report()
 		"draw with to the game's device, %.2f ms recording their draws; %u draws had no mod skip or draw anything\n",
 		stats.part_ticks[TIMED_ANSWERS] * per_frame, stats.part_ticks[TIMED_MOD_DRAWS] * per_frame,
 		stats.part_ticks[TIMED_RECORDING] * per_frame, stats.idle_draws);
-	VkDumpNote("  Pipelines made again for the vertex buffers of mods: %u, %u of them not, %.2f ms per frame; %u pipelines of the game "
+	VkDumpNote("  Pipelines rebuilt for mod vertex inputs or blend states: %u, %u failed, %.2f ms per frame; %u pipelines of the game "
 		"kept to be made again, %u could not be, the first structure not known: %d\n",
 		stats.variants_made, stats.variants_failed, stats.variant_ticks * per_frame, recipes_kept, recipes_failed,
 		(int)recipe_unknown_structure);

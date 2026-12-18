@@ -567,6 +567,11 @@ class ShimBlendState final : public ShimChild<ID3D11BlendState>
 {
 public:
 	D3D11_BLEND_DESC mDesc;
+	// A shim merge can resolve outer CustomShaders immediately, but the game's
+	// remaining fields come from the native pipeline selected for each draw.
+	D3D11_BLEND_DESC mInherit{};
+	UINT mInheritFactors = 0;
+	bool mInheritSamples = false;
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11BlendState))
 	void STDMETHODCALLTYPE GetDesc(D3D11_BLEND_DESC *pDesc) override

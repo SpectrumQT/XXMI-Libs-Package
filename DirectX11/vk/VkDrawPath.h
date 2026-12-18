@@ -94,6 +94,8 @@ struct VkModsApi {
 	PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
 	PFN_vkDestroyPipeline DestroyPipeline;
 	PFN_vkCmdBindPipeline CmdBindPipeline;
+	PFN_vkCmdSetBlendConstants CmdSetBlendConstants;
+	PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties;
 	PFN_vkCmdBindVertexBuffers CmdBindVertexBuffers;
 	PFN_vkCmdBindIndexBuffer CmdBindIndexBuffer;
 	PFN_vkCreateDescriptorPool CreateDescriptorPool;
@@ -145,7 +147,7 @@ struct VkModsApi {
 // handle_properties is NULL for a device without VK_KHR_external_memory_win32,
 // which then shares no memory with the D3D12 device, and import_semaphore for
 // one without VK_KHR_external_semaphore_win32, which cannot wait for it
-void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api, bool fragment_stores,
+void VkModsDevice(VkDevice device, VkPhysicalDevice physical_device, const VkModsApi *api, bool fragment_stores, bool independent_blend,
 		PFN_vkGetMemoryWin32HandlePropertiesKHR handle_properties, PFN_vkImportSemaphoreWin32HandleKHR import_semaphore);
 void VkModsForgetDevice(VkDevice device);
 // Held shared by the thread that makes the pipelines of patched shaders while
@@ -208,6 +210,7 @@ void VkModsEndPass(VkCommandBuffer cmd);
 void VkModsDisablePassRestart(VkCommandBuffer cmd);
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds);
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline);
+void VkModsSetBlendConstants(VkCommandBuffer cmd, const float constants[4]);
 bool VkSkipDispatch(VkCommandBuffer cmd);
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets);
 void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);

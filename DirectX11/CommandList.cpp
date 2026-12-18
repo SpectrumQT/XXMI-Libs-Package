@@ -4217,6 +4217,18 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	if (custom_shader->blend_override) {
 		mOrigContext1->OMGetBlendState(&saved_blend, saved_blend_factor, &saved_sample_mask);
 		custom_shader->merge_blend_states(saved_blend, saved_blend_factor, saved_sample_mask, mOrigDevice1);
+		if (custom_shader->blend_override == 2 && custom_shader->blend_state && is_shim_device(mOrigDevice1)) {
+			auto *merged = static_cast<ShimBlendState*>(custom_shader->blend_state);
+			auto *outer = static_cast<ShimBlendState*>(saved_blend);
+			if (outer)
+				memcpy_masked_merge(&merged->mInherit, &outer->mInherit, &custom_shader->blend_mask, sizeof(merged->mInherit));
+			else
+				merged->mInherit = custom_shader->blend_mask;
+			for (UINT i = 0; i < 4; ++i)
+				if (custom_shader->blend_factor_merge_mask[i] && (!outer || (outer->mInheritFactors & (1u << i))))
+					merged->mInheritFactors |= 1u << i;
+			merged->mInheritSamples = custom_shader->blend_sample_mask_merge_mask && (!outer || outer->mInheritSamples);
+		}
 		mOrigContext1->OMSetBlendState(custom_shader->blend_state, custom_shader->blend_factor, custom_shader->blend_sample_mask);
 	}
 	if (custom_shader->depth_stencil_override) {

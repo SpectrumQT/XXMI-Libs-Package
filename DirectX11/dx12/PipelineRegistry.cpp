@@ -1472,6 +1472,7 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_
 	info->shaders[DX12_STAGE_DS] = shader_info(DX12_STAGE_DS, &desc->DS);
 	info->depth_stencil = Dx12DepthStencilAccess::From(desc->DepthStencilState);
 	info->color_writes = Dx12ColorWriteMask(desc->BlendState);
+	info->blend_offset = offsetof(D3D12_GRAPHICS_PIPELINE_STATE_DESC, BlendState);
 	info->sample_mask = desc->SampleMask;
 	set_input_layout(info.get(), &desc->InputLayout);
 	set_input_slots_read(info.get(), &desc->VS);
@@ -1657,9 +1658,10 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 			set_input_layout(info.get(), (const D3D12_INPUT_LAYOUT_DESC*)value);
 		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE)
 			signature = *(ID3D12RootSignature *const*)value;
-		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND)
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
+			info->blend_offset = pos + offsetof(StreamSubobject<D3D12_BLEND_DESC>, value);
 			info->color_writes = Dx12ColorWriteMask(*stream_value<D3D12_BLEND_DESC>(stream + pos));
-		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK)
+		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK)
 			info->sample_mask = *stream_value<UINT>(stream + pos);
 		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)
 			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC>(stream + pos));

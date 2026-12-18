@@ -1,10 +1,11 @@
 #!/bin/bash
-# check.sh [tests] [game-targets] [material] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [queues] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
+# check.sh [tests] [game-targets] [blend] [material] [rounding] [postdraw] [fg] [upload] [lowmip] [filter] [bind2] [resetsets] [submits] [queues] [video] [native] [native-draw] [native-present] [native-overlay] [native-fg]: the checks of the Vulkan side, in the
 # run folder setup.sh makes (default: all). Exits with 1 when one fails.
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
 #   game-targets  condition the mesh override on the active framebuffer
+#   blend  check custom blend factors, game state restoration and patched shaders
 #   material a displaced texture is classified, replaced and restored across command lists
 #   rounding the conditional triangle must match test_plain only when the
 #          final frame switches to upward rounding with unchanged draw inputs.
@@ -683,10 +684,11 @@ PY
 	done
 }
 
-for what in ${@:-tests game-targets material rounding postdraw fg upload lowmip filter bind2 resetsets submits queues native native-draw native-present native-overlay native-fg}; do
+for what in ${@:-tests game-targets blend material rounding postdraw fg upload lowmip filter bind2 resetsets submits queues native native-draw native-present native-overlay native-fg}; do
 	case $what in
 	tests) run_tests ;;
 	game-targets) run_game_targets || ok=0 ;;
+	blend) python -I ../check_blend.py || ok=0 ;;
 	material) run_material || ok=0 ;;
 	rounding) run_rounding || ok=0 ;;
 	postdraw) run_postdraw ;;

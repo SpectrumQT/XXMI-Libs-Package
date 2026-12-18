@@ -276,6 +276,7 @@ struct Dx12PipelineInfo {
 	Dx12DepthStencilAccess depth_stencil;
 	UINT color_writes = 0xff;
 	UINT sample_mask = UINT_MAX;
+	size_t blend_offset = 0;
 	// Whether those are all the shaders it has. Not so with a mesh shader,
 	// or where the description could not be read to its end.
 	bool shaders_known = true;

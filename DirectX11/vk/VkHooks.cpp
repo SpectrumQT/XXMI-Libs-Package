@@ -85,6 +85,7 @@
 	X(CmdUpdateBuffer) \
 	X(CmdFillBuffer) \
 	X(CmdBindPipeline) \
+	X(CmdSetBlendConstants) \
 	X(CmdBindVertexBuffers) \
 	X(CmdBindVertexBuffers2) \
 	X(CmdBindIndexBuffer) \
@@ -1025,6 +1026,13 @@ static void VKAPI_CALL Hooked_vkCmdBindPipeline(VkCommandBuffer cmd, VkPipelineB
 	next_CmdBindPipeline(cmd)(cmd, bind_point, pipeline);
 }
 
+static void VKAPI_CALL Hooked_vkCmdSetBlendConstants(VkCommandBuffer cmd, const float constants[4])
+{
+	if (draw_path(cmd))
+		VkModsSetBlendConstants(cmd, constants);
+	next_CmdSetBlendConstants(cmd)(cmd, constants);
+}
+
 static void VKAPI_CALL Hooked_vkCmdBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count,
 		const VkBuffer *buffers, const VkDeviceSize *offsets)
 {
@@ -1743,7 +1751,7 @@ static PFN_vkVoidFunction by_core_name(PFN_vkGetDeviceProcAddr get, VkDevice dev
 }
 
 static void register_device(VkDevice device, VkPhysicalDevice physical_device, bool external_memory, bool external_semaphore,
-		const char *calibrated, const VkShimFeatures *native)
+		const char *calibrated, bool native, const VkShimFeatures &features)
 {
 	HINSTANCE vulkan = GetModuleHandleW(L"vulkan-1.dll");
 	PFN_vkGetDeviceProcAddr get = fnOrigGetDeviceProcAddr;
@@ -1844,7 +1852,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 	}
 	if (slot) {
 		slot->device = device;
-		slot->native = native != nullptr;
+		slot->native = native;
 		slot->next = next;
 		slot->next_set_latency_marker = set_latency_marker;
 		MemoryBarrier();
@@ -1917,7 +1925,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.CmdEndRenderPass = next.CmdEndRenderPass;
 		api.CmdSetViewport = (PFN_vkCmdSetViewport)get(device, "vkCmdSetViewport");
 		api.CmdSetScissor = (PFN_vkCmdSetScissor)get(device, "vkCmdSetScissor");
-		api.CmdSetBlendConstants = (PFN_vkCmdSetBlendConstants)get(device, "vkCmdSetBlendConstants");
+		api.CmdSetBlendConstants = next.CmdSetBlendConstants;
 		api.CmdSetStencilReference = (PFN_vkCmdSetStencilReference)get(device, "vkCmdSetStencilReference");
 		api.CmdBindIndexBuffer = next.CmdBindIndexBuffer;
 		api.CmdBindVertexBuffers = next.CmdBindVertexBuffers;
@@ -1944,7 +1952,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.GetPhysicalDeviceProperties = (PFN_vkGetPhysicalDeviceProperties)vulkan_export(vulkan, "vkGetPhysicalDeviceProperties");
 		api.GetPhysicalDeviceFeatures = (PFN_vkGetPhysicalDeviceFeatures)vulkan_export(vulkan, "vkGetPhysicalDeviceFeatures");
 		api.GetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)vulkan_export(vulkan, "vkGetPhysicalDeviceProperties2");
-		VkShimDevice(device, physical_device, &api, *native);
+		VkShimDevice(device, physical_device, &api, features);
 	}
 
 	if (slot && vk_mods_active) {
@@ -1963,6 +1971,8 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.CreateGraphicsPipelines = next.CreateGraphicsPipelines;
 		api.DestroyPipeline = next.DestroyPipeline;
 		api.CmdBindPipeline = next.CmdBindPipeline;
+		api.CmdSetBlendConstants = next.CmdSetBlendConstants;
+		api.GetPhysicalDeviceFormatProperties = (PFN_vkGetPhysicalDeviceFormatProperties)vulkan_export(vulkan, "vkGetPhysicalDeviceFormatProperties");
 		api.CmdBindVertexBuffers = next.CmdBindVertexBuffers;
 		api.CmdBindIndexBuffer = next.CmdBindIndexBuffer;
 		api.CreateDescriptorPool = (PFN_vkCreateDescriptorPool)get(device, "vkCreateDescriptorPool");
@@ -2010,7 +2020,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.DestroyDescriptorSetLayout = next.DestroyDescriptorSetLayout;
 		api.CreateSampler = (PFN_vkCreateSampler)get(device, "vkCreateSampler");
 		api.DestroySampler = (PFN_vkDestroySampler)get(device, "vkDestroySampler");
-		VkModsDevice(device, physical_device, &api, native && native->fragment_stores, !external_memory ? NULL
+		VkModsDevice(device, physical_device, &api, features.fragment_stores, features.independent_blend, !external_memory ? NULL
 			: (PFN_vkGetMemoryWin32HandlePropertiesKHR)get(device, "vkGetMemoryWin32HandlePropertiesKHR"),
 			!external_semaphore ? NULL
 			: (PFN_vkImportSemaphoreWin32HandleKHR)get(device, "vkImportSemaphoreWin32HandleKHR"));
@@ -2363,7 +2373,7 @@ static VkResult create_with_null_descriptor(VkPhysicalDevice physical_device, co
 
 static VkResult create_device(VkPhysicalDevice physical_device, const VkDeviceCreateInfo *info,
 		const VkAllocationCallbacks *allocator, VkDevice *device, bool mods,
-		bool *robust, bool *null_descriptor, bool *fault, bool *checkpoints, bool *bindings)
+		bool *robust, bool *null_descriptor, bool *fault, bool *checkpoints, bool *bindings, VkShimFeatures *features = nullptr)
 {
 	PFN_vkGetPhysicalDeviceFeatures get_features = (PFN_vkGetPhysicalDeviceFeatures)vulkan_export(
 		GetModuleHandleW(L"vulkan-1.dll"), "vkGetPhysicalDeviceFeatures");
@@ -2392,6 +2402,8 @@ static VkResult create_device(VkPhysicalDevice physical_device, const VkDeviceCr
 		if (chained)
 			enabled = chained->features;
 	}
+	if (features)
+		features->independent_blend = !!enabled.independentBlend;
 	if (enabled.robustBufferAccess || !supported.robustBufferAccess
 	    || (chained && !writable(&chained->features.robustBufferAccess, sizeof(VkBool32))))
 		return create_with_null_descriptor(physical_device, info, allocator, device, diagnose, null_descriptor, fault, checkpoints, bindings);
@@ -2597,7 +2609,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 	VkShimFeatures features{};
 	auto create = [&](const VkDeviceCreateInfo *request) {
 		return native ? create_native_device(physical_device, request, allocator, device, features, &robust, &null_descriptor, &fault, &checkpoints, &bindings)
-			: create_device(physical_device, request, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings);
+			: create_device(physical_device, request, allocator, device, mods, &robust, &null_descriptor, &fault, &checkpoints, &bindings, &features);
 	};
 	if (info && mods && G->bIntendedTargetExe && Profiling::Spike::threshold)
 		calibrated = calibrated_extension(physical_device, info, &add_calibrated);
@@ -2636,7 +2648,7 @@ static VkResult VKAPI_CALL Hooked_vkCreateDevice(VkPhysicalDevice physical_devic
 		external_semaphore |= !strcmp(info->ppEnabledExtensionNames[i], VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
 		budget |= !strcmp(info->ppEnabledExtensionNames[i], VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	}
-	register_device(*device, physical_device, external_memory, external_semaphore, calibrated, native ? &features : nullptr);
+	register_device(*device, physical_device, external_memory, external_semaphore, calibrated, native, features);
 	if (budget && vk_mods_active)
 		VkModsMemoryBudget(*device);
 	if (null_descriptor && vk_mods_active)

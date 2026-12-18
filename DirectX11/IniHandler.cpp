@@ -4855,7 +4855,7 @@ static bool ParseBlendRenderTarget(
 	wcscpy(key, L"mask");
 	if (index >= 0)
 		swprintf_s(key, ARRAYSIZE(key), L"mask[%i]", index);
-	desc->RenderTargetWriteMask = GetIniHexString(section, key, D3D11_COLOR_WRITE_ENABLE_ALL, &found);
+	desc->RenderTargetWriteMask = GetIniHexString(section, key, desc->RenderTargetWriteMask, &found);
 	if (found) {
 		override = true;
 		mask->RenderTargetWriteMask = 0;

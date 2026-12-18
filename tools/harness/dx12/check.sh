@@ -957,15 +957,26 @@ blend_picture() {
 }
 
 run_blend_stream() {
-	local mod=run/Mods/mod/mod.ini frames=200 plain splain blend sblend
+	local mod=run/Mods/mod/mod.ini frames=200 plain splain blend sblend red merged smerged explicit
 	cp "$mod" "$mod.blend-backup" || { ok=0; return; }
 	plain=$(blend_picture plain frames=$frames)
 	splain=$(blend_picture stream-plain frames=$frames stream)
+	red=$(blend_picture red frames=$frames red-only)
 	sed -i '/^\[TextureOverrideMesh100\]/,/^\[/{ s/^drawindexed = auto$/run = CustomShaderBlendTest/; }' "$mod"
 	printf '\n[CustomShaderBlendTest]\nblend = ADD BLEND_FACTOR INV_BLEND_FACTOR\nblend_factor[0] = 0.5\nblend_factor[1] = 0.5\nblend_factor[2] = 0.5\nblend_factor[3] = 1\ndrawindexed = auto\n' >> "$mod"
 	blend=$(blend_picture blend frames=$frames)
 	sblend=$(blend_picture stream-blend frames=$frames stream)
+	printf '\nblend_state_merge = true\n' >> "$mod"
+	merged=$(blend_picture merged frames=$frames red-only)
+	smerged=$(blend_picture stream-merged frames=$frames red-only stream)
+	printf '\nmask = 1\n' >> "$mod"
+	explicit=$(blend_picture explicit frames=$frames red-only)
 	mv "$mod.blend-backup" "$mod"
+	if [[ "$merged" =~ ^[0-9a-f]+$ && "$red" =~ ^[0-9a-f]+$ ]] && [ "$merged" = "$smerged" ] && [ "$merged" = "$explicit" ] && [ "$merged" != "$red" ]; then
+		echo "blend-merge: OK"
+	else
+		echo "blend-merge: FAILED (red $red, explicit $explicit, descriptor $merged, stream $smerged)"; ok=0
+	fi
 	if [[ "$plain" =~ ^[0-9a-f]+$ && "$blend" =~ ^[0-9a-f]+$ ]] && [ "$plain" = "$splain" ] && [ "$blend" = "$sblend" ] && [ "$blend" != "$plain" ]; then
 		echo "blend-stream: OK"
 	else

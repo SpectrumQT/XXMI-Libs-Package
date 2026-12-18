@@ -330,6 +330,25 @@ VkBlendFactor blend_factor(D3D11_BLEND f, bool alpha)
 	}
 }
 
+}
+
+VkPipelineColorBlendAttachmentState VkShimBlendAttachment(const D3D11_RENDER_TARGET_BLEND_DESC &desc)
+{
+	VkPipelineColorBlendAttachmentState attachment{};
+	attachment.colorWriteMask = desc.RenderTargetWriteMask;
+	attachment.blendEnable = desc.BlendEnable;
+	if (desc.BlendEnable) {
+		attachment.srcColorBlendFactor = blend_factor(desc.SrcBlend, false);
+		attachment.dstColorBlendFactor = blend_factor(desc.DestBlend, false);
+		attachment.colorBlendOp = (VkBlendOp)(desc.BlendOp - D3D11_BLEND_OP_ADD);
+		attachment.srcAlphaBlendFactor = blend_factor(desc.SrcBlendAlpha, true);
+		attachment.dstAlphaBlendFactor = blend_factor(desc.DestBlendAlpha, true);
+		attachment.alphaBlendOp = (VkBlendOp)(desc.BlendOpAlpha - D3D11_BLEND_OP_ADD);
+	}
+	return attachment;
+}
+
+namespace {
 bool blend_state(PipelineKey &k, const ShimState &state, UINT count)
 {
 	auto *blend = static_cast<ShimBlendState*>(state.blend);
@@ -349,8 +368,7 @@ bool blend_state(PipelineKey &k, const ShimState &state, UINT count)
 		if (!blend)
 			continue;
 		auto &d = blend->mDesc.RenderTarget[independent ? i : 0];
-		a.colorWriteMask = d.RenderTargetWriteMask;
-		a.blendEnable = d.BlendEnable;
+		a = VkShimBlendAttachment(d);
 		if (!a.blendEnable)
 			continue;
 		if (d.SrcBlend >= D3D11_BLEND_SRC1_COLOR || d.DestBlend >= D3D11_BLEND_SRC1_COLOR ||
@@ -362,12 +380,6 @@ bool blend_state(PipelineKey &k, const ShimState &state, UINT count)
 			}
 			k.dual_source = true;
 		}
-		a.srcColorBlendFactor = blend_factor(d.SrcBlend, false);
-		a.dstColorBlendFactor = blend_factor(d.DestBlend, false);
-		a.colorBlendOp = (VkBlendOp)(d.BlendOp - D3D11_BLEND_OP_ADD);
-		a.srcAlphaBlendFactor = blend_factor(d.SrcBlendAlpha, true);
-		a.dstAlphaBlendFactor = blend_factor(d.DestBlendAlpha, true);
-		a.alphaBlendOp = (VkBlendOp)(d.BlendOpAlpha - D3D11_BLEND_OP_ADD);
 	}
 	return true;
 }

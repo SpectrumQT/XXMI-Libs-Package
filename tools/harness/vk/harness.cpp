@@ -11,7 +11,7 @@
 //               [--markers] [--aux-queue | --aux-queue2] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail] [--occlusion]
-//               [--material-secondary | --extra-target]
+//               [--material-secondary | --extra-target] [--dynamic-blend | --unused-blend] [--compatible-pass] [--red-only]
 //               [--warmup N] [--lockstep <ring>:<index>:<count> [--block N] [--times file]]
 //
 // --instance gets the device's functions from vkGetInstanceProcAddr instead
@@ -76,7 +76,7 @@
 	X(BindBufferMemory) X(MapMemory) X(UnmapMemory) X(CreateCommandPool) X(DestroyCommandPool) \
 	X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdCopyBuffer) X(CmdBeginRenderPass) \
 	X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexed) \
-	X(CmdSetViewport) X(CmdSetScissor) X(QueueSubmit) X(QueueWaitIdle) X(DeviceWaitIdle) X(CreateSemaphore) \
+	X(CmdSetViewport) X(CmdSetScissor) X(CmdSetBlendConstants) X(QueueSubmit) X(QueueWaitIdle) X(DeviceWaitIdle) X(CreateSemaphore) \
 	X(DestroySemaphore) X(ResetCommandBuffer) X(CreateDescriptorSetLayout) X(DestroyDescriptorSetLayout) \
 	X(CreateDescriptorPool) X(DestroyDescriptorPool) X(ResetDescriptorPool) X(AllocateDescriptorSets) X(UpdateDescriptorSets) \
 	X(CmdBindDescriptorSets) X(CmdPipelineBarrier) X(CmdCopyImageToBuffer) X(CreateImage) X(DestroyImage) \
@@ -217,7 +217,8 @@ int main(int argc, char **argv)
 	bool bind2 = false, vb2 = false;
 	// --tail: after the draws of the mesh, its first 3 indices are drawn
 	// with the vertex and index buffers still bound
-	bool tail = false, occlusion = false;
+	bool tail = false, occlusion = false, dynamic_blend = false;
+	bool unused_blend = false, compatible_pass = false, red_only = false;
 	bool round_up_last = false;
 	// --gpufilled: the GPU fills that buffer with vkCmdCopyBuffer just before
 	// the copy to the texture; the CPU never maps it
@@ -331,6 +332,14 @@ int main(int argc, char **argv)
 			occlusion = true;
 		else if (!strcmp(argv[i], "--tail"))
 			tail = true;
+		else if (!strcmp(argv[i], "--dynamic-blend"))
+			dynamic_blend = true;
+		else if (!strcmp(argv[i], "--unused-blend"))
+			unused_blend = true;
+		else if (!strcmp(argv[i], "--compatible-pass"))
+			compatible_pass = true;
+		else if (!strcmp(argv[i], "--red-only"))
+			red_only = true;
 		else if (!strcmp(argv[i], "--round-up-last"))
 			round_up_last = true;
 		else if (!strcmp(argv[i], "--gpufilled"))
@@ -995,7 +1004,7 @@ int main(int argc, char **argv)
 	VkPipelineMultisampleStateCreateInfo multisample = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
 	VkPipelineColorBlendAttachmentState blend_attachments[2] = {};
 	VkPipelineColorBlendStateCreateInfo blend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
-	VkDynamicState dynamic_states[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkDynamicState dynamic_states[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS };
 	VkPipelineDynamicStateCreateInfo dynamic = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
 	VkGraphicsPipelineCreateInfo pipeline_info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
 	VkPipeline pipeline;
@@ -1010,10 +1019,18 @@ int main(int argc, char **argv)
 	raster.cullMode = VK_CULL_MODE_NONE;
 	raster.lineWidth = 1;
 	multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-	blend_attachments[0].colorWriteMask = blend_attachments[1].colorWriteMask = 0xf;
+	blend_attachments[0].colorWriteMask = blend_attachments[1].colorWriteMask = red_only ? VK_COLOR_COMPONENT_R_BIT : 0xf;
 	blend.attachmentCount = subpass.colorAttachmentCount;
 	blend.pAttachments = blend_attachments;
-	dynamic.dynamicStateCount = 2;
+	if (dynamic_blend) {
+		for (auto &attachment : blend_attachments) {
+			attachment.blendEnable = VK_TRUE;
+			attachment.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+			attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+			attachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+		}
+	}
+	dynamic.dynamicStateCount = dynamic_blend || unused_blend ? 3 : 2;
 	dynamic.pDynamicStates = dynamic_states;
 	pipeline_info.stageCount = 2;
 	pipeline_info.pStages = stages;
@@ -1026,7 +1043,20 @@ int main(int argc, char **argv)
 	pipeline_info.pDynamicState = &dynamic;
 	pipeline_info.layout = layout;
 	pipeline_info.renderPass = pass;
+	if (compatible_pass)
+		CHECK(vk.CreateRenderPass(device, &pass_info, NULL, &pipeline_info.renderPass));
 	CHECK(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline));
+	if (compatible_pass) {
+		vk.DestroyRenderPass(device, pipeline_info.renderPass, NULL);
+		pipeline_info.renderPass = pass;
+	}
+	auto bind_graphics = [&](VkCommandBuffer buffer, VkPipeline graphics) {
+		vk.CmdBindPipeline(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics);
+		if (dynamic_blend) {
+			const float preserve[4] = {};
+			vk.CmdSetBlendConstants(buffer, preserve);
+		}
+	};
 	// As engines do once the pipeline has them
 	vk.DestroyShaderModule(device, vs, NULL);
 	vk.DestroyShaderModule(device, ps, NULL);
@@ -1865,7 +1895,7 @@ int main(int argc, char **argv)
 			if (first_part && efmi) {
 				VkBuffer streams[5] = { efmi_buffer, efmi_buffer, efmi_buffer, efmi_buffer, efmi_buffer };
 				VkDeviceSize stream_offsets[5] = { EFMI_VB, EFMI_VB, EFMI_VB, EFMI_VB, EFMI_VB };
-				vk.CmdBindPipeline(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, efmi_pipeline);
+				bind_graphics(part_cmd, efmi_pipeline);
 				vk.CmdSetViewport(part_cmd, 0, 1, &viewport);
 				vk.CmdSetScissor(part_cmd, 0, 1, &scissor);
 				vk.CmdBindDescriptorSets(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, efmi_layout, 0, 2, efmi_sets, 0, NULL);
@@ -1885,7 +1915,7 @@ int main(int argc, char **argv)
 					}
 				}
 			}
-			vk.CmdBindPipeline(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+			bind_graphics(part_cmd, pipeline);
 			vk.CmdSetViewport(part_cmd, 0, 1, &viewport);
 			vk.CmdSetScissor(part_cmd, 0, 1, &scissor);
 			vk.CmdBindDescriptorSets(part_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, descriptor_sets, 1, &constants_offset);
@@ -2041,7 +2071,7 @@ int main(int argc, char **argv)
 				CHECK(vk.BeginCommandBuffer(cmd, &begin));
 				vk.CmdBeginRenderPass(cmd, &pass_begin, VK_SUBPASS_CONTENTS_INLINE);
 				if (overlay) {
-					vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+					bind_graphics(cmd, pipeline);
 					vk.CmdSetViewport(cmd, 0, 1, &viewport);
 					vk.CmdSetScissor(cmd, 0, 1, &scissor);
 					vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, descriptor_sets, 1, &constants_offset);

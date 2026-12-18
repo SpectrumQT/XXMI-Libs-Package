@@ -2996,15 +2996,20 @@ static const D3D12_SHADER_VISIBILITY visibilities[DX12_STAGE_COUNT] = {
 static const Dx12ShaderStage graphics_stages[] = { DX12_STAGE_VS, DX12_STAGE_PS, DX12_STAGE_GS, DX12_STAGE_HS, DX12_STAGE_DS };
 static const Dx12ShaderStage compute_stages[] = { DX12_STAGE_CS };
 
-static void copy_blend_state(D3D12_BLEND_DESC *dst, const D3D11_BLEND_DESC *src)
+static D3D12_BLEND_DESC draw_blend_state(const ShimBlendState &state)
 {
-	dst->AlphaToCoverageEnable = src->AlphaToCoverageEnable;
-	dst->IndependentBlendEnable = src->IndependentBlendEnable;
+	const auto &src = state.mDesc;
+	const auto &inherit = state.mInherit;
+	const auto &pipeline = *scope->pipeline;
+	const auto *game = pipeline.blend_offset && !pipeline.creation.empty()
+		? reinterpret_cast<const D3D12_BLEND_DESC*>(pipeline.creation.data() + pipeline.blend_offset) : nullptr;
+	D3D12_BLEND_DESC dst{};
+	dst.AlphaToCoverageEnable = game && inherit.AlphaToCoverageEnable ? game->AlphaToCoverageEnable : src.AlphaToCoverageEnable;
+	dst.IndependentBlendEnable = game && inherit.IndependentBlendEnable ? game->IndependentBlendEnable : src.IndependentBlendEnable;
 	for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
-		const D3D11_RENDER_TARGET_BLEND_DESC &from = src->RenderTarget[i];
-		D3D12_RENDER_TARGET_BLEND_DESC &to = dst->RenderTarget[i];
+		const auto &from = src.RenderTarget[i];
+		auto &to = dst.RenderTarget[i];
 		to.BlendEnable = from.BlendEnable;
-		to.LogicOpEnable = FALSE;
 		to.SrcBlend = (D3D12_BLEND)from.SrcBlend;
 		to.DestBlend = (D3D12_BLEND)from.DestBlend;
 		to.BlendOp = (D3D12_BLEND_OP)from.BlendOp;
@@ -3013,7 +3018,29 @@ static void copy_blend_state(D3D12_BLEND_DESC *dst, const D3D11_BLEND_DESC *src)
 		to.BlendOpAlpha = (D3D12_BLEND_OP)from.BlendOpAlpha;
 		to.LogicOp = D3D12_LOGIC_OP_NOOP;
 		to.RenderTargetWriteMask = from.RenderTargetWriteMask;
+		if (!game)
+			continue;
+		const auto &original = game->RenderTarget[game->IndependentBlendEnable ? i : 0];
+		const auto &mask = inherit.RenderTarget[i];
+		if (mask.BlendEnable) {
+			to.BlendEnable = original.BlendEnable;
+			to.LogicOpEnable = original.LogicOpEnable;
+			to.LogicOp = original.LogicOp;
+		}
+		if (mask.RenderTargetWriteMask)
+			to.RenderTargetWriteMask = original.RenderTargetWriteMask;
+		if (original.BlendEnable && mask.BlendOp) {
+			to.SrcBlend = original.SrcBlend;
+			to.DestBlend = original.DestBlend;
+			to.BlendOp = original.BlendOp;
+		}
+		if (original.BlendEnable && mask.BlendOpAlpha) {
+			to.SrcBlendAlpha = original.SrcBlendAlpha;
+			to.DestBlendAlpha = original.DestBlendAlpha;
+			to.BlendOpAlpha = original.BlendOpAlpha;
+		}
 	}
+	return dst;
 }
 
 static void copy_depth_stencil_state(D3D12_DEPTH_STENCIL_DESC *dst, const D3D11_DEPTH_STENCIL_DESC *src)
@@ -6052,10 +6079,11 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 		wanted.element_count = (UINT)layout->mElements.size();
 	}
 	if (!scope->compute && mod->blend) {
-		copy_blend_state(&wanted.blend, &static_cast<const ShimBlendState*>(mod->blend)->mDesc);
+		const auto &blend = *static_cast<const ShimBlendState*>(mod->blend);
+		wanted.blend = draw_blend_state(blend);
 		wanted.blend_override = true;
 		wanted.sample_mask = mod->sample_mask;
-		wanted.sample_mask_override = true;
+		wanted.sample_mask_override = !blend.mInheritSamples;
 	}
 	if (!scope->compute && mod->depth_stencil) {
 		copy_depth_stencil_state(&wanted.depth_stencil, &static_cast<const ShimDepthStencilState*>(mod->depth_stencil)->mDesc);
@@ -6327,7 +6355,11 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 	if (scope->compute)
 		return true;
 	if (scope->blend_overridden) {
-		list->OMSetBlendFactor(mod->blend_factor);
+		const auto inherit = static_cast<const ShimBlendState*>(mod->blend)->mInheritFactors;
+		FLOAT factors[4];
+		for (UINT i = 0; i < 4; ++i)
+			factors[i] = inherit & (1u << i) ? game->blend_factor[i] : mod->blend_factor[i];
+		list->OMSetBlendFactor(factors);
 		scope->blend_factor_changed = true;
 	}
 	if (scope->depth_stencil_overridden) {
@@ -6652,7 +6684,8 @@ static bool record_mod_draw(bool indexed, const ModDraw &draw);
 
 static bool draw_has_samples(const ShimState &mod, bool inherit_pipeline)
 {
-	const UINT mask = inherit_pipeline && !mod.blend ? scope->pipeline->sample_mask : mod.sample_mask;
+	const UINT mask = inherit_pipeline && (!mod.blend || static_cast<ShimBlendState*>(mod.blend)->mInheritSamples)
+		? scope->pipeline->sample_mask : mod.sample_mask;
 	if (mask & 1)
 		return true;
 	if (!mask)
@@ -6693,8 +6726,10 @@ UINT Dx12DrawColorWrites(const ShimState &mod, bool inherit_pipeline)
 		const auto *patched = patched_game_shader(&mod, DX12_STAGE_PS, added);
 		colors = (patched ? patched : scope->pipeline->shaders[DX12_STAGE_PS])->target_mask;
 	}
-	if (mod.blend)
-		return colors & Dx12ColorWriteMask(static_cast<ShimBlendState*>(mod.blend)->mDesc);
+	if (mod.blend) {
+		const auto &blend = *static_cast<ShimBlendState*>(mod.blend);
+		return colors & (inherit_pipeline ? Dx12ColorWriteMask(draw_blend_state(blend)) : Dx12ColorWriteMask(blend.mDesc));
+	}
 	return inherit_pipeline ? colors & scope->pipeline->color_writes : colors;
 }
 

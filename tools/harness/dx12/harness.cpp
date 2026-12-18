@@ -1117,6 +1117,7 @@ static void draw_probe_shader(ID3D12GraphicsCommandList *list)
 // the way Unreal Engine 4 lays out its own, with subobjects whose values are
 // not pointer aligned (blend, depth/stencil, sample mask) followed by others
 static bool stream_pipelines;
+static bool red_only;
 static bool layers;
 static DXGI_FORMAT layer_depth = DXGI_FORMAT_D32_FLOAT;
 
@@ -1360,7 +1361,7 @@ static void create_pipelines()
 		desc.pRootSignature = root_signature;
 		desc.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
 		desc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
-		desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+		desc.BlendState.RenderTarget[0].RenderTargetWriteMask = red_only ? D3D12_COLOR_WRITE_ENABLE_RED : D3D12_COLOR_WRITE_ENABLE_ALL;
 		desc.SampleMask = ~0u;
 		desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
 		desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -2040,6 +2041,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "material-modulated")) material_modulated = true;
 		else if (!strcmp(argv[a], "material-bias")) material_bias = true;
 		else if (!strcmp(argv[a], "stream")) stream_pipelines = true;
+		else if (!strcmp(argv[a], "red-only")) red_only = true;
 		else if (!strcmp(argv[a], "rootconst")) root_constants = true;
 		else if (!strcmp(argv[a], "rootsig11")) root_signature_11 = true;
 		else if (!strcmp(argv[a], "rootsig12")) root_signature_11 = root_signature_12 = true;

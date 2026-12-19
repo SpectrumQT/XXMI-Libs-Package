@@ -869,8 +869,7 @@ static void signature_destroyed(void *object)
 	if (i != signatures.end()) {
 		info = i->second;
 		signatures.erase(i);
-		if (std::any_of(info->extended.begin(), info->extended.end(),
-				[](const Dx12ExtendedSignature &entry) { return entry.signature != NULL; })) {
+		if (!info->extended.empty()) {
 			// WARP can hold its root-signature lock while releasing private data.
 			schedule_release = retired_signatures.empty();
 			retired_signatures.push_back(info);
@@ -970,10 +969,8 @@ const Dx12RootSignatureInfo* Dx12FindRootSignature(ID3D12RootSignature *signatur
 
 Dx12RootSignatureInfo::~Dx12RootSignatureInfo()
 {
-	for (Dx12ExtendedSignature &made : extended) {
-		if (made.signature)
-			made.signature->Release();
-	}
+	for (Dx12ExtendedSignature &made : extended)
+		made.signature->Release();
 }
 
 // -----------------------------------------------------------------------------
@@ -1162,7 +1159,13 @@ std::optional<bool> Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12
 	return !!(info->static_samplers[stage] & (1u << reg));
 }
 
-bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended)
+bool Dx12ExtensionLayout::operator==(const Dx12ExtensionLayout &other) const
+{
+	return extra == other.extra && std::ranges::equal(
+		std::as_bytes(std::span(samplers)), std::as_bytes(std::span(other.samplers)));
+}
+
+HRESULT Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended)
 {
 	static HRESULT (WINAPI *deserialize)(LPCVOID, SIZE_T, REFIID, void**);
 	static VersionedSerializer serialize;
@@ -1170,14 +1173,13 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 	ID3D12VersionedRootSignatureDeserializer *deserializer = NULL;
 	const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *game = NULL;
 	ID3DBlob *blob = NULL, *errors = NULL;
-	HRESULT hr = E_NOTIMPL;
 	int stage;
 
 	extended->signature = NULL;
 	for (stage = 0; stage < DX12_STAGE_COUNT; stage++)
 		extended->parameters[stage] = -1;
 	if (info->blob.empty())
-		return false;
+		return E_INVALIDARG;
 
 	if (!loaded) {
 		// Not linked against, see Dx12ShimPipelineInit
@@ -1188,10 +1190,14 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 		loaded = true;
 	}
 	if (!deserialize || !serialize)
-		return false;
+		return E_NOTIMPL;
 
-	if (SUCCEEDED(deserialize(info->blob.data(), info->blob.size(), IID_PPV_ARGS(&deserializer)))
-	    && (game = deserializer->GetUnconvertedRootSignatureDesc()) != NULL) {
+	HRESULT hr = deserialize(info->blob.data(), info->blob.size(), IID_PPV_ARGS(&deserializer));
+	if (SUCCEEDED(hr)) {
+		game = deserializer->GetUnconvertedRootSignatureDesc();
+		hr = E_INVALIDARG;
+	}
+	if (game) {
 		switch (game->Version) {
 		case D3D_ROOT_SIGNATURE_VERSION_1_0:
 			hr = serialize_extended<D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_PARAMETER, D3D12_DESCRIPTOR_RANGE>(
@@ -1207,9 +1213,7 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 			break;
 		}
 	}
-	if (hr == S_FALSE) {
-		extended->original = true;
-	} else if (SUCCEEDED(hr)) {
+	if (hr == S_OK) {
 		extended->blob_hash = fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize());
 		hr = device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&extended->signature));
 	}
@@ -1225,7 +1229,7 @@ bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *de
 		blob->Release();
 	if (errors)
 		errors->Release();
-	return extended->signature != NULL;
+	return hr;
 }
 
 // -----------------------------------------------------------------------------

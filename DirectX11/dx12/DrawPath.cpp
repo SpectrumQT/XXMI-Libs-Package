@@ -5913,18 +5913,18 @@ static bool extra_sampler(Dx12ShaderStage stage, UINT reg, const ShimState *mod,
 	return true;
 }
 
-// The game's root signature extended for the registers of the mod's shaders of
-// the stages that it has nothing for, made once for each set of shaders. NULL
-// if it has something for all of them, or it cannot be extended for them.
+// Only the extra registers and static samplers affect serialization. The shader
+// key skips register resolution on repeat draws, independently of the layout limit.
 static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc *variant, UINT stages,
 		const Dx12RootSignatureInfo *signature, ID3D12Device *device, bool *can_prepare)
 {
 	const bool preparing = can_prepare != nullptr;
 	static bool too_many;
-	auto *extended = &signature->extended;
+	auto &extended = signature->extended;
 	Dx12ExtendedSignature entry = {};
 	Dx12RegisterLocation location;
 	bool missing = false;
+	bool original = false;
 	UINT64 key = 0;
 	UINT reg;
 
@@ -5949,24 +5949,20 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 	// The worker may only use immutable signature data and this cache.
 	static std::mutex extension_lock;
 	std::lock_guard guard(extension_lock);
-	size_t used = 0;
-	for (Dx12ExtendedSignature &existing : *extended) {
-		if (existing.key == key) {
-			if (preparing)
-				*can_prepare = existing.original;
-			else
-				existing.prepared = false;
-			return existing.signature ? &existing : NULL;
-		}
-		used += !existing.prepared;
-	}
-	if (!preparing && used >= 64) {
-		log_once(&too_many, "Too many sets of shaders of mods to extend a root signature of the game for. Not extended for more.");
-		return NULL;
+	constexpr size_t layout_limit = 64;
+	constexpr size_t lookup_count = 2 * layout_limit;
+	auto &lookups = signature->extension_lookup;
+	if (lookups.empty())
+		lookups.resize(lookup_count);
+	auto &lookup = lookups[key % lookup_count];
+	if (lookup.valid && lookup.key == key) {
+		if (preparing)
+			*can_prepare = lookup.original;
+		else if (lookup.extension)
+			lookup.extension->prepared = false;
+		return lookup.extension;
 	}
 
-	entry.key = key;
-	entry.prepared = preparing;
 	for (Dx12ShaderStage stage : graphics_stages) {
 		const Dx12ShaderInfo *shader = stages & 1u << stage ? variant->shaders[stage] : NULL;
 
@@ -5974,15 +5970,20 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 			continue;
 		if (!shader->reflected)
 			goto unextended;
-		for (reg = 0; reg < 64; reg++) {
-			if (shader->uav & 1ull << reg && !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, reg, &location)) {
-				if (!shader->uav_dimension[reg])
-					goto unextended;
-				entry.extra.uav[stage] |= 1ull << reg;
+		auto missing_registers = [&](D3D12_DESCRIPTOR_RANGE_TYPE type, UINT64 registers, UINT base = 0) {
+			UINT64 extra = 0;
+			for (; registers; registers &= registers - 1) {
+				const UINT bit = std::countr_zero(registers);
+				if (!Dx12LocateRegister(signature, stage, type, base + bit, &location))
+					extra |= 1ull << bit;
 			}
-			if (shader->cbv & 1ull << reg && !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, reg, &location))
-				entry.extra.cbv[stage] |= 1ull << reg;
-		}
+			return extra;
+		};
+		entry.extra.uav[stage] = missing_registers(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, shader->uav);
+		for (auto mask = entry.extra.uav[stage]; mask; mask &= mask - 1)
+			if (!shader->uav_dimension[std::countr_zero(mask)])
+				goto unextended;
+		entry.extra.cbv[stage] = missing_registers(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, shader->cbv);
 		// Root constants occupy b registers but cannot be resolved as CBV descriptors.
 		if (entry.extra.cbv[stage]) {
 			for (const auto &parameter : signature->parameters) {
@@ -5991,26 +5992,54 @@ static const Dx12ExtendedSignature* extension_for(const Dx12PipelineVariantDesc 
 					entry.extra.cbv[stage] &= ~(1ull << parameter.reg);
 			}
 		}
-		for (reg = 0; reg < 128; reg++) {
-			if (shader->srv[reg / 64] & 1ull << reg % 64 && !Dx12LocateRegister(signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, &location))
-				entry.extra.srv[stage][reg / 64] |= 1ull << reg % 64;
-		}
+		for (UINT word = 0; word < std::size(shader->srv); ++word)
+			entry.extra.srv[stage][word] = missing_registers(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, shader->srv[word], word * 64);
 		missing |= entry.extra.cbv[stage] || entry.extra.srv[stage][0] || entry.extra.srv[stage][1] || entry.extra.uav[stage];
 	}
 	if (missing || !entry.samplers.empty()) {
-		// Only predictions that extend the signature need a cache slot.
-		if (preparing && extended->size() >= 64)
+		size_t used = 0;
+		for (auto &existing : extended) {
+			if (existing == entry) {
+				if (!preparing)
+					existing.prepared = false;
+				lookup = {key, &existing, false, true};
+				return &existing;
+			}
+			used += !existing.prepared;
+		}
+		if (preparing && extended.size() >= layout_limit)
 			return NULL;
-		Dx12ExtendRootSignature(signature, device, &entry);
+		if (!preparing && used >= layout_limit) {
+			log_once(&too_many, "Too many distinct root signature extensions.");
+			goto unextended;
+		}
+		auto &invalid = signature->invalid_layouts;
+		if (std::ranges::find(invalid, entry) != invalid.end())
+			goto unextended;
+		const HRESULT hr = Dx12ExtendRootSignature(signature, device, &entry);
+		if (hr == S_OK) {
+			entry.prepared = preparing;
+			extended.push_back(std::move(entry));
+			lookup = {key, &extended.back(), false, true};
+			return lookup.extension;
+		}
+		if (hr == E_INVALIDARG) {
+			// Invalid layouts survive shader-key eviction without using a successful extension slot.
+			if (invalid.size() == layout_limit)
+				invalid.erase(invalid.begin());
+			invalid.push_back(std::move(entry));
+		} else if (hr == S_FALSE)
+			original = true;
+		else
+			return NULL;
 	} else
-		entry.original = true;
+		original = true;
 unextended:
-	if (preparing && !entry.signature) {
-		*can_prepare = entry.original;
-		return NULL;
-	}
-	extended->push_back(entry);
-	return extended->back().signature ? &extended->back() : NULL;
+	if (preparing)
+		*can_prepare = original;
+	else
+		lookup = {key, nullptr, original, true};
+	return NULL;
 }
 
 void Dx12PreparePatchedPipeline(const Dx12PipelineInfo *info, ID3D12DeviceChild *owner)

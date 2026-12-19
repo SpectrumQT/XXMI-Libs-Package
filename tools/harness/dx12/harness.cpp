@@ -5,7 +5,7 @@
 // anew from an upload buffer every frame, and buffers uploaded every frame.
 //
 // harness.exe [frames=3000] [nodll] [meshes=350] [passes=3] [draw-from=K] [dump=file.bmp]
-//             [key=VK] [keyframe=N] [uploads=60] [churn=1] [table=4] [heap=N]
+//             [key=VK] [keyframe=N] [uploads=60] [churn=1] [table=4] [heap=N] [pipelines=8]
 //             [video] [planes=N] [streaming=N [streaming-count=K]] [buffers=N [buffer-count=K] [buffer-bytes=B]]
 //             [gpu-upload] [upload-queue=copy]
 //             [dxil] [dxbc-5.1] [strip-dxbc-reflection] [no-srv | unset-srv-table | shared-srv] [rootconst]
@@ -33,6 +33,7 @@
 //                  d3d11.dll, as a program injected before the DLL is
 //                  (check.sh reshade)
 //   uploads, churn the buffers handed out from the upload ring each frame
+//   pipelines=N    cycle through N pipelines in draw order instead of the default material pattern
 //   table=N        SRVs in the pixel shaders' table; heap=N its shader visible heap
 //   video          a 1080p texture written whole every frame
 //   planes=N       new textures for the Y, U and V planes of a video (A8, 800x600
@@ -118,7 +119,6 @@ static unsigned report_debug_errors();
 
 static const UINT WIDTH = 640, HEIGHT = 360;
 static const UINT BACK_BUFFERS = 3;
-static const UINT PIPELINES = 8;
 static const UINT TEXTURES = 64;
 static const UINT TEXTURE_SIZE = 64;
 static const UINT VERTICES = 24, INDICES = 36;
@@ -294,7 +294,7 @@ static ID3D12Resource *game_uav_buffer;
 static ID3D12DescriptorHeap *rtv_heap, *cpu_heap, *gpu_heap;
 static UINT rtv_size, view_size;
 static ID3D12RootSignature *root_signature;
-static ID3D12PipelineState *pipelines[PIPELINES];
+static std::vector<ID3D12PipelineState *> pipelines(8);
 static ID3D12Fence *fence;
 static HANDLE fence_event;
 static UINT64 fence_value;
@@ -1318,7 +1318,7 @@ static void create_pipelines()
 		material_direct ? std::string("#define MATERIAL_DIRECT\n") + shader_source :
 		material_bias ? std::string("#define MATERIAL_BIAS\n") + shader_source :
 		shared_srv ? std::string("#define SHARED_SRV\n") + shader_source : shader_source;
-	for (i = 0; i < PIPELINES; i++) {
+	for (i = 0; i < pipelines.size(); i++) {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
 		ID3DBlob *vs;
 		if (material_product > 1) {
@@ -1869,6 +1869,7 @@ int main(int argc, char **argv)
 	UINT warmup = 300, frame_count = 3000, mesh_count = 350, passes = 3, key = 0, key_frame = 0, draw_from = 0;
 	UINT pause_frame = 0, pause_ms = 0, min_ms = 0;
 	UINT sync_frame = UINT_MAX;
+	bool cycle_pipelines = false;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL, *preload = NULL;
 	std::vector<UINT> capture_frames;
@@ -1907,6 +1908,11 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(argv[a], "shared-srv")) {
 			shared_srv = true;
+			continue;
+		}
+		if (!strncmp(argv[a], "pipelines=", 10)) {
+			pipelines.resize(max(1, atoi(argv[a] + 10)));
+			cycle_pipelines = true;
 			continue;
 		}
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
@@ -2975,16 +2981,25 @@ int main(int argc, char **argv)
 		if (layers)
 			lists[0]->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
 
+		auto hidden = [&](UINT m) {
+			return appear_frames && m < scene_parts.size() && scene_parts[m].group != visible_group;
+		};
+		UINT draws_per_pass = mesh_count - min(mesh_count, draw_from);
+		if (cycle_pipelines && appear_frames)
+			for (UINT m = draw_from; m < mesh_count && m < scene_parts.size(); ++m)
+				draws_per_pass -= hidden(m);
+
 		auto record_pass = [&](UINT pass) {
 			UINT which = pass < first_list_passes ? 0 : 1;
 			ID3D12GraphicsCommandList *list = lists[which];
 			ID3D12PipelineState *pipeline = NULL;
+			size_t next_pipeline = size_t(pass) * draws_per_pass;
 			UINT m;
 
 			list->OMSetRenderTargets(1, &target, FALSE, layers ? &depth_handle : nullptr);
 			for (m = draw_from; m < mesh_count; m++) {
 				Mesh *mesh = &meshes[m];
-				if (appear_frames && m < scene_parts.size() && scene_parts[m].group != visible_group)
+				if (hidden(m))
 					continue;
 				D3D12_VERTEX_BUFFER_VIEW views[3] = { mesh->views[0], mesh->views[1], mesh->views[2] };
 				D3D12_CPU_DESCRIPTOR_HANDLE dest;
@@ -2998,8 +3013,10 @@ int main(int argc, char **argv)
 				// pipeline state other than the one before. A
 				// bundle starts without one, so it is given the
 				// one before or, first in the pass, its own.
-				if (m % 4 != 3 || (bundle_state && !pipeline))
-					pipeline = pipelines[(m * 5 + pass) % PIPELINES];
+				if (cycle_pipelines)
+					pipeline = pipelines[next_pipeline++ % pipelines.size()];
+				else if (m % 4 != 3 || (bundle_state && !pipeline))
+					pipeline = pipelines[(m * 5 + pass) % pipelines.size()];
 
 				// What sets the state of the draw: the list, or a
 				// bundle it executes
@@ -3019,7 +3036,7 @@ int main(int argc, char **argv)
 					bundle->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 				}
 
-				if (bundle ? !bundle_initial : m % 4 != 3)
+				if (bundle ? !bundle_initial : cycle_pipelines || m % 4 != 3)
 					state->SetPipelineState(pipeline);
 
 				// Positions a buffer uploaded this frame, or handed

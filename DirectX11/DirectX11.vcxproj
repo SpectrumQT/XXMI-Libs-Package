@@ -155,6 +155,8 @@
     <ClCompile Include="Overlay.cpp" />
     <ClCompile Include="Override.cpp" />
     <ClCompile Include="profiling.cpp" />
+    <ClCompile Include="SlotCache.cpp" />
+    <ClCompile Include="BindHazards.cpp" />
     <ClCompile Include="ResourceHash.cpp" />
     <ClCompile Include="ShaderRegex.cpp" />
     <ClCompile Include="SoundEngine.cpp" />
@@ -236,6 +238,8 @@
     <ClInclude Include="CommandList.h" />
     <ClInclude Include="Override.h" />
     <ClInclude Include="profiling.h" />
+    <ClInclude Include="SlotCache.h" />
+    <ClInclude Include="BindHazards.h" />
     <ClInclude Include="ResourceHash.h" />
     <ClInclude Include="ShaderRegex.h" />
     <ClInclude Include="SoundEngine.h" />
@@ -350,6 +354,7 @@
       <AdditionalLibraryDirectories>$(SolutionDir)vcpkg-installed\x64-windows-static\debug\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
+      <EnableCOMDATFolding>false</EnableCOMDATFolding>
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
 		    minhook.x64d.lib;
@@ -413,7 +418,7 @@
       <AdditionalLibraryDirectories>$(SolutionDir)vcpkg-installed\x64-windows-static\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <EnableCOMDATFolding>false</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>
@@ -478,7 +483,7 @@
       <AdditionalLibraryDirectories>$(SolutionDir)vcpkg-installed\x64-windows-static\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>false</GenerateDebugInformation>
-      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <EnableCOMDATFolding>false</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <ModuleDefinitionFile>exports.def</ModuleDefinitionFile>
       <AdditionalDependencies>

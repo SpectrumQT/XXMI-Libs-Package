@@ -31,7 +31,7 @@ enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
 class ResourceFilterTarget;
 struct ResolvedResource;
-namespace SoundEngine { class Section; }
+namespace SoundEngine { class SoundSection; }
 
 struct InputLayoutElementOverride {
 	struct Match {
@@ -2019,7 +2019,7 @@ public:
 	unsigned scissor;
 
 	// For SOUND type:
-	SoundEngine::Section *sound;
+	SoundEngine::SoundSection *sound;
 	SoundProperty sound_property;
 
 	CommandListOperand(size_t pos, wstring token=L"") :
@@ -2250,7 +2250,7 @@ public:
 // one without restarts the single voice it owns.
 class PlaySoundCommand : public CommandListCommand {
 public:
-	SoundEngine::Section *sound = nullptr;
+	SoundEngine::SoundSection *sound = nullptr;
 	// Empty unless the line gave a start offset:
 	std::unique_ptr<CommandListExpression> start_ms = nullptr;
 
@@ -2261,7 +2261,7 @@ public:
 // Nothing to stop on a section that overlaps, since each of its plays belongs to the engine.
 class StopSoundCommand : public CommandListCommand {
 public:
-	SoundEngine::Section *sound = nullptr;
+	SoundEngine::SoundSection *sound = nullptr;
 
 	void run(CommandListState*) override;
 };

@@ -18,8 +18,8 @@
 // A command list usually runs on the game's render thread, with the update,
 // but a deferred context can run one from elsewhere,
 // so one lock covers the engine and everything it holds.
-// The free functions and Section's methods take it,
-// bar Section::Preload(), which Declare() calls with it held;
+// The free functions and SoundSection's methods take it,
+// bar SoundSection::Preload(), which Declare() calls with it held;
 // Sound and Track never take it themselves.
 namespace SoundEngine {
 
@@ -99,9 +99,9 @@ namespace SoundEngine {
 	};
 
 	// A [Sound*] section: the wav it names, and how the ini wants it played.
-	class Section {
+	class SoundSection {
 	public:
-		Section(const std::wstring &name, const std::wstring &path,
+		SoundSection(const std::wstring &name, const std::wstring &path,
 				float volume, float speed, bool loop, bool overlap);
 
 		// play = SoundFoo, or play = SoundFoo, <ms>
@@ -149,9 +149,9 @@ namespace SoundEngine {
 	// Called as the ini is read.
 	// The handle is what a play or stop command holds,
 	// so that running one is not a name lookup.
-	Section *Declare(const std::wstring &name, const std::wstring &path,
+	SoundSection *Declare(const std::wstring &name, const std::wstring &path,
 			float volume, float speed, bool loop, bool overlap);
-	Section *Find(const std::wstring &name);
+	SoundSection *Find(const std::wstring &name);
 	// Drops every declaration on an ini reload. Sounds already playing stop,
 	// since the sections they belong to are about to be replaced.
 	void forget_sounds();

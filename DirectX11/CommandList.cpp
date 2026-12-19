@@ -1318,12 +1318,12 @@ bool ParseStoreCommand(const wchar_t* section,
 // The [Sound*] an ini line named,
 // preferring one the ini that named it declared itself,
 // over one of the same name in the global namespace.
-static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_namespace)
+static SoundEngine::SoundSection *find_sound(const wstring *name, const wstring *ini_namespace)
 {
 	wstring namespaced_section;
 
 	if (get_namespaced_section_name_lower(name, ini_namespace, &namespaced_section)) {
-		SoundEngine::Section *sound = SoundEngine::Find(namespaced_section);
+		SoundEngine::SoundSection *sound = SoundEngine::Find(namespaced_section);
 
 		if (sound)
 			return sound;
@@ -1335,10 +1335,10 @@ static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_
 // As above, but NULL with a warning naming the line if there is none.
 // The operand parser uses the lookup alone: it tries other readings of a token,
 // and reports the token itself if none of them fit.
-static SoundEngine::Section *find_sound(const wstring *name, const wstring *ini_namespace,
+static SoundEngine::SoundSection *find_sound(const wstring *name, const wstring *ini_namespace,
 		const wchar_t *section, const wchar_t *key)
 {
-	SoundEngine::Section *sound = find_sound(name, ini_namespace);
+	SoundEngine::SoundSection *sound = find_sound(name, ini_namespace);
 	if (!sound)
 		LogOverlayW(LOG_WARNING, L"Unknown sound \"%ls\"\n - [%ls] %ls\n", name->c_str(), section, key);
 
@@ -1372,7 +1372,7 @@ static bool ParsePlaySound(const wchar_t *section, const wchar_t *key, wstring *
 	if (!args.GetToken(&name))
 		return args.Fail();
 
-	SoundEngine::Section *sound = find_sound(&name, ini_namespace, section, key);
+	SoundEngine::SoundSection *sound = find_sound(&name, ini_namespace, section, key);
 	if (!sound)
 		return false;
 
@@ -1404,7 +1404,7 @@ static bool ParseStopSound(const wchar_t *section, const wchar_t *key, wstring *
 {
 	wstring name = *val;
 
-	SoundEngine::Section *sound = find_sound(&name, ini_namespace, section, key);
+	SoundEngine::SoundSection *sound = find_sound(&name, ini_namespace, section, key);
 	if (!sound)
 		return false;
 
@@ -3904,7 +3904,7 @@ static float HeuristicGetWindowHeight(CommandListState* state)
 // What `SoundFoo->Position` and its like read off the section the parser found.
 // A sound that overlaps has no voice of its own to ask,
 // so it can say that it is playing but not where it is.
-static float sound_property_value(SoundEngine::Section *sound, SoundProperty property)
+static float sound_property_value(SoundEngine::SoundSection *sound, SoundProperty property)
 {
 	switch (property) {
 		case SoundProperty::POSITION:

@@ -26,7 +26,7 @@ namespace SoundEngine {
 	// and no safe point is left to put it back.
 	static std::unique_ptr<DirectX::AudioEngine> engine;
 	static std::unordered_map<std::wstring, std::unique_ptr<Sound>> sounds;
-	static std::unordered_map<std::wstring, std::unique_ptr<Section>> sections;
+	static std::unordered_map<std::wstring, std::unique_ptr<SoundSection>> sections;
 	// Set once the engine has been asked for, whether or not it came up:
 	// a machine with no audio device must not be asked again every frame.
 	static bool attempted = false;
@@ -118,7 +118,7 @@ namespace SoundEngine {
 		try {
 			effect = std::make_unique<DirectX::SoundEffect>(audio, path.c_str());
 		} catch (const std::exception &e) {
-			LogOverlayW(LOG_NOTICE, L"Sound: cannot load %ls: %ls\n", path.c_str(), wav_problem(path).c_str());
+			LogOverlayW(LOG_NOTICE, L"Sound: cannot load %ls: %ls\n", path.c_str(), describe_wav_problem(path).c_str());
 			LogInfo("Sound: %s\n", e.what());
 			// Remembered as unloadable:
 			// a per draw call sound must not open a missing file every frame.
@@ -178,13 +178,13 @@ namespace SoundEngine {
 		}
 	}
 
-	Section *Declare(const std::wstring &name, const std::wstring &path,
+	SoundSection *Declare(const std::wstring &name, const std::wstring &path,
 			float volume, float speed, bool loop, bool overlap)
 	{
 		std::lock_guard<std::mutex> held(lock());
 
-		auto added = sections.emplace(key_of(name), std::make_unique<Section>(name, path, volume, speed, loop, overlap));
-		Section *section = added.first->second.get();
+		auto added = sections.emplace(key_of(name), std::make_unique<SoundSection>(name, path, volume, speed, loop, overlap));
+		SoundSection *section = added.first->second.get();
 
 		// The engine and the file are wanted now, while the ini is being read:
 		// a device opening and a file being read are a few ms either way,
@@ -194,7 +194,7 @@ namespace SoundEngine {
 		return section;
 	}
 
-	Section *Find(const std::wstring &name)
+	SoundSection *Find(const std::wstring &name)
 	{
 		std::lock_guard<std::mutex> held(lock());
 
@@ -208,13 +208,13 @@ namespace SoundEngine {
 
 		// The sections own the voices,
 		// so they go before the sounds those voices are playing.
-		// The commands holding a Section* are already gone:
+		// The commands holding a SoundSection* are already gone:
 		// the ini reload clears registered_command_lists before it declares sounds, on this thread.
 		sections.clear();
 		sounds.clear();
 	}
 
-	Section::Section(const std::wstring &name, const std::wstring &path,
+	SoundSection::SoundSection(const std::wstring &name, const std::wstring &path,
 			float volume, float speed, bool loop, bool overlap) :
 		name(name),
 		path(path),
@@ -225,12 +225,12 @@ namespace SoundEngine {
 	{
 	}
 
-	bool Section::Preload()
+	bool SoundSection::Preload()
 	{
 		return !!Loaded();
 	}
 
-	Sound *Section::Loaded()
+	Sound *SoundSection::Loaded()
 	{
 		if (sound || load_failed)
 			return sound;
@@ -240,7 +240,7 @@ namespace SoundEngine {
 		return sound;
 	}
 
-	void Section::Play(double start_ms)
+	void SoundSection::Play(double start_ms)
 	{
 		std::lock_guard<std::mutex> held(lock());
 
@@ -259,7 +259,7 @@ namespace SoundEngine {
 			LogInfo("Sound: cannot play %S\n", name.c_str());
 	}
 
-	void Section::Stop()
+	void SoundSection::Stop()
 	{
 		std::lock_guard<std::mutex> held(lock());
 
@@ -267,7 +267,7 @@ namespace SoundEngine {
 			track.Stop();
 	}
 
-	bool Section::Playing()
+	bool SoundSection::Playing()
 	{
 		std::lock_guard<std::mutex> held(lock());
 
@@ -281,14 +281,14 @@ namespace SoundEngine {
 		return track.Playing();
 	}
 
-	double Section::PositionMs()
+	double SoundSection::PositionMs()
 	{
 		std::lock_guard<std::mutex> held(lock());
 
 		return overlap ? 0.0 : track.PositionMs();
 	}
 
-	double Section::LengthMs()
+	double SoundSection::LengthMs()
 	{
 		std::lock_guard<std::mutex> held(lock());
 

@@ -123,7 +123,7 @@ namespace SoundEngine {
 
 	// A file named .wav that is really something else is the usual reason,
 	// so say what it looks like rather than leaving the author to guess.
-	static const wchar_t *disguise(const std::vector<uint8_t> &head)
+	static const wchar_t *wrong_format_hint(const std::vector<uint8_t> &head)
 	{
 		if (head.size() >= 3 && !memcmp(head.data(), "ID3", 3))
 			return L", it looks like an MP3";
@@ -143,7 +143,7 @@ namespace SoundEngine {
 		return L"";
 	}
 
-	std::wstring wav_problem(const std::wstring &path)
+	std::wstring describe_wav_problem(const std::wstring &path)
 	{
 		std::vector<uint8_t> head;
 		DWORD error = 0;
@@ -158,7 +158,7 @@ namespace SoundEngine {
 			return L"it is too short to hold a wav header";
 
 		if (read32(head, 0) != fourcc('R', 'I', 'F', 'F') || read32(head, 8) != fourcc('W', 'A', 'V', 'E'))
-			return std::wstring(L"it is not a RIFF WAVE file") + disguise(head);
+			return std::wstring(L"it is not a RIFF WAVE file") + wrong_format_hint(head);
 
 		WavHead wav = scan_wav_chunks(head);
 

@@ -135,19 +135,23 @@ struct Dx12ExtraRegisters {
 	UINT64 srv[DX12_STAGE_COUNT][2];
 	UINT64 cbv[DX12_STAGE_COUNT];
 	UINT64 uav[DX12_STAGE_COUNT];
+
+	bool operator==(const Dx12ExtraRegisters &) const = default;
+};
+
+struct Dx12ExtensionLayout {
+	Dx12ExtraRegisters extra;
+	std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
+
+	bool operator==(const Dx12ExtensionLayout &other) const;
 };
 
 // The game's root signature with a descriptor table more for each stage that
 // has extra registers: the b registers of the stage in ascending order, then
 // its t registers, then its u registers, one descriptor each
-struct Dx12ExtendedSignature {
+struct Dx12ExtendedSignature : Dx12ExtensionLayout {
 	UINT64 blob_hash;
-	UINT64 key;
-	bool original;
 	bool prepared;
-	Dx12ExtraRegisters extra;
-	std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
-	// NULL where none is needed or it could not be made. Referenced.
 	ID3D12RootSignature *signature;
 	// The root parameter of the table of each stage, -1 for none
 	int parameters[DX12_STAGE_COUNT];
@@ -180,13 +184,21 @@ struct Dx12RootSignatureInfo {
 	mutable UINT static_samplers[DX12_STAGE_COUNT] = {};
 	// A draw keeps a pointer while the preparation worker can append another entry.
 	mutable std::deque<Dx12ExtendedSignature> extended;
+	mutable std::vector<Dx12ExtensionLayout> invalid_layouts;
+	// Shader combinations can outnumber layouts. Evicting a lookup never releases a signature.
+	struct ExtensionLookup {
+		UINT64 key;
+		Dx12ExtendedSignature *extension;
+		bool original;
+		bool valid;
+	};
+	mutable std::vector<ExtensionLookup> extension_lookup;
 
 	~Dx12RootSignatureInfo();
 };
 
-// Makes extended->signature from info and extended->extra, and sets
-// extended->parameters. The original root parameters retain their indices.
-bool Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended);
+// S_FALSE means the original signature already covers the requested layout.
+HRESULT Dx12ExtendRootSignature(const Dx12RootSignatureInfo *info, ID3D12Device *device, Dx12ExtendedSignature *extended);
 std::optional<bool> Dx12HasStaticSampler(const Dx12RootSignatureInfo *info, Dx12ShaderStage stage, UINT reg);
 
 struct Dx12InputElement {

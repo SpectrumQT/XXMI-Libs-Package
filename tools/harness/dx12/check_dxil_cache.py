@@ -29,6 +29,8 @@ with tempfile.TemporaryDirectory() as folder:
     mods = root / "Mods"
     shutil.copytree(here / "case/Mods", mods)
     baseline = render()
+    variants = ("late-pipelines", "pipelines=137", "passes=1", "heap=262144")
+    unpatched_variants = render(*variants)
     fixture = mods / "patch.ini"
     shutil.copyfile(here / "case/dxil-iniparams.ini", fixture)
     patched = render()
@@ -83,6 +85,10 @@ define void @vs\(\)
             stream.write(bytes([last ^ 1]))
     assert render() == patched
     assert all(entry.stat().st_mtime != 1000000000 for entry in entries), "corrupt cache was not replaced"
+    # More shaders than lookup slots, all needing the same extension for t120.
+    reference = render(*variants, "table=128")
+    assert reference != unpatched_variants, "the t120 reference did not change the frame"
+    assert render(*variants) == reference, "equivalent root signature extensions lost the t120 patch"
     group = """[ShaderRegexSkip]
 shader_model = ps_6_0
 dx12_match_registers = t0 t1

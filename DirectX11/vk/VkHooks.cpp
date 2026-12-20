@@ -1957,6 +1957,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 
 	if (slot && vk_mods_active) {
 		VkModsApi api = {};
+		api.GetDeviceProcAddr = get;
 
 		api.GetPhysicalDeviceMemoryProperties = (PFN_vkGetPhysicalDeviceMemoryProperties)
 			vulkan_export(vulkan, "vkGetPhysicalDeviceMemoryProperties");

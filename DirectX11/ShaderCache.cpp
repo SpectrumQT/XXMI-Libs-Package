@@ -31,7 +31,7 @@ static_assert(sizeof(Header) == 64);
 
 static const wchar_t *const folders[] = {
 	L"Patched\\DX11", L"Patched\\DX12", L"Patched\\Vulkan",
-	L"Compiled\\DXBC", L"Compiled\\DXIL", L"Compiled\\SPIRV", L"Pipeline\\DX12"
+	L"Compiled\\DXBC", L"Compiled\\DXIL", L"Compiled\\SPIRV", L"Pipeline\\DX12", L"Pipeline\\Vulkan"
 };
 
 std::wstring filename_for(const Key &key)
@@ -270,7 +270,7 @@ File::File(const wchar_t *directory, Kind kind, Key input) : kind(kind), key(inp
 {
 	static constexpr uint64_t revisions[] = {
 		Compatibility::DX11, Compatibility::DX12, Compatibility::Vulkan,
-		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV, 1
+		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV, 1, 1
 	};
 	key.environment ^= revisions[size_t(kind)] ^ strict_build.load();
 	path = long_path_for_open(std::wstring(directory) + L"\\Shaders\\v2\\" + folders[size_t(kind)] + L"\\" + filename_for(key));
@@ -370,10 +370,16 @@ std::shared_ptr<Write> File::save_async(std::vector<BYTE> code, std::vector<uint
 	return write;
 }
 
+size_t File::max_payload_bytes()
+{
+	const auto limit = (std::min<uint64_t>)(max_bytes, disk_budget.load());
+	return limit > sizeof(Header) ? size_t(limit - sizeof(Header)) : 0;
+}
+
 bool File::save(std::span<const BYTE> code, std::span<const uint32_t> groups) const
 {
-	if (code.size() > max_bytes || groups.size() > max_bytes / sizeof(uint32_t)
-			|| sizeof(Header) + groups.size_bytes() + code.size() > (std::min<uint64_t>)(max_bytes, disk_budget.load()))
+	const size_t limit = max_payload_bytes();
+	if (code.size() > limit || groups.size() > (limit - code.size()) / sizeof(uint32_t))
 		return false;
 	ShaderStats::Timer timer(ShaderStats::writes);
 	Header header{key, 'CHSX', 2, kind, uint32_t(groups.size()), uint32_t(code.size())};

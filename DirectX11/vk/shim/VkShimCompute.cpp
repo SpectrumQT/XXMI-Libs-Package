@@ -1,4 +1,5 @@
 #include "VkShimInternal.h"
+#include "../VkPipelineCache.h"
 #include "../../ShaderStats.h"
 #include "../../dx12/ShimDevice.h"
 #include "../../dx12/ShimPipeline.h"
@@ -185,7 +186,7 @@ bool VkShimAttachShader(ShimShader *shader, const std::vector<uint32_t> &code, c
 		if (ready) {
 			pipeline.layout = s->layout;
 			ShaderStats::Timer timer(ShaderStats::driver);
-			ready = r.api.CreateComputePipelines(r.device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &s->pipeline) == VK_SUCCESS;
+			ready = vk_mod_pipeline_cache.create(r.api.CreateComputePipelines, r.device, pipeline, &s->pipeline) == VK_SUCCESS;
 		}
 	} else if (ready) {
 		s->info = info;

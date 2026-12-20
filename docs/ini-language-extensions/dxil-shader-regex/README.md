@@ -124,8 +124,8 @@ can affect every compatible pixel shader.
   provider reads the same slot through a private SRV.
   A shared pixel projection can supply the store operands. Atomics,
   stores in intermediate updates and combinations with native DXIL
-  replacements are unsupported. Candidates that can introduce a store
-  bypass the disk cache. Multiple fragments writing different values
+  replacements are unsupported. Patches that write to a UAV bypass
+  the disk cache. Multiple fragments writing different values
   to the same word have no guaranteed ordering.
 * The shared compiler drops bindings for instructions that do not contribute
   to color, discard or a store. An unused `dcl_uav_raw` in a common declaration block
@@ -990,7 +990,7 @@ the original shader cannot be replaced by this form.
 
 ## Disk cache
 
-With the default `dx12_cache_patched_shaders = 1` in `[Rendering]`, the runtime stores DXIL patches and match results in `cache_directory/Shaders/v2/Patched/DX12` with a separate file for each shader, stage and patch configuration. It skips shaders with no candidate groups and failed patches. Writes run in the background and may be skipped if the queue fills or the process exits.
+With the default `dx12_cache_patched_shaders = 1` in `[Rendering]`, the runtime stores DXIL patches and match results in `cache_directory/Shaders/v2/Patched/DX12` with a separate file for each shader, stage and patch configuration. It skips shaders with no candidate groups, failed patches and patches that write to UAVs. An unmatched candidate that declares a UAV does not prevent caching a read-only result. Writes run in the background and may be skipped if the queue fills or the process exits.
 
 On a later run the runtime checks the original shader, candidate groups in order, IniParams register, patch compatibility, DXC and validator binaries, and file checksum. It validates patched bytecode and reconstructs bindings from current declarations and reflection. An invalid entry causes a fresh patch. If D3D12 rejects a pipeline using a cached patch, the runtime reapplies the patch once. Identical bytecode keeps the cache entry. Otherwise the runtime discards the entry and retries the pipeline with the fresh result.
 

@@ -573,6 +573,7 @@ struct Globals
 	bool vk_native_backend;
 	bool vk_buffers_first;
 	bool vk_cache_patched_shaders;
+	bool vk_cache_pipelines = true;
 	bool dx12_cache_patched_shaders;
 	bool dx12_cache_pipelines = true;
 	bool track_region_hashes;

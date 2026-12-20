@@ -1,7 +1,5 @@
 #include "DxilPatchCache.h"
 
-#include <algorithm>
-
 #include "Dxc.h"
 #include "util.h"
 #include "../globals.h"
@@ -18,9 +16,6 @@ DxilPatchCache::DxilPatchCache(const Dx12ShaderInfo &shader, const std::vector<c
 		return;
 	uint32_t configuration = aliases.empty() ? 0 : crc32c_hw(0, aliases.data(), aliases.size_bytes());
 	for (const auto *group : groups) {
-		// Reflection alone cannot establish the provenance of stores in a disk entry.
-		if (std::ranges::any_of(group->dxil_declarations, &DxilDeclaration::uav))
-			return;
 		configuration = crc32c_hw(configuration, group->ini_section.c_str(), (group->ini_section.size() + 1) * sizeof(wchar_t));
 		configuration = crc32c_hw(configuration, &group->text_hash, sizeof(group->text_hash));
 		if (group->translated || group->projection)
@@ -51,9 +46,13 @@ bool DxilPatchCache::load(DxilPatchOutcome &outcome, DxilPatched &patched)
 
 void DxilPatchCache::save(const DxilPatched &patched) const
 {
+	// Only the final patch identifies the stores that require fresh provenance checks.
+	if (patched.uav)
+		return;
 	std::vector<uint32_t> matches;
 	for (uint32_t index = 0; index < candidates.size() && matches.size() < patched.groups.size(); ++index)
 		if (candidates[index] == patched.groups[matches.size()])
 			matches.push_back(index);
-	file->save_async(patched.bytecode, std::move(matches));
+	if (matches.size() == patched.groups.size())
+		file->save_async(patched.bytecode, std::move(matches));
 }

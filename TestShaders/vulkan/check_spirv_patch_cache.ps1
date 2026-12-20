@@ -22,7 +22,7 @@ Copy-Item -LiteralPath (Join-Path $root 'LongPath.h') -Destination $fixture
 foreach ($header in @('ShaderCache.cpp', 'ShaderCache.h', 'ShaderStats.h')) {
     Copy-Item -LiteralPath (Join-Path $root "DirectX11/$header") -Destination (Join-Path $fixture 'DirectX11')
 }
-foreach ($header in @('SpirvDeclaration.h', 'SpirvPatchCache.h', 'SpirvPatch.h', 'SpirvTools.h')) {
+foreach ($header in @('VkPipelineCache.h', 'VkPipelineCache.cpp', 'SpirvDeclaration.h', 'SpirvPatchCache.h', 'SpirvPatch.h', 'SpirvTools.h')) {
     Copy-Item -LiteralPath (Join-Path $root "DirectX11/vk/$header") -Destination $vk
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'spirv_patch_cache_fixture.h') -Destination $fixture
@@ -34,8 +34,8 @@ foreach ($header in @('DirectX11/ShaderRegex.h', 'DirectX11/globals.h',
 $source = Join-Path $PSScriptRoot 'spirv_patch_cache.cpp'
 $cache = Join-Path $vk 'SpirvPatchCache.cpp'
 $exe = Join-Path $runDir 'spirv_patch_cache.exe'
-$command = 'call "{0}" >nul && call "{5}" && cl /nologo /std:c++23 /Zc:__cplusplus /EHsc /W4 /O2 /DCRC32C_STATIC /I"{1}" /I"{6}" "{2}" "{3}" "{1}\DirectX11\ShaderCache.cpp" "{6}\crc32c.cpp" /Fe"{4}" /link /INCREMENTAL:NO' -f `
-    $vcVarsPath, $fixture, $source, $cache, $exe, $msvc, (Join-Path $root "ThirdPartyLibs/CRC32C")
+$command = 'call "{0}" >nul && call "{5}" && cl /nologo /std:c++23 /Zc:__cplusplus /EHsc /W4 /O2 /DCRC32C_STATIC /I"{1}" /I"{6}" /I"{7}" "{2}" "{3}" "{1}\DirectX11\ShaderCache.cpp" "{6}\crc32c.cpp" /Fe"{4}" /link /INCREMENTAL:NO' -f `
+    $vcVarsPath, $fixture, $source, $cache, $exe, $msvc, (Join-Path $root "ThirdPartyLibs/CRC32C"), (Join-Path $root "Vulkan-Headers/include")
 Write-Host "Cache source: $cacheSourcePath"
 Write-Host "Artifacts: $runDir"
 Push-Location -LiteralPath $runDir

@@ -5936,6 +5936,7 @@ void LoadConfigFile(bool parallel_shaders)
 		IniWarningW(L"Unknown vk_backend %ls, using native\n", setting);
 	G->vk_buffers_first = GetIniBool(L"Rendering", L"vk_buffers_first", false, NULL);
 	G->vk_cache_patched_shaders = GetIniBool(L"Rendering", L"vk_cache_patched_shaders", true, NULL);
+	G->vk_cache_pipelines = GetIniBool(L"Rendering", L"vk_cache_pipelines", true, NULL);
 	G->dx12_cache_pipelines = GetIniBool(L"Rendering", L"dx12_cache_pipelines", true, NULL);
 	G->dx12_cache_patched_shaders = GetIniBool(L"Rendering", L"dx12_cache_patched_shaders", true, NULL);
 	G->dx12_debug_layer = GetIniBool(L"Rendering", L"dx12_debug_layer", false, NULL);

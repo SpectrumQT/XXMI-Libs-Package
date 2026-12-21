@@ -299,7 +299,7 @@ static bool present_ordered(VkQueue queue, const VkPresentInfoKHR &info)
 	// wait for a newer, unrelated draw can block the very image it needs.
 	const auto &signals = vkshim->render_signals;
 	for (auto wait : std::span(info.pWaitSemaphores, info.waitSemaphoreCount))
-		if (std::find(signals.begin(), signals.end(), wait) != signals.end())
+		if (std::ranges::any_of(signals, [wait](const auto &signal) { return signal.first == wait; }))
 			return true;
 	return false;
 }

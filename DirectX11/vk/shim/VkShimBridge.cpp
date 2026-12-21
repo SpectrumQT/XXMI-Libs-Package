@@ -476,22 +476,45 @@ void VkShimBeforeSubmit(VkQueue queue, UINT64 needed)
 	Dx12ShimUnlock();
 }
 
-// Present can wait on any producer signal since the last shim submission,
-// even if the game has already submitted another signal on that queue.
+// A relay must wait for the tracked signal, not an earlier value of the
+// same timeline. Both ends must cover all commands.
 template<class Submit>
 void VkShimTrackSignals(VkQueue queue, uint32_t count, const Submit *submits)
 {
 	Dx12ShimLock();
-	if (vkshim && !vkshim->submissions.empty() && vkshim->submissions.back().queue == queue) {
+	if (vkshim && !vkshim->submissions.empty()) {
 		auto &signals = vkshim->render_signals;
+		const bool producer = vkshim->submissions.back().queue == queue;
+		auto track = [&](VkSemaphore semaphore, uint64_t value, bool ordered) {
+			if (ordered)
+				signals.emplace_back(semaphore, value);
+			else
+				std::erase(signals, std::pair{semaphore, value});
+		};
 		for (const auto &submit : std::span(submits, count)) {
+			bool ordered = producer;
 			if constexpr (std::is_same_v<Submit, VkSubmitInfo>) {
-				for (auto signal : std::span(submit.pSignalSemaphores, submit.signalSemaphoreCount))
-					signals.push_back(signal);
+				auto *next = static_cast<const VkBaseInStructure *>(submit.pNext);
+				while (next && next->sType != VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+					next = next->pNext;
+				auto *timeline = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo *>(next);
+				for (uint32_t i = 0; !ordered && i < submit.waitSemaphoreCount; ++i) {
+					const uint64_t value = timeline && i < timeline->waitSemaphoreValueCount ? timeline->pWaitSemaphoreValues[i] : 0;
+					ordered = (submit.pWaitDstStageMask[i] & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) &&
+						std::ranges::contains(signals, std::pair{submit.pWaitSemaphores[i], value});
+				}
+				for (uint32_t i = 0; i < submit.signalSemaphoreCount; ++i) {
+					const uint64_t value = timeline && i < timeline->signalSemaphoreValueCount ? timeline->pSignalSemaphoreValues[i] : 0;
+					track(submit.pSignalSemaphores[i], value, ordered);
+				}
 			} else {
+				for (uint32_t i = 0; !ordered && i < submit.waitSemaphoreInfoCount; ++i) {
+					const auto &wait = submit.pWaitSemaphoreInfos[i];
+					ordered = (wait.stageMask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) &&
+						std::ranges::contains(signals, std::pair{wait.semaphore, wait.value});
+				}
 				for (const auto &signal : std::span(submit.pSignalSemaphoreInfos, submit.signalSemaphoreInfoCount))
-					if (signal.stageMask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
-						signals.push_back(signal.semaphore);
+					track(signal.semaphore, signal.value, ordered && (signal.stageMask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT));
 			}
 		}
 	}

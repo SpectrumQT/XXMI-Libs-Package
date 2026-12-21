@@ -68,6 +68,7 @@ void FramePresenterReleased(FramePresenter *presenter)
 {
 	if (presenting == presenter) {
 		FramePresenterResized();
+		CurrentTransition.deferred_commands.clear();
 		timeline = {};
 		last_frame_ticks = 0;
 		presenting = nullptr;
@@ -576,7 +577,9 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 			run_present_list_for_frame();
 		else
 			invalidate_replay();
+		CurrentTransition.defer_gpu_commands = pending_pass == CommandListPass::BOUNDARY;
 		new_event = frame_input_actions(device);
+		CurrentTransition.defer_gpu_commands = false;
 	}
 	last_frame_ticks = ticks;
 
@@ -642,6 +645,9 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 
 		if (resolution_known)
 			dx12_shim->shim_context->RSSetViewports(1, &viewport);
+		// A repeat may be the first present with a queue for an override's readback.
+		if (!state_only && !CurrentTransition.deferred_commands.empty())
+			CurrentTransition.RunDeferredCommands(dx12_shim->hacker_device);
 		if (new_frame) {
 			if (!dx12_mods_disabled)
 				CustomShader::prepare_dxc_shaders();

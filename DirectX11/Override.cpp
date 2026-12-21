@@ -528,7 +528,7 @@ void Override::Activate(HackerDevice *device, bool override_has_deactivate_condi
 			transition,
 			transition_type, key);
 
-	RunCommandList(device, device->GetHackerContext(), &activate_command_list, NULL, false);
+	CurrentTransition.RunCommands(device, &activate_command_list, false);
 	if (!override_has_deactivate_condition) {
 		// type=activate or type=cycle that don't have an explicit deactivate
 		// We run their post lists after the upcoming UpdateTransitions() so
@@ -555,7 +555,7 @@ void Override::Deactivate(HackerDevice *device, const KeyOverrideBase *key)
 			release_transition,
 			release_transition_type, key);
 
-	RunCommandList(device, device->GetHackerContext(), &deactivate_command_list, NULL, true);
+	CurrentTransition.RunCommands(device, &deactivate_command_list, true);
 }
 
 void Override::Toggle(HackerDevice *device, const KeyOverrideBase *key)
@@ -835,12 +835,29 @@ void OverrideTransition::UpdateTransitions(HackerDevice *wrapper)
 	// Run any post command lists from type=activate / cycle now so that
 	// they can see the first frame of the updated value:
 	for (auto i : pending_post_command_lists)
-		RunCommandList(wrapper, wrapper->GetHackerContext(), i, NULL, true);
+		RunCommands(wrapper, i, true);
 	pending_post_command_lists.clear();
+}
+
+void OverrideTransition::RunCommands(HackerDevice *device, CommandList *list, bool post)
+{
+	if (defer_gpu_commands && !list->commands.empty() && !CommandListIsFrameStateOnly(list)) {
+		deferred_commands.emplace_back(list, post);
+		return;
+	}
+	RunCommandList(device, device->GetHackerContext(), list, NULL, post);
+}
+
+void OverrideTransition::RunDeferredCommands(HackerDevice *device)
+{
+	for (auto [list, post] : deferred_commands)
+		RunCommands(device, list, post);
+	deferred_commands.clear();
 }
 
 void OverrideTransition::Stop()
 {
+	deferred_commands.clear();
 	params.clear();
 	vars.clear();
 }

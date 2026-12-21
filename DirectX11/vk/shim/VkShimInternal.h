@@ -208,7 +208,7 @@ struct VkShimRuntime {
 	VkSampler default_sampler{};
 	struct VkShimGraphicsCache *graphics{};
 	std::deque<VkShimSubmission> submissions;
-	std::vector<VkSemaphore> render_signals;
+	std::vector<std::pair<VkSemaphore, uint64_t>> render_signals;
 	VkSemaphore timeline{};
 	VkCommandBuffer cmd{};
 	UINT64 submitted{}, completed{};

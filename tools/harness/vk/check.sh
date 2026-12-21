@@ -57,8 +57,8 @@
 #          wait for that copy depends on the GPU and is only printed.
 #   queues test_texture must retain the current frame's colour when a second
 #          graphics queue submits unrelated work via vkQueueSubmit or vkQueueSubmit2.
-#          On native Vulkan a later render signal must preserve the first signal's
-#          ordering for the display queue's readback.
+#          Native Vulkan readback must work after a later render signal or
+#          when the display queue relays the render signal.
 #          Presenting the previous image on that queue must also complete
 #          while the next render is waiting for that presentation.
 #   native-present  [Present] back-buffer draws, dependent clears, resize and native frame counts
@@ -472,7 +472,7 @@ run_submits() {
 }
 
 run_queues() {
-	local want got variant background dir
+	local want got variant background dir readback
 	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
 	want=$(picture --pool --frames 32 --min-seconds 0)
 	background=$(picture --pool --frames 32 --min-seconds 0 --nodll)
@@ -480,14 +480,14 @@ run_queues() {
 		echo "queues: invalid reference [$want] without the DLL [$background]"
 		return 1
 	fi
-	bash "$here/setup.sh" "${CHECK_DIR:-run}/queue-present" "$PWD/d3d11.dll" Rendering.vk_backend=native || return 1
-	for variant in --aux-queue --aux-queue2 --split-present --extra-signal; do
+	bash "$here/setup.sh" "${CHECK_DIR:-run}/queue-present" "$PWD/d3d11.dll" Rendering.vk_backend=native Logging.log_level=debug || return 1
+	for variant in --aux-queue --aux-queue2 --split-present --extra-signal --relay-signal; do
 		dir=.
-		if [ "$variant" = --extra-signal ] || [ "$variant" = --split-present ]; then
+		if [[ "$variant" != --aux-queue* ]]; then
 			dir=queue-present
 			cp ../case/tests/test_texture.ini "$dir/Mods/test.ini" || return 1
 		fi
-		if [ "$variant" = --extra-signal ]; then
+		if [ "$variant" = --extra-signal ] || [ "$variant" = --relay-signal ]; then
 			# CustomShaderFill writes 1 to the first component. The final draw
 			# needs the preceding present to read it back after the extra signal.
 			cat >> "$dir/Mods/test.ini" <<'INI'
@@ -502,17 +502,38 @@ endif
 INI
 		elif [ "$variant" = --split-present ]; then
 			# The first delayed present follows two draws. Its pre and post
-			# must re-enable the mod before the final draw.
+			# must re-enable the mod before the final draw. The preset uses
+			# the same override path as a key without requiring keyboard input.
 			cat >> "$dir/Mods/test.ini" <<'INI'
 
 $enable_mods = $enable_mods - 1
 
 [Present]
+if $enable_mods == 0
+    preset = PresetRead
+endif
 $enable_mods = 1
 post $enable_mods = $enable_mods * 2
+
+[PresetRead]
+run = CommandListRead
+
+[CommandListRead]
+local $sample = -1
+store = $sample, ResourceConfigRW, 0
+local $check_readback = $sample
 INI
 		fi
 		got=$(cd "$dir" && picture --pool --frames 32 --min-seconds 0 "$variant")
+		if [ "$variant" = --split-present ]; then
+			readback=$(awk '/^3DMigoto .*local \$check_readback =/ { sample=1; next }
+				sample && /^3DMigoto += / { print $3 + 0; sample=0 }' "$dir/d3d11_log.txt")
+			if [ "$readback" != 1 ]; then
+				echo "DIFF queues $variant: expected one preset readback of 1, got [$readback]"
+				ok=0
+				continue
+			fi
+		fi
 		if [ "$want" != "$got" ]; then
 			echo "DIFF queues $variant: want [$want] got [$got]"
 			ok=0

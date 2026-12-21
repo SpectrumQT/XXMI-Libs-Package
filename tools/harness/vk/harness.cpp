@@ -8,7 +8,7 @@
 //               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
-//               [--markers] [--aux-queue | --aux-queue2 | --split-present | --extra-signal] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
+//               [--markers] [--aux-queue | --aux-queue2 | --split-present | --extra-signal | --relay-signal] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail] [--occlusion]
 //               [--material-secondary | --extra-target] [--dynamic-blend | --unused-blend] [--compatible-pass] [--red-only]
@@ -231,7 +231,7 @@ int main(int argc, char **argv)
 	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false, material_pair = false;
 	bool material_secondary = false, extra_target = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
-	bool aux_queue = false, split_present = false, extra_signal = false;
+	bool aux_queue = false, split_present = false, extra_signal = false, relay_signal = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
 	// --wide: with --lowmip, that one is 4x1 and the texture 2x1, a side of
 	// 1 being that of the level above it too
@@ -360,6 +360,8 @@ int main(int argc, char **argv)
 			aux_queue = split_present = true;
 		else if (!strcmp(argv[i], "--extra-signal"))
 			aux_queue = extra_signal = true;
+		else if (!strcmp(argv[i], "--relay-signal"))
+			aux_queue = relay_signal = true;
 		else if (!strcmp(argv[i], "--bc5-submit2"))
 			bc5_fixture = submit2_fixture = true;
 		else if (!strcmp(argv[i], "--bc5-stage"))
@@ -460,9 +462,9 @@ int main(int argc, char **argv)
 		}
 	}
 
-	const bool present_on_auxiliary = split_present || extra_signal;
-	if (present_on_auxiliary && ((split_present && extra_signal) || !pool_path || frame_limit < 4 || min_seconds || rotate || generated || resize_frame || markers)) {
-		printf("Use either --split-present or --extra-signal with --pool --frames N (N >= 4) and no minimum duration, rotation, generated frames, resize or markers\n");
+	const bool present_on_auxiliary = split_present || extra_signal || relay_signal;
+	if (present_on_auxiliary && (split_present + extra_signal + relay_signal > 1 || !pool_path || frame_limit < 4 || min_seconds || rotate || generated || resize_frame || markers)) {
+		printf("Use one of --split-present, --extra-signal or --relay-signal with --pool --frames N (N >= 4) and no minimum duration, rotation, generated frames, resize or markers\n");
 		return 1;
 	}
 	if (rotate && generated) {
@@ -1804,7 +1806,7 @@ int main(int argc, char **argv)
 			rewrite = false;
 			printf("rewritten at frame %u\n", frames);
 		}
-		const bool gated = aux_queue && (split_present ? previous_image != no_image : extra_signal ? frames + 2 == frame_limit : last);
+		const bool gated = aux_queue && (split_present ? previous_image != no_image : present_on_auxiliary ? frames + 2 == frame_limit : last);
 		if (aux_queue) {
 			// Only the final draw has the expected colour. Reading a recycled
 			// buffer before the mod's compute pass completes gives black.
@@ -2092,12 +2094,18 @@ int main(int argc, char **argv)
 			previous_presented.release();
 			++image_presents[previous_image];
 		}
-		if (extra_signal && gated) {
-			// The display queue still waits on rendered, even after a later signal.
+		if ((extra_signal || relay_signal) && gated) {
 			VkSubmitInfo extra{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+			VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			if (relay_signal) {
+				extra.waitSemaphoreCount = 1;
+				extra.pWaitSemaphores = &rendered;
+				extra.pWaitDstStageMask = &all;
+				present.pWaitSemaphores = &spare;
+			}
 			extra.signalSemaphoreCount = 1;
 			extra.pSignalSemaphores = &spare;
-			CHECK(vk.QueueSubmit(queue, 1, &extra, VK_NULL_HANDLE));
+			CHECK(vk.QueueSubmit(relay_signal ? auxiliary : queue, 1, &extra, VK_NULL_HANDLE));
 			CHECK(vk.QueuePresentKHR(auxiliary, &present));
 			CHECK(vk.QueueWaitIdle(auxiliary));
 			++image_presents[image];

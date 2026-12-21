@@ -445,6 +445,8 @@ public:
 		command_list_section(NULL),
 		run_pre_and_post_together(false)
 	{
+		// Key and preset wrappers are not part of the INI command list optimiser.
+		frame_state = true;
 		leaves_bindings_alone = true;
 	}
 

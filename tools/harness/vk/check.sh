@@ -57,6 +57,10 @@
 #          wait for that copy depends on the GPU and is only printed.
 #   queues test_texture must retain the current frame's colour when a second
 #          graphics queue submits unrelated work via vkQueueSubmit or vkQueueSubmit2.
+#          On native Vulkan a later render signal must preserve the first signal's
+#          ordering for the display queue's readback.
+#          Presenting the previous image on that queue must also complete
+#          while the next render is waiting for that presentation.
 #   native-present  [Present] back-buffer draws, dependent clears, resize and native frame counts
 #   native-overlay  the overlay's notice drawn on the native backend has to
 #          cover the same pixels as on the D3D12 one
@@ -468,7 +472,7 @@ run_submits() {
 }
 
 run_queues() {
-	local want got variant background
+	local want got variant background dir
 	cp ../case/tests/test_texture.ini Mods/test.ini || return 1
 	want=$(picture --pool --frames 32 --min-seconds 0)
 	background=$(picture --pool --frames 32 --min-seconds 0 --nodll)
@@ -476,8 +480,39 @@ run_queues() {
 		echo "queues: invalid reference [$want] without the DLL [$background]"
 		return 1
 	fi
-	for variant in --aux-queue --aux-queue2; do
-		got=$(picture --pool --frames 32 --min-seconds 0 "$variant")
+	bash "$here/setup.sh" "${CHECK_DIR:-run}/queue-present" "$PWD/d3d11.dll" Rendering.vk_backend=native || return 1
+	for variant in --aux-queue --aux-queue2 --split-present --extra-signal; do
+		dir=.
+		if [ "$variant" = --extra-signal ] || [ "$variant" = --split-present ]; then
+			dir=queue-present
+			cp ../case/tests/test_texture.ini "$dir/Mods/test.ini" || return 1
+		fi
+		if [ "$variant" = --extra-signal ]; then
+			# CustomShaderFill writes 1 to the first component. The final draw
+			# needs the preceding present to read it back after the extra signal.
+			cat >> "$dir/Mods/test.ini" <<'INI'
+
+$enable_mods = 2
+
+[Present]
+if $enable_mods == 2
+    $enable_mods = 0
+    store = $enable_mods, ResourceConfigRW, 0
+endif
+INI
+		elif [ "$variant" = --split-present ]; then
+			# The first delayed present follows two draws. Its pre and post
+			# must re-enable the mod before the final draw.
+			cat >> "$dir/Mods/test.ini" <<'INI'
+
+$enable_mods = $enable_mods - 1
+
+[Present]
+$enable_mods = 1
+post $enable_mods = $enable_mods * 2
+INI
+		fi
+		got=$(cd "$dir" && picture --pool --frames 32 --min-seconds 0 "$variant")
 		if [ "$want" != "$got" ]; then
 			echo "DIFF queues $variant: want [$want] got [$got]"
 			ok=0

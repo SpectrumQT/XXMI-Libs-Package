@@ -341,6 +341,7 @@ static void submit_batch(VkSemaphore signal)
 	if (phase)
 		phase->submitted = true;
 	r.submissions.push_back({++r.submitted, fence, r.cmd, current_family, current_queue});
+	r.render_signals.clear();
 	r.cmd = VK_NULL_HANDLE;
 	// Start the first batch early. Target eight batches for a steady workload
 	// without letting small present-only submissions reset the estimate.
@@ -430,7 +431,7 @@ bool VkShimEnterQueue(VkQueue queue, bool present)
 	if (vkshim->failure != VK_SUCCESS)
 		return false;
 	reclaim();
-	if (vkshim->failure != VK_SUCCESS || !queue_ready(queue, vkshim->submitted))
+	if (vkshim->failure != VK_SUCCESS || (!present && !queue_ready(queue, vkshim->submitted)))
 		return false;
 	current_queue = queue;
 	current_family = found->second.second;
@@ -474,6 +475,31 @@ void VkShimBeforeSubmit(VkQueue queue, UINT64 needed)
 	VkScopeFinishRefresh();
 	Dx12ShimUnlock();
 }
+
+// Present can wait on any producer signal since the last shim submission,
+// even if the game has already submitted another signal on that queue.
+template<class Submit>
+void VkShimTrackSignals(VkQueue queue, uint32_t count, const Submit *submits)
+{
+	Dx12ShimLock();
+	if (vkshim && !vkshim->submissions.empty() && vkshim->submissions.back().queue == queue) {
+		auto &signals = vkshim->render_signals;
+		for (const auto &submit : std::span(submits, count)) {
+			if constexpr (std::is_same_v<Submit, VkSubmitInfo>) {
+				for (auto signal : std::span(submit.pSignalSemaphores, submit.signalSemaphoreCount))
+					signals.push_back(signal);
+			} else {
+				for (const auto &signal : std::span(submit.pSignalSemaphoreInfos, submit.signalSemaphoreInfoCount))
+					if (signal.stageMask & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+						signals.push_back(signal.semaphore);
+			}
+		}
+	}
+	Dx12ShimUnlock();
+}
+
+template void VkShimTrackSignals(VkQueue, uint32_t, const VkSubmitInfo *);
+template void VkShimTrackSignals(VkQueue, uint32_t, const VkSubmitInfo2 *);
 
 void VkShimForgetDevice(VkDevice device)
 {

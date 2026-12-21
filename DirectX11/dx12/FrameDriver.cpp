@@ -35,6 +35,7 @@ static uint64_t last_frame_ticks;
 static uint64_t present_serial;
 static uint64_t pending_present;
 static bool pending_post;
+static CommandListPass pending_pass;
 static bool pending_interrupted;
 // While the boundary pass runs, which has no buffer of the swap chain to use
 static bool boundary_commands;
@@ -374,12 +375,13 @@ static void run_present_list_for_frame()
 	pre_frame = command_list_frame();
 	variable_write_log = &frame_writes;
 	pool_undo_log = &frame_pools;
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false);
+	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->present_command_list, NULL, false, nullptr, pending_pass);
 	variable_write_log = NULL;
 	pool_undo_log = NULL;
 	present_seen_valid = true;
 	frame_writes_open = true;
-	present_left_buffers = !presenting->buffer_used();
+	// A later repeat with an available back buffer can still run the GPU commands.
+	present_left_buffers = pending_pass == CommandListPass::NORMAL && !presenting->buffer_used();
 }
 
 // A repeat leaves the variables, pools and ini params as the frame's post left
@@ -611,7 +613,7 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 	}
 }
 
-uint64_t FramePresentBegin(FramePresenter *swap_chain)
+uint64_t FramePresentBegin(FramePresenter *swap_chain, bool state_only)
 {
 	if (pending_present && swap_chain == presenting) {
 		pending_interrupted = true;
@@ -623,6 +625,7 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain)
 		run_deferred_boundary();
 		pending_present = ++present_serial;
 		pending_interrupted = false;
+		pending_pass = state_only ? CommandListPass::BOUNDARY : CommandListPass::NORMAL;
 		const uint64_t ticks = GetSystemTicks();
 		const bool by_submission = !ShimNative() && VkModsFramesBySubmission(ticks);
 		const RenderFrameStamp boundary = external_boundary(ticks);
@@ -645,9 +648,9 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain)
 			presenting->prepare_pipelines();
 			frame_actions(by_submission, external, ticks);
 		}
-		if (external) {
+		if (!state_only && external) {
 			presentation_pass();
-		} else if (!new_frame && !dx12_mods_disabled && present_seen_valid && params_seen.size() == G->iniParams.size()) {
+		} else if (!state_only && !new_frame && !dx12_mods_disabled && present_seen_valid && params_seen.size() == G->iniParams.size()) {
 			if (present_left_buffers)
 				skip_present_list();
 			else
@@ -657,7 +660,7 @@ uint64_t FramePresentBegin(FramePresenter *swap_chain)
 		Profiling::Spike::sample_mod_state();
 		if (desktop_channel_enabled)
 			DesktopChannelFrame(dx12_shim->hacker_device, NULL, (ShimNative() || vk_mods_active) ? DesktopProtocol::RENDER_VULKAN : DesktopProtocol::RENDER_D3D12);
-		if (!G->suppress_overlay)
+		if (!state_only && !G->suppress_overlay)
 			Dx12DrawOverlay();
 		G->suppress_overlay = false;
 
@@ -691,7 +694,7 @@ void FramePresentEnd(FramePresenter *swap_chain, uint64_t serial, HRESULT result
 			post_frame = command_list_frame();
 			variable_write_log = frame_writes_open ? &frame_writes : NULL;
 			pool_undo_log = frame_writes_open ? &frame_pools : NULL;
-			RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true);
+			RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true, nullptr, pending_pass);
 			variable_write_log = NULL;
 			pool_undo_log = NULL;
 			if (frame_writes_open && presenting->buffer_used())

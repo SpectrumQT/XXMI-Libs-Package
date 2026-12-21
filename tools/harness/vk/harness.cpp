@@ -8,7 +8,7 @@
 //               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
-//               [--markers] [--aux-queue | --aux-queue2] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
+//               [--markers] [--aux-queue | --aux-queue2 | --split-present | --extra-signal] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail] [--occlusion]
 //               [--material-secondary | --extra-target] [--dynamic-blend | --unused-blend] [--compatible-pass] [--red-only]
@@ -42,7 +42,9 @@
 #include <string>
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
+#include <semaphore>
 #include <xmmintrin.h>
 #include <limits.h>
 #include <thread>
@@ -229,7 +231,7 @@ int main(int argc, char **argv)
 	bool lowmip = false, bc5_fixture = false, bc7_fixture = false, material_array = false, material_pair = false;
 	bool material_secondary = false, extra_target = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
-	bool aux_queue = false;
+	bool aux_queue = false, split_present = false, extra_signal = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
 	// --wide: with --lowmip, that one is 4x1 and the texture 2x1, a side of
 	// 1 being that of the level above it too
@@ -354,6 +356,10 @@ int main(int argc, char **argv)
 			aux_queue = true;
 		else if (!strcmp(argv[i], "--aux-queue2"))
 			aux_queue = submit2_fixture = true;
+		else if (!strcmp(argv[i], "--split-present"))
+			aux_queue = split_present = true;
+		else if (!strcmp(argv[i], "--extra-signal"))
+			aux_queue = extra_signal = true;
 		else if (!strcmp(argv[i], "--bc5-submit2"))
 			bc5_fixture = submit2_fixture = true;
 		else if (!strcmp(argv[i], "--bc5-stage"))
@@ -454,6 +460,11 @@ int main(int argc, char **argv)
 		}
 	}
 
+	const bool present_on_auxiliary = split_present || extra_signal;
+	if (present_on_auxiliary && ((split_present && extra_signal) || !pool_path || frame_limit < 4 || min_seconds || rotate || generated || resize_frame || markers)) {
+		printf("Use either --split-present or --extra-signal with --pool --frames N (N >= 4) and no minimum duration, rotation, generated frames, resize or markers\n");
+		return 1;
+	}
 	if (rotate && generated) {
 		printf("--rotate does not go with --generated\n");
 		return 1;
@@ -779,7 +790,7 @@ int main(int argc, char **argv)
 	VkSwapchainCreateInfoKHR swapchain_info = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
 	VkSwapchainKHR swapchain;
 	swapchain_info.surface = surface;
-	swapchain_info.minImageCount = (capabilities.minImageCount < 2 ? 2 : capabilities.minImageCount) + (rotate ? 1 : 0);
+	swapchain_info.minImageCount = (capabilities.minImageCount < 2 ? 2 : capabilities.minImageCount) + (rotate || split_present ? 1 : 0);
 	if (capabilities.maxImageCount && swapchain_info.minImageCount > capabilities.maxImageCount) {
 		printf("FAILED the surface takes at most %u images\n", capabilities.maxImageCount);
 		return 1;
@@ -1633,6 +1644,9 @@ int main(int argc, char **argv)
 	// --rotate: the image kept for the next frame, whose acquisition signalled spare
 	const uint32_t no_image = UINT32_MAX;
 	uint32_t held = no_image, presented = no_image;
+	uint32_t previous_image = no_image;
+	std::binary_semaphore previous_presented{0};
+	bool present_stalled = false;
 	// The command buffers of the submissions of a frame, the first being cmd,
 	// and the semaphores between them: chain[i] is signalled by submission i
 	// and waited for by i + 1
@@ -1790,14 +1804,15 @@ int main(int argc, char **argv)
 			rewrite = false;
 			printf("rewritten at frame %u\n", frames);
 		}
+		const bool gated = aux_queue && (split_present ? previous_image != no_image : extra_signal ? frames + 2 == frame_limit : last);
 		if (aux_queue) {
 			// Only the final draw has the expected colour. Reading a recycled
 			// buffer before the mod's compute pass completes gives black.
 			memcpy((char*)pool_mapped + 16384, bones, sizeof(bones));
-			if (!last) {
+			if (!last)
 				memset((char*)pool_mapped + 16384, 0, 3 * sizeof(float));
-			} else {
-				uint64_t value = 1;
+			if (gated) {
+				uint64_t value = frames + 1;
 				VkTimelineSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
 				wait.waitSemaphoreValueCount = 1;
 				wait.pWaitSemaphoreValues = &value;
@@ -1806,7 +1821,7 @@ int main(int argc, char **argv)
 				block.waitSemaphoreCount = 1;
 				block.pWaitSemaphores = &gate;
 				block.pWaitDstStageMask = &all;
-				CHECK(vk.QueueSubmit(auxiliary, 1, &block, VK_NULL_HANDLE));
+				CHECK(vk.QueueSubmit(present_on_auxiliary ? queue : auxiliary, 1, &block, VK_NULL_HANDLE));
 			}
 		}
 		if (bonetick && pool_path) {
@@ -1981,17 +1996,23 @@ int main(int argc, char **argv)
 				part_submit.pSignalSemaphores = part == submits - 1 ? &rendered : &chain[part];
 				LARGE_INTEGER submit_start, submit_end;
 				QueryPerformanceCounter(&submit_start);
-				if (aux_queue && last && !part) {
-					// An unrelated submit between recording and submitting the game draw
-					// must not take its pending GPU work onto the blocked queue.
+				if (gated && !part) {
 					auto signal = (PFN_vkSignalSemaphore)vk.GetDeviceProcAddr(device, "vkSignalSemaphore");
-					release_gate = std::jthread([=] {
-						Sleep(150);
+					release_gate = std::jthread([=, &previous_presented, &present_stalled] {
+						// Bound the cycle if the display queue waits for the next render.
+						if (split_present)
+							present_stalled |= !previous_presented.try_acquire_for(std::chrono::seconds(2));
+						else
+							Sleep(150);
 						VkSemaphoreSignalInfo go{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
 						go.semaphore = gate;
-						go.value = 1;
+						go.value = frames + 1;
 						CHECK(signal(device, &go));
 					});
+				}
+				if (gated && !present_on_auxiliary && !part) {
+					// An unrelated submit between recording and submitting the game draw
+					// must not take its pending GPU work onto the blocked queue.
 					if (submit2_fixture) {
 						VkSubmitInfo2 empty{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
 						CHECK(queue_submit2(auxiliary, 1, &empty, VK_NULL_HANDLE));
@@ -2061,8 +2082,32 @@ int main(int argc, char **argv)
 			marker.marker = VK_LATENCY_MARKER_PRESENT_START_NV;
 			set_latency_marker(device, swapchain, &marker);
 		}
-		CHECK(vk.QueuePresentKHR(queue, &present));
-		++image_presents[image];
+		if (split_present && gated) {
+			// The previous image is ready. The next frame can run once that image is presented.
+			VkPresentInfoKHR previous = present;
+			previous.pImageIndices = &previous_image;
+			previous.pWaitSemaphores = &spare;
+			CHECK(vk.QueuePresentKHR(auxiliary, &previous));
+			CHECK(vk.QueueWaitIdle(auxiliary));
+			previous_presented.release();
+			++image_presents[previous_image];
+		}
+		if (extra_signal && gated) {
+			// The display queue still waits on rendered, even after a later signal.
+			VkSubmitInfo extra{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+			extra.signalSemaphoreCount = 1;
+			extra.pSignalSemaphores = &spare;
+			CHECK(vk.QueueSubmit(queue, 1, &extra, VK_NULL_HANDLE));
+			CHECK(vk.QueuePresentKHR(auxiliary, &present));
+			CHECK(vk.QueueWaitIdle(auxiliary));
+			++image_presents[image];
+		} else if (split_present && !last && frames + 3 >= frame_limit) {
+			previous_image = image;
+			std::swap(rendered, spare);
+		} else {
+			CHECK(vk.QueuePresentKHR(queue, &present));
+			++image_presents[image];
+		}
 		CHECK(vk.QueueWaitIdle(queue));
 		pacer_job = [&]() {
 			for (int n = 0; n < generated; n++) {
@@ -2247,9 +2292,9 @@ int main(int argc, char **argv)
 	vk.DestroySwapchainKHR(device, swapchain, NULL);
 	puts("destroying device");
 	vk.DestroyDevice(device, NULL);
-	printf("done\n");
+	puts(present_stalled ? "FAILED previous present blocked behind next render" : "done");
 	fflush(stdout);
 	// The rest goes with the process
-	TerminateProcess(GetCurrentProcess(), 0);
-	return 0;
+	TerminateProcess(GetCurrentProcess(), present_stalled ? 1 : 0);
+	return present_stalled ? 1 : 0;
 }

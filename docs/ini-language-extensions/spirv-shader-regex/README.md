@@ -435,7 +435,7 @@ The final insertion of a [shared pixel projection](../dxil-shader-regex/README.m
 can read or update mapped registers before a store. The compiler selects
 the access mode after expanding the matching replacement. An unselected
 PCRE branch containing a store does not require a pass restart for a
-read-only draw. A candidate with a possible store bypasses the disk cache.
+read-only draw. A candidate with a possible store bypasses the SPIR-V patch cache.
 
 Read-only bindings use a snapshot of the current resource version.
 On the native Vulkan backend a writable binding uses a storage texel
@@ -455,6 +455,25 @@ This path supports single inline subpasses created with
 passes with discarded attachment contents, extended creation or begin
 parameters, or a query, conditional rendering or transform feedback
 started within the pass. Unsupported draws keep the original shader.
+
+## Vulkan pipeline cache
+
+With `cache_shaders = 1` and `vk_cache_pipelines = 1` in `[Rendering]` (both defaults),
+XXMI stores driver data for mod graphics and compute pipelines under
+`cache_directory/Shaders/v2/Pipeline/Vulkan`. The files share the
+`shader_cache_size_mb` budget. Reuse requires matching device and driver
+information, Vulkan API version, pointer size and pipeline cache UUID.
+XXMI starts with an empty cache if the data is missing, damaged or rejected by
+the driver. If cache creation fails, pipeline creation continues without it.
+
+Background saves run at least 300 frames apart. Consecutive failures double
+the retry interval up to 2,400 frames. A clean device shutdown retries pending
+data without waiting for the interval. If the cache exceeds the disk budget,
+raising `shader_cache_size_mb` and reloading with F10 resumes saving once the
+data fits. The 64 MiB per-file limit still applies.
+
+Set `vk_cache_pipelines = 0` to disable this cache. The separate
+`vk_cache_patched_shaders` setting controls SPIR-V patch results.
 
 ## Validation
 

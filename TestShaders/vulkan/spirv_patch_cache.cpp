@@ -4,6 +4,7 @@
 
 #include "spirv_patch_cache_fixture.h"
 #include "DirectX11/vk/SpirvPatchCache.h"
+#include "DirectX11/vk/VkPipelineCache.h"
 
 static CacheTestGlobals settings = {};
 CacheTestGlobals *G = &settings;
@@ -94,12 +95,192 @@ static void require_long_paths(const SpirvPatchCacheKey &key, const SpirvPatched
 	std::puts("PASS: long temporary and final paths support round-trip, failed replacement and deletion");
 }
 
+static PTP_SIMPLE_CALLBACK pending_write;
+static HANDLE write_done;
+
+namespace ShaderCache {
+static bool defer_write(PTP_SIMPLE_CALLBACK callback)
+{
+	require(!pending_write, "only one pipeline cache write may be queued");
+	pending_write = callback;
+	return true;
+}
+}
+
+#define submit_worker defer_write
+#include "DirectX11/vk/VkPipelineCache.cpp"
+#undef submit_worker
+
+namespace {
+void run_write(const char *message)
+{
+	require(pending_write, message);
+	require(ShaderCache::submit_worker([](PTP_CALLBACK_INSTANCE instance, void *module) {
+		SetEventWhenCallbackReturns(instance, write_done);
+		pending_write(instance, module);
+	}), "start pipeline cache worker");
+	require(WaitForSingleObject(write_done, 5000) == WAIT_OBJECT_0, "finish pipeline cache worker");
+	pending_write = nullptr;
+}
+
+struct PipelineData {
+	VkPipelineCacheHeaderVersionOne header;
+	uint32_t payload;
+};
+const PipelineData blob{{sizeof(VkPipelineCacheHeaderVersionOne), VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 1, 2}, 17};
+bool reject_data;
+unsigned snapshot_queries;
+VkResult snapshot_result = VK_SUCCESS;
+std::vector<size_t> initial_sizes;
+
+VkResult VKAPI_CALL create_cache(VkDevice, const VkPipelineCacheCreateInfo *info, const VkAllocationCallbacks *, VkPipelineCache *cache)
+{
+	initial_sizes.push_back(info->initialDataSize);
+	if (info->initialDataSize) {
+		require(info->initialDataSize == sizeof(blob) && !memcmp(info->pInitialData, &blob, sizeof(blob)), "driver data must round-trip");
+		if (reject_data)
+			return VK_ERROR_INITIALIZATION_FAILED;
+	}
+	*cache = (VkPipelineCache)1;
+	return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL get_data(VkDevice, VkPipelineCache, size_t *size, void *data)
+{
+	if (!data)
+		++snapshot_queries;
+	else {
+		if (snapshot_result != VK_SUCCESS)
+			return snapshot_result;
+		require(*size >= sizeof(blob), "pipeline cache capacity");
+		memcpy(data, &blob, sizeof(blob));
+	}
+	*size = sizeof(blob);
+	return VK_SUCCESS;
+}
+
+void VKAPI_CALL destroy_cache(VkDevice, VkPipelineCache, const VkAllocationCallbacks *) {}
+
+PFN_vkVoidFunction VKAPI_CALL device_function(VkDevice, const char *name)
+{
+	if (!strcmp(name, "vkCreatePipelineCache")) return (PFN_vkVoidFunction)create_cache;
+	if (!strcmp(name, "vkGetPipelineCacheData")) return (PFN_vkVoidFunction)get_data;
+	if (!strcmp(name, "vkDestroyPipelineCache")) return (PFN_vkVoidFunction)destroy_cache;
+	return nullptr;
+}
+
+void check_pipeline_cache(const wchar_t *directory)
+{
+	VkPhysicalDeviceProperties props{};
+	props.vendorID = 1;
+	props.deviceID = 2;
+	auto device = (VkDevice)1;
+	auto &cache = vk_mod_pipeline_cache;
+	auto create = [](VkDevice, VkPipelineCache active, uint32_t, const auto *, const VkAllocationCallbacks *, VkPipeline *out) {
+		*out = (VkPipeline)active;
+		return VK_SUCCESS;
+	};
+	VkPipeline pipeline{};
+	write_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	require(write_done, "create worker completion event");
+	cache.attach(device, device_function, props);
+	cache.configure((std::filesystem::path(directory) / L"previous").c_str());
+	cache.create(create, device, VkComputePipelineCreateInfo{}, &pipeline);
+	require(pipeline != VK_NULL_HANDLE, "mod pipeline must receive the device cache");
+	cache.present(0);
+	initial_sizes.clear();
+	cache.configure(directory);
+	VkPipelineCreateFlags2CreateInfoKHR flags{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};
+	VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, &flags};
+	VkGraphicsPipelineCreateInfo graphics{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &rendering};
+	cache.create(create, device, graphics, &pipeline);
+	require(pipeline != VK_NULL_HANDLE, "ordinary graphics variants must use the cache");
+	flags.flags = 0x80000000ULL; // VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR
+	cache.create(create, device, graphics, &pipeline);
+	require(!pipeline, "pipeline binary capture requires a null cache");
+
+	run_write("queue a write before changing the cache directory");
+	require(!snapshot_queries, "a stale worker must not read the replacement cache");
+	snapshot_result = VK_INCOMPLETE;
+	cache.present(1);
+	run_write("schedule the replacement cache on the next frame");
+	snapshot_result = VK_SUCCESS;
+	auto root = std::filesystem::path(directory) / L"Shaders/v2";
+	std::filesystem::create_directories(root);
+	HANDLE blocker = CreateFileW((root / L"xxmi-usage").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+	require(blocker != INVALID_HANDLE_VALUE, "block pipeline cache publication");
+	cache.present(301);
+	run_write("retry incomplete snapshot without another pipeline");
+	cache.present(601);
+	require(!pending_write, "consecutive failures must delay the next snapshot");
+	cache.present(901);
+	run_write("retry after the longer delay");
+	CloseHandle(blocker);
+	cache.detach(false);
+
+	cache.attach(device, device_function, props);
+	reject_data = true;
+	cache.configure(directory);
+	require(initial_sizes == std::vector<size_t>{0, sizeof(blob), 0},
+		"retry blocked publication at shutdown and fall back to an empty cache on driver rejection");
+	cache.create(create, device, VkComputePipelineCreateInfo{}, &pipeline);
+	require(pipeline != VK_NULL_HANDLE, "retry must leave a usable cache");
+	cache.configure(nullptr);
+	cache.create(create, device, VkComputePipelineCreateInfo{}, &pipeline);
+	require(!pipeline, "reload must disable the pipeline cache");
+	cache.detach(false);
+
+	props.driverVersion++;
+	initial_sizes.clear();
+	reject_data = false;
+	cache.attach(device, device_function, props);
+	cache.configure(directory);
+	auto budget = ShaderCache::disk_budget.exchange(sizeof(blob));
+	cache.create(create, device, VkComputePipelineCreateInfo{}, &pipeline);
+	cache.present(1);
+	run_write("query oversized pipeline data");
+	ShaderCache::disk_budget = budget;
+	cache.configure(directory);
+	cache.present(301);
+	run_write("resume after increasing the budget without a new pipeline");
+	cache.detach(false);
+	cache.attach(device, device_function, props);
+	cache.configure(directory);
+	require(initial_sizes == std::vector<size_t>{0, sizeof(blob)}, "save deferred data under the new budget");
+
+	ShaderCache::disk_budget = 128;
+	ShaderCache::File other(directory, ShaderCache::Kind::Pipeline, {});
+	require(other.save(std::vector<BYTE>(64), {}) && std::filesystem::is_empty(root / L"Pipeline/Vulkan"),
+		"another pipeline cache must evict the Vulkan file under the shared budget");
+	ShaderCache::disk_budget = budget;
+	cache.create(create, device, VkComputePipelineCreateInfo{}, &pipeline);
+	cache.present(1);
+	run_write("snapshot unchanged data after eviction");
+	CloseHandle(write_done);
+	cache.detach(false);
+	initial_sizes.clear();
+	cache.attach(device, device_function, props);
+	cache.configure(directory);
+	require(initial_sizes == std::vector<size_t>{sizeof(blob)}, "restore unchanged pipeline data after eviction");
+	cache.detach(false);
+
+	props.pipelineCacheUUID[0]++;
+	initial_sizes.clear();
+	cache.attach(device, device_function, props);
+	cache.configure(directory);
+	require(initial_sizes == std::vector<size_t>{0}, "a different pipeline cache UUID must start empty");
+	cache.detach(false);
+	std::filesystem::remove_all(std::filesystem::path(directory) / L"Shaders/v2/Pipeline");
+}
+}
+
 int wmain(int argc, wchar_t **argv)
 {
 	require(argc == 2, "supply a new isolated cache directory");
 	require(wcslen(argv[1]) < MAX_PATH - 80, "cache directory must fit Win32 cache paths");
 	require(CreateDirectoryW(argv[1], NULL) != 0, "cache directory must be new");
 	require(wcscpy_s(settings.SHADER_CACHE_PATH, argv[1]) == 0, "copy cache directory");
+	check_pipeline_cache(argv[1]);
 	settings.vk_cache_patched_shaders = true;
 	settings.IniParamsReg = 120;
 	require(SpirvPatchCacheEnabled(), "initialize isolated settings");

@@ -82,6 +82,7 @@ extern std::atomic<bool> vk_mods_active;
 // The functions of a device as they are past the hooks, for what is made and
 // recorded here
 struct VkModsApi {
+	PFN_vkGetDeviceProcAddr GetDeviceProcAddr;
 	PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties;
 	PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements;
 	PFN_vkAllocateMemory AllocateMemory;

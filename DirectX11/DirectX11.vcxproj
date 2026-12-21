@@ -121,6 +121,7 @@
     </ClCompile>
     <ClCompile Include="vk\VkDump.cpp" />
     <ClCompile Include="vk\VkGpuTiming.cpp" />
+    <ClCompile Include="vk\VkPipelineCache.cpp" />
     <ClCompile Include="vk\VkHooks.cpp" />
     <ClCompile Include="FrameAnalysis.cpp" />
     <ClCompile Include="HackerContext.cpp" />
@@ -219,6 +220,7 @@
     <ClInclude Include="vk\VkDump.h" />
     <ClInclude Include="dx12\Dx12GpuTiming.h" />
     <ClInclude Include="vk\VkGpuTiming.h" />
+    <ClInclude Include="vk\VkPipelineCache.h" />
     <ClInclude Include="vk\VkHooks.h" />
     <ClInclude Include="vk\VkObjectLifetime.h" />
     <ClInclude Include="vk\VkScope.h" />

@@ -1,4 +1,5 @@
 #include "VkTextureDHash.h"
+#include "VkPipelineCache.h"
 #include "../TextureDHash.h"
 #include "../dx12/ShimObjects.h"
 
@@ -257,7 +258,7 @@ bool ready()
 	ci.stage.module = module;
 	ci.stage.pName = "main";
 	ci.layout = pipeline_layout;
-	auto result = create_compute(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
+	auto result = vk_mod_pipeline_cache.create(create_compute, device, ci, &pipeline);
 	api.DestroyShaderModule(device, module, nullptr);
 	return result == VK_SUCCESS;
 }

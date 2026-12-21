@@ -214,9 +214,26 @@ ${line}mov o0.xyzw, l(0.875000, 0.750000, 0.000000, 1.000000)\n${end}
     assert render() == color, "failed provider affected a sibling effect"
     second.unlink()
     provider.unlink()
+    shutil.copyfile(here / "case/dxil-iniparams.ini", fixture)
+    provider.write_text(r"""[ShaderRegexUnusedWriter]
+shader_model = ps_6_0
+dx12_match_registers = t0 t1
+[ShaderRegexUnusedWriter.InsertDeclarations]
+dcl_uav_raw u4
+[ShaderRegexUnusedWriter.DxilPattern]
+define void @unused\(\)
+""")
+    previous = set(cache.glob("*.bin"))
+    assert render() == patched
+    readonly = set(cache.glob("*.bin")) - previous
+    assert readonly, "an unmatched UAV candidate prevented caching a read-only patch"
+    for entry in readonly:
+        os.utime(entry, (1000000000, 1000000000))
+    assert render() == patched
+    assert all(entry.stat().st_mtime == 1000000000 for entry in readonly), "read-only patch was rebuilt"
+    provider.unlink()
     before = {p: p.stat().st_mtime_ns for p in cache.glob("*.bin")}
     subprocess.run([*configure, "Rendering.dx12_cache_patched_shaders=0"], check=True)
-    shutil.copyfile(here / "case/dxil-iniparams.ini", fixture)
     assert render() == patched
     assert before == {p: p.stat().st_mtime_ns for p in cache.glob("*.bin")}, "disabled cache wrote a patch"
     assert render("rootconst") == patched, "extending the signature lost the patch or root constants"
@@ -258,7 +275,9 @@ dcl_uav_raw u4
 [ShaderRegexStore.Pattern.Replace]
 store_raw u4.x, l(0), l(1)\nmov o0.xyzw, l(0.0, 1.0, 0.0, 1.0)\n${end}
 """)
+    subprocess.run([*configure, "Rendering.dx12_cache_patched_shaders=1"], check=True)
     assert render("game-uav-root") != baseline, "the store patch did not run"
+    assert set(cache.glob("*.bin")) == before.keys(), "a writable patch was persisted"
     # The VS binding must run before harness.ini issues the mod draw.
     (mods / "bind.ini").write_text("""[ResourceImage]
 type = RWTexture2D

@@ -102,6 +102,7 @@ void VkShimForgetDevice(VkDevice device);
 void VkShimQueue(VkDevice device, VkQueue queue, uint32_t family);
 UINT64 VkShimDrawValue();
 void VkShimBeforeSubmit(VkQueue queue, UINT64 needed);
+template<class Submit> void VkShimTrackSignals(VkQueue queue, uint32_t count, const Submit *submits);
 VkResult VkShimPresent(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueuePresentKHR next);
 void VkShimSurfaceWindow(VkSurfaceKHR surface, HWND window);
 HWND VkShimPresentWindow();

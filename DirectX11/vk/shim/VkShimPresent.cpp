@@ -6,6 +6,7 @@
 #include "../../dx12/PresentTimeline.h"
 #include "util.h"
 
+#include <algorithm>
 #include <map>
 
 namespace {
@@ -29,8 +30,8 @@ struct Presenter final : FramePresenter {
 
 	bool usable() const override { return true; }
 	bool select_buffer(bool post) override {
-		phase_buffer = post ? UINT_MAX : index;
-		runtime->present_image = !post && index < images.size() && images[index].texture ? images[index].texture->r.vk : nullptr;
+		phase_buffer = post || !vkshim_present_phase ? UINT_MAX : index;
+		runtime->present_image = phase_buffer < images.size() && images[index].texture ? images[index].texture->r.vk : nullptr;
 		runtime->present_image_used = false;
 		return true;
 	}
@@ -290,6 +291,19 @@ void VkShimLatencyMarker(uint64_t present_id)
 	Dx12ShimUnlock();
 }
 
+static bool present_ordered(VkQueue queue, const VkPresentInfoKHR &info)
+{
+	if (vkshim->submissions.empty() || vkshim->submissions.back().queue == queue)
+		return true;
+	// The first present batch consumes these waits at ALL_COMMANDS. Adding a
+	// wait for a newer, unrelated draw can block the very image it needs.
+	const auto &signals = vkshim->render_signals;
+	for (auto wait : std::span(info.pWaitSemaphores, info.waitSemaphoreCount))
+		if (std::ranges::any_of(signals, [wait](const auto &signal) { return signal.first == wait; }))
+			return true;
+	return false;
+}
+
 VkResult VkShimPresent(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueuePresentKHR next)
 {
 	Dx12ShimLock();
@@ -306,6 +320,9 @@ VkResult VkShimPresent(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueueP
 			break;
 		}
 	}
+	const bool ordered = present_ordered(queue, *info);
+	if (!ordered)
+		VkShimLeaveQueue();
 	uint64_t serial = 0;
 	VkPresentInfoKHR present;
 	VkSemaphore signal{};
@@ -322,11 +339,14 @@ VkResult VkShimPresent(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueueP
 		}
 		if (p->index < p->images.size()) {
 			active = p;
-			VkShimPresentPhase phase{*info, std::vector<VkPipelineStageFlags>(info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)};
-			vkshim_present_phase = &phase;
-			serial = FramePresentBegin(p);
+			VkShimPresentPhase phase{*info};
+			if (ordered) {
+				phase.stages.assign(info->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+				vkshim_present_phase = &phase;
+			}
+			serial = FramePresentBegin(p, !ordered);
 			auto &done = p->images[p->index].done;
-			VkResult status = VkShimFinishPresent(&done);
+			VkResult status = ordered ? VkShimFinishPresent(&done) : VK_NOT_READY;
 			vkshim_present_phase = nullptr;
 			if (phase.submitted) {
 				present = *info;
@@ -345,7 +365,8 @@ VkResult VkShimPresent(VkQueue queue, const VkPresentInfoKHR *info, PFN_vkQueueP
 			}
 		}
 	}
-	VkShimLeaveQueue();
+	if (ordered)
+		VkShimLeaveQueue();
 	Dx12ShimUnlock();
 	VkResult result = next(queue, info);
 	Dx12ShimLock();

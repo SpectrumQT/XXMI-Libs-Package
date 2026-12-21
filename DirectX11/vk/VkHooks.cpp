@@ -1478,6 +1478,8 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit(VkQueue queue, uint32_t count, c
 	}
 	bool counted = false;
 	if (result == VK_SUCCESS && native_dispatch(queue)) {
+		if (signals_present)
+			VkShimTrackSignals(queue, count, submits);
 		VkShimSubmitDraws(render_draws, signals_present || shown != 0);
 	} else {
 		counted = result == VK_SUCCESS && render_draws && VkModsFrameSubmitted(queue, render_draws, signals_present, shown != 0);
@@ -1533,6 +1535,8 @@ static VkResult VKAPI_CALL Hooked_vkQueueSubmit2(VkQueue queue, uint32_t count, 
 		result = next_QueueSubmit2(queue)(queue, count, submits, fence);
 	}
 	if (result == VK_SUCCESS && native_dispatch(queue)) {
+		if (signals_present)
+			VkShimTrackSignals(queue, count, submits);
 		VkShimSubmitDraws(render_draws, signals_present || event.shown != 0);
 	} else {
 		event.counted = result == VK_SUCCESS && render_draws && VkModsFrameSubmitted(queue, render_draws, signals_present, event.shown != 0);

@@ -24,7 +24,7 @@ public:
 void FrameReloadConfig();
 
 // The caller holds the shim lock. A successful begin owns the phase until end.
-uint64_t FramePresentBegin(FramePresenter *presenter);
+uint64_t FramePresentBegin(FramePresenter *presenter, bool state_only = false);
 void FramePresentEnd(FramePresenter *presenter, uint64_t serial, HRESULT result);
 void FramePresenterResized();
 void FramePresenterReleased(FramePresenter *presenter);

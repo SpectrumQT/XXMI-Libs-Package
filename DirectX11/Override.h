@@ -281,7 +281,11 @@ class OverrideTransition
 public:
 	std::map<OverrideParam, OverrideTransitionParam> params;
 	std::map<CommandListVariable*, OverrideVariableTransition> vars;
+	bool defer_gpu_commands = false;
+	std::vector<std::pair<CommandList*, bool>> deferred_commands;
 
+	void RunCommands(HackerDevice *device, CommandList *list, bool post);
+	void RunDeferredCommands(HackerDevice *device);
 	void ScheduleTransition(HackerDevice *wrapper,
 			OverrideParams *targets, OverrideVars *vars,
 			int time, TransitionType transition_type, const KeyOverrideBase *key);

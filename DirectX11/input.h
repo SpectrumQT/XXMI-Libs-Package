@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdint.h>
 #include "HackerDevice.h"
 
 // The "input" files are a set of objects to handle user input for both gaming 
@@ -123,6 +124,15 @@ public:
 	virtual ~InputAction();
 
 	virtual bool Dispatch(HackerDevice *device);
+
+protected:
+	bool ignore_until_release = false;
+
+	virtual void SynchronizeState(bool state);
+	bool ConsumeSuppressedState(bool state);
+
+public:
+	virtual void Suppress();
 };
 
 // -----------------------------------------------------------------------------
@@ -137,6 +147,9 @@ private:
 public:
 	RepeatingInputAction(InputButton *button, shared_ptr<InputListener> listener, int repeat);
 	bool Dispatch(HackerDevice *device) override;
+
+protected:
+	void SynchronizeState(bool state) override;
 };
 
 // -----------------------------------------------------------------------------
@@ -150,6 +163,9 @@ private:
 public:
 	DelayedInputAction(InputButton *button, shared_ptr<InputListener> listener, int delayDown, int delayUp);
 	bool Dispatch(HackerDevice *device) override;
+
+protected:
+	void SynchronizeState(bool state) override;
 };
 
 
@@ -172,3 +188,17 @@ wstring user_friendly_ini_key_binding(LPCWSTR app, LPCWSTR iniKey);
 void ClearKeyBindings();
 
 bool DispatchInputEvents(HackerDevice *device);
+
+// Independent game-window input filtering controlled by CommandList commands.
+enum GameInputBlockFlags : uint32_t
+{
+	GAME_INPUT_BLOCK_NONE          = 0,
+	GAME_INPUT_BLOCK_MOUSE         = 1u << 0,
+	GAME_INPUT_BLOCK_MOUSE_BUTTONS = 1u << 1,
+	GAME_INPUT_BLOCK_SCROLL        = 1u << 2,
+	GAME_INPUT_BLOCK_KEYBOARD      = 1u << 3,
+	GAME_INPUT_BLOCK_ALL           = GAME_INPUT_BLOCK_MOUSE | GAME_INPUT_BLOCK_MOUSE_BUTTONS | GAME_INPUT_BLOCK_SCROLL | GAME_INPUT_BLOCK_KEYBOARD,
+};
+
+void SetGameInputBlockMask(uint32_t mask);
+uint32_t GetGameInputBlockMask();

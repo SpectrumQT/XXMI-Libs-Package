@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cwctype>
 #include <sstream>
 #include <string_view>
 #include <system_error>
@@ -19,6 +20,7 @@
 #include "IniHandler.h"
 #include "profiling.h"
 #include "Hunting.h"
+#include "Input.h"
 #include "cursor.h"
 
 #include <D3DCompiler.h>
@@ -1393,6 +1395,100 @@ bool ParseStoreCommand(const wchar_t* section,
 	return AddCommandToList(operation.release(), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
 }
 
+static bool ParseBlockGameInputMask(
+	const wchar_t* section,
+	const wchar_t* key,
+	const wstring& value,
+	uint32_t* out_mask)
+{
+	if (!out_mask || value.empty())
+	{
+		LogOverlayW(LOG_WARNING, L"block_game_input requires MOUSE, MOUSE_BUTTONS, SCROLL, KEYBOARD, ALL or NONE - [%ls]\n", section);
+		return false;
+	}
+
+	uint32_t mask = GAME_INPUT_BLOCK_NONE;
+	size_t token_start = 0;
+	bool found_token = false;
+
+	while (token_start <= value.size())
+	{
+		const size_t separator = value.find(L',', token_start);
+		const size_t token_end = separator == wstring::npos ? value.size() : separator;
+
+		wstring token = value.substr(token_start, token_end - token_start);
+		size_t first = 0;
+		while (first < token.size() && iswspace(token[first]))
+			++first;
+		while (token.size() > first && iswspace(token.back()))
+			token.pop_back();
+		token.erase(0, first);
+
+		if (token.empty())
+		{
+			LogOverlayW(LOG_WARNING, L"Invalid empty block_game_input option - [%ls] %ls = %ls\n", section, key, value.c_str());
+			return false;
+		}
+
+		found_token = true;
+
+		if (!_wcsicmp(token.c_str(), L"NONE") || !_wcsicmp(token.c_str(), L"ALL"))
+		{
+			// NONE and ALL are standalone options, not combinable flags.
+			if (token_start != 0 || separator != wstring::npos)
+			{
+				LogOverlayW(LOG_WARNING, L"block_game_input options NONE and ALL must be used alone - [%ls] %ls = %ls\n", section, key, value.c_str());
+				return false;
+			}
+
+			if (!_wcsicmp(token.c_str(), L"ALL"))
+				mask = GAME_INPUT_BLOCK_ALL;
+		}
+		else if (!_wcsicmp(token.c_str(), L"MOUSE"))
+			mask |= GAME_INPUT_BLOCK_MOUSE;
+		else if (!_wcsicmp(token.c_str(), L"MOUSE_BUTTONS"))
+			mask |= GAME_INPUT_BLOCK_MOUSE_BUTTONS;
+		else if (!_wcsicmp(token.c_str(), L"SCROLL"))
+			mask |= GAME_INPUT_BLOCK_SCROLL;
+		else if (!_wcsicmp(token.c_str(), L"KEYBOARD"))
+			mask |= GAME_INPUT_BLOCK_KEYBOARD;
+		else
+		{
+			LogOverlayW(LOG_WARNING, L"Unknown block_game_input option `%ls` - [%ls] %ls = %ls\n", token.c_str(), section, key, value.c_str());
+			return false;
+		}
+
+		if (separator == wstring::npos)
+			break;
+
+		token_start = separator + 1;
+	}
+
+	if (!found_token)
+		return false;
+
+	*out_mask = mask;
+	return true;
+}
+
+static bool ParseBlockGameInputCommand(const wchar_t* section,
+	const wchar_t* key, wstring* val,
+	CommandList* explicit_command_list,
+	CommandList* pre_command_list, CommandList* post_command_list,
+	const wstring* ini_namespace)
+{
+	(void)post_command_list;
+	(void)ini_namespace;
+
+	uint32_t mask = GAME_INPUT_BLOCK_NONE;
+	if (!ParseBlockGameInputMask(section, key, *val, &mask))
+		return false;
+
+	auto operation = std::make_unique<BlockGameInputCommand>(mask);
+	return AddCommandToList(operation.release(), explicit_command_list,
+		pre_command_list, NULL, NULL, section, key, val);
+}
+
 bool ParseCommandListGeneralCommands(const wchar_t *section,
 		const wchar_t *key, wstring *val,
 		CommandList *explicit_command_list,
@@ -1442,6 +1538,10 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 	if (!wcscmp(key, L"special")) {
 		if (!wcscmp(val->c_str(), L"draw_3dmigoto_overlay"))
 			return AddCommandToList(new Draw3DMigotoOverlayCommand(section), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
+	}
+
+	if (!wcscmp(key, L"block_game_input")) {
+		return ParseBlockGameInputCommand(section, key, val, explicit_command_list, pre_command_list, post_command_list, ini_namespace);
 	}
 
 	if (!wcscmp(key, L"store")) {
@@ -1876,6 +1976,12 @@ void DrawCommand::run(CommandListState *state)
 				COMMAND_LIST_LOG(state, "  Unable to determine index count\n");
 			break;
 	}
+}
+
+void BlockGameInputCommand::run(CommandListState* state)
+{
+	(void)state;
+	SetGameInputBlockMask(block_mask);
 }
 
 void StoreCommand::run(CommandListState* state)

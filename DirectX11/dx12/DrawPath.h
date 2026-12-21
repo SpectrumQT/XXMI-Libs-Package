@@ -175,6 +175,7 @@ bool Dx12ScopeGameListReady();
 void Dx12ScopeGameListFailed();
 void Dx12ScopeFailedUavs(ID3D11UnorderedAccessView *const *uavs, UINT64 used, bool on_game_list);
 ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes);
+ID3D12Resource* Dx12ScopeSkinBoneSource(UINT64 va, UINT64 *byte_offset, UINT64 *byte_size, DXGI_FORMAT *format = nullptr);
 bool Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
 		D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu, ID3D12DescriptorHeap **heap);
 bool Dx12ScopeBeginPipelineChange();

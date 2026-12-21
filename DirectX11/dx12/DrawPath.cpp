@@ -1090,6 +1090,11 @@ static Published* publish_resource(ID3D12Resource *resource)
 			texture->dhash_source = resource;
 			texture->dhash_serial = info.serial;
 			texture->dhash_placed = info.placed;
+		} else if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && info.va) {
+			auto *buffer = static_cast<ShimBuffer*>(entry->resource);
+			buffer->r.game_va = info.va;
+			if (info.heap_type == D3D12_HEAP_TYPE_UPLOAD)
+				buffer->r.foreign_va = info.va;
 		}
 		entry->desc = info.desc;
 	}
@@ -1778,6 +1783,12 @@ struct SkinDispatch {
 	UINT64 source_va, weights_va, output_va;
 	ID3D12Resource *output;
 	UINT count, stride, weight_stride;
+	// Bone matrix buffer bound at cs-t2 (if resolved as a buffer SRV)
+	ID3D12Resource *bones_resource;
+	UINT64 bones_va;
+	UINT64 bones_byte_offset, bones_byte_size;
+	UINT bones_stride;
+	DXGI_FORMAT bones_format;
 	// Of the vertex count, if that is a root constant. -1 otherwise.
 	int constants_parameter;
 };
@@ -4137,6 +4148,42 @@ static bool resolve_skin(Dx12GraphicsCommandList *list, const Dx12RootSignatureI
 	    || stride != skin->stride)
 		return false;
 
+	skin->bones_resource = NULL;
+	skin->bones_va = 0;
+	skin->bones_byte_offset = 0;
+	skin->bones_byte_size = 0;
+	skin->bones_stride = 0;
+	skin->bones_format = DXGI_FORMAT_UNKNOWN;
+	Dx12DescriptorSlot bones;
+	if (Dx12ResolveRegister(state, signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, &bones)
+	    && bones.kind == DX12_VIEW_SRV && bones.resource && bones.dimension == D3D12_SRV_DIMENSION_BUFFER) {
+		Dx12ResourceInfo binfo;
+		if (Dx12GetResourceInfo(bones.resource, &binfo)
+		    && binfo.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && binfo.va) {
+			UINT64 total_elems = bones.offset + bones.size;
+			UINT bstride = 0;
+			if (bones.format != DXGI_FORMAT_UNKNOWN)
+				bstride = dxgi_format_size((DXGI_FORMAT)bones.format);
+			else if (total_elems && (binfo.desc.Width % total_elems) == 0 && binfo.desc.Width / total_elems <= 2048)
+				bstride = (UINT)(binfo.desc.Width / total_elems);
+			skin->bones_resource = bones.resource;
+			skin->bones_va = binfo.va;
+			skin->bones_format = (DXGI_FORMAT)bones.format;
+			skin->bones_stride = bstride;
+			if (bstride && bones.size) {
+				UINT64 boff = bones.offset * bstride;
+				UINT64 bsize = (UINT64)bones.size * bstride;
+				if (boff < binfo.desc.Width) {
+					skin->bones_byte_offset = boff;
+					skin->bones_byte_size = min(bsize, binfo.desc.Width - boff);
+				}
+			} else {
+				skin->bones_byte_offset = 0;
+				skin->bones_byte_size = binfo.desc.Width;
+			}
+		}
+	}
+
 	skin->constants_parameter = -1;
 	if (Dx12LocateRegister(signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, &location))
 		return true;
@@ -4749,8 +4796,19 @@ static UINT64 skin_output_bytes(UINT64 va)
 
 Dx12GraphicsCommandList* Dx12ScopeGameList(const ShimResource *resource)
 {
-	if (!scope || scope->compute)
+	if (!scope)
 		return nullptr;
+	if (scope->compute) {
+		if (!scope->skin)
+			return nullptr;
+		if (resource && scope->game_list == Dx12DrawScope::GameList::Inactive) {
+			const bool bone_input = resource->foreign && resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER
+				&& scope->skin->bones_va && resource->game_va == scope->skin->bones_va;
+			if (bone_input || resource->game_write_frame == (UINT64)G->frame_no.load() + 1)
+				scope->game_list = Dx12DrawScope::GameList::Active;
+		}
+		return scope->game_list != Dx12DrawScope::GameList::Inactive ? scope->list : nullptr;
+	}
 	if (resource && scope->game_list == Dx12DrawScope::GameList::Inactive) {
 		const bool game_input = resource->foreign && (resource->skin_va || resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D);
 		if (game_input || resource->game_write_frame == (UINT64)G->frame_no.load() + 1)
@@ -4833,6 +4891,21 @@ ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes)
 	output->frame = dx12_frame;
 	*bytes = (UINT64)output->vertices * output->stride;
 	return output->buffer;
+}
+
+ID3D12Resource* Dx12ScopeSkinBoneSource(UINT64 va, UINT64 *byte_offset, UINT64 *byte_size, DXGI_FORMAT *format)
+{
+	if (!scope || !scope->skin || !scope->skin->bones_resource || !va || scope->skin->bones_va != va)
+		return nullptr;
+	if (!scope->skin->bones_byte_size)
+		return nullptr;
+	if (byte_offset)
+		*byte_offset = scope->skin->bones_byte_offset;
+	if (byte_size)
+		*byte_size = scope->skin->bones_byte_size;
+	if (format)
+		*format = scope->skin->bones_format;
+	return scope->skin->bones_resource;
 }
 
 // After outputs were taken out, so that the threads recording do not stop for
@@ -4997,6 +5070,62 @@ static bool skin_bind_mod_buffer(UINT reg, UINT slot, UINT stride, UINT vertices
 	return skin_bind_buffer(reg, false, resource, (offset + start) / stride, min(vertices, (size - start) / stride), stride);
 }
 
+// If the mod bound its own bone matrix buffer to cs-t2, give that to the
+// game's skinning dispatch in place of the game's bone buffer.
+static bool skin_bind_mod_bones(const SkinDispatch *skin)
+{
+	const ShimState *mod = dx12_shim->shim_context->mState;
+	ID3D11ShaderResourceView *srv = mod->stages[DX12_STAGE_CS].srvs[2];
+	if (!srv)
+		return true;
+	const ShimView *view = ShimViewOf(srv);
+	if (!view || !view->resource || view->resource->foreign
+	    || view->resource->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
+		return true;
+
+	ID3D11Buffer *buffer = static_cast<ID3D11Buffer*>(view->resource11);
+	UINT stride = skin->bones_format != DXGI_FORMAT_UNKNOWN
+		? dxgi_format_size(skin->bones_format) : skin->bones_stride;
+	if (!stride)
+		stride = view->desc12.srv.Buffer.StructureByteStride
+			? view->desc12.srv.Buffer.StructureByteStride : 4;
+
+	ID3D12Resource *resource;
+	UINT64 offset;
+	UINT size;
+	if (!Dx12ShimGameBufferView(buffer, scope->list, stride, &resource, &offset, &size))
+		return false;
+	if (offset % stride || size < stride)
+		return false;
+
+	Dx12RegisterLocation location;
+	if (!locate(DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, &location))
+		return false;
+	if (!location.table) {
+		root_descriptor(&location, D3D12_ROOT_PARAMETER_TYPE_SRV, resource->GetGPUVirtualAddress() + offset);
+		return true;
+	}
+	D3D12_CPU_DESCRIPTOR_HANDLE descriptor;
+	if (!table_descriptor(&location, &descriptor))
+		return false;
+
+	D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+	srv_desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+	srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	if (skin->bones_format != DXGI_FORMAT_UNKNOWN) {
+		srv_desc.Format = skin->bones_format;
+		if (skin->bones_format == DXGI_FORMAT_R32_TYPELESS)
+			srv_desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+	} else {
+		srv_desc.Format = DXGI_FORMAT_UNKNOWN;
+		srv_desc.Buffer.StructureByteStride = stride;
+	}
+	srv_desc.Buffer.FirstElement = offset / stride;
+	srv_desc.Buffer.NumElements = size / stride;
+	dx12_shim->device->CreateShaderResourceView(resource, &srv_desc, descriptor);
+	return true;
+}
+
 
 static void note_skin_inputs()
 {
@@ -5125,6 +5254,8 @@ static void skin_draw(UINT vertices)
 		failed = "the mod's vertices";
 	else if (!skin_bind_mod_buffer(1, SKIN_BLEND_SLOT, skin->weight_stride, vertices))
 		failed = "the mod's bone weights";
+	else if (!skin_bind_mod_bones(skin))
+		failed = "the mod's bone matrices";
 	else if (!skin_bind_count(skin, vertices))
 		failed = "the number of vertices";
 	else if (!skin_output_buffer(output, bytes, skin->stride))

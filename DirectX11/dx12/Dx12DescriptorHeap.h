@@ -161,7 +161,7 @@ public:
 	// NULL for sampler heaps.
 	Dx12DescriptorSlot *mSlots;
 	std::unique_ptr<std::atomic<UINT>[]> mRayVersions;
-	std::unique_ptr<UINT16[]> mRayStrides;
+	std::unique_ptr<UINT16[]> mBufferStrides;
 	// Bits only accumulate. Overwrites and hash collisions can add work but cannot hide another slot.
 	static constexpr UINT raw_block_size = 64;
 	static UINT64 RawResourceBit(ID3D12Resource *resource)

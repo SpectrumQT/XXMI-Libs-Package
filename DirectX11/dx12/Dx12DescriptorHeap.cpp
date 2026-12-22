@@ -233,8 +233,8 @@ Dx12DescriptorHeap::Dx12DescriptorHeap(Dx12Device *device, ID3D12DescriptorHeap 
 
 	if (mType != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
 		mSlots = (Dx12DescriptorSlot*)calloc(mCount, sizeof(Dx12DescriptorSlot));
-	if (dx12_track_ray_meshes && mType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-		mRayStrides = std::make_unique<UINT16[]>(mCount);
+	if (mType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+		mBufferStrides = std::make_unique<UINT16[]>(mCount);
 	dx12_heap_proxies[mIndex] = this;
 
 	// Without a reserve the copy is made in a heap of ours, and from the

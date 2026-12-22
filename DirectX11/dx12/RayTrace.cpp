@@ -3728,7 +3728,7 @@ static void sample_selectors(Dx12GraphicsCommandList *list, const RayProgram *pr
 	auto &uploads = hit->second.uploads;
 	auto *heap = list->mState.view_heap;
 	const bool has_cbvs = program->fields.rbegin()->cbuffer;
-	const bool has_structured = !program->fields.begin()->cbuffer && heap->mRayStrides;
+	const bool has_structured = !program->fields.begin()->cbuffer && heap->mBufferStrides;
 	{
 		for (UINT i = 0; i < heap->mCount && copies.size() < 64; ++i) {
 			UINT16 buffer_stride = 0;
@@ -5916,7 +5916,7 @@ static void sample_local_heaps(Dx12RayRecording &record, ID3D12CommandQueue *que
 				if (slot.dimension == D3D12_SRV_DIMENSION_BUFFER) {
 					if (buffers++ < buffer_limit) {
 						Dx12ResourceInfo info;
-						if (slot.format || !heap->mRayStrides || !buffer_stride || !Dx12GetResourceInfo(slot.resource, &info)) {
+						if (slot.format || !heap->mBufferStrides || !buffer_stride || !Dx12GetResourceInfo(slot.resource, &info)) {
 							sample["hit_buffers"].push_back({i, Dx12ResourceSerial(slot.resource), slot.offset, slot.size, slot.format});
 							continue;
 						}

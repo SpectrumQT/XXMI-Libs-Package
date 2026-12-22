@@ -92,7 +92,7 @@ bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage 
 }
 
 bool Dx12ResolveRegister(const Dx12CmdState *state, const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage,
-		D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg, Dx12DescriptorSlot *view)
+		D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg, Dx12DescriptorSlot *view, UINT16 *stride)
 {
 	const Dx12RootArguments *arguments = stage == DX12_STAGE_CS ? &state->compute : &state->graphics;
 	const Dx12DescriptorSlot *slot;
@@ -104,6 +104,8 @@ bool Dx12ResolveRegister(const Dx12CmdState *state, const Dx12RootSignatureInfo 
 		return false;
 
 	if (!location.table) {
+		if (stride)
+			*stride = 0;
 		memset(view, 0, sizeof(*view));
 		view->kind = type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV ? DX12_VIEW_SRV
 			: type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV ? DX12_VIEW_UAV : DX12_VIEW_CBV;
@@ -114,7 +116,7 @@ bool Dx12ResolveRegister(const Dx12CmdState *state, const Dx12RootSignatureInfo 
 	slot = Dx12SlotFromGpuHandle(state->view_heap, arguments->values[location.parameter], location.offset);
 	if (!slot)
 		return false;
-	*view = state->view_heap->ReadSlot(slot);
+	*view = state->view_heap->ReadSlot(slot, stride);
 	return view->kind != DX12_VIEW_NONE;
 }
 

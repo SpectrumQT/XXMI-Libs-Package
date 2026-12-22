@@ -104,4 +104,4 @@ bool Dx12ResolveRegister(const Dx12CmdState *state, Dx12ShaderStage stage, D3D12
 // For asking about several registers: signature is what Dx12FindRootSignature
 // has for the one that is set for the stage
 bool Dx12ResolveRegister(const Dx12CmdState *state, const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage,
-		D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg, Dx12DescriptorSlot *view);
+		D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg, Dx12DescriptorSlot *view, UINT16 *stride = nullptr);

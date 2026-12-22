@@ -13,8 +13,8 @@ static void publish_slot(Dx12DescriptorHeap *heap, Dx12DescriptorSlot *slot, con
 	const auto index = slot - heap->mSlots;
 	if (!heap->mRayVersions) {
 		*slot = value;
-		if (heap->mRayStrides)
-			heap->mRayStrides[index] = stride;
+		if (heap->mBufferStrides)
+			heap->mBufferStrides[index] = stride;
 		return;
 	}
 	auto &version = heap->mRayVersions[index];
@@ -26,8 +26,8 @@ static void publish_slot(Dx12DescriptorHeap *heap, Dx12DescriptorSlot *slot, con
 	std::atomic_ref(slot->format).store(value.format, std::memory_order_release);
 	std::atomic_ref(slot->kind).store(value.kind, std::memory_order_release);
 	std::atomic_ref(slot->dimension).store(value.dimension, std::memory_order_release);
-	if (heap->mRayStrides)
-		std::atomic_ref(heap->mRayStrides[index]).store(stride, std::memory_order_release);
+	if (heap->mBufferStrides)
+		std::atomic_ref(heap->mBufferStrides[index]).store(stride, std::memory_order_release);
 	if (value.IsRawBuffer()) {
 		auto &block = heap->mRawBuffers[index / Dx12DescriptorHeap::raw_block_size];
 		const auto bit = Dx12DescriptorHeap::RawResourceBit(value.resource);
@@ -47,7 +47,7 @@ Dx12DescriptorSlot Dx12DescriptorHeap::ReadSlot(const Dx12DescriptorSlot *slot, 
 	const auto index = slot - mSlots;
 	if (!mRayVersions) {
 		if (stride)
-			*stride = mRayStrides ? mRayStrides[index] : 0;
+			*stride = mBufferStrides ? mBufferStrides[index] : 0;
 		return *slot;
 	}
 	auto &version = mRayVersions[index];
@@ -62,7 +62,7 @@ Dx12DescriptorSlot Dx12DescriptorHeap::ReadSlot(const Dx12DescriptorSlot *slot, 
 			value.kind = std::atomic_ref(slot->kind).load(std::memory_order_acquire);
 			value.dimension = std::atomic_ref(slot->dimension).load(std::memory_order_acquire);
 			if (stride)
-				*stride = mRayStrides ? std::atomic_ref(mRayStrides[index]).load(std::memory_order_acquire) : 0;
+				*stride = mBufferStrides ? std::atomic_ref(mBufferStrides[index]).load(std::memory_order_acquire) : 0;
 			if (before == version.load(std::memory_order_acquire))
 				return value;
 		}
@@ -193,16 +193,16 @@ static void copy_slots(D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HA
 	auto *target = Dx12HeapFromCpuHandle(dest);
 	if (target->mRayVersions) {
 		auto *source = Dx12HeapFromCpuHandle(src);
-		auto *strides = src_slots && source->mRayStrides ? source->mRayStrides.get() + (src_slots - source->mSlots) : nullptr;
+		auto *strides = src_slots && source->mBufferStrides ? source->mBufferStrides.get() + (src_slots - source->mSlots) : nullptr;
 		for (UINT i = 0; i < count; ++i)
 			publish_slot(target, dest_slots + i, src_slots ? src_slots[i] : Dx12DescriptorSlot{}, strides ? strides[i] : 0);
 		return;
 	}
-	if (target->mRayStrides) {
-		auto *strides = target->mRayStrides.get() + (dest_slots - target->mSlots);
+	if (target->mBufferStrides) {
+		auto *strides = target->mBufferStrides.get() + (dest_slots - target->mSlots);
 		auto *source = Dx12HeapFromCpuHandle(src);
-		if (src_slots && source->mRayStrides)
-			memmove(strides, source->mRayStrides.get() + (src_slots - source->mSlots), count * sizeof(UINT16));
+		if (src_slots && source->mBufferStrides)
+			memmove(strides, source->mBufferStrides.get() + (src_slots - source->mSlots), count * sizeof(UINT16));
 		else
 			memset(strides, 0, count * sizeof(UINT16));
 	}

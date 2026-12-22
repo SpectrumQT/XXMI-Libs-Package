@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <limits>
+#include <list>
 #include <ranges>
 #include <charconv>
 #include <iterator>
@@ -35,6 +36,8 @@
 #include "ShaderPatch.h"
 #include "DxbcAssembly.h"
 #include "dx12/HashDump.h"
+#include "dx12/IndexBuffer.h"
+#include "dx12/RayTrace.h"
 #include "dx12/PipelineRegistry.h"
 #include "vk/VkDrawPath.h"
 #include "desktop/Channel.h"
@@ -4406,6 +4409,18 @@ struct SkinBindingSize {
 	uint64_t uv_vertices = 0;
 };
 
+static std::pair<UINT, UINT> index_extrema(const uint8_t *data, UINT count, UINT width)
+{
+	UINT low = UINT_MAX, high = 0;
+	for (UINT i = 0; i < count; ++i, data += width) {
+		UINT vertex = 0;
+		memcpy(&vertex, data, width);
+		low = (std::min)(low, vertex);
+		high = (std::max)(high, vertex);
+	}
+	return {low, high};
+}
+
 static SkinBindingSize skin_binding_size(const SkinBinding &binding)
 {
 	const auto &copy = *binding.command;
@@ -4417,8 +4432,7 @@ static SkinBindingSize skin_binding_size(const SkinBinding &binding)
 	if (binding.index) {
 		if (!binding.index_count)
 			return {};
-		stride = resource.override_format == DXGI_FORMAT_R16_UINT ? 2 :
-			resource.override_format == DXGI_FORMAT_R32_UINT ? 4 : 0;
+		stride = Dx12IndexWidth(resource.override_format);
 	}
 	if (stride <= 0)
 		return {};
@@ -4442,12 +4456,7 @@ static SkinBindingSize skin_binding_size(const SkinBinding &binding)
 		return { 0, file.identity.size % stride ? 0 : file.identity.size / stride };
 	if (file.identity.size != expected || !file.read())
 		return {};
-	uint32_t last_vertex = 0;
-	for (size_t offset = 0; offset < file.size; offset += stride) {
-		uint32_t vertex = 0;
-		memcpy(&vertex, file.data + offset, stride);
-		last_vertex = (std::max)(last_vertex, vertex);
-	}
+	const auto last_vertex = index_extrema(file.data, binding.index_count, stride).second;
 	// A strip-cut value is indistinguishable here from an out-of-range index.
 	if (last_vertex == (stride == 2 ? UINT16_MAX : UINT32_MAX))
 		return {};
@@ -5652,13 +5661,445 @@ static void warn_of_conflicting_d3dx(wchar_t *dll_ini_path)
 			"Using this configuration: %S\n", dll_ini_path);
 }
 
-// Caches TextureOverrides with match_index_count and match_vertex_count along with hash for fast lookup.
-// Used in buffer region hashes tracking system.
+struct PaletteSources {
+	PaletteDeclaration *range;
+	PaletteDeclaration::Files files;
+	std::wstring ini_namespace;
+};
+
+struct PaletteMeshCache {
+	struct Entry {
+		std::vector<PaletteSources> sections;
+		std::list<Entry*>::iterator position;
+		std::optional<UINT> bytes;
+	};
+	std::unordered_map<const CustomResource*, Entry> meshes;
+	std::map<const CustomResource*, UINT> ids;
+	std::list<Entry*> recent;
+	UINT bytes = 0;
+	static constexpr UINT capacity = 128 << 20;
+};
+
+template<size_t N, class T = BYTE>
+static ProjectedDraws::Groups selected_blend_groups(const ModDraw &draw, const BYTE *indices, UINT width,
+		const BYTE *blends, std::span<const UINT16> full_groups, bool remapped)
+{
+	ProjectedDraws::Groups groups;
+	bool unweighted = false;
+	for (UINT i = 0; i < draw.count; ++i) {
+		UINT index = 0;
+		memcpy(&index, indices + i * width, width);
+		Dx12Ray::PackedBlend<N, T> blend;
+		const size_t vertex = INT64(index) + draw.base_vertex;
+		memcpy(&blend, blends + vertex * sizeof(blend), sizeof(blend));
+		UINT sum = 0;
+		for (size_t j = 0; j < N; ++j) {
+			if (blend.weights[j]) {
+				const UINT group = full_groups.empty() ? blend.groups[j] : full_groups[vertex * N + j];
+				if (group >= groups.size() || (!remapped && group != blend.groups[j]))
+					return {};
+				groups.set(group);
+				sum += blend.weights[j];
+			}
+		}
+		// An entirely unweighted triangle collapses to one point in the skin shader.
+		if (i % 3 == 0)
+			unweighted = !sum;
+		if (sum != (unweighted ? 0u : (std::numeric_limits<T>::max)()))
+			return {};
+	}
+	return groups;
+}
+
+struct SkinSources {
+	const CustomResource *position, *blends, *vectors, *channels, *colors;
+	const CustomResource *shape_ids, *shape_offsets;
+	const CustomResource *full_groups, *forward, *reverse;
+	auto operator<=>(const SkinSources &) const = default;
+};
+
+static bool whole_file(const CustomResource *source)
+{
+	return is_skin_file_buffer(source) && !source->written_by_command_list &&
+		source->override_byte_width == -1 && source->override_array == -1 &&
+		!(source->bind_flags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT));
+}
+
+static std::shared_ptr<Dx12Ray::SkinFiles> snapshot_skin(const SkinSources &sources,
+		const FileContents &indices, const FileContents &blends, const ProjectedDraws::Stream &stream, UINT &budget)
+{
+	const UINT64 bytes = UINT64(stream.vertices) * 12;
+	const UINT64 total = indices.size + blends.size + bytes;
+	FileContents input;
+	if (total > budget || !input.open(sources.position->filename.c_str()) || input.identity.size != bytes)
+		return {};
+	auto skin = std::make_shared<Dx12Ray::SkinFiles>();
+	UINT available = budget - UINT(total);
+	if (sources.full_groups || sources.forward || sources.reverse) {
+		auto read_groups = [&](const CustomResource *source, std::vector<UINT16> &values, UINT64 expected) {
+			FileContents file;
+			if (!whole_file(source) || source->override_format != DXGI_FORMAT_R16_UINT ||
+					!file.open(source->filename.c_str()))
+				return false;
+			const auto length = file.identity.size;
+			if (!length || length > available || (expected ? length != expected : length % (512 * sizeof(UINT16))))
+				return false;
+			values.resize(length / sizeof(UINT16));
+			available -= UINT(length);
+			return file.read_into(reinterpret_cast<BYTE*>(values.data()), 0, length);
+		};
+		if (!read_groups(sources.full_groups, skin->full_groups, blends.size) ||
+				!read_groups(sources.forward, skin->forward, 0) ||
+				!read_groups(sources.reverse, skin->reverse, skin->forward.size() * sizeof(UINT16)))
+			return {};
+	}
+	if (sources.shape_ids || sources.shape_offsets) {
+		const auto *ids = sources.shape_ids;
+		const auto *offsets = sources.shape_offsets;
+		FileContents vertices, deltas;
+		if (!whole_file(ids) || !whole_file(offsets) ||
+				ids->override_format != DXGI_FORMAT_R32_UINT || ids->override_stride != 4 ||
+				offsets->override_format != DXGI_FORMAT_R16_FLOAT || offsets->override_stride != 2 ||
+				!vertices.open(ids->filename.c_str()) || !deltas.open(offsets->filename.c_str()))
+			return {};
+		const auto length = vertices.identity.size;
+		if (!length || length > available || length % sizeof(UINT) || deltas.identity.size != length * 3)
+			return {};
+		std::vector<UINT> values(length / sizeof(UINT));
+		if (!vertices.read_into(reinterpret_cast<BYTE*>(values.data()), 0, length))
+			return {};
+		skin->shape_vertices.resize(stream.vertices);
+		for (UINT vertex : values) {
+			if (vertex >= stream.vertices)
+				return {};
+			skin->shape_vertices[vertex] = true;
+		}
+		available -= UINT(length);
+	}
+	skin->positions.resize(size_t(stream.vertices) * 3);
+	if (!input.read_into(reinterpret_cast<BYTE*>(skin->positions.data()), 0, bytes))
+		return {};
+	skin->indices.assign(indices.data, indices.data + indices.size);
+	if (stream.stride == 32)
+		skin->blends.emplace<2>();
+	else if (stream.stride == 16)
+		skin->blends.emplace<1>();
+	std::visit([&](auto &values) {
+		values.resize(stream.vertices);
+		memcpy(values.data(), blends.data, blends.size);
+	}, skin->blends);
+	budget = available;
+	auto attribute = [&](const CustomResource *source) -> std::optional<Dx12Ray::SkinFiles::Attribute> {
+		if (!source)
+			return {};
+		FileContents file;
+		const UINT stride = source->override_stride;
+		const UINT64 length = UINT64(stream.vertices) * stride;
+		if (length > budget || !file.open(source->filename.c_str()) || file.identity.size != length)
+			return {};
+		std::vector<BYTE> data(length);
+		if (!file.read_into(data.data(), 0, length))
+			return {};
+		budget -= UINT(length);
+		return Dx12Ray::SkinFiles::Attribute{std::move(data), source->override_format, stride};
+	};
+	skin->vectors = attribute(sources.vectors);
+	skin->channels = attribute(sources.channels);
+	skin->colors = attribute(sources.colors);
+	return skin;
+}
+
+static UINT inspect_palette_mesh(const CustomResource *ib, std::span<const PaletteSources> sections,
+		std::map<const CustomResource*, UINT> &ids)
+{
+	auto id = [&](const CustomResource *resource) {
+		return ids.try_emplace(resource, UINT(ids.size() + 1)).first->second;
+	};
+	std::map<const CustomResource*, UINT> sizes;
+	UINT snapshot_bytes = PaletteMeshCache::capacity;
+	UINT remaining_indices = 32 << 20, remaining_blends = 128 << 20;
+	const UINT width = Dx12IndexWidth(ib->override_format);
+	FileContents indices;
+	if (!width || !whole_file(ib) || !indices.open(ib->filename.c_str()) ||
+			indices.identity.size > snapshot_bytes || indices.identity.size % width || !indices.read())
+		return 0;
+	const UINT count = UINT(indices.size / width);
+	std::map<const CustomResource*, FileContents> blends;
+	std::map<SkinSources, std::shared_ptr<Dx12Ray::SkinFiles>> snapshots;
+	for (const auto &[range, files, ini_namespace] : sections) {
+		auto mesh = std::make_shared<ProjectedDraws::Mesh>();
+		mesh->source = id(ib);
+		mesh->width = width;
+		mesh->indices = count;
+		for (const auto &[slot, source] : files.streams) {
+			if (!whole_file(source) || source->override_stride <= 0)
+				break;
+			const UINT stride = source->override_stride;
+			auto [size, inserted] = sizes.try_emplace(source);
+			if (inserted) {
+				FileContents file;
+				if (file.open(source->filename.c_str()) && file.identity.size <= UINT_MAX && !(file.identity.size % stride))
+					size->second = UINT(file.identity.size / stride);
+			}
+			if (!size->second)
+				break;
+			auto format = source->override_format == (DXGI_FORMAT)-1 ? DXGI_FORMAT_UNKNOWN : source->override_format;
+			mesh->streams.push_back({slot, id(source), stride, size->second, format});
+		}
+		if (mesh->streams.size() != files.streams.size())
+			continue;
+		const auto packed = [](const ProjectedDraws::Stream &stream) {
+			return (stream.format == DXGI_FORMAT_R8_UINT && (stream.stride == 8 || stream.stride == 16)) ||
+				(stream.format == DXGI_FORMAT_R16_UINT && stream.stride == 32);
+		};
+		const BYTE *data = nullptr;
+		UINT blend_stride = 0;
+		if (std::ranges::count_if(mesh->streams, packed) == 1) {
+			const auto &stream = *std::ranges::find_if(mesh->streams, packed);
+			auto *source = files.streams.at(stream.slot);
+			auto [it, inserted] = blends.try_emplace(source);
+			auto &file = it->second;
+			if (inserted && file.open(source->filename.c_str()) && file.identity.size <= remaining_blends &&
+					file.identity.size == UINT64(stream.vertices) * stream.stride && file.read())
+				remaining_blends -= UINT(file.size);
+			if (file.valid()) {
+				mesh->blend_source = stream.source;
+				data = file.data;
+				blend_stride = stream.stride;
+				auto unique = [&](auto accepts) -> const CustomResource* {
+					const CustomResource *found = nullptr;
+					for (const auto &s : mesh->streams) {
+						if (s.vertices != stream.vertices || !accepts(s.format, s.stride))
+							continue;
+						if (found)
+							return nullptr;
+						found = files.streams.at(s.slot);
+					}
+					return found;
+				};
+				auto local_resource = [&](const std::wstring &section) -> const CustomResource* {
+					std::wstring key;
+					if (!get_namespaced_section_name_lower(&section, &ini_namespace, &key))
+						return nullptr;
+					auto found = customResources.find(key);
+					return found == customResources.end() ? nullptr : &found->second;
+				};
+				if (files.blend_override && (blend_stride == 32 || files.blend_override != local_resource(L"ResourceBlendBufferOverride")))
+					continue;
+				const SkinSources sources{
+					unique([](auto format, UINT stride) { return format == DXGI_FORMAT_R32G32B32_FLOAT && stride == 12; }),
+					source,
+					unique([](auto format, UINT stride) { return format == DXGI_FORMAT_R8G8B8A8_SNORM && stride == 8; }),
+					unique([](auto format, UINT stride) { return (format == DXGI_FORMAT_R16G16_FLOAT && !(stride % 4)) ||
+						(format == DXGI_FORMAT_R32G32_FLOAT && !(stride % 8)); }),
+					unique([](auto format, UINT stride) { return format == DXGI_FORMAT_R8G8B8A8_UNORM && stride == 4; }),
+					local_resource(L"ResourceShapeKeyVertexIdBuffer"),
+					local_resource(L"ResourceShapeKeyVertexOffsetBuffer"),
+					files.blend_override ? local_resource(L"ResourceBlendRemapVertexVGBuffer") : nullptr,
+					files.blend_override ? local_resource(L"ResourceBlendRemapForwardBuffer") : nullptr,
+					files.blend_override ? local_resource(L"ResourceBlendRemapReverseBuffer") : nullptr};
+				if (sources.position) {
+					auto [entry, fresh] = snapshots.try_emplace(sources);
+					if (fresh)
+						entry->second = snapshot_skin(sources, indices, file, stream, snapshot_bytes);
+					mesh->files = entry->second;
+				}
+			}
+		}
+		std::span<const UINT16> full_groups;
+		if (files.blend_override) {
+			if (!mesh->files || mesh->files->full_groups.empty())
+				continue;
+			full_groups = mesh->files->full_groups;
+		}
+		ProjectedDraws::Groups used;
+		bool complete = true;
+		for (auto &run : range->runs) {
+			run.blend_groups.reset();
+			auto draw = run.draw;
+			// Only project whole backed triangles. Keep the original command intact.
+			if (range->registration && mesh->files && draw.start < count && draw.count > count - draw.start &&
+					draw.count % 3 == 0 && (count - draw.start) % 3 == 0)
+				draw.count = count - draw.start;
+			if (draw.start >= count || draw.count > count - draw.start || draw.count > remaining_indices) {
+				complete = false;
+				break;
+			}
+			remaining_indices -= draw.count;
+			const auto *start = indices.data + draw.start * width;
+			auto [low, high] = index_extrema(start, draw.count, width);
+			run.bounds = {INT64(low) + draw.base_vertex, INT64(high) + draw.base_vertex};
+			if (data && run.bounds.first >= 0 && std::ranges::all_of(mesh->streams, [&](const auto &stream) {
+					return run.bounds.second < stream.vertices;
+				}))
+				run.blend_groups = blend_stride == 32 ? selected_blend_groups<8, UINT16>(draw, start, width, data, {}, false)
+					: blend_stride == 8 ? selected_blend_groups<4>(draw, start, width, data, full_groups, files.remapped)
+					: selected_blend_groups<8>(draw, start, width, data, full_groups, files.remapped);
+			used |= run.blend_groups;
+		}
+		if (!complete)
+			continue;
+		if (files.remapped) {
+			// A row is usable only when every weighted group round-trips
+			// through the importer's byte-sized local palette.
+			const auto &forward = mesh->files->forward;
+			const auto &reverse = mesh->files->reverse;
+			for (UINT size : {1024u, 512u}) {
+				if (forward.size() % size)
+					continue;
+				for (UINT offset = 0; offset < forward.size(); offset += size) {
+					UINT group = 0;
+					for (; group < used.size(); ++group) {
+						if (!used.test(group))
+							continue;
+						if (group >= size || reverse[offset + group] > UINT8_MAX ||
+								forward[offset + reverse[offset + group]] != group)
+							break;
+					}
+					if (group == used.size()) {
+						mesh->map_offset = offset;
+						mesh->map_width = size;
+						break;
+					}
+				}
+				if (mesh->map_width)
+					break;
+			}
+			if (!mesh->map_width)
+				continue;
+		}
+		range->mesh = std::move(mesh);
+	}
+	return PaletteMeshCache::capacity - snapshot_bytes;
+}
+
+// Both projection sites hold the configuration lock. Closed lists keep
+// their selected meshes alive independently of the cache.
+void PaletteDeclaration::PrepareMesh() const
+{
+	auto &cache = *G->dx12_palette_meshes;
+	auto &entry = cache.meshes.at(index_file);
+	if (entry.bytes) {
+		cache.recent.splice(cache.recent.begin(), cache.recent, entry.position);
+		return;
+	}
+	entry.bytes = inspect_palette_mesh(index_file, entry.sections, cache.ids);
+	entry.position = cache.recent.insert(cache.recent.begin(), &entry);
+	cache.bytes += *entry.bytes;
+	while (cache.bytes > PaletteMeshCache::capacity) {
+		auto *old = cache.recent.back();
+		cache.recent.pop_back();
+		cache.bytes -= *old->bytes;
+		old->bytes.reset();
+		for (auto &section : old->sections)
+			section.range->mesh.reset();
+	}
+}
+
+static IfCommand *wwmi_enabled_branch(CommandListCommand *command, const CommandListVariable *enabled)
+{
+	auto *branch = dynamic_cast<IfCommand*>(command);
+	auto *condition = branch ? branch->expression.evaluatable.get() : nullptr;
+	if (!condition || !condition->as_operand || condition->as_operand->type != ParamOverrideType::VARIABLE ||
+			condition->as_operand->var_ftarget != &enabled->fval ||
+			(branch->false_commands_pre && !branch->false_commands_pre->ResolveCommandList()->commands.empty()))
+		return nullptr;
+	return branch;
+}
+
+static std::optional<PaletteDeclaration::Registration> wwmi_registration(CommandList &list, const std::wstring &name, PaletteDeclaration &range)
+{
+	if (name.empty() || list.commands.size() < 2)
+		return {};
+	auto detected = command_list_globals.find(get_namespaced_var_name_lower(L"$object_detected", &name));
+	auto enabled = command_list_globals.find(get_namespaced_var_name_lower(L"$mod_enabled", &name));
+	if (detected == command_list_globals.end() || enabled == command_list_globals.end() ||
+			detected->second.flags != VariableFlags::GLOBAL || enabled->second.flags != VariableFlags::GLOBAL)
+		return {};
+	for (size_t i = 1; i < list.commands.size(); ++i) {
+		auto *marker = dynamic_cast<VariableAssignment*>(list.commands[i - 1].get());
+		float value;
+		if (!marker || marker->var != &detected->second || !marker->expression.static_evaluate(&value) || value != 1)
+			continue;
+		auto *branch = wwmi_enabled_branch(list.commands[i].get(), &enabled->second);
+		if (!branch)
+			continue;
+		CommandListSkinSection(branch->true_commands_pre.get(), name, range);
+		if (i + 1 < list.commands.size()) {
+			if (!range.skip_when_empty)
+				CommandListSkinSection(&list, name, range);
+			if (!range.skip_when_empty)
+				return {};
+		}
+		range.detects_object = true;
+		return PaletteDeclaration::Registration{&detected->second, &enabled->second};
+	}
+	return {};
+}
+
+static std::unordered_map<const CustomResource*, const CustomResource*> shape_key_sources()
+{
+	using Type = ResourceCopyTargetType;
+	std::unordered_map<const CustomResource*, const CustomResource*> sources;
+	auto applier = customShaders.find(L"customshader\\wwmiv1\\shapekeyapplier");
+	if (applier == customShaders.end())
+		return sources;
+	// Older exporters bind a copy of the applier output as the position stream.
+	// Recover the file only from the matching SRV, UAV, applier and copy sequence.
+	for (auto &[name, section] : explicitCommandListSections) {
+		const auto &commands = section.command_list.ResolveCommandList()->commands;
+		for (size_t i = 2; i + 1 < commands.size(); ++i) {
+			auto *run = dynamic_cast<RunCustomShaderCommand*>(commands[i].get());
+			if (!run || run->custom_shader != &applier->second)
+				continue;
+			auto *input = dynamic_cast<ResourceCopyOperation*>(commands[i - 2].get());
+			auto *output = dynamic_cast<ResourceCopyOperation*>(commands[i - 1].get());
+			auto *copy = dynamic_cast<ResourceCopyOperation*>(commands[i + 1].get());
+			if (!input || !output || !copy || input->dst.type != Type::SHADER_RESOURCE || input->dst.shader_type != L'c' ||
+					output->dst.type != Type::UNORDERED_ACCESS_VIEW || output->dst.shader_type != L'c' ||
+					copy->options != ResourceCopyOptions::COPY || output->options != ResourceCopyOptions::REFERENCE)
+				continue;
+			auto *source = input->StaticFileReference();
+			auto *buffer = output->src.StaticCustomResource();
+			auto *target = copy->dst.StaticCustomResource();
+			if (!source || source->override_format != DXGI_FORMAT_R32G32B32_FLOAT || source->override_stride != 12 ||
+					!buffer || buffer != copy->src.StaticCustomResource() || !target || !target->filename.empty())
+				continue;
+			auto [it, inserted] = sources.try_emplace(target, source);
+			if (!inserted && it->second != source)
+				it->second = nullptr;
+		}
+	}
+	return sources;
+}
+
 void BuildTextureOverrideDrawMaps()
 {
 	G->mTextureOverrideDrawIndexMap.clear();
 	G->mTextureOverrideDrawVertexMap.clear();
+	G->dx12_palette_meshes.reset();
+	G->dx12_palette_ranges.clear();
+	G->dx12_skin_registrations.clear();
+	if (!G->track_region_hashes && !dx12_track_rays)
+		return;
 
+	auto offset = command_list_globals.find(L"$\\wwmiv1\\vg_offset");
+	auto count = command_list_globals.find(L"$\\wwmiv1\\vg_count");
+	auto scale = command_list_globals.find(L"$\\wwmiv1\\custom_mesh_scale");
+	auto merger = customShaders.find(L"customshader\\wwmiv1\\skeletonmerger");
+	PaletteDeclaration::Inputs inputs{
+		offset == command_list_globals.end() ? nullptr : &offset->second,
+		count == command_list_globals.end() ? nullptr : &count->second,
+		scale == command_list_globals.end() ? nullptr : &scale->second,
+		merger == customShaders.end() ? nullptr : &merger->second,
+	};
+	bool palettes = dx12_track_rays && inputs.offset && inputs.count;
+	std::map<std::wstring_view, UINT> owners;
+	std::unordered_map<const CustomResource*, const CustomResource*> rest_positions;
+	if (palettes && dx12_track_ray_meshes) {
+		G->dx12_palette_meshes = std::make_shared<PaletteMeshCache>();
+		rest_positions = shape_key_sources();
+	}
 	for (auto& pair : G->mTextureOverrideMap)
 	{
 		uint32_t hash = pair.first;
@@ -5668,6 +6109,26 @@ void BuildTextureOverrideDrawMaps()
 		{
 			if (ov.match_index_count.op == FuzzyMatchOp::EQUAL && ov.match_index_count.rhs_type1 == FuzzyMatchOperandType::VALUE) {
 				G->mTextureOverrideDrawIndexMap[ov.match_index_count.val].emplace_back(TextureOverrideFuzzyMatch{ hash, const_cast<TextureOverride*>(&ov) });
+				PaletteDeclaration range{};
+				PaletteDeclaration::Files files;
+				if (palettes && CommandListPaletteRange(&ov.command_list, inputs, range, files)) {
+					const auto &name = ini_sections.at(ov.ini_section).ini_namespace;
+					range.owner = owners.try_emplace(name, UINT(owners.size() + 1)).first->second;
+					if (dx12_track_ray_meshes) {
+						if (auto registration = wwmi_registration(ov.command_list, name, range); registration && (!range.runs.empty() || (range.skip_when_empty && range.skip_only)))
+							range.registration = &G->dx12_skin_registrations.try_emplace(range.owner, *registration).first->second;
+					}
+					auto &stored = G->dx12_palette_ranges.emplace(&ov, std::move(range)).first->second;
+					if (dx12_track_ray_meshes && (!stored.runs.empty() || stored.skip_only) && files.indices && !files.streams.empty()) {
+						stored.index_file = files.indices;
+						for (auto &[slot, stream] : files.streams) {
+							auto position = rest_positions.find(stream);
+							if (position != rest_positions.end() && position->second)
+								stream = position->second;
+						}
+						G->dx12_palette_meshes->meshes[files.indices].sections.push_back({&stored, std::move(files), name});
+					}
+				}
 				continue;
 			}
 			if (ov.match_vertex_count.op == FuzzyMatchOp::EQUAL && ov.match_vertex_count.rhs_type1 == FuzzyMatchOperandType::VALUE) {
@@ -5675,6 +6136,76 @@ void BuildTextureOverrideDrawMaps()
 				continue;
 			}
 		}
+	}
+	if (!G->dx12_skin_registrations.empty()) {
+		// Prefer the unique drawn mesh for a skip-only section. Standalone
+		// skips can provide their own streams without issuing a draw.
+		std::unordered_map<UINT, const PaletteDeclaration*> sources;
+		for (auto &[key, range] : G->dx12_palette_ranges) {
+			const auto &commands = key->command_list.commands;
+			if (!range.registration && (range.index_file || range.skip_only) && !commands.empty()) {
+				auto owner = G->dx12_skin_registrations.find(range.owner);
+				if (owner != G->dx12_skin_registrations.end()) {
+					auto *branch = wwmi_enabled_branch(commands.back().get(), owner->second.enabled);
+					if (branch) {
+						CommandListSkinSection(branch->true_commands_pre.get(), ini_sections.at(key->ini_section).ini_namespace, range);
+						if (range.skip_only ? range.skip_when_empty : range.index_file != nullptr)
+							range.registration = &owner->second;
+					}
+				}
+			}
+			if (!range.registration || !range.index_file || range.skip_only)
+				continue;
+			auto [it, inserted] = sources.try_emplace(range.owner, &range);
+			if (!inserted && it->second && it->second->index_file != range.index_file)
+				it->second = nullptr;
+		}
+		for (auto &[key, range] : G->dx12_palette_ranges)
+			if (range.registration && range.skip_only)
+				range.skip_source = sources[range.owner];
+		auto registration_for = [&](const TextureOverride &ov) -> PaletteDeclaration::Registration* {
+			auto section = ini_sections.find(ov.ini_section);
+			if (section == ini_sections.end())
+				return nullptr;
+			auto owner = owners.find(section->second.ini_namespace);
+			if (owner == owners.end())
+				return nullptr;
+			auto it = G->dx12_skin_registrations.find(owner->second);
+			return it == G->dx12_skin_registrations.end() ? nullptr : &it->second;
+		};
+		for (const auto &filter : G->mFuzzyTextureOverrides) {
+			const auto &ov = *filter->texture_override;
+			if (!filter->matches_tex2d || ov.filter_index == FLT_MAX || !ov.iterations.empty() ||
+					ov.match_vertex_count.op != FuzzyMatchOp::ALWAYS || ov.match_first_vertex.op != FuzzyMatchOp::ALWAYS ||
+					ov.match_instance_count.op != FuzzyMatchOp::ALWAYS || ov.match_first_instance.op != FuzzyMatchOp::ALWAYS)
+				continue;
+			if (auto *registration = registration_for(ov))
+				registration->filters.push_back(filter.get());
+		}
+		for (auto &[hash, list] : G->mTextureOverrideMap) {
+			// Keep the importer's priority order within each mesh owner.
+			std::unordered_set<PaletteDeclaration::Registration*> unsupported;
+			for (auto &ov : list) {
+				auto *registration = registration_for(ov);
+				if (!registration || unsupported.contains(registration))
+					continue;
+				auto texture = PaletteDeclaration::Texture::FromOverride(ov, registration->detected);
+				if (!texture) {
+					registration->textures.erase(hash);
+					unsupported.insert(registration);
+					continue;
+				}
+				auto [rule, inserted] = registration->textures.try_emplace(hash, std::move(*texture));
+				if (!inserted)
+					std::ranges::move(texture->choices, std::back_inserter(rule->second.choices));
+			}
+		}
+	}
+	if (Dx12RasterLog::enabled) {
+		for (const auto &[hash, list] : G->mTextureOverrideMap)
+			for (const auto &ov : list)
+				if (auto it = G->dx12_palette_ranges.find(&ov); it != G->dx12_palette_ranges.end())
+					Dx12TraceRasterSection(ov, ini_section_path(ini_sections.at(ov.ini_section)), hash, it->second);
 	}
 }
 
@@ -5833,6 +6364,14 @@ void LoadConfigFile(bool parallel_shaders)
 
 	// Reuse exact file names from this load's directory enumeration only.
 	std::unordered_set<wstring> included_files;
+	// Heap tracking must be configured before deferred includes load on the first Present.
+	const bool ray_profile = std::ranges::any_of(GetIniStringMultipleKeys(L"Include", L"include"), [](const auto &file) {
+		const auto importer = std::filesystem::path(file).lexically_normal().parent_path();
+		if (_wcsicmp(importer.parent_path().filename().c_str(), L"Core"))
+			return false;
+		const auto name = importer.filename();
+		return !_wcsicmp(name.c_str(), L"WWMI") || !_wcsicmp(name.c_str(), L"ZZMI");
+	});
 	const bool load_includes = G->gConfigInitialized || !G->gSkipEarlyIncludesLoad;
 	if (load_includes) {
 		ParseIncludedIniFiles(included_files);
@@ -5929,6 +6468,34 @@ void LoadConfigFile(bool parallel_shaders)
 	read_threshold(L"unified_shader_min_margin", candidate_policy.min_margin);
 	G->dx12_dump_hashes = GetIniBool(L"Hunting", L"dx12_dump_hashes", false, NULL);
 	Dx12ConfigureHashCollection(G->dx12_dump_hashes, gLogDebug);
+	bool ray_setting;
+	const int ray_mode = GetIniValue<int>(L"Rendering", L"dx12_ray_tracing", ray_profile ? 2 : 0, &ray_setting, true,
+		[](const wchar_t *section, const wchar_t *key, const wstring &value, int &mode, bool warn, const wstring *ns) {
+			if (value == L"2") {
+				mode = 2;
+				return true;
+			}
+			bool enabled;
+			if (!ParseBoolValue(section, key, value, enabled, warn, ns))
+				return false;
+			mode = enabled;
+			return true;
+		}, LogIniInt);
+	const bool runtime = ray_mode != 0;
+	const bool trace = GetIniBool(L"Hunting", L"dx12_trace_rays", false, nullptr);
+	const bool trace_meshes = trace && GetIniBool(L"Hunting", L"dx12_trace_ray_meshes", false, nullptr);
+	const bool allow_overrides = runtime || (!ray_setting && trace_meshes);
+	Dx12ConfigureRayTrace({
+		.automatic = ray_mode == 2,
+		.trace = trace,
+		.trace_meshes = trace_meshes,
+		.visibility = allow_overrides && GetIniBool(L"Hunting", L"dx12_ray_visibility", runtime, nullptr),
+		.materials = allow_overrides && GetIniBool(L"Hunting", L"dx12_ray_materials", runtime, nullptr),
+		.registration = allow_overrides && GetIniBool(L"Hunting", L"dx12_ray_registration", runtime, nullptr),
+		.raster = allow_overrides && GetIniBool(L"Hunting", L"dx12_ray_raster", runtime, nullptr),
+		.diagnostics = GetIniBool(L"Hunting", L"dx12_ray_diagnostics", false, nullptr),
+		.capture = GetIniBool(L"Hunting", L"dx12_ray_capture", false, nullptr),
+	});
 	G->vk_dump_hashes = GetIniBool(L"Hunting", L"vk_dump_hashes", false, NULL);
 	GetIniStringAndLog(L"Rendering", L"vk_backend", L"native", setting, MAX_PATH);
 	G->vk_native_backend = !!_wcsicmp(setting, L"d3d12");
@@ -6222,10 +6789,6 @@ void LoadConfigFile(bool parallel_shaders)
 	const auto shader_regex_settings = ParseShaderRegexSections(unified_shader, candidate_policy);
 	ParseTextureOverrideSections();
 
-	// Build match_index_cound and match_vertex_count based cache for TextureOverride's
-	if (G->track_region_hashes)
-		BuildTextureOverrideDrawMaps();
-
 	LogInfo("[Present]\n");
 	G->present_command_list.clear();
 	G->post_present_command_list.clear();
@@ -6260,6 +6823,7 @@ void LoadConfigFile(bool parallel_shaders)
 	// Every command list is parsed now, so bind flags can be resolved
 	// through chains of custom resource references:
 	PropagateDeferredBindFlags();
+	BuildTextureOverrideDrawMaps();
 
 	LogInfo("\n");
 

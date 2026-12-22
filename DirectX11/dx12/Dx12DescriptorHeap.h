@@ -1,6 +1,8 @@
 #pragma once
 
 #include <map>
+#include <memory>
+#include <atomic>
 #include <vector>
 
 #include "Dx12Common.h"
@@ -158,6 +160,16 @@ public:
 	// What each descriptor of the heap refers to, see DescriptorShadow.h.
 	// NULL for sampler heaps.
 	Dx12DescriptorSlot *mSlots;
+	std::unique_ptr<std::atomic<UINT>[]> mRayVersions;
+	std::unique_ptr<UINT16[]> mRayStrides;
+	// Bits only accumulate. Overwrites and hash collisions can add work but cannot hide another slot.
+	static constexpr UINT raw_block_size = 64;
+	static UINT64 RawResourceBit(ID3D12Resource *resource)
+	{
+		return 1ull << ((UINT64(uintptr_t(resource)) * 0x9e3779b97f4a7c15ull) >> 58);
+	}
+	std::unique_ptr<std::atomic<UINT64>[]> mRawBuffers;
+	Dx12DescriptorSlot ReadSlot(const Dx12DescriptorSlot *slot, UINT16 *stride = nullptr) const;
 
 	// Descriptors after the mCount the game asked for, that it does not
 	// know about. A mod's texture gets to a draw of the game through a

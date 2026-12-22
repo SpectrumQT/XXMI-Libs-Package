@@ -2,6 +2,7 @@
 
 #include <d3d11_1.h>
 #include <atomic>
+#include <optional>
 #include <span>
 
 #include "Dx12CommandList.h"
@@ -107,7 +108,9 @@ void Dx12FlushFastDraws(Dx12GraphicsCommandList *list);
 // which a dispatch of the game that Dx12Dispatch did not deal with then has
 // to be told of once it is on the list: it may write the game's again
 extern volatile UINT dx12_standins_live;
-void Dx12GameDispatched(Dx12GraphicsCommandList *list);
+void Dx12GameBufferWritten(ID3D12Resource *resource, UINT64 offset = 0, UINT64 bytes = 0);
+void Dx12GameBufferCleared(Dx12GraphicsCommandList *list, ID3D12Resource *resource, const Dx12DescriptorSlot &view);
+void Dx12GameDispatched(Dx12GraphicsCommandList *list, bool unknown_writes = false);
 // A bundle's dispatches write when it is executed. Dx12BundleDispatched after
 // each is recorded works out what it can write, from what the bundle set
 // itself; Dx12BundleExecuted, as the bundle is executed, has the buffers of
@@ -179,6 +182,16 @@ bool Dx12ScopeDescriptors(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT count,
 		D3D12_CPU_DESCRIPTOR_HANDLE *cpu, D3D12_GPU_DESCRIPTOR_HANDLE *gpu, ID3D12DescriptorHeap **heap);
 bool Dx12ScopeBeginPipelineChange();
 void Dx12ScopeRestorePipeline(bool compute);
+struct Dx12ResourceInfo;
+uint32_t Dx12PickTextureHash(const Dx12ResourceInfo *info, const struct PaletteDeclaration *range = nullptr);
+struct Dx12SkinPixelTable {
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> shadow;
+	D3D12_GPU_DESCRIPTOR_HANDLE bound{};
+};
+std::optional<ID3D12Resource*> Dx12SkinTexture(Dx12GraphicsCommandList *list, UINT parameter, UINT offset, class CustomResource *source,
+		D3D12_SHADER_RESOURCE_VIEW_DESC &view, Dx12SkinPixelTable &table);
+bool Dx12CanRestoreCompute(Dx12GraphicsCommandList *list);
+void Dx12RestoreCompute(Dx12GraphicsCommandList *list, ID3D12PipelineState *graphics_override = nullptr);
 ID3D11Buffer* Dx12ScopeStreamOutput();
 ID3D11Buffer* Dx12ScopeIndexBuffer(DXGI_FORMAT *format);
 struct TextureOverride;
@@ -223,19 +236,7 @@ ID3D11UnorderedAccessView* Dx12ScopeUnorderedAccess(Dx12ShaderStage stage, UINT 
 // register: a view of a buffer of ours that stands in for the game's. NULL if
 // there is nothing a mod could write.
 ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot);
-struct ModDraw {
-	UINT count, instances, start;
-	INT base_vertex;
-	UINT start_instance;
-
-	DrawCallInfo call_info(bool indexed) const
-	{
-		return {indexed ? DrawCall::DrawIndexedInstanced : DrawCall::DrawInstanced,
-			indexed ? 0 : count, indexed ? count : 0, instances, indexed ? base_vertex : start,
-			indexed ? start : 0, start_instance, nullptr, 0};
-	}
-};
-
+ShimResource *Dx12WrittenDeltas(const Dx12Ray::BufferSpan &span, UINT64 writer);
 bool Dx12CanBatchDraws();
 void Dx12ScopeDrawBatch(bool indexed, std::span<const ModDraw> draws);
 void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT base_vertex, UINT start_instance);

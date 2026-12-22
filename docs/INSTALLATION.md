@@ -90,6 +90,7 @@ You can leave **Manage XXMI DLL Config** enabled. It lets the launcher write gam
 
 - **DirectX 11** games keep their existing rendering path. To restrict the runtime to DirectX 11, set `extended_rendering = 0` under `[Rendering]` and restart the game.
 - **DirectX 12 and Vulkan** support is experimental. The default `extended_rendering = 1` detects the API the game uses. Switching APIs may require different game launch options and compatible mods. Native Vulkan requires a SPIR-V-capable `dxcompiler.dll`. If unavailable, the runtime falls back to the D3D12 backend, which requires the driver to present through a D3D12 swap chain.
+- [DirectX 12 ray tracing](dx12-ray-tracing.md) defaults to automatic tracking for direct WWMI and ZZMI imports. The guide covers startup tracking, disabling replacements and capturing diagnostic logs.
 - **Nahida Desktop integration** is off by default (`channel = 0` under `[Desktop]`). The [desktop channel](desktop-channel.md) is only needed for features such as live variable control and the Desktop overlay.
 
 ## Update the fork

@@ -8,6 +8,7 @@
 
 #include "BufferHash.h"
 #include "CmdState.h"
+#include "RayTrace.h"
 #include "TextureHash.h"
 
 class Dx12Device;
@@ -19,10 +20,12 @@ struct Dx12Transition {
 	LONG state;
 };
 
-struct Dx12IndirectConstants {
+struct Dx12IndirectSignature {
 	static const GUID key;
-	UINT64 mask;
-	bool compute;
+	D3D12_INDIRECT_ARGUMENT_TYPE action;
+	UINT stride, arguments;
+	UINT64 constants, descriptors;
+	bool writes_uav, changes_root;
 };
 
 // Wraps every kind of list that is recorded through ID3D12GraphicsCommandList:
@@ -57,6 +60,7 @@ public:
 	UINT mResets;
 
 	Dx12CmdState mState;
+	Dx12RayRecording mRays;
 
 	// What mods had this list use, see Dx12ShimPin. Kept until the list is
 	// reset: a closed list may be executed more than once.

@@ -18,6 +18,7 @@ struct DxilPatched {
 	std::span<const Dx12RawRead> raw_reads;
 	std::vector<BYTE> bytecode;
 	UINT64 srv[2] = {};
+	std::array<UINT64, 2> retained_textures{};
 	BYTE srv_dimension[128] = {};
 	UINT16 srv_buffer[128] = {};
 	UINT64 uav = 0;

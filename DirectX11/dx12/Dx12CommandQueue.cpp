@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -194,12 +195,12 @@ static void hash_on_cpu(std::vector<Upload> *uploads, bool before_lists, volatil
 
 void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists)
 {
-	// Room in front for a list of ours, see Dx12UploadHashesExecuting, and
-	// on both sides for those of Dx12TimedExecution
-	ID3D12CommandList *stack[67], **lists = stack + 2;
+	// Reserve three preparation lists and the two timestamp lists.
+	ID3D12CommandList *stack[69], **lists = stack + 4;
 	std::vector<ID3D12CommandList*> large;
 	std::vector<IUnknown*> pins, first;
 	std::vector<Dx12GraphicsCommandList*> texture_uploads;
+	std::vector<Dx12RayRecording*> skin_records;
 	std::vector<Dx12TextureUpload> on_cpu;
 	std::vector<Dx12BufferUpload> buffer_uploads, buffers_on_cpu;
 	ID3D12CommandList *upload_list = NULL;
@@ -208,6 +209,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	INT64 hash_ticks = 0;
 	size_t upload_count;
 	bool buffer_writes = false, locked;
+	bool trace = false;
 	UINT i;
 
 	if (!ppCommandLists) {
@@ -219,9 +221,9 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	if (Profiling::Spike::threshold)
 		QueryPerformanceCounter(&start);
 
-	if (NumCommandLists > ARRAYSIZE(stack) - 3) {
-		large.resize(NumCommandLists + 3);
-		lists = large.data() + 2;
+	if (NumCommandLists > ARRAYSIZE(stack) - 5) {
+		large.resize(size_t(NumCommandLists) + 5);
+		lists = large.data() + 4;
 	}
 
 	// What the mods had done for the draws of these lists comes first, and
@@ -238,6 +240,14 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		// executed later is concerned
 		Dx12GraphicsCommandList *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
 		draws += proxy->mRecordedDraws;
+		if (proxy->mRays.has_dxr)
+			Dx12RaySubmitted();
+		if (proxy->mRays.id || proxy->mRays.late_visibility || !proxy->mRays.geometry_changes.empty()) {
+			trace = true;
+			proxy->mRays.PrepareReplay();
+			if (!proxy->mRays.cache_builds.empty() || !proxy->mRays.vertex_fetches.empty())
+				skin_records.push_back(&proxy->mRays);
+		}
 		if (!proxy->mBufferWrites.empty())
 			buffer_writes = true;
 		// The list keeps what it pinned, for being executed again:
@@ -263,6 +273,9 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		}
 	}
 
+	if (!skin_records.empty())
+		Dx12RayRecording::SelectSkins(mDevice, skin_records);
+
 	InterlockedIncrement64(&dx12_stats.execute_calls);
 	InterlockedAdd64(&dx12_stats.lists_executed, NumCommandLists);
 
@@ -281,20 +294,43 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	}
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_STATES);
+		// Committed buffers decay to COMMON between submissions, but not
+		// between lists in one ExecuteCommandLists call.
+		std::optional<std::unordered_map<ID3D12Resource*, bool>> readable;
+		if (NumCommandLists > 1 && !skin_records.empty()) {
+			readable.emplace();
+			for (auto *record : skin_records)
+				for (const auto &fetch : record->vertex_fetches)
+					if (fetch.raster && fetch.inherited_indices)
+						readable->try_emplace(fetch.inherited_indices, true);
+		}
 		for (i = 0; i < NumCommandLists; ++i) {
-			if (lists[i] == ppCommandLists[i])
+			if (lists[i] == ppCommandLists[i]) {
+				if (readable)
+					for (auto &[resource, valid] : *readable)
+						valid = false;
 				continue;
+			}
 			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
-			for (const Dx12Transition &transition : proxy->mTransitions)
+			if (readable)
+				for (auto &fetch : proxy->mRays.vertex_fetches)
+					if (fetch.raster && fetch.inherited_indices)
+						fetch.indices_readable &= readable->at(fetch.inherited_indices);
+			for (const Dx12Transition &transition : proxy->mTransitions) {
+				if (readable)
+					if (auto it = readable->find(transition.resource); it != readable->end())
+						it->second = Dx12RayRecording::VertexFetch::CanReadIndices(transition.state);
 				Dx12ApplyTransition(transition.resource, transition.subresource, transition.state, mCopyQueue);
+			}
 		}
 	}
-	locked = buffer_writes || !texture_uploads.empty();
+	locked = buffer_writes || !texture_uploads.empty() || trace;
 	if (locked)
 		Dx12QueueLock(mOrig);
+	if (buffer_writes || trace)
+		order = Dx12QueueExecutes(mOrig);
 	if (buffer_writes) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_WRITES);
-		order = Dx12QueueExecutes(mOrig);
 		for (i = 0; i < NumCommandLists; i++) {
 			if (lists[i] == ppCommandLists[i])
 				continue;
@@ -315,13 +351,58 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	}
 	hash_on_cpu(&on_cpu, true, &dx12_texture_stats.deferred_on_cpu, Dx12HashTextureUploadNow);
 	hash_on_cpu(&buffers_on_cpu, true, &dx12_buffer_stats.deferred_on_cpu, Dx12HashBufferUploadNow);
+	LARGE_INTEGER submitted = {};
+	ID3D12CommandList *scene = nullptr, *poses = nullptr;
+	std::optional<Dx12SkinDetections> detections;
+	if (trace) {
+		Dx12SkinBatch skins{pins};
+		bool prefix = true;
+		for (i = 0; i < NumCommandLists; ++i) {
+			if (lists[i] == ppCommandLists[i]) {
+				prefix = false;
+				continue;
+			}
+			auto &record = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i])->mRays;
+			record.ResolveSkinCache({mOrig, order, i, 0}, skins);
+			if (auto *prepared = record.ResolveTables(mOrig, order, i, prefix, pins))
+				scene = prepared;
+			// The private build precedes the batch. It must already have all
+			// its dependencies without relying on barriers inside the batch.
+			prefix &= !scene && record.id && record.Complete() && record.barrier_events == record.ordinal;
+		}
+		if (!skins.jobs.empty())
+			poses = skins.Prepare(mDevice, mOrig);
+		detections.emplace();
+		for (i = 0; i < NumCommandLists; ++i) {
+			if (lists[i] != ppCommandLists[i])
+				static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i])->mRays.ResolveRaster(mDevice, {mOrig, order, i, 0}, *detections, skins);
+		}
+		if (!skins.updates.empty())
+			mOrig->ExecuteCommandLists(UINT(skins.updates.size()), skins.updates.data());
+	}
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_DRIVER, L"lists", NumCommandLists);
+		auto **batch = lists;
+		if (scene)
+			*--batch = scene;
+		if (poses)
+			*--batch = poses;
 		if (upload_list)
-			lists[-1] = upload_list;
-		Dx12TimedExecution timed(mOrig, false, upload_list ? lists - 1 : lists, NumCommandLists + (upload_list ? 1 : 0));
+			*--batch = upload_list;
+		Dx12TimedExecution timed(mOrig, false, batch, NumCommandLists + UINT(lists - batch));
 		RenderTrace::Span submit("DX12.Submit", UINT64(mOrig), timed.count);
+		if (dx12_sample_rays)
+			QueryPerformanceCounter(&submitted);
 		mOrig->ExecuteCommandLists(timed.count, timed.lists);
+	}
+	if (trace) {
+		for (i = 0; i < NumCommandLists; i++) {
+			if (lists[i] == ppCommandLists[i])
+				continue;
+			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
+			if (proxy->mRays.id || !proxy->mRays.geometry_changes.empty())
+				proxy->mRays.Submit(proxy, mOrig, order, i, submitted.QuadPart);
+		}
 	}
 	std::vector<Dx12DHashRequest> requests;
 	if (track_dhash) {
@@ -364,6 +445,9 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 
 	hash_on_cpu(&on_cpu, false, &dx12_texture_stats.deferred_on_cpu, Dx12HashTextureUploadNow);
 	hash_on_cpu(&buffers_on_cpu, false, &dx12_buffer_stats.deferred_on_cpu, Dx12HashBufferUploadNow);
+
+	if (detections && !detections->owners.empty())
+		detections->Submit(mDevice);
 
 	if (!pins.empty()) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE, L"after");
@@ -518,12 +602,15 @@ void Dx12QueueSignalled(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 va
 	std::deque<QueuedSignal> &signals = queued_signals[fence];
 	while (!signals.empty() && (signals.front().value <= completed || signals.size() >= QUEUED_SIGNALS_KEPT))
 		signals.pop_front();
-	signals.push_back({ value, queue, ++queue_order });
+	UINT64 order = ++queue_order;
+	signals.push_back({ value, queue, order });
 	std::array<RecentSignal, RECENT_SIGNALS> &recent = recent_signals[queue];
 	dropped = recent.back().fence;
 	std::move_backward(recent.begin(), recent.end() - 1, recent.end());
 	recent[0] = { fence, value, queue_order };
 	ReleaseSRWLockExclusive(&fence_lock);
+	if (dx12_sample_rays)
+		Dx12TraceFence(queue, fence, value, order, true);
 
 	if (dropped)
 		dropped->Release();
@@ -549,6 +636,8 @@ HRESULT Dx12QueueWait(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 valu
 		ReleaseSRWLockExclusive(&fence_lock);
 	}
 	HRESULT hr = queue->Wait(fence, value);
+	if (SUCCEEDED(hr) && dx12_sample_rays)
+		Dx12TraceFence(queue, fence, value, order ? order : Dx12QueueExecutes(queue), false);
 	if (FAILED(hr) && order) {
 		AcquireSRWLockExclusive(&fence_lock);
 		auto found = std::find_if(queued_waits.begin(), queued_waits.end(),
@@ -681,14 +770,14 @@ static bool waits_for(ID3D12CommandQueue *queue, UINT64 order, ID3D12CommandQueu
 
 bool Dx12QueueAfter(ID3D12CommandQueue *queue, ID3D12CommandQueue *writer, UINT64 order)
 {
-	bool after = false;
-
 	if (queue == writer)
 		return true;
 
 	AcquireSRWLockShared(&fence_lock);
-	auto recent = recent_signals.find(writer);
-	if (recent != recent_signals.end()) {
+	// A fence can complete during this lookup. Test pending waits before
+	// completed signals so the transition cannot escape both checks.
+	bool after = waits_for(queue, MAXUINT64, writer, order, 0);
+	if (auto recent = recent_signals.find(writer); !after && recent != recent_signals.end()) {
 		for (const RecentSignal &signal : recent->second) {
 			if (signal.fence && signal.order > order && signal.fence->GetCompletedValue() >= signal.value) {
 				after = true;
@@ -696,8 +785,6 @@ bool Dx12QueueAfter(ID3D12CommandQueue *queue, ID3D12CommandQueue *writer, UINT6
 			}
 		}
 	}
-	if (!after)
-		after = waits_for(queue, MAXUINT64, writer, order, 0);
 	ReleaseSRWLockShared(&fence_lock);
 
 	return after;

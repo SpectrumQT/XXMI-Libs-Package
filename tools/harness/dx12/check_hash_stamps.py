@@ -25,6 +25,13 @@ def main():
             )
         return (repo / path).read_text(encoding="utf-8-sig")
 
+    queue = source("Dx12CommandQueue.cpp")
+    (build / "queue.inc").write_text(
+        source_between(queue, "struct QueuedWait {", "static void fence_destroyed(")
+        + source_between(queue, "static const QueuedSignal* queued_signal(", "// Whether the queue gets through")
+        + source_between(queue, "static bool waits_for(", "HRESULT STDMETHODCALLTYPE Dx12CommandQueue::Signal("),
+        encoding="utf-8",
+    )
     tracker = source("ResourceTracker.cpp")
     (build / "tracker.inc").write_text(
         source_between(tracker, "struct ResourceShard {", "// The resources with Evict")
@@ -60,7 +67,7 @@ def main():
     )
     results = [
         subprocess.run([build / "hash_stamps.exe", case], cwd=build).returncode
-        for case in ("va", "texture", "padded", "dred", "dred-overlap-va", "dred-overlap-serial")
+        for case in ("fence", "va", "texture", "padded", "dred", "dred-overlap-va", "dred-overlap-serial")
     ]
     return int(any(results))
 

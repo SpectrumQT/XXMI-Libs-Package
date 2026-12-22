@@ -1,8 +1,15 @@
 #pragma once
 
 #include <atomic>
+#include <shared_mutex>
 
 #include "Dx12Common.h"
+#include "RayMesh.h"
+
+namespace Dx12Ray {
+struct ScenePool;
+struct SceneDevice;
+}
 
 class Dx12Device final : public ID3D12Device14
 {
@@ -18,6 +25,13 @@ public:
 	bool mTied;
 	// Draws of the game's lists executed on any queue of the device
 	std::atomic<uint64_t> mSubmittedDraws{0};
+	// Independent descriptor writes may overlap. Ray table snapshots need
+	// the shadow metadata and the CPU mirror from the same publication.
+	std::shared_mutex mRayDescriptors;
+	Dx12Ray::History mRayHistory;
+	Dx12Ray::GeometryHistory mRayGeometry;
+	std::atomic<std::shared_ptr<Dx12Ray::ScenePool>> mRayPool;
+	Dx12Ray::SceneDevice RayScene();
 
 	Dx12Device(ID3D12Device *orig);
 	// See Dx12KeepGone

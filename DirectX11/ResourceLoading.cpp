@@ -1908,7 +1908,7 @@ ID3D11Resource *CustomResource::LoadFile(ID3D11Device *device, bool buffer, bool
 		file_buffer = std::make_unique<FileShaderBuffer>(file.identity, desc);
 	auto register_file = [&](ID3D11Resource *resource) {
 		TrackResourceAllocation(resource, ResourceOrigin::File);
-		if (read_only && dx12_shim && device == dx12_shim->shim_device && ShimNative())
+		if (read_only && dx12_shim && device == dx12_shim->shim_device)
 			ShimResourceOf(resource)->read_only_file = true;
 	};
 	const bool detect_srgb = loader == ResourceLoader::WIC && key.color_space == CustomColorSpace::DEFAULT

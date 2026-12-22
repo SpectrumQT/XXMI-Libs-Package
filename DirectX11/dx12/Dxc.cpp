@@ -539,14 +539,14 @@ bool Dx12DxcSpirvAvailable()
 	return available;
 }
 
-bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **reflection)
+bool Dx12DxcReflect(const void *bytecode, size_t size, REFIID iid, void **reflection)
 {
 	ShaderStats::Timer timer(ShaderStats::reflect);
 	DxcBuffer buffer = { bytecode, size, DXC_CP_ACP };
 	ComPtr<IDxcUtils> utils;
 	*reflection = NULL;
 	return Dx12DxcAvailable() && SUCCEEDED(create_instance(CLSID_DxcUtils, IID_PPV_ARGS(&utils)))
-		&& SUCCEEDED(utils->CreateReflection(&buffer, IID_PPV_ARGS(reflection))) && *reflection;
+		&& SUCCEEDED(utils->CreateReflection(&buffer, iid, reflection)) && *reflection;
 }
 
 // -----------------------------------------------------------------------------

@@ -161,11 +161,6 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateMetaCommand(REFGUID CommandId, UINT 
 	return mOrig->CreateMetaCommand(CommandId, NodeMask, pCreationParametersData, CreationParametersDataSizeInBytes, riid, ppMetaCommand);
 }
 
-HRESULT STDMETHODCALLTYPE Dx12Device::CreateStateObject(const D3D12_STATE_OBJECT_DESC *pDesc, REFIID riid, void **ppStateObject)
-{
-	return mOrig->CreateStateObject(pDesc, riid, ppStateObject);
-}
-
 void STDMETHODCALLTYPE Dx12Device::GetRaytracingAccelerationStructurePrebuildInfo(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *pDesc, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *pInfo)
 {
 	mOrig->GetRaytracingAccelerationStructurePrebuildInfo(pDesc, pInfo);
@@ -179,11 +174,6 @@ D3D12_DRIVER_MATCHING_IDENTIFIER_STATUS STDMETHODCALLTYPE Dx12Device::CheckDrive
 HRESULT STDMETHODCALLTYPE Dx12Device::SetBackgroundProcessingMode(D3D12_BACKGROUND_PROCESSING_MODE Mode, D3D12_MEASUREMENTS_ACTION MeasurementsAction, HANDLE hEventToSignalUponCompletion, BOOL *pbFurtherMeasurementsDesired)
 {
 	return mOrig->SetBackgroundProcessingMode(Mode, MeasurementsAction, hEventToSignalUponCompletion, pbFurtherMeasurementsDesired);
-}
-
-HRESULT STDMETHODCALLTYPE Dx12Device::AddToStateObject(const D3D12_STATE_OBJECT_DESC *pAddition, ID3D12StateObject *pStateObjectToGrowFrom, REFIID riid, void **ppNewStateObject)
-{
-	return mOrig->AddToStateObject(pAddition, pStateObjectToGrowFrom, riid, ppNewStateObject);
 }
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateProtectedResourceSession1(const D3D12_PROTECTED_RESOURCE_SESSION_DESC1 *pDesc, REFIID riid, void **ppSession)

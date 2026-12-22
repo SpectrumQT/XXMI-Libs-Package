@@ -7,9 +7,8 @@
 // With the heap and slot encoded in the CPU handles the game uses, keeping the
 // records up to date takes no searching.
 //
-// Records are written by whichever thread the game writes the descriptor on
-// and read without a lock, like the descriptors themselves: the game already
-// has to keep a slot still while a draw uses it.
+// GPU handles identify slots, not immutable values. Use ReadSlot to
+// snapshot a descriptor and its stride when a ray scan can overlap writes.
 
 enum Dx12ViewKind : UINT8 {
 	DX12_VIEW_NONE,
@@ -24,7 +23,7 @@ struct Dx12DescriptorSlot {
 	// A key for ResourceTracker.h, the resource may be gone. NULL for a
 	// CBV, which is created from an address.
 	ID3D12Resource *resource;
-	// CBV: GPU virtual address. Buffer SRV/UAV: first element.
+	// CBV and acceleration structure SRV: GPU virtual address. Buffer SRV/UAV: first element.
 	union {
 		UINT64 offset;
 		struct { UINT16 first_mip, min_mip; UINT component_mapping; } texture;
@@ -37,21 +36,27 @@ struct Dx12DescriptorSlot {
 	UINT8 kind;
 	// D3D12_SRV_DIMENSION, D3D12_UAV_DIMENSION, ... depending on kind
 	UINT8 dimension;
+
+	bool IsRawBuffer() const
+	{
+		return kind == DX12_VIEW_SRV && dimension == D3D12_SRV_DIMENSION_BUFFER &&
+			format == DXGI_FORMAT_R32_TYPELESS && resource && !offset;
+	}
 };
 
 #ifdef _WIN64
 
-// Returns the records of count descriptors starting at a handle the game got
-// from a heap proxy, or NULL.
-static inline Dx12DescriptorSlot* Dx12SlotsFromCpuHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT count)
+static inline Dx12DescriptorHeap* Dx12HeapFromCpuHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle)
 {
-	Dx12DescriptorHeap *heap;
-	UINT64 slot;
-
 	if ((handle.ptr >> DX12_HEAP_TAG_SHIFT) != DX12_HEAP_HANDLE_TAG)
 		return NULL;
+	return dx12_heap_proxies[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)];
+}
 
-	heap = dx12_heap_proxies[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)];
+static inline Dx12DescriptorSlot* Dx12SlotsFromCpuHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT count)
+{
+	UINT64 slot;
+	auto *heap = Dx12HeapFromCpuHandle(handle);
 	if (!heap || !heap->mSlots)
 		return NULL;
 
@@ -65,12 +70,7 @@ static inline Dx12DescriptorSlot* Dx12SlotsFromCpuHandle(D3D12_CPU_DESCRIPTOR_HA
 // The handle a number of descriptors after one the game got from a heap proxy
 static inline D3D12_CPU_DESCRIPTOR_HANDLE Dx12AdvanceCpuHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT descriptors)
 {
-	Dx12DescriptorHeap *heap;
-
-	if ((handle.ptr >> DX12_HEAP_TAG_SHIFT) != DX12_HEAP_HANDLE_TAG)
-		return handle;
-
-	heap = dx12_heap_proxies[(handle.ptr >> DX12_HEAP_OFFSET_BITS) & ((1 << DX12_HEAP_INDEX_BITS) - 1)];
+	auto *heap = Dx12HeapFromCpuHandle(handle);
 	if (heap)
 		handle.ptr += (SIZE_T)descriptors * heap->mIncrement;
 	return handle;

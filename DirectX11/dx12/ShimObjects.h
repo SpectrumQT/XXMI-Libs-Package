@@ -320,6 +320,9 @@ class ShimTexture2D final : public ShimResourceObject<ID3D11Texture2D>
 {
 public:
 	D3D11_TEXTURE2D_DESC mDesc;
+	UINT64 ray_id = 0;
+	UINT64 ray_version = 0;
+	std::weak_ptr<struct Dx12RayTexture> ray_texture;
 	ID3D12Resource *dhash_source = nullptr;
 	UINT64 dhash_serial = 0;
 	bool dhash_placed = false;

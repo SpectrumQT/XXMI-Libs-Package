@@ -61,11 +61,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveQueryData(ID3D12QueryHeap
 	mOrig->ResolveQueryData(pQueryHeap, Type, StartIndex, NumQueries, pDestinationBuffer, AlignedDestinationBufferOffset);
 }
 
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPredication(ID3D12Resource *pBuffer, UINT64 AlignedBufferOffset, D3D12_PREDICATION_OP Operation)
-{
-	mOrig->SetPredication(pBuffer, AlignedBufferOffset, Operation);
-}
-
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetMarker(UINT Metadata, const void *pData, UINT Size)
 {
 	mOrig->SetMarker(Metadata, pData, Size);
@@ -136,11 +131,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::EmitRaytracingAccelerationStruct
 	mOrig->EmitRaytracingAccelerationStructurePostbuildInfo(pDesc, NumSourceAccelerationStructures, pSourceAccelerationStructureData);
 }
 
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyRaytracingAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode)
-{
-	mOrig->CopyRaytracingAccelerationStructure(DestAccelerationStructureData, SourceAccelerationStructureData, Mode);
-}
-
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::RSSetShadingRate(D3D12_SHADING_RATE baseShadingRate, const D3D12_SHADING_RATE_COMBINER *combiners)
 {
 	mOrig->RSSetShadingRate(baseShadingRate, combiners);
@@ -159,11 +149,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::RSSetDepthBias(FLOAT DepthBias, 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::IASetIndexBufferStripCutValue(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE IBStripCutValue)
 {
 	mOrig->IASetIndexBufferStripCutValue(IBStripCutValue);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetProgram(const D3D12_SET_PROGRAM_DESC *pDesc)
-{
-	mOrig->SetProgram(pDesc);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchGraph(const D3D12_DISPATCH_GRAPH_DESC *pDesc)

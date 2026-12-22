@@ -22,9 +22,11 @@
 #include "Bridge.h"
 #include "BufferHash.h"
 #include "Dxc.h"
+#include "Dx12Device.h"
 #include "DxilPatch.h"
 #include "FrameDump.h"
 #include "HashDump.h"
+#include "IndexBuffer.h"
 #include "PresentPass.h"
 #include "ReadbackRing.h"
 #include "ShimContext.h"
@@ -148,23 +150,23 @@ enum PublishedKind {
 	// Apart from the same buffer bound for a draw, which has an index
 	// buffer to say how much of it counts.
 	PUBLISHED_SKIN_BUFFER,
+	PUBLISHED_WRITTEN_RANGE,
 };
 
 struct PublishedKey {
 	ID3D12Resource *resource;
 	UINT64 offset;
 	UINT kind;
+	UINT width = 0;
 
-	bool operator==(const PublishedKey &other) const
-	{
-		return resource == other.resource && offset == other.offset && kind == other.kind;
-	}
+	bool operator==(const PublishedKey &) const = default;
 };
 
 struct PublishedKeyHash {
 	size_t operator()(const PublishedKey &key) const
 	{
-		return (size_t)(((UINT64)(uintptr_t)key.resource ^ (key.offset * 0x9e3779b97f4a7c15ull) ^ key.kind) * 0xff51afd7ed558ccdull >> 17);
+		return (size_t)(((UINT64)(uintptr_t)key.resource ^ (key.offset * 0x9e3779b97f4a7c15ull) ^ key.kind ^
+			(UINT64(key.width) << 32)) * 0xff51afd7ed558ccdull >> 17);
 	}
 };
 
@@ -217,6 +219,10 @@ struct Published {
 };
 
 static std::unordered_map<PublishedKey, Published, PublishedKeyHash> published;
+// Only successfully written, disjoint native intervals are eligible for a draw.
+static std::unordered_map<ID3D12Resource*, std::map<UINT64, Published*>> written_ranges;
+static volatile LONG64 written_filter[64];
+static UINT skin_filter_bit(UINT64 va);
 // Counts configurations, as which of the hashes a resource could have had
 // under D3D11 is the one to use depends on what the mods ask for
 // Read by the threads recording without the lock, see draw_is_boring
@@ -358,8 +364,11 @@ static ID3D11Resource* new_game_texture(const Dx12ResourceInfo *info, D3D11_TEXT
 // the one the game's D3D11 renderer would have produced. Failing that, with
 // match_lower_mip_textures, that of the texture this is a copy of without its
 // top mip levels, which a copy has the data hash of (propagate_hash).
-static uint32_t pick_texture_hash(const Dx12ResourceInfo *info)
+uint32_t Dx12PickTextureHash(const Dx12ResourceInfo *info, const PaletteDeclaration *range)
 {
+	auto matches = [&](uint32_t hash) {
+		return range ? range->registration->textures.contains(hash) : G->mTextureOverrideMap.contains(hash);
+	};
 	D3D11_TEXTURE2D_DESC desc, origins[LOWER_MIP_TEXTURE_ORIGINS];
 	uint32_t hash, first = 0;
 	UINT levels, count, o;
@@ -367,7 +376,7 @@ static uint32_t pick_texture_hash(const Dx12ResourceInfo *info)
 
 	for (rule = 0; rule < DX12_FORMAT_RULE_COUNT; rule++) {
 		hash = Dx12TextureHash(info, (Dx12FormatRule)rule);
-		if (G->mTextureOverrideMap.count(hash))
+		if (matches(hash))
 			return hash;
 		if (!rule)
 			first = hash;
@@ -381,7 +390,7 @@ static uint32_t pick_texture_hash(const Dx12ResourceInfo *info)
 			count = LowerMipTextureOrigins(&desc, levels, origins);
 			for (o = 0; o < count; o++) {
 				hash = CalcTexture2DDescHash(info->data_hash, &origins[o]);
-				if (G->mTextureOverrideMap.count(hash))
+				if (matches(hash))
 					return hash;
 			}
 		}
@@ -1107,7 +1116,7 @@ static Published* publish_resource(ID3D12Resource *resource)
 		// been made empty.
 		// Hash 0 matches no [TextureOverride] by hash.
 		set_resource_hash(entry->resource, dimension,
-			info.hash_pending && !info.has_data_hash ? 0 : pick_texture_hash(&info),
+			info.hash_pending && !info.has_data_hash ? 0 : Dx12PickTextureHash(&info),
 			info.has_data_hash ? info.data_hash : 0, &desc2d);
 	} else if (dimension == D3D11_RESOURCE_DIMENSION_BUFFER && (info.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
 	    && info.desc.Width <= UINT_MAX) {
@@ -1746,7 +1755,7 @@ static void forget_unused_published()
 				auto *memo = published_memo(i->first.resource);
 				if (memo->entry == &i->second)
 					*memo = {};
-			} else {
+			} else if (i->first.kind != PUBLISHED_WRITTEN_RANGE) {
 				++buffer_cache_generation(i->first.resource);
 			}
 			release_published(&i->second);
@@ -1767,6 +1776,15 @@ struct ChangedParameter {
 	UINT size;
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu;
 	D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> shadow;
+	UINT modified = 0;
+
+	D3D12_CPU_DESCRIPTOR_HANDLE Descriptor(UINT offset, UINT increment)
+	{
+		if (shadow && offset < 32)
+			modified |= 1u << offset;
+		return {(shadow ? shadow->GetCPUDescriptorHandleForHeapStart() : cpu).ptr + SIZE_T(offset) * increment};
+	}
 };
 
 // A dispatch of the game that skins a mesh, which the engine is shown as the
@@ -1854,6 +1872,7 @@ struct Dx12DrawScope {
 	// Bit per stage of those that is a DXIL ShaderRegex patch of the game's,
 	// and the SRVs but IniParams that each patch added
 	UINT patched_stages;
+	bool pixel_patch_only;
 	UINT64 patched_srvs[DX12_STAGE_COUNT][2];
 	// A mod's shaders could not be given to the draw being applied
 	bool custom_failed;
@@ -1866,7 +1885,9 @@ struct Dx12DrawScope {
 
 	// What has been changed on the list and is to be put back
 	UINT vbs_changed;
-	D3D12_GPU_VIRTUAL_ADDRESS index_replacement;
+	D3D12_INDEX_BUFFER_VIEW index_replacement;
+	bool rejected_indices;
+	bool mod_draw_submitted;
 	bool topology_changed;
 	bool blend_factor_changed;
 	bool stencil_ref_changed;
@@ -1896,6 +1917,42 @@ struct Dx12DrawScope {
 
 static Dx12DrawScope *scope;
 thread_local bool dx12_skin_variable_tracking;
+
+std::optional<ID3D12Resource*> Dx12SkinTexture(Dx12GraphicsCommandList *list, UINT parameter, UINT offset, CustomResource *source,
+		D3D12_SHADER_RESOURCE_VIEW_DESC &view, Dx12SkinPixelTable &table)
+{
+	if (!dx12_shim || dx12_shim->device != list->mDevice->mOrig)
+		return std::nullopt;
+	Dx12SkinPixelTable active;
+	if (scope && scope->list == list) {
+		auto it = std::ranges::find(scope->parameters, parameter, &ChangedParameter::parameter);
+		if (it != scope->parameters.end()) {
+			if (!it->shadow || offset >= it->size || offset >= 32 || (it->modified & (1u << offset)))
+				return std::nullopt;
+			active = {it->shadow, it->gpu};
+		}
+	}
+	if (!source) {
+		table = std::move(active);
+		view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		view.Texture2D.MipLevels = 1;
+		return nullptr;
+	}
+	auto *device = dx12_shim->shim_device;
+	if (!source->filename.empty())
+		source->Substantiate(device, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_FLAG(0));
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+	if (!source->resource || source->is_null || FAILED(device->CreateShaderResourceView(source->resource, nullptr, &srv)))
+		return std::nullopt;
+	const auto *binding = ShimViewOf(srv.Get());
+	if (!binding || binding->desc12.srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+			!Dx12ShimUseOnGameList(binding->resource, list))
+		return std::nullopt;
+	table = std::move(active);
+	view = binding->desc12.srv;
+	return binding->resource->resource;
+}
 
 void Dx12NoteSkinVariableWrite(float *value)
 {
@@ -2055,20 +2112,86 @@ void Dx12SamplerBindingIgnored(const wchar_t *ini_line)
 		Dx12DumpNote("*** A mod binds a sampler (%S) that this draw cannot replace yet. Ignored.\n", ini_line);
 }
 
-// The buffers Dx12ScopeWrittenBuffer gave out for the dispatch being prepared
-static std::vector<Published*> standins_pending;
+struct WrittenView {
+	UINT64 offset = 0;
+	UINT bytes = 0;
+
+	static WrittenView From(const Dx12DescriptorSlot &view)
+	{
+		if (!view.resource || view.kind != DX12_VIEW_UAV || view.dimension != D3D12_UAV_DIMENSION_BUFFER ||
+				!view.size || view.format == DXGI_FORMAT_R32_TYPELESS)
+			return {};
+		const UINT stride = dxgi_format_size((DXGI_FORMAT)view.format);
+		if (!stride || view.size > UINT_MAX / stride || view.offset > UINT64_MAX / stride - view.size)
+			return {};
+		return {view.offset * stride, view.size * stride};
+	}
+};
+
+static void invalidate_ranges(ID3D12Resource *resource, WrittenView view, UINT64 preserved_scope, Published *reused = nullptr)
+{
+	auto found = written_ranges.find(resource);
+	if (found == written_ranges.end())
+		return;
+	auto &ranges = found->second;
+	auto it = ranges.lower_bound(view.offset);
+	if (it != ranges.begin()) {
+		auto prev = std::prev(it);
+		if (prev->first + prev->second->bytes > view.offset)
+			it = prev;
+	}
+	while (it != ranges.end() && (!view.bytes || it->first < view.offset + view.bytes)) {
+		if (it->second == reused || it->second->standin_scope == preserved_scope) {
+			++it;
+		} else {
+			release_standin(it->second);
+			it = ranges.erase(it);
+		}
+	}
+	if (ranges.empty())
+		written_ranges.erase(found);
+}
+
+struct PendingStandin {
+	Published *entry;
+	ID3D12Resource *resource;
+	WrittenView view;
+	UINT64 address;
+};
+static std::vector<PendingStandin> standins_pending;
 // Counts the scopes opened, to tell whether a mod wrote in the current one
 static UINT64 scope_serial;
 
 void Dx12ScopeDispatched(bool recorded)
 {
-	for (Published *entry : standins_pending) {
-		if (!recorded)
+	for (auto [entry, resource, view, address] : standins_pending) {
+		const bool valid = recorded && std::ranges::none_of(standins_pending, [&](const PendingStandin &other) {
+			return other.resource == resource && other.entry != entry &&
+				view.offset < other.view.offset + other.view.bytes && other.view.offset < view.offset + view.bytes;
+		});
+		invalidate_ranges(resource, view, 0, valid ? entry : nullptr);
+		if (entry->bytes)
+			published.at({resource, 0, PUBLISHED_RESOURCE}).standin_valid = false;
+		if (!valid) {
+			if (entry->bytes)
+				release_standin(entry);
 			continue;
+		}
+		if (entry->bytes)
+			written_ranges[resource].emplace(view.offset, entry);
+		const UINT bit = skin_filter_bit(UINT64(resource));
+		InterlockedOr64(&written_filter[bit >> 6], 1ll << (bit & 63));
 		entry->standin_valid = true;
 		entry->standin_drawn = false;
 		entry->standin_frame = G->frame_no;
 		entry->standin_scope = scope_serial;
+		if (scope->list->mRays.TracksCommands() && dx12_track_ray_meshes && scope->compute && !scope->list->mBundle &&
+				!scope->list->mRays.predicated && view.bytes % 24 == 0) {
+			auto &writes = scope->list->mRays.written_deltas;
+			const Dx12Ray::BufferSpan span{{entry->standin_serial, address}, view.bytes};
+			if (writes.size() < 4096 || writes.contains(span))
+				writes[span] = {scope_serial, Dx12ShimPendingFence()};
+		}
 	}
 	standins_pending.clear();
 	stats.mod_dispatches += recorded;
@@ -2276,7 +2399,33 @@ static Published* publish_register(Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE
 	if (!scope->signature || !Dx12ResolveRegister(&scope->list->mState, scope->signature, stage, type, slot, view)
 	    || view->kind != kind || !view->resource)
 		return NULL;
-	return publish_resource(view->resource);
+	auto *whole = publish_resource(view->resource);
+	if (!whole || stage != DX12_STAGE_CS || type != D3D12_DESCRIPTOR_RANGE_TYPE_UAV ||
+			whole->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+		return whole;
+	const auto range = WrittenView::From(*view);
+	const auto width = whole->desc.Width;
+	if (!range.bytes || range.bytes >= width || range.offset > width - range.bytes ||
+			(width <= UINT_MAX && G->mTextureOverrideMap.count(pick_written_buffer_hash(width))))
+		return whole;
+	const UINT hash = pick_written_buffer_hash(range.bytes);
+	if (!G->mTextureOverrideMap.count(hash))
+		return whole;
+
+	auto &entry = published[{view->resource, range.offset, PUBLISHED_WRITTEN_RANGE, range.bytes}];
+	entry.frame = dx12_frame;
+	if (!entry.resource || memcmp(&entry.desc, &whole->desc, sizeof(entry.desc))) {
+		release_published(&entry);
+		entry.desc = whole->desc;
+		entry.bytes = range.bytes;
+		entry.resource = new_game_buffer(&entry.desc, range.bytes, bind_flags(&entry.desc));
+		entry.config = 0;
+	}
+	if (entry.config != config_generation) {
+		set_resource_hash(entry.resource, D3D11_RESOURCE_DIMENSION_BUFFER, hash, 0, nullptr);
+		entry.config = config_generation;
+	}
+	return &entry;
 }
 
 static bool srv_may_be_declared(const Dx12ShaderInfo *shader, UINT slot)
@@ -2311,9 +2460,11 @@ static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12Descri
 	}
 	// A volatile descriptor can be rewritten while the scope is open.
 	const Dx12DescriptorSlot *descriptor = scope->pixel_srvs[slot];
-	if (!descriptor || descriptor->kind != DX12_VIEW_SRV || !descriptor->resource)
+	if (!descriptor)
 		return NULL;
-	*view = *descriptor;
+	*view = scope->list->mState.view_heap->ReadSlot(descriptor);
+	if (view->kind != DX12_VIEW_SRV || !view->resource)
+		return NULL;
 	return publish_resource(view->resource);
 }
 
@@ -2343,14 +2494,15 @@ bool Dx12MaterialDescriptorsCurrent(UINT slots)
 	slots &= scope->pixel_srvs_located;
 	unsigned long slot;
 	for (; _BitScanForward(&slot, slots); slots &= slots - 1) {
-		const auto *view = scope->pixel_srvs[slot];
-		if (!view)
+		const auto *descriptor = scope->pixel_srvs[slot];
+		if (!descriptor)
 			continue;
 		if (!(scope->material_srvs_checked & (1u << slot)))
 			return false;
 		const auto &saved = scope->material_srvs[slot];
-		if (view->kind != DX12_VIEW_SRV || saved.resource != view->resource || saved.format != view->format ||
-		    saved.dimension != view->dimension)
+		const auto view = scope->list->mState.view_heap->ReadSlot(descriptor);
+		if (view.kind != DX12_VIEW_SRV || saved.resource != view.resource || saved.format != view.format ||
+		    saved.dimension != view.dimension)
 			return false;
 	}
 	return true;
@@ -2569,14 +2721,13 @@ ID3D11UnorderedAccessView* Dx12ScopeUnorderedAccess(Dx12ShaderStage stage, UINT 
 // clear, or the mesh of a mod that is switched off, or another mesh that got
 // the buffer. What ours holds is not drawn with from then until a mod writes
 // it again, cleared first. That goes for every dispatch of the game, also the
-// ones no mod has a section for (Dx12GameDispatched). Writes of the game that
-// are not dispatches are not seen: a copy, a clear of the view, an indirect
-// dispatch.
+// ones no mod has a section for (Dx12GameDispatched). Copies and UAV clears
+// also invalidate the affected ranges.
 
 static UINT standin_bytes(const Published *entry)
 {
 	TextureOverrideMatches matches;
-	UINT bytes = (UINT)entry->desc.Width;
+	UINT bytes = entry->bytes ? UINT(entry->bytes) : UINT(entry->desc.Width);
 
 	find_texture_overrides_for_resource(entry->resource, &matches, NULL);
 	for (TextureOverride *texture_override : matches) {
@@ -2600,7 +2751,7 @@ ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot)
 	if (!scope || !scope->compute || scope->skin)
 		return NULL;
 	entry = publish_register(DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, slot, &view);
-	if (!entry || entry->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || entry->desc.Width > UINT_MAX)
+	if (!entry || entry->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
 		return NULL;
 	if (!Dx12GetResourceInfo(view.resource, &info))
 		return NULL;
@@ -2608,13 +2759,12 @@ ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot)
 	if (entry->standin_serial != info.serial)
 		entry->standin_valid = false;
 	entry->standin_serial = info.serial;
-	// Typed views of the whole buffer are what can be made again on a
-	// buffer of another size
-	element = dxgi_format_size((DXGI_FORMAT)view.format);
-	if (view.dimension != D3D12_UAV_DIMENSION_BUFFER || !element || view.offset || (UINT64)view.size * element != entry->desc.Width) {
-		Dx12ScopeUnsupported("to write a buffer of the game through a view that is not a typed one of all of it");
+	const auto range = WrittenView::From(view);
+	if (!range.bytes || (!entry->bytes && (range.offset || range.bytes != entry->desc.Width))) {
+		Dx12ScopeUnsupported("to write a buffer without a whole typed view or a matching range override");
 		return NULL;
 	}
+	element = range.bytes / view.size;
 
 	bytes = standin_bytes(entry);
 	desc.ByteWidth = bytes;
@@ -2660,7 +2810,7 @@ ID3D11UnorderedAccessView* Dx12ScopeWrittenBuffer(UINT slot)
 		entry->standin_drawn = false;
 		entry->standin_frame = G->frame_no;
 	}
-	standins_pending.push_back(entry);
+	standins_pending.push_back({entry, view.resource, range, info.va + range.offset});
 	return entry->standin_uav;
 }
 
@@ -2670,10 +2820,15 @@ static void forget_standins(UINT64 written_scope)
 		if (entry.second.standin_scope != written_scope)
 			entry.second.standin_valid = false;
 	}
+	for (auto it = written_ranges.begin(); it != written_ranges.end();) {
+		auto *resource = it++->first;
+		invalidate_ranges(resource, {}, written_scope);
+	}
 }
 
-static void forget_standin(ID3D12Resource *resource, UINT64 written_scope)
+static void forget_standin(ID3D12Resource *resource, UINT64 written_scope, WrittenView view = {})
 {
+	invalidate_ranges(resource, view, written_scope);
 	auto found = published.find({ resource, 0, PUBLISHED_RESOURCE });
 	if (found != published.end() && found->second.standin && found->second.standin_scope != written_scope)
 		found->second.standin_valid = false;
@@ -2707,7 +2862,7 @@ static bool dispatch_writes(Dx12GraphicsCommandList *list, bool own_state, Writt
 		resource = view.resource;
 		if (!resource && (!view.offset || !Dx12FindBuffer(view.offset, &resource, &offset)))
 			continue;
-		written(resource);
+		written(resource, view);
 	}
 	return true;
 }
@@ -2718,17 +2873,21 @@ static bool dispatch_writes(Dx12GraphicsCommandList *list, bool own_state, Writt
 // buffer.
 static void game_wrote_buffers(Dx12GraphicsCommandList *list, UINT64 written_scope)
 {
-	if (!dispatch_writes(list, false, [&](ID3D12Resource *resource) { forget_standin(resource, written_scope); }))
+	if (!dispatch_writes(list, false, [&](ID3D12Resource *resource, const Dx12DescriptorSlot &view) {
+			forget_standin(resource, written_scope, WrittenView::From(view));
+		}))
 		forget_standins(written_scope);
 }
 
-void Dx12GameDispatched(Dx12GraphicsCommandList *list)
+void Dx12GameDispatched(Dx12GraphicsCommandList *list, bool unknown_writes)
 {
 	Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_GAME_DISPATCHED);
 	Profiling::Spike::reason(15, L"dispatches of the game while mods write buffers of the game's");
 	Dx12ShimLock();
 	// No scope of this dispatch has a number: 0 is none
-	if (dx12_standins_live)
+	if (unknown_writes)
+		forget_standins(0);
+	else if (dx12_standins_live)
 		game_wrote_buffers(list, 0);
 	Dx12ShimUnlock();
 }
@@ -2742,7 +2901,7 @@ void Dx12BundleDispatched(Dx12GraphicsCommandList *bundle)
 		return;
 	}
 	Dx12ShimLock();
-	if (!dispatch_writes(bundle, true, [&](ID3D12Resource *resource) { bundle->mBundleWrites.push_back(resource); }))
+	if (!dispatch_writes(bundle, true, [&](ID3D12Resource *resource, const Dx12DescriptorSlot &) { bundle->mBundleWrites.push_back(resource); }))
 		bundle->mBundleWritesUnknown = true;
 	Dx12ShimUnlock();
 }
@@ -2761,21 +2920,41 @@ void Dx12BundleExecuted(Dx12GraphicsCommandList *bundle)
 
 // What a mod's compute shaders wrote in place of the buffer the game has at
 // the address, for a draw of the mod's. NULL if there is no such thing.
-static Published* written_buffer_at(UINT64 va, UINT64 *offset)
+static Published* written_buffer_at(const D3D12_VERTEX_BUFFER_VIEW &view, UINT64 *offset, bool require_unique = false)
 {
 	ID3D12Resource *resource;
 	Dx12ResourceInfo info;
 
-	if (!Dx12FindBuffer(va, &resource, offset))
+	if (!Dx12FindBuffer(view.BufferLocation, &resource, offset))
 		return NULL;
-	auto found = published.find({ resource, 0, PUBLISHED_RESOURCE });
-	if (found == published.end() || !found->second.standin || !found->second.standin_valid)
+	Published *entry = nullptr;
+	if (auto ranges = written_ranges.find(resource); ranges != written_ranges.end()) {
+		auto range = ranges->second.find(*offset);
+		if (range == ranges->second.end() || range->second->bytes != view.SizeInBytes)
+			return nullptr;
+		entry = range->second;
+		*offset = 0;
+	} else if (auto whole = published.find({resource, 0, PUBLISHED_RESOURCE}); whole != published.end()) {
+		entry = &whole->second;
+	}
+	if (!entry || !entry->standin || !entry->standin_valid || (entry->bytes && entry->standin_frame != G->frame_no))
 		return NULL;
 	// The address may have passed on to another buffer
-	if (!Dx12GetResourceInfo(resource, &info) || found->second.standin_serial != info.serial
-	    || memcmp(&found->second.desc, &info.desc, sizeof(info.desc)))
+	if (!Dx12GetResourceInfo(resource, &info) || entry->standin_serial != info.serial
+	    || memcmp(&entry->desc, &info.desc, sizeof(info.desc))
+	    || (require_unique && info.placed && !Dx12UniquePlacement(info, view.BufferLocation, view.SizeInBytes)))
 		return NULL;
-	return &found->second;
+	return entry;
+}
+
+ShimResource *Dx12WrittenDeltas(const Dx12Ray::BufferSpan &span, UINT64 writer)
+{
+	UINT64 offset;
+	auto *entry = written_buffer_at({span.start.address, UINT(span.bytes), 24}, &offset, true);
+	if (!entry || entry->standin_scope != writer || entry->standin_serial != span.start.resource ||
+			entry->standin_frame != G->frame_no || offset || (!entry->bytes && entry->desc.Width != span.bytes))
+		return nullptr;
+	return ShimResourceOf(entry->standin);
 }
 
 // -----------------------------------------------------------------------------
@@ -2864,12 +3043,14 @@ static void restore_overrides()
 		list->IASetVertexBuffers(first, end - first, &game->vertex_buffers[first]);
 	}
 	scope->vbs_changed = 0;
+	if (scope->list->mRays.TracksScene())
+		scope->list->mRays.ResetOverrides();
 	scope->skin_vb0_replaced = false;
 	scope->skin_vb0_for_game = false;
 	scope->skin_uv_applied = false;
-	if (scope->index_replacement)
+	if (scope->index_replacement.BufferLocation)
 		list->IASetIndexBuffer(game->index_buffer.BufferLocation ? &game->index_buffer : NULL);
-	scope->index_replacement = 0;
+	scope->index_replacement = {};
 	if (scope->topology_changed)
 		list->IASetPrimitiveTopology(game->topology);
 	scope->topology_changed = false;
@@ -2966,6 +3147,42 @@ static void restore_root_constants(ID3D12GraphicsCommandList *list, const Dx12Ro
 	}
 }
 
+static void restore_arguments(ID3D12GraphicsCommandList *list, const Dx12RootArguments &args,
+		const Dx12RootSignatureInfo *signature, bool compute, UINT64 tables)
+{
+	for (UINT i = 0; signature && i < signature->parameters.size() && i < DX12_MAX_ROOT_ARGUMENTS; i++) {
+		const auto &parameter = signature->parameters[i];
+		if (parameter.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+			restore_root_constants(list, args, parameter, i, compute);
+		else if (((tables & (1ull << i)) || parameter.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) && (args.set & (1ull << i)))
+			set_root_argument(list, compute, parameter.type, i, args.values[i]);
+	}
+}
+
+bool Dx12CanRestoreCompute(Dx12GraphicsCommandList *list)
+{
+	const auto &game = list->mState;
+	if (!game.pipeline && !list->mRays.pipeline && (game.sets & DX12_SET_PIPELINE))
+		return false;
+	if (!game.compute.signature)
+		return true;
+	const auto *signature = Dx12ListRootSignature(list, true);
+	return signature && signature->parameters.size() <= DX12_MAX_ROOT_ARGUMENTS;
+}
+
+void Dx12RestoreCompute(Dx12GraphicsCommandList *list, ID3D12PipelineState *graphics_override)
+{
+	const auto &game = list->mState;
+	list->mOrig->SetComputeRootSignature(game.compute.signature);
+	restore_arguments(list->mOrig, game.compute, Dx12ListRootSignature(list, true), true, list->mRays.compute_tables);
+	// An AS-only list may have no PSO to restore. The next draw or dispatch
+	// must bind one before use. SetPipelineState does not accept null.
+	if (auto *pipeline = graphics_override ? graphics_override : game.pipeline)
+		list->mOrig->SetPipelineState(pipeline);
+	else if (list->mRays.pipeline)
+		list->mOrig->SetPipelineState1(list->mRays.pipeline);
+}
+
 void Dx12ScopeRestorePipeline(bool compute)
 {
 	const auto &game = scope->list->mState;
@@ -2978,14 +3195,7 @@ void Dx12ScopeRestorePipeline(bool compute)
 			list->SetGraphicsRootSignature(args.signature);
 	}
 	restore_heaps();
-	const auto *signature = Dx12ListRootSignature(scope->list, compute);
-	for (UINT i = 0; signature && i < signature->parameters.size() && i < DX12_MAX_ROOT_ARGUMENTS; i++) {
-		const auto &parameter = signature->parameters[i];
-		if (parameter.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
-			restore_root_constants(list, args, parameter, i, compute);
-		else if (parameter.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && (args.set & (1ull << i)))
-			set_root_argument(list, compute, parameter.type, i, args.values[i]);
-	}
+	restore_arguments(list, args, Dx12ListRootSignature(scope->list, compute), compute, 0);
 	list->SetPipelineState(game.pipeline);
 }
 
@@ -3259,11 +3469,11 @@ static D3D12_CPU_DESCRIPTOR_HANDLE* table_descriptor(const Dx12RegisterLocation 
 	UINT64 base, first;
 	UINT size, static_end;
 
-	for (const ChangedParameter &existing : scope->parameters) {
+	for (auto &existing : scope->parameters) {
 		if (existing.parameter == location->parameter) {
 			if (location->offset >= existing.size)
 				return NULL;
-			descriptor->ptr = existing.cpu.ptr + (SIZE_T)location->offset * heap->mIncrement;
+			*descriptor = existing.Descriptor(location->offset, heap->mIncrement);
 			return descriptor;
 		}
 	}
@@ -3288,14 +3498,29 @@ static D3D12_CPU_DESCRIPTOR_HANDLE* table_descriptor(const Dx12RegisterLocation 
 
 	if (!table_room(size, location->parameter, &changed.cpu, &changed.gpu))
 		return NULL;
-	dx12_shim->device->CopyDescriptorsSimple(size, changed.cpu, heap->MirrorCpuHandle(base), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	// A shader-visible table cannot be a CopyDescriptors source. When a
+	// pixel patch and a skin draw share it, stage the callback writes once.
+	const auto &rays = scope->list->mRays;
+	if (!scope->compute && scope->variant && scope->pixel_patch_only && !scope->heaps_changed &&
+			!rays.vertex_fetches.empty() && rays.vertex_fetches.back().ordinal == rays.ordinal &&
+			!rays.vertex_fetches.back().requests.empty()) {
+		const auto &layout = scope->signature->parameters[location->parameter];
+		if (layout.visibility == D3D12_SHADER_VISIBILITY_PIXEL && layout.ranges.size() == 1 &&
+				layout.ranges.front().count <= 256 && !layout.ranges.front().offset &&
+				layout.ranges.front().type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
+				(layout.ranges.front().flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE)) {
+			D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, size};
+			dx12_shim->device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&changed.shadow));
+		}
+	}
+	auto destination = changed.shadow ? changed.shadow->GetCPUDescriptorHandleForHeapStart() : changed.cpu;
+	dx12_shim->device->CopyDescriptorsSimple(size, destination, heap->MirrorCpuHandle(base), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
 	changed.parameter = location->parameter;
 	changed.type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
 	changed.size = size;
-	scope->parameters.push_back(changed);
-
-	descriptor->ptr = changed.cpu.ptr + (SIZE_T)location->offset * heap->mIncrement;
+	*descriptor = changed.Descriptor(location->offset, heap->mIncrement);
+	scope->parameters.push_back(std::move(changed));
 	return descriptor;
 }
 
@@ -3475,6 +3700,9 @@ static void bind_changed_tables()
 	ID3D12GraphicsCommandList *list = scope->list->mOrig;
 
 	for (const ChangedParameter &table : scope->parameters) {
+		if (table.shadow)
+			dx12_shim->device->CopyDescriptorsSimple(table.size, table.cpu, table.shadow->GetCPUDescriptorHandleForHeapStart(),
+				D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 		if (table.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
 			set_root_argument(list, scope->compute, table.type, table.parameter, table.gpu.ptr);
 	}
@@ -3602,6 +3830,15 @@ static void apply_shader_resource(Dx12ShaderStage stage, UINT slot, ID3D11Shader
 	if (!Dx12ShimUseOnGameList(view->resource, scope->list) || !table_descriptor(&location, &descriptor))
 		return;
 	dx12_shim->device->CopyDescriptorsSimple(1, descriptor, view->handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+	if (stage == DX12_STAGE_PS && scope->list->mRays.TracksMaterials() &&
+			view->resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D && slot < 128) {
+		const auto *original = scope->pipeline->shaders[stage];
+		const auto bit = 1ull << (slot % 64);
+		if (original && original->reflected && shader &&
+				((shader == original && (original->srv[slot / 64] & bit)) ||
+				 (scope->pixel_patch_only && (shader->retained_textures[slot / 64] & bit))))
+			scope->list->mRays.BindTexture(scope->list, slot, location.parameter, location.offset, *view);
+	}
 }
 
 // The form of the mod's shader of the stage that a pipeline of the game is
@@ -4038,6 +4275,7 @@ static bool write_extra_tables(const ShimState *mod, D3D12_GPU_DESCRIPTOR_HANDLE
 const UINT SKIN_GROUP_VERTICES = 64;
 
 struct SkinOutput {
+	UINT64 ray_skin;
 	// Referenced. The vertices as they were last skinned, which draws read.
 	ID3D12Resource *buffer;
 	UINT64 bytes;
@@ -4285,6 +4523,27 @@ static bool va_filter_has(const volatile LONG64 *filter, UINT64 va)
 	UINT bit = skin_filter_bit(va);
 
 	return (filter[bit >> 6] >> (bit & 63)) & 1;
+}
+
+void Dx12GameBufferWritten(ID3D12Resource *resource, UINT64 offset, UINT64 bytes)
+{
+	if (!va_filter_has(written_filter, UINT64(resource)))
+		return;
+	WrittenView view;
+	if (bytes && bytes <= UINT_MAX && offset <= UINT64_MAX - bytes)
+		view = {offset, UINT(bytes)};
+	Dx12ShimLock();
+	forget_standin(resource, 0, view);
+	Dx12ShimUnlock();
+}
+
+void Dx12GameBufferCleared(Dx12GraphicsCommandList *list, ID3D12Resource *resource, const Dx12DescriptorSlot &view)
+{
+	auto range = resource == view.resource ? WrittenView::From(view) : WrittenView{};
+	if (dx12_standins_live)
+		Dx12GameBufferWritten(resource, range.offset, range.bytes);
+	if (list->mRays.TracksCommands())
+		list->mRays.Clear(list, resource, range.offset, range.bytes);
 }
 
 static void va_filter_add(volatile LONG64 *filter, volatile LONG *live, UINT64 va)
@@ -5187,6 +5446,8 @@ static void skin_draw(UINT vertices)
 	output->stamp = Dx12FindBufferStamp(skin->output_va);
 	output->list = scope->list;
 	output->list_resets = scope->list->mResets;
+	output->ray_skin = scope->list->mRays.TracksScene() ?
+		scope->list->mRays.Skin(scope->list, skin->output_va, output->buffer, vertices, output->stride) : 0;
 
 	InterlockedOr64(&skin_va_filter[skin_filter_bit(skin->output_va) >> 6], 1ll << (skin_filter_bit(skin->output_va) & 63));
 	InterlockedExchange(&skin_outputs_live, (LONG)skin_outputs.size());
@@ -6245,6 +6506,9 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 	}
 	scope->custom_stages = variant ? stages : 0;
 	scope->patched_stages = variant ? patched_stages : 0;
+	scope->pixel_patch_only = scope->patched_stages == (1u << DX12_STAGE_PS) && !stages &&
+		!wanted.removed_stages && !wanted.elements && !wanted.topology && !wanted.targets &&
+		!wanted.blend_override && !wanted.depth_stencil_override;
 	if (stages && variant) {
 		stats.custom_draws++;
 		stats.custom_extended += scope->extension.signature != NULL;
@@ -6410,6 +6674,10 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 			vb.SizeInBytes = output->vertices * output->stride;
 			vb.StrideInBytes = output->stride;
 			list->IASetVertexBuffers(slot, 1, &vb);
+			if (!slot && scope->list->mRays.TracksScene()) {
+				scope->list->mRays.vb = vb;
+				scope->list->mRays.skin = output->ray_skin;
+			}
 			scope->vbs_changed |= 1u << slot;
 			if (slot == 0) {
 				scope->skin_vb0_for_game = resource->skin_va == game->vertex_buffers[0].BufferLocation;
@@ -6440,6 +6708,17 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 		    && game->vertex_buffers[slot].StrideInBytes != vb.StrideInBytes)
 			note_stride_mismatch(slot, vb.StrideInBytes);
 		list->IASetVertexBuffers(slot, 1, &vb);
+		if (!slot && scope->list->mRays.TracksScene()) {
+			scope->list->mRays.vb = vb;
+			scope->list->mRays.skin = 0;
+		} else if (slot && scope->list->mRays.TracksMaterials() &&
+				(!scope->variant || !mod->input_layout || mod->input_layout == scope->game_layout)) {
+			auto *buffer = static_cast<ShimBuffer*>(bound);
+			const auto &r = buffer->r;
+			auto *immutable = r.cpu_only ? r.game_upload : r.read_only_file ? r.resource : nullptr;
+			scope->list->mRays.streams.push_back({slot, mod->vb_offsets[slot], r.byte_width,
+				buffer->id, r.version, vb, immutable});
+		}
 		scope->vbs_changed |= 1u << slot;
 		if (slot == 0)
 			scope->skin_vb0_replaced = vb.BufferLocation != game->vertex_buffers[0].BufferLocation
@@ -6476,6 +6755,10 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 		vb.SizeInBytes = output->vertices * output->stride;
 		vb.StrideInBytes = game->vertex_buffers[bit].StrideInBytes;
 		list->IASetVertexBuffers(bit, 1, &vb);
+		if (!bit && scope->list->mRays.TracksScene()) {
+			scope->list->mRays.vb = vb;
+			scope->list->mRays.skin = output->ray_skin;
+		}
 		scope->vbs_changed |= 1u << bit;
 		Dx12ShimPin(scope->list, output->buffer);
 		output->frame = dx12_frame;
@@ -6491,7 +6774,7 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 
 		if (bit >= ARRAYSIZE(game->vertex_buffers) || !game->vertex_buffers[bit].BufferLocation)
 			continue;
-		written = written_buffer_at(game->vertex_buffers[bit].BufferLocation, &offset);
+		written = written_buffer_at(game->vertex_buffers[bit], &offset);
 		if (!written)
 			continue;
 		written->standin->GetDesc(&written_desc);
@@ -6502,6 +6785,10 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 		vb.SizeInBytes = written_desc.ByteWidth - (UINT)offset;
 		vb.StrideInBytes = game->vertex_buffers[bit].StrideInBytes;
 		list->IASetVertexBuffers(bit, 1, &vb);
+		if (!bit && scope->list->mRays.TracksScene()) {
+			scope->list->mRays.vb = vb;
+			scope->list->mRays.skin = 0;
+		}
 		scope->vbs_changed |= 1u << bit;
 		written->frame = dx12_frame;
 		written->standin_drawn = true;
@@ -6510,12 +6797,18 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 
 	if (mod->ib && !ShimResourceOf(mod->ib)->foreign) {
 		ib.BufferLocation = Dx12ShimGameBufferAddress(mod->ib, scope->list, &size);
-		if (ib.BufferLocation && mod->ib_offset < size) {
+		const UINT width = Dx12IndexWidth(mod->ib_format);
+		// CPU uploads include constant-buffer alignment padding.
+		const UINT bytes = ShimResourceOf(mod->ib)->byte_width;
+		if (ib.BufferLocation && width && !(mod->ib_offset % width) && mod->ib_offset < size &&
+				(!bytes || mod->ib_offset < bytes)) {
 			ib.BufferLocation += mod->ib_offset;
-			ib.SizeInBytes = size - mod->ib_offset;
+			ib.SizeInBytes = (bytes ? min(size, bytes) : size) - mod->ib_offset;
 			ib.Format = mod->ib_format;
 			list->IASetIndexBuffer(&ib);
-			scope->index_replacement = ib.BufferLocation;
+			scope->index_replacement = ib;
+			if (scope->list->mRays.TracksScene())
+				scope->list->mRays.ib = ib;
 			// The hash of the vertex buffer the mod has for these
 			// indices did not match, most likely
 			if (G->dx12_dump_hashes && !(scope->vbs_changed & 1) && game->vertex_buffers[0].BufferLocation)
@@ -6536,7 +6829,7 @@ static void note_skin_draw_bindings(bool indexed, bool submitted = true)
 		return;
 	scope->skin_draw_submitted |= submitted;
 	const auto &state = *dx12_shim->shim_context->mState;
-	if (indexed && scope->index_replacement && state.skin_ib.command)
+	if (indexed && scope->index_replacement.BufferLocation && state.skin_ib.command)
 		scope->skin_draw_bindings.push_back(state.skin_ib);
 	if (scope->skin_uv_applied && state.skin_uv.command)
 		scope->skin_draw_bindings.push_back(state.skin_uv);
@@ -6544,7 +6837,7 @@ static void note_skin_draw_bindings(bool indexed, bool submitted = true)
 
 static bool matches_pending_skin_index(bool check_positions)
 {
-	if (!scope->confirm_skin || !scope->index_replacement)
+	if (!scope->confirm_skin || !scope->index_replacement.BufferLocation)
 		return false;
 	const auto &state = *dx12_shim->shim_context->mState;
 	const auto &binding = state.skin_ib;
@@ -6640,7 +6933,7 @@ static void note_mod_draw(bool indexed, UINT count, UINT start, bool apart = fal
 		scope->custom_stages & 1u << DX12_STAGE_VS ? " (the mod's)" : "",
 		scope->shaders[DX12_STAGE_PS] ? scope->shaders[DX12_STAGE_PS]->hash : 0,
 		scope->custom_stages & 1u << DX12_STAGE_PS ? " (the mod's)" : scope->custom_failed ? " (the mod's could not be)" : "",
-		scope->index_replacement ? "replaced" : "kept", scope->heaps_changed ? ", tables in our heap" : "");
+		scope->index_replacement.BufferLocation ? "replaced" : "kept", scope->heaps_changed ? ", tables in our heap" : "");
 	for (mask = pipeline->vb_slots; _BitScanForward(&bit, mask); mask &= mask - 1) {
 		const D3D12_VERTEX_BUFFER_VIEW *view;
 
@@ -6707,6 +7000,23 @@ static bool has_draw_targets(const ShimState &state)
 		if (state.rtvs[i] != Dx12ScopeRenderTarget(i))
 			return true;
 	return false;
+}
+
+static bool check_mod_indices(std::span<const ModDraw> draws, bool game_target)
+{
+	auto *ib = dx12_shim->shim_context->mState->ib;
+	const auto &view = ib && !ShimResourceOf(ib)->foreign ? scope->index_replacement : scope->list->mState.index_buffer;
+	for (const auto &draw : draws) {
+		if (!draw.count || !draw.instances || Dx12ContainsIndices(view, draw.start, draw.count))
+			continue;
+		if (game_target) {
+			scope->rejected_indices = true;
+			if (scope->list->mRays.TracksScene())
+				scope->list->mRays.RejectedIndices(scope->list, view, draw.start, draw.count);
+		}
+		return false;
+	}
+	return true;
 }
 
 static bool record_mod_draw(bool indexed, const ModDraw &draw);
@@ -6821,7 +7131,7 @@ static bool draw_with_game_pipeline(const ShimState &mod, bool indexed, const Mo
 	if (!apply_overrides(true, writes, &targets))
 		return false;
 	bool recorded = false;
-	if (scope->variant && !scope->custom_failed && (!indexed || !mod.ib || ShimResourceOf(mod.ib)->foreign || scope->index_replacement)) {
+	if (scope->variant && !scope->custom_failed && (!indexed || check_mod_indices({&draw, 1}, false))) {
 		auto *list = scope->list->mOrig;
 		list->OMSetRenderTargets(targets.colors.NumRenderTargets, handles, FALSE, depth ? &depth->handle : nullptr);
 		Dx12ShimSetViewports(list, mod, &game);
@@ -6974,10 +7284,23 @@ static bool record_mod_draw(bool indexed, const ModDraw &draw)
 		note_mod_draw(indexed, draw.count, draw.start);
 	if (!indexed)
 		list->DrawInstanced(draw.count, draw.instances, draw.start, draw.start_instance);
-	else if (scope->index_replacement || scope->list->mState.index_buffer.BufferLocation)
+	else if (scope->index_replacement.BufferLocation || scope->list->mState.index_buffer.BufferLocation)
 		list->DrawIndexedInstanced(draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
 	else
 		return false;
+	const auto &mod = *dx12_shim->shim_context->mState;
+	const bool game_target = !has_draw_targets(mod);
+	if (draw.count && draw.instances && game_target)
+		scope->mod_draw_submitted = true;
+	if (scope->list->mRays.TracksScene()) {
+		const bool game_geometry = !scope->variant || scope->pixel_patch_only;
+		using Kind = Dx12RayRecording::DrawKind;
+		const auto kind = !indexed ? Kind::Unsupported :
+			game_geometry && !scope->topology_changed && game_target ? Kind::Mod : Kind::Auxiliary;
+		scope->list->mRays.Draw(scope->list, kind,
+			draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance,
+			static_cast<ShimBuffer*>(mod.ib), scope->shaders[DX12_STAGE_PS]);
+	}
 	return true;
 }
 
@@ -6987,7 +7310,7 @@ void Dx12ScopeDrawBatch(bool indexed, std::span<const ModDraw> draws)
 	if (indexed && dx12_shim->shim_context->mState->ib_unbound)
 		return;
 	std::optional<Dx12GameListResources> writes;
-	if (!apply_overrides(true, writes))
+	if (!apply_overrides(true, writes) || (indexed && !check_mod_indices(draws, true)))
 		return;
 	bool recorded = false;
 	for (const auto &draw : draws) {
@@ -7062,10 +7385,11 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 	if (info.skip || (indexed && mod->ib_unbound))
 		return;
 	std::optional<Dx12GameListResources> writes;
-	if (!apply_overrides(true, writes))
+	if (!apply_overrides(true, writes) || (indexed && !check_mod_indices({&args, 1}, true)))
 		return;
-	const bool track_skin_draw = indexed && count && instances && scope->confirm_skin && scope->index_replacement && mod->skin_ib.override;
-	const SkinIndexDraw draw = { mod->skin_ib.override, scope->index_replacement, mod->ib_format, count, instances, start, base_vertex, start_instance };
+	const auto replacement = scope->index_replacement.BufferLocation;
+	const bool track_skin_draw = indexed && count && instances && scope->confirm_skin && replacement && mod->skin_ib.override;
+	const SkinIndexDraw draw = { mod->skin_ib.override, replacement, mod->ib_format, count, instances, start, base_vertex, start_instance };
 	if (track_skin_draw && !writes && defer_skin_index_draw()) {
 		scope->deferred_skin_draws.push_back(draw);
 		return;
@@ -7138,7 +7462,9 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 	opened->extension.signature = NULL;
 	opened->root_signature = NULL;
 	opened->vbs_changed = 0;
-	opened->index_replacement = 0;
+	opened->index_replacement = {};
+	opened->rejected_indices = false;
+	opened->mod_draw_submitted = false;
 	opened->topology_changed = false;
 	opened->blend_factor_changed = false;
 	opened->stencil_ref_changed = false;
@@ -8216,9 +8542,21 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	const bool index_unbound = indexed && dx12_shim->shim_context->mState->ib_unbound;
 	const bool skip_draw = c.call_info.skip || index_unbound;
 	const auto draw_game = [&] {
-		if (indexed)
-			list->mOrig->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
-		else
+		if (indexed) {
+			const bool raster = list->mRays.TracksCommands() && !skip_draw && !scope->rejected_indices && !scope->mod_draw_submitted &&
+				!scope->vbs_changed && !scope->index_replacement.BufferLocation && !scope->topology_changed &&
+				(scope->variant ? scope->pixel_patch_only : !scope->root_signature) && !scope->heaps_changed &&
+				std::ranges::all_of(scope->parameters, [](const ChangedParameter &change) {
+					return scope->signature && change.parameter < scope->signature->parameters.size() &&
+						scope->signature->parameters[change.parameter].visibility == D3D12_SHADER_VISIBILITY_PIXEL;
+				}) &&
+				scope->game_list != Dx12DrawScope::GameList::Failed &&
+				list->mRays.DrawRaster(list, count, start, {scope->variant, scope->shaders[DX12_STAGE_PS]});
+			if (!raster)
+				list->mOrig->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
+			if (list->mRays.TracksScene() || list->mRays.pending_unmatched)
+				list->mRays.Draw(list, Dx12RayRecording::DrawKind::ProcessedNative, count, instances, start, base_vertex, start_instance);
+		} else
 			list->mOrig->DrawInstanced(count, instances, start, start_instance);
 	};
 	stats.skipped += skip_draw;
@@ -8226,10 +8564,15 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		Profiling::Spike::Scope spike_apply(Profiling::Spike::DX12_APPLY);
 		bool deferred = false;
 		std::optional<Dx12GameListResources> writes;
-		if (scope->game_list == Dx12DrawScope::GameList::Failed)
+		if (scope->game_list == Dx12DrawScope::GameList::Failed || scope->rejected_indices)
 			restore_list();
 		else if (apply_overrides(false, writes)) {
-			deferred = !writes && indexed && count && instances && defer_skin_index_draw();
+			const ModDraw args{count, instances, start, base_vertex, start_instance};
+			if (indexed && dx12_shim->shim_context->mState->ib && !check_mod_indices({&args, 1}, true)) {
+				writes.reset();
+				restore_list();
+			} else
+				deferred = !writes && indexed && count && instances && defer_skin_index_draw();
 		}
 		draw_game();
 		if (writes)
@@ -8243,13 +8586,27 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	dx12_shim->hacker_context->Dx12AfterDraw(c);
 	const auto &submitted = scope->submitted_skin_draws;
 	if (skip_draw && !index_unbound && (!indexed || list->mState.index_buffer.BufferLocation)
-	    && std::ranges::any_of(scope->deferred_skin_draws, [&](const SkinIndexDraw &draw) {
+	    && ((scope->rejected_indices && !scope->mod_draw_submitted) ||
+	        std::ranges::any_of(scope->deferred_skin_draws, [&](const SkinIndexDraw &draw) {
 		return std::ranges::find(submitted, draw) == submitted.end();
-	})) {
+	}))) {
 		Profiling::Spike::Scope spike_apply(Profiling::Spike::DX12_APPLY);
 		restore_list();
 		draw_game();
 		stats.skipped--;
+	} else if (list->mRays.TracksScene() && indexed && skip_draw && !index_unbound &&
+			scope->game_list != Dx12DrawScope::GameList::Failed) {
+		list->mRays.Skipped(list);
+		if (dx12_track_ray_meshes && !skin_outputs.empty()) {
+			const auto *vs = pipeline->shaders[DX12_STAGE_VS];
+			auto *output = find_skin_output(list->mState.vertex_buffers[0].BufferLocation);
+			if (output && output->buffer && output->ray_skin && output->written_frame == G->frame_no && vs && vs->reads_position &&
+					std::ranges::any_of(pipeline->input_layout, [](const auto &input) {
+						return input.slot == 0 && !input.index && !input.offset && !input.per_instance &&
+							input.format == DXGI_FORMAT_R32G32B32_FLOAT && !_stricmp(input.semantic.c_str(), "POSITION");
+					}))
+				list->mRays.BuildMesh(list, output->buffer, output->ray_skin, output->vertices, output->stride);
+		}
 	}
 	if (scope->confirm_skin)
 		confirm_skin_candidate(indexed || !scope->deferred_skin_draws.empty(), &c.call_info);
@@ -8343,7 +8700,10 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 		// buffer of ours, and whatever else the game does with its
 		// own is not to find it without any
 		restore_list();
-		list->mOrig->Dispatch(x, y, z);
+		if (list->mRays.TracksCommands())
+			list->mRays.Dispatch(list, x, y, z);
+		else
+			list->mOrig->Dispatch(x, y, z);
 		if (dx12_standins_live)
 			game_wrote_buffers(list, scope_serial);
 		// A mod that skinned its own vertices without skipping the
@@ -8370,7 +8730,10 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 	if (ran) {
 		std::optional<Dx12GameListResources> writes;
 		apply_overrides(false, writes);
-		list->mOrig->Dispatch(x, y, z);
+		if (list->mRays.TracksCommands())
+			list->mRays.Dispatch(list, x, y, z, scope->heaps_changed || scope->variant || !scope->parameters.empty());
+		else
+			list->mOrig->Dispatch(x, y, z);
 	}
 	dx12_shim->hacker_context->Dx12AfterDispatch(&c);
 	if (ran && dx12_standins_live)
@@ -8450,6 +8813,9 @@ void Dx12DrawPathConfigReloaded()
 	// write, if they write at all. The lists that use it have it pinned.
 	for (auto &entry : published)
 		release_standin(&entry.second);
+	written_ranges.clear();
+	for (auto &word : written_filter)
+		InterlockedExchange64(&word, 0);
 
 	// Which part of a vertex buffer counts depended on what the mods
 	// ask for, as does all that was worked out from their sections
@@ -8642,6 +9008,18 @@ void Dx12DrawPathFrameEnded()
 	// overrides off, but hunting carries on
 	dx12_draw_path_active = all || (!dx12_mods_disabled && G->fix_enabled && wanted_hashes && !wanted_hashes->empty());
 
+	// Native suballocations can move every frame. Retain only recently used
+	// expanded buffers. Submitted lists pin their own references.
+	std::erase_if(written_ranges, [](auto &item) {
+		std::erase_if(item.second, [](const auto &range) {
+			auto *entry = range.second;
+			if (dx12_frame - entry->frame <= 1)
+				return false;
+			release_standin(entry);
+			return true;
+		});
+		return item.second.empty();
+	});
 	if (!(G->frame_no & 255)) {
 		forget_unused_published();
 		forget_unused_skin_outputs();

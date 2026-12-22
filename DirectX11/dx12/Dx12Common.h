@@ -148,10 +148,6 @@ struct Dx12Memory {
 };
 extern Dx12Memory dx12_memory;
 
-// The last frame the game built an acceleration structure or dispatched rays
-// in, 0 if never: whether it is ray tracing, which changes how it skins
-extern volatile UINT dx12_raytracing_frame;
-
 // Presents so far, for telling how long ago something happened
 extern volatile UINT dx12_frame;
 

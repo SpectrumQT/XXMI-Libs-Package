@@ -3237,6 +3237,11 @@ static DxilPatchOutcome inspect_patch(const Dx12ShaderInfo &original, DxilPatche
 			D3D12_SHADER_INPUT_BIND_DESC bind;
 			if (FAILED(reflection->GetResourceBindingDesc(i, &bind)) || bind.Space)
 				continue;
+			if (bind.Type == D3D_SIT_TEXTURE && bind.Dimension == D3D_SRV_DIMENSION_TEXTURE2D &&
+					bind.BindPoint < 128 && bind.BindCount == 1) {
+				const UINT word = bind.BindPoint / 64;
+				patched->retained_textures[word] |= original.srv[word] & (1ull << (bind.BindPoint % 64));
+			}
 			if (bind.Type == D3D_SIT_UAV_RWBYTEADDRESS && bind.BindCount == 1 && bind.BindPoint < 64)
 				raw |= 1ull << bind.BindPoint;
 			if (bind.Type == D3D_SIT_SAMPLER && bind.BindPoint < 16 && original.declarations &&
@@ -3597,6 +3602,7 @@ static const CacheEntry *dxil_patch(const Dx12ShaderInfo *shader, DxilPatchUse u
 			entry->bytecode.swap(patched.bytecode);
 			ShaderStats::variants.add();
 			entry->shader = *shader;
+			entry->shader.retained_textures = patched.retained_textures;
 			entry->shader.patch_state = nullptr;
 			entry->shader.optional_patch_textures = std::ranges::any_of(patched.groups, [](const auto *group) {
 				return group->projection || group->translated || group->inference;

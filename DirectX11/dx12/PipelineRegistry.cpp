@@ -1,4 +1,5 @@
 #include "PipelineRegistry.h"
+#include "RayTrace.h"
 
 #include <algorithm>
 #include <charconv>
@@ -88,6 +89,14 @@ static bool find_part(Blob container, const char *fourcc, Blob *part)
 	}
 
 	return false;
+}
+
+std::span<const BYTE> Dx12DxilProgram(const D3D12_SHADER_BYTECODE &bytecode)
+{
+	Blob part;
+	if (!find_part({static_cast<const BYTE*>(bytecode.pShaderBytecode), bytecode.BytecodeLength}, "DXIL", &part))
+		return {};
+	return {part.data, part.size};
 }
 
 static bool same_string(Blob blob, UINT32 a, UINT32 b)
@@ -419,7 +428,10 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 	if (find_part(container, "PSV0", &part)) {
 		info->reflected = reflect_psv0(part, info);
 		Dx12DxilResources resources;
-		if (find_part(container, "DXIL", &part) && Dx12ReadDxilResources({ part.data, part.size }, &resources, no_heap_handles)) {
+		if (find_part(container, "DXIL", &part) && Dx12ReadDxilResources({ part.data, part.size }, &resources, no_heap_handles, dx12_track_rays)) {
+			info->queries = std::move(resources.queries);
+			info->skin_cache = std::move(resources.skin_cache);
+			info->vertex_fetch = std::move(resources.vertex_fetch);
 			info->input_rows = resources.input_rows;
 			info->target_ids = resources.target_ids;
 			if (samplers)
@@ -810,6 +822,8 @@ static bool parse_root_signature(Blob rts, Dx12RootSignatureInfo *info)
 		parameter->visibility = (D3D12_SHADER_VISIBILITY)visibility;
 		parameter->reg = parameter->space = 0;
 
+		if (type == D3D12_ROOT_PARAMETER_TYPE_UAV)
+			info->uav_parameters |= 1ull << i;
 		if (type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
 			if (!read32(rts, payload, &parameter->reg) || !read32(rts, (size_t)payload + 4, &parameter->space))
 				return false;
@@ -838,6 +852,8 @@ static bool parse_root_signature(Blob rts, Dx12RootSignatureInfo *info)
 			    || !read32(rts, range_pos + range_size - 4, &range->offset))
 				return false;
 			range->type = (D3D12_DESCRIPTOR_RANGE_TYPE)range_type;
+			if (range->type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV)
+				info->uav_parameters |= 1ull << i;
 			UINT32 flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
 			if (version >= 2 && !read32(rts, range_pos + 16, &flags))
 				return false;

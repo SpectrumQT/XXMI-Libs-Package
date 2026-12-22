@@ -8,6 +8,7 @@
 #include <vector>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <atomic>
 #include <functional>
 
@@ -997,6 +998,84 @@ struct TextureOverrideFuzzyMatch {
 typedef std::vector<TextureOverrideFuzzyMatch> TextureOverrideFuzzyMatches;
 
 TextureOverrideFuzzyMatches* get_fuzzy_matches_by_draw_info(DrawCallInfo* call_info);
+struct PaletteDeclaration {
+	UINT owner, first, count;
+	struct Inputs {
+		const class CommandListVariable *offset, *count, *scale;
+		const class CustomShader *merger;
+	};
+	struct Guard {
+		struct Assignment {
+			std::shared_ptr<class CommandListEvaluatable> condition, yes, no;
+		};
+		using Assignments = std::unordered_map<const float*, Assignment>;
+		std::shared_ptr<class CommandListEvaluatable> expression;
+		bool nonzero;
+		std::shared_ptr<const Assignments> assignments;
+	};
+	struct Texture {
+		struct Binding {
+			class CustomResource *resource;
+			bool clear = false;
+			bool operator==(const Binding &) const = default;
+		};
+		struct Filter {
+			UINT slot;
+			float index;
+			bool equal;
+		};
+		using FilterValues = std::map<UINT, float>;
+		struct Choice {
+			Binding binding;
+			std::vector<Guard> guards;
+			UINT first_run = 0;
+			std::vector<Filter> filters;
+		};
+		std::vector<Choice> choices;
+		static std::optional<Texture> FromOverride(TextureOverride &override, const class CommandListVariable *detected);
+		std::optional<Binding> Resolve(UINT run, const FilterValues &filters) const;
+	};
+	struct Registration {
+		class CommandListVariable *detected, *enabled;
+		std::unordered_map<uint32_t, Texture> textures;
+		std::vector<const FuzzyMatchResourceDesc*> filters;
+	};
+	const Registration *registration = nullptr;
+	bool detects_object = false;
+	std::vector<Guard> skip_guards;
+	bool skip_when_empty = false, skip_only = false;
+	const PaletteDeclaration *skip_source = nullptr;
+	UINT pixel_checks = 0, unsupported_pixels = 0, filter_slots = 0;
+	std::vector<UINT> material_starts;
+	std::map<UINT, Texture> pixel_bindings;
+	struct Files {
+		const class CustomResource *indices = nullptr;
+		const class CustomResource *blend_override = nullptr;
+		bool remapped = false;
+		std::map<UINT, const class CustomResource*> streams;
+		bool operator==(const Files &) const = default;
+	};
+	struct Run {
+		ModDraw draw;
+		std::vector<Guard> guards;
+		std::pair<INT64, INT64> bounds;
+		ProjectedDraws::Groups blend_groups;
+	};
+	std::vector<Run> runs;
+	std::vector<std::shared_ptr<class CommandListEvaluatable>> scales;
+	bool scale_known = true;
+	const class CustomResource *index_file = nullptr;
+	std::shared_ptr<const ProjectedDraws::Mesh> mesh;
+	void PrepareMesh() const;
+	std::optional<ProjectedDraws> Project() const;
+};
+struct IndexedOverride {
+	uint32_t hash;
+	UINT owner, first, count;
+	const TextureOverride *source;
+	std::optional<ProjectedDraws> projected_draws;
+};
+std::vector<IndexedOverride> indexed_overrides(DrawCallInfo *call_info, bool project_draws);
 
 template <typename DescType>
 void find_texture_overrides(uint32_t hash, const DescType *desc, TextureOverrideMatches *matches, DrawCallInfo *call_info);

@@ -1902,6 +1902,7 @@ public:
 
 	ResourceCopyOperation();
 	~ResourceCopyOperation();
+	CustomResource *StaticFileReference() const;
 
 	void CopyResourceToResource(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
 	void CopyResourceToPool(CommandListState* state, const ResourceCopyInfo& src_info, DeferredBinding *deferred = nullptr);
@@ -2873,6 +2874,9 @@ bool CommandListIsFrameStateOnly(CommandList *list, const CommandListCommand **f
 // The local variables of the list and of the command lists and custom shaders
 // it calls into, which live in those lists rather than command_list_globals
 void CommandListCollectLocalVariables(CommandList *list, std::vector<float*> &locals);
+void CommandListSkinSection(CommandList *enabled, const std::wstring &ini_namespace, PaletteDeclaration &range);
+bool CommandListPaletteRange(CommandList *list, const PaletteDeclaration::Inputs &inputs,
+		PaletteDeclaration &range, PaletteDeclaration::Files &files);
 
 // An assignment that changes nothing while what it assigns to has the value
 // already

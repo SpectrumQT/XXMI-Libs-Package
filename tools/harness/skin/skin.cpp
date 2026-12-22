@@ -60,10 +60,12 @@
 #include <d3d12.h>
 #include <d3d11on12.h>
 #include <dxgi1_6.h>
+#include <cmath>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+#include <wrl/client.h>
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -238,7 +240,7 @@ static ID3D12RootSignature* root_signature(const D3D12_ROOT_SIGNATURE_DESC *desc
 	return signature;
 }
 
-static void check_picture(ID3D12Resource *back_buffer, const char *dump)
+static void check_picture(ID3D12Resource *back_buffer, const char *dump, bool split)
 {
 	D3D12_RESOURCE_DESC desc = back_buffer->GetDesc();
 	D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint;
@@ -269,11 +271,13 @@ static void check_picture(ID3D12Resource *back_buffer, const char *dump)
 	// In NDC: the game's square spans x -0.8..-0.2, the mod's bar (static)
 	// x 0.1..0.5, and shifted by its compute shader x 0.5..0.9. The mod's
 	// vertices drawn with the game's indices reach its lower rows only.
-	struct { const char *name; float x, y; } spots[] = {
+	struct { const char *name; float x, y; bool split_only; } spots[] = {
 		{ "game square", -0.5f, 0.0f },
 		{ "mod bar where it is in its file", 0.3f, 0.0f },
 		{ "mod bar, its lower rows", 0.3f, -0.15f },
 		{ "mod bar where its compute shader moves it", 0.7f, 0.0f },
+		{ "animated bar lower band", 0.71f, -0.15f, true },
+		{ "animated bar between bands", 0.71f, -0.08f, true },
 		{ "  ... with the game's vertices: count wrong", 0.7f, 0.6f },
 		{ "  ... with the game's vertices: stride wrong", 0.7f, -0.6f },
 		{ "  ... with the game's vertices: data wrong", 0.7f, 0.3f },
@@ -282,6 +286,8 @@ static void check_picture(ID3D12Resource *back_buffer, const char *dump)
 		{ "mod bar moved by its compute shader at the second bone position", 0.7f, 0.85f },
 	};
 	for (auto &spot : spots) {
+		if (spot.split_only && !split)
+			continue;
 		UINT px = (UINT)((spot.x * 0.5f + 0.5f) * WIDTH), py = (UINT)((1.0f - (spot.y * 0.5f + 0.5f)) * HEIGHT);
 		const BYTE *p = data + (UINT64)py * footprint.Footprint.RowPitch + px * 4;
 		bool drawn = !(p[0] < 40 && p[1] < 40 && p[2] < 60);
@@ -332,6 +338,8 @@ static HRESULT WINAPI create_on12_as_rtss(IUnknown *device, UINT flags, const D3
 	return on12_from_rtss(on12_direct, device, flags, levels, level_count, queues, queue_count, node_mask, on12, context, chosen);
 }
 
+#include "rays.h"
+
 int main(int argc, char **argv)
 {
 	UINT frame_count = 120, i, f;
@@ -340,6 +348,16 @@ int main(int argc, char **argv)
 	UINT second_shader_at = 0;
 	bool draw_first = false, nonindexed = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
 	bool skin_motion = false, two_pass = false, uv = false, shared_ib = false;
+	bool rays = false, private_rays = false, palette_rays = false, visibility_rays = false, partial_blas = false;
+	bool registration = false, short_indices = false, toggle_pose = false, search_hits = false, alias_texture = false, written_deltas = false;
+	bool pause_rays = false, warmup_rays = false;
+	bool raster_pose = false, raster_guards = false, trace_parts = false, trace_surface = false;
+	UINT delayed_presents = 0;
+	bool visibility_table = false, late_scene = false, indirect_visibility = false;
+	bool multiple_rows = false, share_after_close = false;
+	bool split_visibility = false, native_parts = false, joined_parts = false, split_blas = false, dual_blas = false, auxiliary = false, barrier_prefix = false;
+	bool separate_build = false, repeat_scene = false;
+	bool overwrite_part = false, indirect_overwrite = false, indirect_unused = false;
 	const char *dump = NULL;
 	HMODULE dll = NULL;
 
@@ -347,6 +365,41 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
 		else if (!strcmp(argv[a], "nodll")) load_dll = false;
+		else if (!strcmp(argv[a], "rays")) rays = true;
+		else if (!strcmp(argv[a], "private_rays")) private_rays = true;
+		else if (!strcmp(argv[a], "registration")) private_rays = registration = true;
+		else if (!strcmp(argv[a], "warmup_rays")) warmup_rays = true;
+		else if (!strcmp(argv[a], "pause_rays")) pause_rays = true;
+		else if (!strcmp(argv[a], "raster_guards")) raster_guards = true;
+		else if (!strcmp(argv[a], "raster_pose")) private_rays = raster_pose = true;
+		else if (!strncmp(argv[a], "delayed_presents=", 17)) delayed_presents = atoi(argv[a] + 17);
+		else if (!strcmp(argv[a], "short_indices")) short_indices = true;
+		else if (!strcmp(argv[a], "toggle_pose")) toggle_pose = true;
+		else if (!strcmp(argv[a], "written_deltas")) written_deltas = true;
+		else if (!strcmp(argv[a], "palette_rays")) private_rays = palette_rays = true;
+		else if (!strcmp(argv[a], "search_hits")) search_hits = true;
+		else if (!strcmp(argv[a], "alias_texture")) alias_texture = true;
+		else if (!strcmp(argv[a], "visibility_rays")) visibility_rays = true;
+		else if (!strcmp(argv[a], "partial_blas")) partial_blas = true;
+		else if (!strcmp(argv[a], "visibility_table")) visibility_table = true;
+		else if (!strcmp(argv[a], "late_scene")) late_scene = true;
+		else if (!strcmp(argv[a], "indirect_visibility")) indirect_visibility = true;
+		else if (!strcmp(argv[a], "multiple_rows")) multiple_rows = true;
+		else if (!strcmp(argv[a], "trace_parts")) trace_parts = true;
+		else if (!strcmp(argv[a], "trace_surface")) trace_surface = true;
+		else if (!strcmp(argv[a], "share_after_close")) share_after_close = true;
+		else if (!strcmp(argv[a], "split_visibility")) split_visibility = true;
+		else if (!strcmp(argv[a], "separate_build")) separate_build = true;
+		else if (!strcmp(argv[a], "repeat_scene")) separate_build = repeat_scene = true;
+		else if (!strcmp(argv[a], "native_parts")) native_parts = true;
+		else if (!strcmp(argv[a], "split_blas")) split_blas = true;
+		else if (!strcmp(argv[a], "dual_blas")) dual_blas = true;
+		else if (!strcmp(argv[a], "auxiliary")) auxiliary = true;
+		else if (!strcmp(argv[a], "joined_parts")) joined_parts = true;
+		else if (!strcmp(argv[a], "barrier_prefix")) barrier_prefix = true;
+		else if (!strcmp(argv[a], "overwrite_part")) overwrite_part = true;
+		else if (!strcmp(argv[a], "indirect_overwrite")) indirect_overwrite = true;
+		else if (!strcmp(argv[a], "indirect_unused")) indirect_unused = second = true;
 		else if (!strcmp(argv[a], "deform")) deform = true;
 		else if (!strcmp(argv[a], "queuelife")) queue_life = true;
 		else if (!strcmp(argv[a], "devicelife")) device_life = true;
@@ -564,18 +617,19 @@ int main(int argc, char **argv)
 	fence_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
 	// The skinning pipeline: table of t0-t2 and u0, root constant b0
-	D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+	D3D12_DESCRIPTOR_RANGE ranges[3] = {};
 	ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 	ranges[0].NumDescriptors = 3;
 	ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 	ranges[1].NumDescriptors = 1;
 	ranges[1].OffsetInDescriptorsFromTableStart = 3;
+	ranges[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 8};
 	D3D12_ROOT_PARAMETER skin_parameters[2] = {};
 	skin_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	skin_parameters[0].Constants.Num32BitValues = 1;
 	skin_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 	skin_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-	skin_parameters[1].DescriptorTable.NumDescriptorRanges = 2;
+	skin_parameters[1].DescriptorTable.NumDescriptorRanges = indirect_unused ? 3 : 2;
 	skin_parameters[1].DescriptorTable.pDescriptorRanges = ranges;
 	skin_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 	D3D12_ROOT_SIGNATURE_DESC skin_signature_desc = {};
@@ -589,9 +643,7 @@ int main(int argc, char **argv)
 	ID3D12PipelineState *skin_pso;
 	CHECK(device->CreateComputePipelineState(&skin_pso_desc, IID_PPV_ARGS(&skin_pso)));
 
-	// The drawing pipeline: positions from vb0 only, and with place the
-	// vector at b0
-	D3D12_ROOT_PARAMETER draw_parameters[2] = {};
+	D3D12_ROOT_PARAMETER draw_parameters[3] = {};
 	draw_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
 	draw_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
 	D3D12_DESCRIPTOR_RANGE draw_srv = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0 };
@@ -602,9 +654,29 @@ int main(int argc, char **argv)
 	draw_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
 	draw_signature_desc.NumParameters = bindings ? 2 : place_vector ? 1 : 0;
 	draw_signature_desc.pParameters = draw_parameters;
+	Dx12Ray::VertexStream captured{};
+	HitTexture texture;
+	CacheFrame cache_frame;
+	cache_frame.guards = raster_guards;
+	if (private_rays) {
+		UINT count = UINT(read_file("Mods\\skin\\pos.buf").size() / sizeof(Vertex));
+		if (count < GAME_VERTICES || bindings || place_vector || second || nonindexed)
+			return 1;
+		const UINT stride = palette_rays ? 12 : sizeof(Vertex);
+		const UINT offset = palette_rays ? 0 : 16;
+		captured.buffer.Attach(create_buffer(offset + UINT64(count) * stride, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true));
+		captured.view = {captured.buffer->GetGPUVirtualAddress() + offset, count * stride, stride};
+		draw_srv.NumDescriptors = 3;
+		draw_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+		draw_parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		draw_parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+		draw_parameters[2].Constants = {0, 0, 1};
+		draw_signature_desc.NumParameters = ARRAYSIZE(draw_parameters);
+	}
 	ID3D12RootSignature *draw_signature = root_signature(&draw_signature_desc);
-	std::vector<char> vs = read_file(bindings ? "draw_vs_bindings.cso" : place_vector ? "draw_vs_place.cso" : "draw_vs.cso");
-	std::vector<char> ps = read_file(bindings ? "draw_ps_bindings.cso" : "draw_ps.cso");
+	std::vector<char> vs = read_file(private_rays ? "draw_vs_capture.cso" :
+		bindings ? "draw_vs_bindings.cso" : place_vector ? "draw_vs_place.cso" : "draw_vs.cso");
+	std::vector<char> ps = read_file(private_rays ? "draw_ps_capture.cso" : bindings ? "draw_ps_bindings.cso" : "draw_ps.cso");
 	UINT place_offset = skin_motion ? 256 : 0;
 	UINT place_bytes = place_offset + (bindings ? 768 : 256);
 	ID3D12Resource *place_buffer = create_buffer(place_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -621,7 +693,11 @@ int main(int argc, char **argv)
 	std::vector<D3D12_INPUT_ELEMENT_DESC> layout = {
 		{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
-	if (uv)
+	if (private_rays) {
+		layout.push_back({ "SOURCE", 0, DXGI_FORMAT_R32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+		layout.push_back({ "TEXCOORD", 0, DXGI_FORMAT_R16G16_FLOAT, 1, 4, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+		layout.push_back({ "TEXCOORD", 1, DXGI_FORMAT_R32G32_FLOAT, 1, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+	} else if (uv)
 		layout.push_back({ "TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
 	if (unused_blend)
 		layout.push_back({ "BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
@@ -699,8 +775,39 @@ int main(int argc, char **argv)
 		moved_bone = upload(list, &staging, bones, sizeof(bones), read);
 	}
 	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
+	Microsoft::WRL::ComPtr<ID3D12Resource> cache_indices;
+	if (private_rays && !palette_rays) {
+		const UINT16 triangles[] = {0xffff, 0xffff, 0, 1, 2, 3, 4, 5};
+		const UINT start = raster_pose ? 0 : 1 + UINT(short_indices);
+		const UINT end = raster_pose ? ARRAYSIZE(triangles) : 5;
+		cache_indices.Attach(upload(list, &staging, triangles + start, (end - start) * sizeof(UINT16),
+			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER));
+	}
 	ID3D12Resource *index_staging = staging.back(), *index_gpu = NULL;
+	Microsoft::WRL::ComPtr<ID3D12Heap> cell_heap;
+	Microsoft::WRL::ComPtr<ID3D12Resource> cell_indices;
+	if (native_parts && second) {
+		constexpr UINT16 a = 7 * GX;
+		const UINT16 cell[] = {0, a, a + 1, a + GX, a + 1, a + GX + 1, a + GX, 0};
+		if (separate_build) {
+			D3D12_HEAP_DESC heap = {};
+			heap.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+			heap.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+			heap.SizeInBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+			CHECK(device->CreateHeap(&heap, IID_PPV_ARGS(&cell_heap)));
+			auto *source = upload(list, &staging, cell, sizeof(cell), D3D12_RESOURCE_STATE_COPY_SOURCE);
+			staging.push_back(source);
+			auto desc = source->GetDesc();
+			CHECK(device->CreatePlacedResource(cell_heap.Get(), 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+				nullptr, IID_PPV_ARGS(&cell_indices)));
+			list->CopyBufferRegion(cell_indices.Get(), 0, source, 0, sizeof(cell));
+			transition(list, cell_indices.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+		} else
+			cell_indices.Attach(upload(list, &staging, cell, sizeof(cell), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+	}
 	D3D12_VERTEX_BUFFER_VIEW uv_views[2] = {};
+	if (private_rays)
+		texture.Record(list, captured.view.SizeInBytes / captured.view.StrideInBytes, layout);
 	if (uv) {
 		float values[GAME_VERTICES] = {};
 		for (auto &view : uv_views) {
@@ -730,6 +837,11 @@ int main(int argc, char **argv)
 	// The views of the skinning dispatch, written into the shader visible heap
 	D3D12_CPU_DESCRIPTOR_HANDLE cpu = gpu_heap->GetCPUDescriptorHandleForHeapStart();
 	D3D12_GPU_DESCRIPTOR_HANDLE table = gpu_heap->GetGPUDescriptorHandleForHeapStart();
+	if (private_rays) {
+		device->CreateShaderResourceView(texture.original.Get(), &texture.view, {cpu.ptr + 4 * view_size});
+		device->CreateShaderResourceView(texture.detail.Get(), &texture.view, {cpu.ptr + 5 * view_size});
+		device->CreateShaderResourceView(palette_rays ? nullptr : texture.detail.Get(), &texture.view, {cpu.ptr + 6 * view_size});
+	}
 	ID3D12Resource *srv_buffers[3] = { vertex_buffer, weight_buffer, bone_buffer };
 	UINT srv_counts[3] = { GAME_VERTICES, GAME_VERTICES, rigid ? 2u : 1u }, srv_strides[3] = { sizeof(Vertex), rigid ? 4u : (UINT)sizeof(Weight), 64 };
 	for (i = 0; i < 3; i++) {
@@ -745,6 +857,10 @@ int main(int argc, char **argv)
 	uav.Buffer.NumElements = GAME_VERTICES;
 	uav.Buffer.StructureByteStride = sizeof(Vertex);
 	device->CreateUnorderedAccessView(skinned, NULL, &uav, { cpu.ptr + 3 * view_size });
+	if (indirect_unused) {
+		device->CreateUnorderedAccessView(nullptr, nullptr, &uav, {cpu.ptr + 8 * view_size});
+		device->CreateUnorderedAccessView(skinned, nullptr, &uav, {cpu.ptr + 12 * view_size});
+	}
 	// A table of four views a copy of the second mesh, from descriptor 4 on
 	for (UINT m = 0; m < skinned2.size(); m++) {
 		ID3D12Resource *buffers2[3] = { vertex_buffer2, weight_buffer2, bone_buffer };
@@ -790,6 +906,8 @@ int main(int argc, char **argv)
 		device->CreateUnorderedAccessView(output, NULL, &output_uav, { cpu.ptr + (at + 3) * view_size });
 	};
 	const UINT motion_table = 1016;
+	if (native_parts && second)
+		write_table(4, vertex_buffer, weight_buffer, GAME_VERTICES, skinned2.front());
 	if (skin_motion)
 		write_table(motion_table, vertex_buffer, weight_buffer, GAME_VERTICES, skinned, moved_bone);
 	// replace_at: the mesh of 320 vertices, the heap the two placed buffers
@@ -851,6 +969,12 @@ int main(int argc, char **argv)
 	ID3D12PipelineState *second_draw_pso = nullptr;
 	QueryPerformanceFrequency(&frequency);
 
+	VisibilityProbe previous, probe, indirect_probe;
+	Microsoft::WRL::ComPtr<ID3D12CommandAllocator> build_allocator;
+	Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> build_list, raster_list, query_list, prefix_list;
+	Microsoft::WRL::ComPtr<ID3D12CommandQueue> build_queue;
+	Microsoft::WRL::ComPtr<ID3D12Fence> build_done;
+	bool previous_ray_frame = false;
 	for (f = 0; f < frame_count; f++) {
 		UINT back = swap_chain->GetCurrentBackBufferIndex();
 
@@ -890,6 +1014,12 @@ int main(int argc, char **argv)
 		QueryPerformanceCounter(&before);
 		CHECK(allocators[back]->Reset());
 		CHECK(list->Reset(allocators[back], NULL));
+		const UINT probe_frame = frame_count - 1 - UINT(registration) - UINT(delayed_presents != 0);
+		const bool paused = pause_rays && f >= 304 && f < 454;
+		const bool ray_frame = raster_pose ? f >= 300 && !paused : f == probe_frame;
+		if ((registration && f == probe_frame + 1) || (raster_pose && previous_ray_frame))
+			transition(list, captured.buffer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+		previous_ray_frame = ray_frame;
 
 		// deform: the game writes the vertices it skins every frame, as it
 		// does those of a face with blend shapes, before skinning them
@@ -930,7 +1060,7 @@ int main(int argc, char **argv)
 				transition(list, skinned2[m], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			}
 		};
-		auto draw_meshes = [&]() {
+		auto draw_meshes = [&](ID3D12GraphicsCommandList *list) {
 			if (no_heap)
 				list->SetDescriptorHeaps(0, &gpu_heap);
 			transition(list, back_buffers[back], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -940,10 +1070,16 @@ int main(int argc, char **argv)
 			list->RSSetViewports(1, &viewport);
 			list->RSSetScissorRects(1, &scissor);
 			list->SetGraphicsRootSignature(draw_signature);
+			if (captured.buffer) {
+				list->SetGraphicsRootUnorderedAccessView(0, captured.view.BufferLocation);
+				list->SetGraphicsRoot32BitConstant(2, captured.view.StrideInBytes, 0);
+			}
 			if (place_vector)
 				list->SetGraphicsRootConstantBufferView(0, place_buffer->GetGPUVirtualAddress() + place_offset);
 			if (bindings)
 				list->SetGraphicsRootDescriptorTable(1, gpu_heap->GetGPUDescriptorHandleForHeapStart());
+			if (private_rays)
+				list->SetGraphicsRootDescriptorTable(1, {table.ptr + 4 * view_size});
 			list->SetPipelineState(draw_pso);
 			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 			list->IASetVertexBuffers(0, 1, &vb_square);
@@ -956,6 +1092,11 @@ int main(int argc, char **argv)
 				list->DrawInstanced(6, 1, 0, 0);
 			else
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
+			if (auxiliary)
+				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
+			if (joined_parts)
+				for (UINT i = native_parts ? 1 : 0; i < 3; ++i)
+					list->DrawIndexedInstanced(6, 1, (7 * (GX - 1) + i) * 6, 0, 0);
 			if (replace_at) {
 				D3D12_VERTEX_BUFFER_VIEW vb_view3 = { replace_output->GetGPUVirtualAddress(), replace_count * (UINT)sizeof(Vertex), sizeof(Vertex) };
 				list->IASetVertexBuffers(0, 1, &vb_view3);
@@ -980,17 +1121,155 @@ int main(int argc, char **argv)
 				list->IASetIndexBuffer(shared_ib ? &ib_view : &ib_view2);
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, shared_ib ? 1 : 0);
 			}
+			if (captured.buffer) {
+				if (ray_frame) {
+					transition(list, captured.buffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+				} else {
+					D3D12_RESOURCE_BARRIER barrier = {};
+					barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+					barrier.UAV.pResource = captured.buffer.Get();
+					list->ResourceBarrier(1, &barrier);
+				}
+			}
 			transition(list, back_buffers[back], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		};
-		if (draw_first) {
-			draw_meshes();
+		const bool split = visibility_rays && split_visibility && f + 1 == frame_count;
+		if (split) {
+			skin_meshes();
+			auto record_raster = [&] {
+				CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&raster_list)));
+				raster_list->SetDescriptorHeaps(1, &gpu_heap);
+				draw_meshes(raster_list.Get());
+			};
+			auto *build = list;
+			if (separate_build) {
+				CHECK(list->Close());
+				queue->ExecuteCommandLists(1, (ID3D12CommandList**)&list);
+				CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&build_allocator)));
+				CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, build_allocator.Get(), nullptr, IID_PPV_ARGS(&build_list)));
+				build = build_list.Get();
+				if (trace_surface)
+					record_raster();
+			}
+			auto *alternate = native_parts && meshes2 ? skinned2.front() : nullptr;
+			probe.dual_blas = dual_blas;
+			probe.Build(build, skinned, index_buffer, partial_blas, 0, multiple_rows ? previous.bottom.Get() : nullptr,
+				native_parts || joined_parts, alternate, cell_indices.Get(), split_blas);
+			transition(build, skinned, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			transition(build, index_buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+			CHECK(build->Close());
+			if (multiple_rows && share_after_close)
+				probe.ShareAfterClose();
+			if (separate_build && !trace_surface)
+				record_raster();
+			ID3D12CommandList *commands = build;
+			if (native_parts || joined_parts) {
+				D3D12_COMMAND_QUEUE_DESC desc = {};
+				CHECK(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&build_queue)));
+				CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&build_done)));
+				CHECK(build_queue->Wait(fence, signal()));
+				build_queue->ExecuteCommandLists(1, &commands);
+				CHECK(build_queue->Signal(build_done.Get(), 1));
+				CHECK(queue->Wait(build_done.Get(), 1));
+			} else {
+				queue->ExecuteCommandLists(1, &commands);
+			}
+			if (!separate_build)
+				record_raster();
+			auto *tail = raster_list.Get();
+			if (indirect_overwrite || indirect_unused) {
+				auto *output = indirect_unused ? skinned2.front() : skinned;
+				transition(tail, output, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+				tail->SetComputeRootSignature(skin_signature);
+				tail->SetPipelineState(skin_pso);
+				tail->SetComputeRoot32BitConstant(0, GAME_VERTICES, 0);
+				tail->SetComputeRootDescriptorTable(1, {table.ptr + (indirect_unused ? 4 * view_size : 0)});
+				probe.DispatchIndirect(tail, false);
+				transition(tail, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			}
+			if (barrier_prefix) {
+				CHECK(tail->Close());
+				CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&prefix_list)));
+				tail = prefix_list.Get();
+				D3D12_RESOURCE_BARRIER barrier = {};
+				barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+				barrier.UAV.pResource = probe.top.Get();
+				tail->ResourceBarrier(1, &barrier);
+			}
+			if (alternate && overwrite_part) {
+				transition(tail, alternate, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+				tail->CopyBufferRegion(alternate, 7 * GX * sizeof(Vertex), staging[0], 0, sizeof(Vertex));
+				transition(tail, alternate, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			}
+			CHECK(tail->Close());
+			ID3D12CommandList *raster = raster_list.Get();
+			queue->ExecuteCommandLists(1, &raster);
+			CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&query_list)));
+		} else if (draw_first) {
+			draw_meshes(list);
 			skin_meshes();
 		} else {
 			skin_meshes();
-			draw_meshes();
+			draw_meshes(list);
 		}
-		CHECK(list->Close());
-		queue->ExecuteCommandLists(1, (ID3D12CommandList**)&list);
+		if (((multiple_rows || late_scene) && f + 2 == frame_count) || (warmup_rays && f + 1 == probe_frame)) {
+			previous.Build(list, skinned, index_buffer, false, 4);
+			transition(list, skinned, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			transition(list, index_buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+		}
+		auto *last = split ? query_list.Get() : list;
+		if (visibility_rays && f + 1 == frame_count) {
+			if (!split)
+				probe.Build(list, skinned, index_buffer, partial_blas, 0, multiple_rows ? previous.bottom.Get() : nullptr);
+			probe.Record(last, visibility_table, indirect_visibility, split);
+		}
+		CHECK(last->Close());
+		if (alias_texture && palette_rays && ray_frame) {
+			wait_for(signal());
+			device->CreateShaderResourceView(texture.original.Get(), &texture.view, {cpu.ptr + 6 * view_size});
+		} else if (private_rays && !palette_rays && ray_frame) {
+			wait_for(signal());
+			auto changed = texture.view;
+			changed.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, 0);
+			device->CreateShaderResourceView(texture.original.Get(), &changed, {cpu.ptr + 4 * view_size});
+		}
+		if (split && multiple_rows && !share_after_close) {
+			wait_for(signal());
+			probe.ShareAfterClose();
+		} else if (!split && multiple_rows && share_after_close && probe.rows)
+			probe.ShareAfterClose();
+		if (late_scene && f + 1 == frame_count && previous.top && probe.heap && visibility_table && !signature_1_1)
+			probe.SetScene(previous.top.Get());
+		if (split && trace_parts) {
+			probe.TraceParts(allocators[back], true, texture.original.Get());
+			probe.TraceParts(allocators[back], false, texture.original.Get());
+		}
+		if (split && trace_surface)
+			probe.TraceParts(allocators[back], true, texture.original.Get(), skinned, index_buffer);
+		ID3D12CommandList *batch[] = {prefix_list.Get(), last};
+		queue->ExecuteCommandLists(prefix_list ? 2 : 1, prefix_list ? batch : batch + 1);
+		if (split && repeat_scene) {
+			Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> consumer;
+			CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&consumer)));
+			indirect_probe.top = probe.top;
+			indirect_probe.Record(consumer.Get(), true, true, true);
+			CHECK(consumer->Close());
+			ID3D12CommandList *query = consumer.Get();
+			queue->ExecuteCommandLists(1, &query);
+			wait_for(signal());
+			indirect_probe.Report();
+
+			D3D12_RAYTRACING_INSTANCE_DESC *row;
+			D3D12_RANGE no_read = {};
+			CHECK(probe.rows->Map(0, &no_read, reinterpret_cast<void**>(&row)));
+			row->Transform[0][3] = 4;
+			probe.rows->Unmap(0, nullptr);
+			ID3D12CommandList *rebuild = build_list.Get();
+			queue->ExecuteCommandLists(1, &rebuild);
+			queue->ExecuteCommandLists(1, &query);
+			wait_for(signal());
+			indirect_probe.Report();
+		}
 		if (fault_at && f == fault_at) {
 			HRESULT reason = S_OK;
 
@@ -1009,12 +1288,21 @@ int main(int argc, char **argv)
 			timed_frames++;
 		}
 
-		if (f + 1 == frame_count) {
+		if (ray_frame || f + 1 == frame_count)
 			wait_for(signal());
+		if (f + 1 == frame_count) {
+			if (visibility_rays)
+				probe.Report();
 			printf("frame %u:\n", f);
-			check_picture(back_buffers[back], dump);
+			check_picture(back_buffers[back], dump, private_rays);
 		}
-		CHECK(swap_chain->Present(0, 0));
+		cache_frame.present_before_recording = raster_pose && (cache_frame.index == 5 || cache_frame.index == 6 || cache_frame.index == 9 || cache_frame.index == 10);
+		cache_frame.present_before_submission = raster_pose && cache_frame.index == 8;
+		if (ray_frame && (rays || private_rays))
+			check_rays(skinned, index_buffer, cache_indices.Get(), captured, palette_rays, texture, toggle_pose,
+				delayed_presents, written_deltas, palette_rays && search_hits, raster_pose ? &cache_frame : nullptr);
+		if (!cache_frame.present_before_recording && !cache_frame.present_before_submission && (!ray_frame || !delayed_presents))
+			CHECK(swap_chain->Present(0, 0));
 		frame_fences[back] = signal();
 		if (stall_at && f == stall_at) {
 			SetForegroundWindow(hwnd);

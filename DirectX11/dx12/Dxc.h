@@ -41,7 +41,11 @@ bool Dx12DxcPreprocess(const char *source, size_t size, const wchar_t *path, con
 bool Dx12DxcSpirvAvailable();
 
 // What D3DReflect gives for DXBC
-bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **reflection);
+bool Dx12DxcReflect(const void *bytecode, size_t size, REFIID iid, void **reflection);
+inline bool Dx12DxcReflect(const void *bytecode, size_t size, ID3D12ShaderReflection **reflection)
+{
+	return Dx12DxcReflect(bytecode, size, IID_PPV_ARGS(reflection));
+}
 
 // Where the bytecode came from, for compiling it again another way
 void Dx12DxcRemember(const void *bytecode, size_t size, const wchar_t *path, const wchar_t *target,

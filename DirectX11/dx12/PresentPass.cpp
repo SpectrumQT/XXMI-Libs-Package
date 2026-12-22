@@ -9,6 +9,8 @@
 #include "Dx12SwapChain.h"
 #include "FrameBoundary.h"
 #include "FrameDump.h"
+#include "RayTrace.h"
+#include "RasterCapture.h"
 #include "ShimObjects.h"
 #include "ShimPipeline.h"
 
@@ -98,6 +100,8 @@ static void restore_present_state()
 
 void Dx12Presenter::submit(bool post)
 {
+	if (!post)
+		Dx12RasterLog::Capture::Present(*this);
 	restore_present_state();
 	Dx12ShimSubmit();
 	Dx12LogDebugMessages();
@@ -166,6 +170,7 @@ void Dx12SwapChainBuffersReleased(Dx12SwapChain *swap_chain)
 {
 	Dx12ShimLock();
 	if (swap_chain == presenter.chain) {
+		Dx12RasterLog::Capture::Reset();
 		discard_back_buffers(swap_chain, false);
 		FramePresenterReleased(&presenter);
 		presenter.chain = nullptr;
@@ -255,6 +260,7 @@ uint64_t Dx12PresentBegin(Dx12SwapChain *swap_chain)
 	if (!presenter.chain || presenter.chain == swap_chain) {
 		bool first = !presenter.chain;
 		presenter.chain = swap_chain;
+		Dx12ApplySkinDetections(swap_chain->mQueue->mDevice);
 		serial = FramePresentBegin(&presenter);
 		if (first && !serial)
 			presenter.chain = nullptr;

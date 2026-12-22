@@ -19,7 +19,11 @@
 const LONG DX12_STATE_UNKNOWN = -1;
 const LONG DX12_STATE_COPY_ACCESS = -2;
 
+class Dx12Device;
+
 struct Dx12ResourceInfo {
+	Dx12Device *device;
+	ID3D12Heap *placement;
 	D3D12_RESOURCE_DESC desc;
 	D3D12_HEAP_TYPE heap_type;
 	bool placed;
@@ -87,8 +91,12 @@ bool Dx12IsGone(const void *object);
 // For the device's Create*Resource methods, on success. ppvResource is what
 // the game asked for, which may be nothing at all.
 enum class Dx12DHashTracking { none, committed, placed };
-void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12DHashTracking tracking);
+void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12DHashTracking tracking = Dx12DHashTracking::none,
+	Dx12Device *device = nullptr, ID3D12Heap *placement = nullptr);
 
+bool Dx12UniquePlacement(const Dx12ResourceInfo &buffer, UINT64 address, UINT64 bytes);
+
+UINT64 Dx12ResourceSerial(ID3D12Resource *resource);
 bool Dx12GetResourceInfo(ID3D12Resource *resource, Dx12ResourceInfo *info);
 
 // Lists of ours read resources of the game (copies from its buffers) that the
@@ -153,6 +161,7 @@ bool Dx12NoteTopMipUpload(ID3D12Resource *resource);
 UINT64 Dx12TextureStamp(ID3D12Resource *resource);
 
 bool Dx12FindBuffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset);
+UINT64 Dx12BufferSerial(UINT64 va, D3D12_RESOURCE_FLAGS *flags = nullptr);
 // DRED fallback for buffers excluded from the binding VA index. Prefers the
 // highest matching start VA, then the highest serial at that address.
 bool Dx12FindReadbackBuffer(UINT64 va, ID3D12Resource **resource, Dx12ResourceInfo *info);

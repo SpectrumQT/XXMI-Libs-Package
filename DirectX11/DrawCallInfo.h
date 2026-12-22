@@ -1,6 +1,11 @@
 #pragma once
 
 #include <d3d11_1.h>
+#include <bitset>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
 
 // These values can now be exposed through draw_type and their values should
 // not be changed. Any additions should be added to the end of the list.
@@ -67,5 +72,44 @@ struct DrawCallInfo
 		skip(false),
 		hunting_skip(false)
 	{}
+};
+
+struct ModDraw {
+	UINT count, instances, start;
+	INT base_vertex;
+	UINT start_instance;
+	bool operator==(const ModDraw &) const = default;
+
+	DrawCallInfo call_info(bool indexed) const
+	{
+		return {indexed ? DrawCall::DrawIndexedInstanced : DrawCall::DrawInstanced,
+			indexed ? 0 : count, indexed ? count : 0, instances, indexed ? base_vertex : start,
+			indexed ? start : 0, start_instance, nullptr, 0};
+	}
+};
+
+namespace Dx12Ray { struct SkinFiles; }
+
+struct ProjectedDraws {
+	using Groups = std::bitset<1024>;
+	struct Stream {
+		UINT slot, source, stride, vertices;
+		DXGI_FORMAT format;
+	};
+	struct Mesh {
+		UINT source, width, indices;
+		UINT blend_source = 0;
+		UINT map_offset = 0, map_width = 0;
+		std::vector<Stream> streams;
+		std::shared_ptr<const Dx12Ray::SkinFiles> files;
+	};
+	std::vector<ModDraw> draws;
+	std::vector<UINT> materials;
+	std::shared_ptr<const Mesh> mesh;
+	std::vector<std::pair<INT64, INT64>> bounds;
+	std::optional<Groups> blend_groups;
+	std::optional<bool> mod_enabled;
+	bool hidden = false;
+	std::optional<float> mesh_scale;
 };
 

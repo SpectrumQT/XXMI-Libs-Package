@@ -233,11 +233,17 @@ Dx12DescriptorHeap::Dx12DescriptorHeap(Dx12Device *device, ID3D12DescriptorHeap 
 
 	if (mType != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)
 		mSlots = (Dx12DescriptorSlot*)calloc(mCount, sizeof(Dx12DescriptorSlot));
+	if (dx12_track_ray_meshes && mType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+		mRayStrides = std::make_unique<UINT16[]>(mCount);
 	dx12_heap_proxies[mIndex] = this;
 
 	// Without a reserve the copy is made in a heap of ours, and from the
 	// mirror all the same
 	if (mGpuStart && mType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+		if (dx12_track_rays) {
+			mRayVersions = std::make_unique<std::atomic<UINT>[]>(mCount);
+			mRawBuffers = std::make_unique<std::atomic<UINT64>[]>((mCount + raw_block_size - 1) / raw_block_size);
+		}
 		desc.NumDescriptors = mCount;
 		desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
 		if (SUCCEEDED(mDevice->mOrig->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&mMirror))))

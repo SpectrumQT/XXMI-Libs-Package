@@ -1082,6 +1082,14 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateUnorderedAccessView(ID3D11Resource *
 	return finish_view(view, ppUAView);
 }
 
+static bool deferred_game_target(ID3D11Resource *resource, const ShimResource *backing)
+{
+	// DrawPath supplies the descriptor for published textures. Detached swap-chain
+	// buffers are also foreign, but have no published source to bind.
+	return backing->foreign && backing->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D
+		&& static_cast<ShimTexture2D*>(resource)->dhash_source;
+}
+
 HRESULT STDMETHODCALLTYPE ShimDevice::CreateRenderTargetView(ID3D11Resource *pResource, const D3D11_RENDER_TARGET_VIEW_DESC *pDesc, ID3D11RenderTargetView **ppRTView)
 {
 	D3D11_RENDER_TARGET_VIEW_DESC desc = {};
@@ -1172,7 +1180,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateRenderTargetView(ID3D11Resource *pRe
 	}
 
 	hr = begin_view(pResource, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, desc.Format, &view,
-		backing->foreign && backing->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D);
+		deferred_game_target(pResource, backing));
 	if (FAILED(hr))
 		return hr;
 	view->mDesc = desc;
@@ -1260,7 +1268,7 @@ HRESULT STDMETHODCALLTYPE ShimDevice::CreateDepthStencilView(ID3D11Resource *pRe
 	}
 
 	hr = begin_view(pResource, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, desc.Format, &view,
-		backing->foreign && backing->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D);
+		deferred_game_target(pResource, backing));
 	if (FAILED(hr))
 		return hr;
 	view->mDesc = desc;

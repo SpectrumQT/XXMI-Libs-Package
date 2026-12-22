@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <string_view>
 
 #include "BufferHash.h"
 #include "PipelineRegistry.h"
@@ -62,4 +63,5 @@ void Dx12ReportNote(const char *format, ...);
 void Dx12DumpReportLineIfFree(const char *line);
 
 void Dx12DumpFramePresented();
+void Dx12WriteRayTrace(std::string_view records, bool raster = false);
 void Dx12HashReport(bool info, bool last_startup_report);

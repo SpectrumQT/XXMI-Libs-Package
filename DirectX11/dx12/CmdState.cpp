@@ -16,8 +16,8 @@ static const D3D12_SHADER_VISIBILITY stage_visibility[DX12_STAGE_COUNT] = {
 	D3D12_SHADER_VISIBILITY_ALL,
 };
 
-static bool find_register(const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type,
-		UINT reg, Dx12RegisterLocation *location)
+bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type,
+		UINT space, UINT reg, Dx12RegisterLocation *location)
 {
 	D3D12_ROOT_PARAMETER_TYPE descriptor_type;
 	size_t i;
@@ -39,7 +39,7 @@ static bool find_register(const Dx12RootSignatureInfo *signature, Dx12ShaderStag
 			continue;
 
 		if (parameter->type == descriptor_type) {
-			if (parameter->space || parameter->reg != reg)
+			if (parameter->space != space || parameter->reg != reg)
 				continue;
 			location->parameter = (UINT)i;
 			location->table = false;
@@ -51,8 +51,10 @@ static bool find_register(const Dx12RootSignatureInfo *signature, Dx12ShaderStag
 			continue;
 
 		for (const Dx12RootRange &range : parameter->ranges) {
-			if (range.type != type || range.space || reg < range.base || reg - range.base >= range.count)
+			if (range.type != type || range.space != space || reg < range.base || reg - range.base >= range.count)
 				continue;
+			if (reg - range.base > UINT_MAX - range.offset)
+				return false;
 			location->parameter = (UINT)i;
 			location->table = true;
 			location->offset = range.offset + (reg - range.base);
@@ -67,7 +69,7 @@ bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage 
 		UINT reg, Dx12RegisterLocation *location)
 {
 	if (reg > UINT8_MAX || (UINT)type > D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
-		return find_register(signature, stage, type, reg, location);
+		return Dx12LocateRegister(signature, stage, type, 0, reg, location);
 
 	// Recording threads may populate the same slot concurrently. A collision
 	// only evicts the previous key; the key and offset are published together.
@@ -83,7 +85,7 @@ bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage 
 		return true;
 	}
 
-	const bool found = find_register(signature, stage, type, reg, location);
+	const bool found = Dx12LocateRegister(signature, stage, type, 0, reg, location);
 	slot.store({found ? location->offset : 0, (BYTE)stage, (BYTE)type, (BYTE)reg,
 		(BYTE)(found ? location->parameter : DX12_MAX_ROOT_ARGUMENTS)}, std::memory_order_relaxed);
 	return found;
@@ -110,11 +112,10 @@ bool Dx12ResolveRegister(const Dx12CmdState *state, const Dx12RootSignatureInfo 
 	}
 
 	slot = Dx12SlotFromGpuHandle(state->view_heap, arguments->values[location.parameter], location.offset);
-	if (!slot || slot->kind == DX12_VIEW_NONE)
+	if (!slot)
 		return false;
-
-	*view = *slot;
-	return true;
+	*view = state->view_heap->ReadSlot(slot);
+	return view->kind != DX12_VIEW_NONE;
 }
 
 bool Dx12ResolveRegister(const Dx12CmdState *state, Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type,

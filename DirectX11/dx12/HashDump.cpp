@@ -78,13 +78,15 @@ enum {
 	CSV_TEXTURES,
 	CSV_BUFFERS,
 	CSV_DRAWS,
+	CSV_RAYS,
+	CSV_RASTER,
 	// Not a CSV: what the log is told, for when logging is disabled
 	CSV_REPORT,
 	CSV_COUNT
 };
 static const wchar_t *const csv_names[CSV_COUNT] = {
 	L"dx12_shaders.csv", L"dx12_textures.csv", L"dx12_buffers.csv", L"dx12_draws.csv",
-	L"dx12_report.txt",
+	L"dx12_rays.jsonl", L"dx12_raster.jsonl", L"dx12_report.txt",
 };
 static const char *const csv_headers[CSV_COUNT] = {
 	"hash,stage,bytes,kind,reflected,srv_t64_t127,srv_t0_t63,cbv,uav,targets,cb_sizes\n",
@@ -92,6 +94,8 @@ static const char *const csv_headers[CSV_COUNT] = {
 	"frame,resource,offset,bytes,data_hash,hash_vb,hash_ib,hash_vb_srv,hash_ib_srv\n",
 	"frame,list,draw,type,count,instances,start,base_vertex,vs,ps,cs,ib,ib_offset,ib_hash,"
 		"vb0,vb0_offset,vb0_stride,vb0_hash,vb0_hash_srv,render_targets,depth,bindings\n",
+	"",
+	"",
 	"",
 };
 
@@ -195,7 +199,7 @@ static FILE* csv(int which, bool always = false)
 	if (wcscat_s(path, csv_names[which]))
 		return NULL;
 
-	csv_files[which] = _wfsopen(path, L"w", _SH_DENYNO);
+	csv_files[which] = _wfsopen(path, which == CSV_RASTER ? L"wb" : L"w", _SH_DENYNO);
 	if (!csv_files[which]) {
 		Dx12LogInfo("*** Unable to create %S\n", path);
 		return NULL;
@@ -220,6 +224,16 @@ static void note(bool always, const char *format, va_list args)
 	if (report) {
 		fputs(line, report);
 		fflush(report);
+	}
+	ReleaseSRWLockExclusive(&dump_lock);
+}
+
+void Dx12WriteRayTrace(std::string_view records, bool raster)
+{
+	AcquireSRWLockExclusive(&dump_lock);
+	if (FILE *file = csv(raster ? CSV_RASTER : CSV_RAYS, true)) {
+		fwrite(records.data(), 1, records.size(), file);
+		fflush(file);
 	}
 	ReleaseSRWLockExclusive(&dump_lock);
 }

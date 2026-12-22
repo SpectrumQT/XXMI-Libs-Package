@@ -64,12 +64,13 @@ static Pixels pixels(const unsigned char *data, UINT pitch) {
 }
 
 struct ConstantDispatches {
+    ComPtr<ID3D12CommandSignature> indirect;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> pipeline;
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> constants, unreadable, offsets;
 
-    void record(ID3D12Device *device, ID3D12GraphicsCommandList *list, const fs::path &shader) {
+    void record(ID3D12Device *device, ID3D12GraphicsCommandList *list, const fs::path &shader, bool slices, bool indirect_write) {
         D3D12_DESCRIPTOR_RANGE range = {};
         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         range.NumDescriptors = 1;
@@ -91,6 +92,12 @@ struct ConstantDispatches {
         constexpr size_t stride = 1280 / sizeof(UINT);
         constexpr size_t base = 256 / sizeof(UINT);
         UINT words[base + 4 * stride] = {};
+        words[0] = words[1] = words[2] = 1;
+        if (indirect_write) {
+            D3D12_INDIRECT_ARGUMENT_DESC arg = {D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+            D3D12_COMMAND_SIGNATURE_DESC command = {sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg};
+            check(device->CreateCommandSignature(&command, nullptr, IID_PPV_ARGS(&indirect)));
+        }
         for (UINT i = 0; i < 4; i++) {
             UINT *cb = words + base + i * stride;
             cb[0] = 10;
@@ -103,34 +110,52 @@ struct ConstantDispatches {
         constants = buffer(device, sizeof(words), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         upload(constants.Get(), words, sizeof(words));
         unreadable = buffer(device, stride * sizeof(UINT), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-        offsets = buffer(device, 64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        offsets = buffer(device, slices ? 192 : 64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
         D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {};
         heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        heap_desc.NumDescriptors = 1;
+        heap_desc.NumDescriptors = slices ? 3 : 1;
         heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         check(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&heap)));
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
         uav.Format = DXGI_FORMAT_R32_UINT;
         uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
         uav.Buffer.NumElements = 16;
-        device->CreateUnorderedAccessView(offsets.Get(), nullptr, &uav, heap->GetCPUDescriptorHandleForHeapStart());
+        auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
+        const UINT step = device->GetDescriptorHandleIncrementSize(heap_desc.Type);
+        for (UINT i = 0; i < heap_desc.NumDescriptors; ++i) {
+            uav.Buffer.FirstElement = 16 * i;
+            device->CreateUnorderedAccessView(offsets.Get(), nullptr, &uav, cpu);
+            cpu.ptr += step;
+        }
         ID3D12DescriptorHeap *heaps[] = {heap.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetPipelineState(pipeline.Get());
         list->SetComputeRootSignature(root.Get());
-        list->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
-        for (UINT i = 0; i < 5; i++) {
+        constexpr UINT targets[] = {1, 2, 1, 0};
+        for (UINT i = 0; i < (slices ? 4u : 5u); i++) {
+            auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
+            if (slices) gpu.ptr += targets[i] * step;
+            list->SetComputeRootDescriptorTable(1, gpu);
             const auto address = i == 4 ? unreadable->GetGPUVirtualAddress()
                 : constants->GetGPUVirtualAddress() + (base + i * stride) * sizeof(UINT);
             list->SetComputeRootConstantBufferView(0, address);
-            list->Dispatch(i + 1, 24, 1);
+            if (indirect && i == 3)
+                list->ExecuteIndirect(indirect.Get(), 1, constants.Get(), 0, nullptr, 0);
+            else
+                list->Dispatch(i + 1, 24, 1);
+        }
+        if (slices) {
+            transition(list, offsets.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            const auto start = offsets->GetGPUVirtualAddress();
+            D3D12_VERTEX_BUFFER_VIEW streams[] = {{start + 64, 64, 32}, {start + 128, 64, 32}};
+            list->IASetVertexBuffers(0, 2, streams);
         }
     }
 };
 
-static Pixels dx12(HWND w, const fs::path &dir, bool constants = false) {
+static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, bool indirect_write) {
     ComPtr<IDXGIFactory4> f; check(CreateDXGIFactory2(0, IID_PPV_ARGS(&f)));
     ComPtr<IDXGIAdapter> a; check(f->EnumWarpAdapter(IID_PPV_ARGS(&a)));
     ComPtr<ID3D12Device> d; check(D3D12CreateDevice(a.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)));
@@ -145,8 +170,10 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants = false) {
     D3D12_ROOT_SIGNATURE_DESC rd = {}; rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     ComPtr<ID3DBlob> sig, error; check(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &error));
     ComPtr<ID3D12RootSignature> root; check(d->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root)));
-    auto vs = read(dir / "vs.bin"), ps = read(dir / "ps.bin");
+    auto vs = read(dir / (slices ? "slices.bin" : "vs.bin")), ps = read(dir / "ps.bin");
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {}; pd.pRootSignature = root.Get(); pd.VS = {vs.data(), vs.size()}; pd.PS = {ps.data(), ps.size()};
+    D3D12_INPUT_ELEMENT_DESC streams[] = {{"DATA", 0, DXGI_FORMAT_R32_UINT, 0}, {"DATA", 1, DXGI_FORMAT_R32_UINT, 1}};
+    if (slices) pd.InputLayout = {streams, 2};
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
     pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL; pd.SampleMask = UINT_MAX; pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; pd.SampleDesc.Count = 1;
     ComPtr<ID3D12PipelineState> pso; check(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
@@ -162,12 +189,34 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants = false) {
     ComPtr<ID3D12GraphicsCommandList> l; check(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), pso.Get(), IID_PPV_ARGS(&l)));
     ConstantDispatches dispatches;
     if (constants) {
-        dispatches.record(d.Get(), l.Get(), dir / "cb_cs.bin");
+        dispatches.record(d.Get(), l.Get(), dir / "cb_cs.bin", slices, indirect_write);
         l->SetPipelineState(pso.Get());
     }
     l->CopyBufferRegion(ib.Get(), 0, up.Get(), 0, sizeof(original)); transition(l.Get(), ib.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     l->SetGraphicsRootSignature(root.Get()); D3D12_VIEWPORT vp = {0, 0, 16, 16, 0, 1}; D3D12_RECT sc = {0, 0, 16, 16}; l->RSSetViewports(1, &vp); l->RSSetScissorRects(1, &sc); l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     float clear[] = {0, 0, 0, 1}; l->ClearRenderTargetView(rtv, clear, 0, nullptr); l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); D3D12_INDEX_BUFFER_VIEW iv = {ib->GetGPUVirtualAddress(), sizeof(original), DXGI_FORMAT_R32_UINT}; l->IASetIndexBuffer(&iv);
+    if (slices) {
+        D3D12_RECT left = {0, 0, 8, 16};
+        l->RSSetScissorRects(1, &left);
+        l->DrawIndexedInstanced(3, 1, 3, 0, 0);
+        auto *offsets = dispatches.offsets.Get();
+        if (indirect_write) {
+            transition(l.Get(), offsets, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            l->SetPipelineState(dispatches.pipeline.Get());
+            auto gpu = dispatches.heap->GetGPUDescriptorHandleForHeapStart();
+            gpu.ptr += 2 * d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            l->SetComputeRootDescriptorTable(1, gpu);
+            l->ExecuteIndirect(dispatches.indirect.Get(), 1, dispatches.constants.Get(), 0, nullptr, 0);
+            l->SetPipelineState(pso.Get());
+            transition(l.Get(), offsets, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        } else {
+            transition(l.Get(), offsets, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+            l->CopyBufferRegion(offsets, 160, dispatches.constants.Get(), 0, 4);
+            transition(l.Get(), offsets, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        }
+        D3D12_RECT right = {8, 0, 16, 16};
+        l->RSSetScissorRects(1, &right);
+    }
     l->DrawIndexedInstanced(3, 1, 3, 0, 0);
     transition(l.Get(), target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT foot = {}; UINT64 bytes = 0; d->GetCopyableFootprints(&tr, 0, 1, 0, &foot, nullptr, nullptr, &bytes);
@@ -245,6 +294,14 @@ int wmain(int argc, wchar_t **argv) { try {
     if (argc == 3 && !wcscmp(argv[1], L"compile")) {
         fs::path out = argv[2];
         compile(vs_source, "vs_5_0", out / "vs.bin");
+        compile("cbuffer GameBatch : register(b0) { uint4 batch[66]; } RWBuffer<uint> offsets : register(u0);"
+                "[numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {"
+                "if (id.x == 0 && id.y == 0) offsets[0] = batch[0].x + batch[1].x + batch[65].y; }",
+                "cs_5_0", out / "cb_cs.bin");
+        compile("float4 main(uint id:SV_VertexID, uint a:DATA0, uint b:DATA1):SV_Position {"
+                "float2 p[3]={float2(-1,-1),float2(-1,3),float2(3,-1)};"
+                "return float4(a==1404 && b==702 ? p[id] : float2(-1,-1),0.5,1); }",
+                "vs_5_0", out / "slices.bin");
         compile(ps_source, "ps_5_0", out / "ps.bin");
         compile("struct V { float2 uv:TEXCOORD0; float4 pos:SV_Position; }; V main(uint id:SV_VertexID) { float2 p[3]={float2(-1,-1),float2(-1,3),float2(3,-1)}; V v; v.uv=p[id]; v.pos=float4(v.uv,0.5,1); return v; }",
                 "vs_5_0", out / "material-vs.bin");
@@ -373,7 +430,9 @@ float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Targ
         shim_probe(argv[1] + 5, argv[2], argv[3]);
         return 0;
     }
-    const bool constants = !wcscmp(argv[1], L"dx12-cb");
+    const bool indirect = !wcscmp(argv[1], L"dx12-indirect");
+    const bool slices = indirect || !wcscmp(argv[1], L"dx12-slices");
+    const bool constants = slices || !wcscmp(argv[1], L"dx12-cb");
     const bool signal = !wcscmp(argv[1], L"dx11-signal");
     const bool sync = !wcscmp(argv[1], L"dx11-sync");
     DXGI_FORMAT secondary = DXGI_FORMAT_UNKNOWN;
@@ -381,6 +440,6 @@ float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Targ
     else if (!wcscmp(argv[1], L"dx11-mrt-uint")) secondary = DXGI_FORMAT_R8G8B8A8_UINT;
     else if (!constants && !sync && wcscmp(argv[1], L"dx11") && wcscmp(argv[1], L"dx12")) throw std::runtime_error("API must be dx11 or dx12");
     if (wcscmp(argv[2], L"none") && !LoadLibraryExW(argv[2], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) throw std::runtime_error("DLL load");
-    HWND w = window(); Pixels p = constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants) : dx11(w, argv[3], secondary, signal, sync); DestroyWindow(w);
+    HWND w = window(); Pixels p = constants || !wcscmp(argv[1], L"dx12") ? dx12(w, argv[3], constants, slices, indirect) : dx11(w, argv[3], secondary, signal, sync); DestroyWindow(w);
     std::cout << "{\"red\":" << p.red << ",\"green\":" << p.green << ",\"black\":" << p.black << ",\"other\":" << p.other << "}\n"; return 0;
 } catch (const std::exception &e) { std::cerr << e.what() << "\n"; return 1; } }

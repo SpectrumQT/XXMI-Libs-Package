@@ -122,6 +122,12 @@
     <ClCompile Include="dx12\Dx12PipelineLibrary.cpp" />
     <ClCompile Include="dx12\FrameDump.cpp" />
     <ClCompile Include="dx12\HashDump.cpp" />
+    <ClCompile Include="dx12\RayTrace.cpp" />
+    <ClCompile Include="dx12\RasterDiagnostics.cpp" />
+    <ClCompile Include="dx12\RasterCapture.cpp" />
+    <ClCompile Include="dx12\RayMesh.cpp" />
+    <ClCompile Include="dx12\RayGeometry.cpp" />
+    <ClCompile Include="dx12\RayScene.cpp" />
     <ClCompile Include="dx12\PipelineRegistry.cpp" />
     <ClCompile Include="dx12\ResourceTracker.cpp" />
     <ClCompile Include="dx12\TextureHash.cpp" />
@@ -289,6 +295,12 @@
     <ClInclude Include="dx12\Dx12PipelineLibrary.h" />
     <ClInclude Include="dx12\FrameDump.h" />
     <ClInclude Include="dx12\HashDump.h" />
+    <ClInclude Include="dx12\RayTrace.h" />
+    <ClInclude Include="dx12\RasterDiagnostics.h" />
+    <ClInclude Include="dx12\RasterCapture.h" />
+    <ClInclude Include="dx12\IndexBuffer.h" />
+    <ClInclude Include="dx12\RayMesh.h" />
+    <ClInclude Include="dx12\RayScene.h" />
     <ClInclude Include="dx12\PipelineRegistry.h" />
     <ClInclude Include="dx12\ResourceTracker.h" />
     <ClInclude Include="dx12\TextureHash.h" />
@@ -388,6 +400,14 @@
   </ItemGroup>
   <ItemGroup>
     <FxCompile Include="dx12\UploadHash.hlsl" />
+    <None Include="dx12\RayMaterial.hlsl" />
+    <None Include="dx12\RaySurface.hlsli" />
+    <FxCompile Include="dx12\RayInstance.hlsl" />
+    <FxCompile Include="dx12\RayDispatch.hlsl" />
+      <FxCompile Include="dx12\RayGeometryCopy.hlsl" />
+      <FxCompile Include="dx12\RayTables.hlsl" />
+      <FxCompile Include="dx12\RayIndexBounds.hlsl" />
+      <FxCompile Include="dx12\RaySkin.hlsl" />
     <None Include="d3d11Wrapper.def">
       <Filter>Hooking</Filter>
     </None>

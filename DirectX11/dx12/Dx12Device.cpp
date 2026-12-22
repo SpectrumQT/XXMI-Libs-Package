@@ -12,6 +12,7 @@
 #include "Dx12PipelineLibrary.h"
 #include "Dx12SwapChain.h"
 #include "PipelineRegistry.h"
+#include "RayScene.h"
 #include "ResourceTracker.h"
 #include "../profiling.h"
 #include "../WaitTiming.h"
@@ -37,6 +38,17 @@ Dx12Device::Dx12Device(ID3D12Device *orig) :
 {
 	mVersion = Dx12QueryNewest(orig, device_iids, ARRAYSIZE(device_iids), (void**)&mOrig);
 	sVtbl = *(void**)this;
+}
+
+Dx12Ray::SceneDevice Dx12Device::RayScene()
+{
+	auto pool = mRayPool.load();
+	if (!pool) {
+		auto created = std::make_shared<Dx12Ray::ScenePool>();
+		if (mRayPool.compare_exchange_strong(pool, created))
+			pool = std::move(created);
+	}
+	return {mOrig, std::move(pool)};
 }
 
 void Dx12Device::operator delete(void *storage)
@@ -163,6 +175,8 @@ ULONG STDMETHODCALLTYPE Dx12Device::Release()
 	ULONG ref;
 
 	ref = InterlockedDecrement(&mRef);
+	if (!ref)
+		mRayPool.store({});
 	if (ref || tied) {
 		orig->Release();
 		if (!ref)
@@ -363,6 +377,17 @@ static void mirror_descriptors(ID3D12Device *device, UINT dest_range_count, cons
 }
 #endif
 
+static std::shared_lock<std::shared_mutex> descriptor_write(Dx12Device *device,
+		std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> destinations)
+{
+#ifdef _WIN64
+	for (auto handle : destinations)
+		if (auto *heap = Dx12HeapFromCpuHandle(handle); heap && heap->mRayVersions)
+			return std::shared_lock(device->mRayDescriptors);
+#endif
+	return {};
+}
+
 void STDMETHODCALLTYPE Dx12Device::CopyDescriptors(UINT NumDestDescriptorRanges, const D3D12_CPU_DESCRIPTOR_HANDLE *pDestDescriptorRangeStarts, const UINT *pDestDescriptorRangeSizes, UINT NumSrcDescriptorRanges, const D3D12_CPU_DESCRIPTOR_HANDLE *pSrcDescriptorRangeStarts, const UINT *pSrcDescriptorRangeSizes, D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType)
 {
 #ifdef _WIN64
@@ -378,6 +403,7 @@ void STDMETHODCALLTYPE Dx12Device::CopyDescriptors(UINT NumDestDescriptorRanges,
 		return;
 	}
 
+	auto publication = descriptor_write(this, {pDestDescriptorRangeStarts, NumDestDescriptorRanges});
 	if ((UINT64)NumDestDescriptorRanges + NumSrcDescriptorRanges > ARRAYSIZE(stack)) {
 		large.resize((size_t)NumDestDescriptorRanges + NumSrcDescriptorRanges);
 		handles = large.data();
@@ -418,6 +444,7 @@ void STDMETHODCALLTYPE Dx12Device::CopyDescriptors(UINT NumDestDescriptorRanges,
 void STDMETHODCALLTYPE Dx12Device::CopyDescriptorsSimple(UINT NumDescriptors, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptorRangeStart, D3D12_CPU_DESCRIPTOR_HANDLE SrcDescriptorRangeStart, D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType)
 {
 	D3D12_CPU_DESCRIPTOR_HANDLE mirror;
+	auto publication = descriptor_write(this, {&DestDescriptorRangeStart, 1});
 
 	{
 		Profiling::Spike::SampledScope spike(Profiling::Spike::DX12_DESCRIPTORS);
@@ -431,6 +458,7 @@ void STDMETHODCALLTYPE Dx12Device::CopyDescriptorsSimple(UINT NumDescriptors, D3
 
 void STDMETHODCALLTYPE Dx12Device::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
 {
+	auto publication = descriptor_write(this, {&DestDescriptor, 1});
 	D3D12_CPU_DESCRIPTOR_HANDLE mirror;
 
 	{
@@ -445,6 +473,7 @@ void STDMETHODCALLTYPE Dx12Device::CreateConstantBufferView(const D3D12_CONSTANT
 
 void STDMETHODCALLTYPE Dx12Device::CreateShaderResourceView(ID3D12Resource *pResource, const D3D12_SHADER_RESOURCE_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
 {
+	auto publication = descriptor_write(this, {&DestDescriptor, 1});
 	D3D12_CPU_DESCRIPTOR_HANDLE mirror;
 
 	{
@@ -459,6 +488,7 @@ void STDMETHODCALLTYPE Dx12Device::CreateShaderResourceView(ID3D12Resource *pRes
 
 void STDMETHODCALLTYPE Dx12Device::CreateUnorderedAccessView(ID3D12Resource *pResource, ID3D12Resource *pCounterResource, const D3D12_UNORDERED_ACCESS_VIEW_DESC *pDesc, D3D12_CPU_DESCRIPTOR_HANDLE DestDescriptor)
 {
+	auto publication = descriptor_write(this, {&DestDescriptor, 1});
 	D3D12_CPU_DESCRIPTOR_HANDLE mirror;
 
 	{
@@ -488,7 +518,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource(const D3D12_HEAP_P
 	HRESULT hr = mOrig->CreateCommittedResource(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, riidResource, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed);
+		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed, this);
 	return hr;
 }
 
@@ -497,7 +527,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource1(const D3D12_HEAP_
 	HRESULT hr = mOrig->CreateCommittedResource1(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed);
+		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed, this);
 	return hr;
 }
 
@@ -506,7 +536,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource2(const D3D12_HEAP_
 	HRESULT hr = mOrig->CreateCommittedResource2(pHeapProperties, HeapFlags, pDesc, InitialResourceState, pOptimizedClearValue, pProtectedSession, riidResource, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed);
+		Dx12TrackResource(riidResource, ppvResource, InitialResourceState, Dx12DHashTracking::committed, this);
 	return hr;
 }
 
@@ -517,7 +547,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommittedResource3(const D3D12_HEAP_
 	HRESULT hr = mOrig->CreateCommittedResource3(pHeapProperties, HeapFlags, pDesc, InitialLayout, pOptimizedClearValue, pProtectedSession, NumCastableFormats, pCastableFormats, riidResource, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riidResource, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::committed);
+		Dx12TrackResource(riidResource, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::committed, this);
 	return hr;
 }
 
@@ -526,7 +556,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource(ID3D12Heap *pHeap, UI
 	HRESULT hr = mOrig->CreatePlacedResource(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::placed);
+		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::placed, this, pHeap);
 	return hr;
 }
 
@@ -535,7 +565,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource1(ID3D12Heap *pHeap, U
 	HRESULT hr = mOrig->CreatePlacedResource1(pHeap, HeapOffset, pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::placed);
+		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::placed, this, pHeap);
 	return hr;
 }
 
@@ -544,7 +574,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreatePlacedResource2(ID3D12Heap *pHeap, U
 	HRESULT hr = mOrig->CreatePlacedResource2(pHeap, HeapOffset, pDesc, InitialLayout, pOptimizedClearValue, NumCastableFormats, pCastableFormats, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::placed);
+		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::placed, this, pHeap);
 	return hr;
 }
 
@@ -575,35 +605,49 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource2(const D3D12_RESOUR
 	return hr;
 }
 
-const GUID Dx12IndirectConstants::key = { 0xa45585bb, 0xbf71, 0x4e0d, { 0xb2, 0x27, 0x28, 0x64, 0x03, 0xb2, 0x7a, 0x5b } };
+const GUID Dx12IndirectSignature::key = { 0xa45585bb, 0xbf71, 0x4e0d, { 0xb2, 0x27, 0x28, 0x64, 0x03, 0xb2, 0x7a, 0x5b } };
 
 HRESULT STDMETHODCALLTYPE Dx12Device::CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *pDesc,
 		ID3D12RootSignature *pRootSignature, REFIID riid, void **ppvCommandSignature)
 {
 	HRESULT hr = mOrig->CreateCommandSignature(pDesc, pRootSignature, riid, ppvCommandSignature);
-	if (FAILED(hr) || !ppvCommandSignature || !*ppvCommandSignature || !pRootSignature)
+	if (FAILED(hr) || !ppvCommandSignature || !*ppvCommandSignature)
 		return hr;
-	const auto *signature = Dx12FindRootSignature(pRootSignature);
-	if (!signature)
+	if (!pDesc->NumArgumentDescs)
 		return hr;
-	Dx12IndirectConstants reset{};
-	for (UINT i = 0; i < pDesc->NumArgumentDescs; ++i) {
+	const auto *signature = pRootSignature ? Dx12FindRootSignature(pRootSignature) : nullptr;
+	Dx12IndirectSignature info{pDesc->pArgumentDescs[pDesc->NumArgumentDescs - 1].Type,
+		pDesc->ByteStride, pDesc->NumArgumentDescs};
+	info.changes_root = pRootSignature != nullptr;
+	for (UINT i = 0; i + 1 < pDesc->NumArgumentDescs; ++i) {
 		const auto &arg = pDesc->pArgumentDescs[i];
-		if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT) {
+		if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT && signature) {
 			const auto &write = arg.Constant;
 			if (write.RootParameterIndex < signature->parameters.size())
-				reset.mask |= signature->parameters[write.RootParameterIndex].constant_mask(
+				info.constants |= signature->parameters[write.RootParameterIndex].constant_mask(
 					write.DestOffsetIn32BitValues, write.Num32BitValuesToSet);
-		} else if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT) {
+		} else if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT && signature) {
 			const auto &write = arg.IncrementingConstant;
 			if (write.RootParameterIndex < signature->parameters.size())
-				reset.mask |= signature->parameters[write.RootParameterIndex].constant_mask(write.DestOffsetIn32BitValues, 1);
-		} else if (arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH || arg.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)
-			reset.compute = true;
+				info.constants |= signature->parameters[write.RootParameterIndex].constant_mask(write.DestOffsetIn32BitValues, 1);
+		} else {
+			UINT parameter;
+			switch (arg.Type) {
+			case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW: parameter = arg.ConstantBufferView.RootParameterIndex; break;
+			case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW: parameter = arg.ShaderResourceView.RootParameterIndex; break;
+			case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
+				info.writes_uav = true;
+				parameter = arg.UnorderedAccessView.RootParameterIndex;
+				break;
+			default: continue;
+			}
+			if (parameter < DX12_MAX_ROOT_ARGUMENTS)
+				info.descriptors |= 1ull << parameter;
+		}
 	}
 	ID3D12CommandSignature *command;
-	if (reset.mask && SUCCEEDED(static_cast<IUnknown*>(*ppvCommandSignature)->QueryInterface(IID_PPV_ARGS(&command)))) {
-		command->SetPrivateData(reset.key, sizeof(reset), &reset);
+	if (SUCCEEDED(static_cast<IUnknown*>(*ppvCommandSignature)->QueryInterface(IID_PPV_ARGS(&command)))) {
+		command->SetPrivateData(info.key, sizeof(info), &info);
 		command->Release();
 	}
 	return hr;
@@ -775,6 +819,22 @@ HRESULT STDMETHODCALLTYPE Dx12Device::SetEventOnMultipleFenceCompletion(ID3D12Fe
 	INT64 start = WaitTimingBeginFenceWait();
 	HRESULT hr = mOrig->SetEventOnMultipleFenceCompletion(ppFences, pFenceValues, NumFences, Flags, hEvent);
 	WaitTimingEndFenceWait(start);
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Dx12Device::CreateStateObject(const D3D12_STATE_OBJECT_DESC *desc, REFIID riid, void **object)
+{
+	HRESULT hr = mOrig->CreateStateObject(desc, riid, object);
+	if (SUCCEEDED(hr) && desc && object && *object)
+		Dx12TraceStateObject(this, desc, nullptr, object);
+	return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Dx12Device::AddToStateObject(const D3D12_STATE_OBJECT_DESC *desc, ID3D12StateObject *parent, REFIID riid, void **object)
+{
+	HRESULT hr = mOrig->AddToStateObject(desc, parent, riid, object);
+	if (SUCCEEDED(hr) && desc && object && *object)
+		Dx12TraceStateObject(this, desc, parent, object);
 	return hr;
 }
 

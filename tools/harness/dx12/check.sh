@@ -11,7 +11,7 @@
 #   decay  test with the meshes' buffers left to D3D12's state decay (harness.cpp
 #          decay): the same meshes hidden, and every index reach worked out
 #   refetch  a vb0 override rebinds vb1, and the next check must see it
-#   draw-batch  two calls with different branches and index ranges draw the original mesh
+#   draw-batch  valid splits reproduce the mesh and an invalid second range restores the whole mesh
 #   fold   conditions on targets in a list of a game's draw: which meshes each
 #          form leaves hidden
 #   move   hashes carried along GPU copies, frame by frame (harness.cpp, move),
@@ -443,16 +443,18 @@ picture() {
 }
 
 run_draw_batch() {
-	local whole split
+	local whole split name
 	whole=$(picture run 120 "warmup=30 passes=1" whole.bmp) || { ok=0; return; }
-	cp case/draw-batch.ini run/Mods/test.ini || { ok=0; return; }
-	split=$(picture run 120 "warmup=30 passes=1" split.bmp) || ok=0
-	rm -f run/Mods/test.ini
-	if [ "$whole" = "$split" ]; then
-		echo "draw-batch: OK ($whole)"
-	else
-		echo "draw-batch: FAILED, whole [$whole], split [$split]"; ok=0
-	fi
+	for name in draw-batch invalid-draw-batch; do
+		cp "case/$name.ini" run/Mods/test.ini || { ok=0; return; }
+		split=$(picture run 120 "warmup=30 passes=1" "$name.bmp") || ok=0
+		rm -f run/Mods/test.ini
+		if [ "$whole" = "$split" ]; then
+			echo "$name: OK ($whole)"
+		else
+			echo "$name: FAILED, whole [$whole], split [$split]"; ok=0
+		fi
+	done
 }
 
 compare() {

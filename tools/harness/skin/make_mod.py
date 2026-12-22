@@ -41,8 +41,22 @@
 # Mode 63 draws the decoration with the pending mesh's IB binding.
 # Mode 64 retries the pending mesh with its positions and rebinds the same IB.
 # Mode 65 changes an elementwise transform's parameter, then its inherited buffer.
+# Mode 66 skips the game draw with a replacement IB but no replacement draw.
+# Modes 68 and 69 exceed the inherited IB or read one index into upload padding.
+# Mode 70 replaces the first and last BLAS slots and hides the two in between.
+# Mode 72 uses the same two index runs with opposite texture assignments in two slots.
+# Mode 73 rewrites one UAV texture between the two material runs.
+# Mode 74 uses the large replacement index count from a mixed four-slot BLAS.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
+skip_only = mode == 66
+split_draws = mode in (67, 71, 72, 73, 75)
+inherited = mode == 68
+padding = mode == 69
+large_scene = mode == 74
+joined_parts = mode == 70 or large_scene
+if skip_only or inherited or padding or joined_parts:
+    mode = 0
 candidate_fanout = mode == 60
 decoration_with_pending_skin = mode in (61, 63)
 decoration_rebinds_ib = mode == 61
@@ -57,7 +71,9 @@ GX, GY = 30, 30
 pos, blend, ib = bytearray(), bytearray(), bytearray()
 for y in range(GY):
     for x in range(GX):
-        pos += struct.pack('<10f', 0.1 + 0.4 * x / (GX - 1), -0.2 + 0.4 * y / (GY - 1), 0.5, 0, 0, 1, 1, 0, 0, 1)
+        source_index = y * GX + x if split_draws else 0
+        pos += struct.pack('<10f', 0.1 + 0.4 * x / (GX - 1), -0.2 + 0.4 * y / (GY - 1), 0.5,
+                           source_index, 0, 1, 1, 0, 0, 1)
         blend += struct.pack('<4f4I', 1, 0, 0, 0, 0, 0, 0, 0)
 count = 0
 for y in range(GY - 1):
@@ -65,6 +81,127 @@ for y in range(GY - 1):
         a = y * GX + x
         ib += struct.pack('<6I', a, a + 1, a + GX, a + 1, a + GX + 1, a + GX)
         count += 6
+if large_scene:
+    # Repeat complete triangles to keep the bar's silhouette and the existing ray probes.
+    count = 871425
+    ib = (ib * (1 + 4 * count // len(ib)))[:4 * count]
+draws = '' if skip_only else f'drawindexed = {count}, 0, 0'
+binding = 'handling = skip\nib = ResourceSkinIB'
+if joined_parts or mode in (72, 73, 75):
+    binding = 'match_first_index = 0\n' + binding
+    parts = ''
+    for part in range(3):
+        start = (7 * (20 - 1) + part) * 6
+        parts += f'''
+
+[TextureOverridePart{part}]
+hash = 52a140fd
+match_first_index = {start}
+handling = skip
+ib = ResourceSkinIB
+'''
+    if joined_parts:
+        draws += parts + 'drawindexed = 3, 0, 0'
+if inherited:
+    binding = f'if 0\n{binding}\nendif'
+if inherited or padding:
+    draws = f'drawindexed = 3, {count - 2}, 0'
+if split_draws:
+    # Submit the upper band first. Rows 7 through 9 belong to neither material.
+    with open(os.path.join(out, 'uv.buf'), 'wb') as uv:
+        for y in range(GY):
+            for x in range(GX):
+                u, v = x / (GX - 1), y / (GY - 1)
+                uv.write(struct.pack('<4x2e2f8x', u, v, 1 - u, v))
+        uv.write(bytes(24))
+    row = (GX - 1) * 6
+    batches = [(count - 10 * row, 10 * row, 10 * GX), (7 * row, 0, -1)]
+    values = list(struct.unpack(f'<{count}I', ib))
+    draws = ''
+    side = 127
+    tiles = [struct.pack(f'<{side * side}I', *(0x800000 | tile << 16 | y << 8 | x
+                                             for y in range(side) for x in range(side))) for tile in range(2)]
+    with open(os.path.join(out, 'tiles.buf'), 'wb') as payload:
+        payload.writelines(reversed(tiles))
+    for band, (n, start, base) in enumerate(batches, 1):
+        with open(os.path.join(out, f'band{band}.dds'), 'wb') as texture:
+            texture.write(struct.pack('<4s7I44x', b'DDS ', 124, 0x100f, side, side, side * 4, 0, 1))
+            texture.write(struct.pack('<II4s20xI16x5I', 32, 4, b'DX10', 0x1000, 42, 3, 0, 1, 0))
+            tile = tiles[2 - band]
+            if mode == 75:
+                split = 38 * side * 4
+                tile = tiles[band - 1][:split] + tile[split:]
+            texture.write(tile)
+    generated = mode == 73 and 'auxiliary' not in sys.argv
+    for reverse in ([True, False] if mode == 72 else [False]):
+        if draws:
+            draws += parts
+        draws += 'vb1 = ResourceBandUV\n'
+        for band, (n, start, base) in enumerate(batches, 1):
+            diffuse = 1 if mode == 75 else 3 - band if reverse else band
+            if generated:
+                draws += f'cs-t0 = ResourceBand{3 - diffuse}\nrun = CustomShaderTile\n'
+            color = 'ResourceTile' if generated else f'ResourceBand{diffuse}'
+            draw = f'ps-t0 = {color}\nps-t1 = ResourceBand{3 - diffuse}\ndrawindexed = {n}, {start}, {base}\n'
+            draws += f'if !$mod_enabled\n{draw}endif\n' if mode == 71 and band == 2 else draw
+    if 'auxiliary' in sys.argv:
+        draws += """
+if $effect
+    run = CustomShaderExtra
+endif
+$effect = 1 - $effect
+
+[Constants]
+global $effect = 0
+
+[CustomShaderExtra]
+vs = extra.hlsl
+drawindexed = 3, 0, 0
+"""
+        with open(os.path.join(out, 'extra.hlsl'), 'w') as shader:
+            shader.write("""float4 main(float3 p : POSITION, out float2 coords : TEXCOORD) : SV_Position
+{
+    coords = p.xy;
+    return float4(p.xy, 2, 1);
+}""")
+    if mode in (73, 75):
+        draws += parts
+    draws += '\n[ResourceBandUV]\ntype = Buffer\nstride = 24\nfilename = uv.buf\n'
+    for band in range(1, len(batches) + 1):
+        draws += f'\n[ResourceBand{band}]\nfilename = band{band}.dds\n'
+    if generated:
+        with open(os.path.join(out, 'tile.hlsl'), 'w') as shader:
+            shader.write('''Texture2D<uint> source : register(t0);
+RWTexture2D<uint> tile : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (all(id.xy < 127)) tile[id.xy] = source.Load(int3(id.xy, 0)) ^ 0x10000;
+}
+''')
+        draws += '''
+[ResourceTile]
+type = Texture2D
+format = R32_UINT
+width = 127
+height = 127
+mips = 1
+array = 1
+msaa = 1
+mode = uav
+
+[CustomShaderTile]
+cs = tile.hlsl
+cs-u0 = ResourceTile
+dispatch = 16, 16, 1
+post cs-u0 = null
+post cs-t0 = null
+'''
+    with open(os.path.join(out, 'draws.buf'), 'wb') as stream:
+        for n, start, base in batches:
+            stream.write(struct.pack('<IIIiI', n, 1, start, base, 0))
+            for i in range(start, start + n):
+                values[i] -= base
+    ib = struct.pack(f'<{count}H', *values)
 open(os.path.join(out, 'pos.buf'), 'wb').write(pos)
 open(os.path.join(out, 'blend.buf'), 'wb').write(blend)
 open(os.path.join(out, 'ib.buf'), 'wb').write(ib)
@@ -123,9 +260,8 @@ if DRAW_TYPE == 1
 
 [TextureOverrideSkinIB]
 hash = 52a140fd
-handling = skip
-ib = ResourceSkinIB
-drawindexed = %d, 0, 0
+%s
+%s
 
 [CustomShaderAnim]
 cs = anim.hlsl
@@ -156,14 +292,14 @@ filename = blend.buf
 
 [ResourceSkinIB]
 type = Buffer
-format = DXGI_FORMAT_R32_UINT
+format = DXGI_FORMAT_R%d_UINT
 filename = ib.buf
 ''' % ('' if mode in (2, 3, 4) else '\thandling = skip\n',
       '\tResourceGameVb0 = ref vb0\n\tvb0 = ResourceSkinPosition' if mode == 3 else
       '\tResourceGameVb0 = copy vb0\n\tvb0 = ResourceSkinPosition' if mode == 4 else
       '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26) else animate,
       V, '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
-      count, animation_inputs, animation_groups))
+      binding, draws, animation_inputs, animation_groups, 16 if split_draws else 32))
 
 if mode == 65:
     with open(os.path.join(out, 'skin.ini'), 'a') as f:

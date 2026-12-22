@@ -42,6 +42,12 @@ static SRWLOCK buffer_lock = SRWLOCK_INIT;
 static std::unordered_map<ID3D12Resource*, std::map<UINT64, BufferRange>> buffer_ranges;
 static UINT64 range_versions;
 
+struct BufferSample {
+	UINT64 offset, version, order;
+	std::vector<BYTE> data;
+};
+static std::unordered_map<ID3D12Resource*, BufferSample> buffer_samples;
+
 // Handed out to pending ranges, see BufferRange::check
 static UINT64 check_serial;
 
@@ -457,6 +463,49 @@ static void hash_upload_scoped(Dx12BufferWrite *write, INT64 *hash_ticks)
 	}
 }
 
+// Small, static structured views can be uploaded long before the first hit
+// table is recorded. Only the executing copy guarantees a live source.
+static void sample_upload(const Dx12BufferWrite &write, UINT64 order)
+{
+	D3D12_RANGE read = {SIZE_T(write.src_offset), SIZE_T(write.src_offset + write.bytes)}, no_write = {};
+	BYTE *data = nullptr;
+	if (FAILED(write.upload->Map(0, &read, (void**)&data)))
+		return;
+	BufferSample sample{write.dst_offset, write.version, order};
+	if (data)
+		sample.data.assign(data + read.Begin, data + read.End);
+	write.upload->Unmap(0, &no_write);
+
+	AcquireSRWLockExclusive(&buffer_lock);
+	if (upload_in_place(&write) && (buffer_samples.size() < 4096 || buffer_samples.contains(write.dst)))
+		buffer_samples.insert_or_assign(write.dst, std::move(sample));
+	ReleaseSRWLockExclusive(&buffer_lock);
+}
+
+bool Dx12UploadedWord(ID3D12Resource *resource, UINT64 offset, ID3D12CommandQueue *consumer, UINT64 order, UINT *word)
+{
+	bool found = false;
+	AcquireSRWLockShared(&buffer_lock);
+	auto entry = buffer_samples.find(resource);
+	if (entry != buffer_samples.end()) {
+		const auto &sample = entry->second;
+		const UINT64 at = offset - sample.offset;
+		// All writes in this batch were placed before its ray calls are
+		// resolved, including those that execute after the dispatch.
+		if (sample.order < order && offset >= sample.offset && at + sizeof(UINT) <= sample.data.size()) {
+			auto &ranges = buffer_ranges.at(resource);
+			auto current = ranges.find(sample.offset);
+			if (current != ranges.end() && current->second.version == sample.version && current->second.order == sample.order &&
+					Dx12QueueAfter(consumer, current->second.queue, sample.order)) {
+				memcpy(word, sample.data.data() + at, sizeof(UINT));
+				found = true;
+			}
+		}
+	}
+	ReleaseSRWLockShared(&buffer_lock);
+	return found;
+}
+
 void Dx12BufferWritesExecuted(Dx12ListBufferWrites *list, ID3D12CommandQueue *queue, UINT64 order, std::vector<Dx12BufferUpload> *deferred,
 		INT64 *hash_ticks)
 {
@@ -469,7 +518,9 @@ void Dx12BufferWritesExecuted(Dx12ListBufferWrites *list, ID3D12CommandQueue *qu
 	// Without the lock, before any of them is put in place: an upload is
 	// hashed again each time the list is executed again, as the game may
 	// have written to the upload buffer since
+	bool sample = false;
 	for (Dx12BufferWrite &write : *writes) {
+		sample |= write.sample;
 		if (write.upload && write.executed && (write.hashed || write.deferred))
 			hash_upload_scoped(&write, hash_ticks);
 	}
@@ -528,6 +579,11 @@ void Dx12BufferWritesExecuted(Dx12ListBufferWrites *list, ID3D12CommandQueue *qu
 			note_dump(&write, &rehashed, dx12_frame);
 	}
 	ReleaseSRWLockExclusive(&buffer_lock);
+
+	if (sample)
+		for (const auto &write : *writes)
+			if (write.sample && write.upload)
+				sample_upload(write, order);
 
 	InterlockedAdd64(&dx12_buffer_stats.copy_propagated, (LONG64)moved.size());
 	for (const MovedHash &hash : moved)
@@ -648,7 +704,7 @@ static void add_write(Dx12ListBufferWrites *list, Dx12BufferWrite *write)
 }
 
 void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UINT64 dst_offset, ID3D12Resource *src,
-		UINT64 src_offset, UINT64 bytes)
+		UINT64 src_offset, UINT64 bytes, bool sample)
 {
 	Dx12ResourceInfo dst_info, src_info;
 	Dx12BufferWrite write = { dst, dst_offset, bytes, NULL, src_offset, dx12_frame };
@@ -691,6 +747,8 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 		add_write(writes, &write);
 		return;
 	}
+	write.sample = sample && bytes <= 4096 && !dst_info.placed && dst_info.heap_type == D3D12_HEAP_TYPE_DEFAULT &&
+		!(dst_info.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && src_info.heap_type == D3D12_HEAP_TYPE_UPLOAD && !src_info.placed;
 	write.upload = src;
 	hash_upload(&write);
 	if (!write.hashed && !write.deferred) {
@@ -735,15 +793,15 @@ void Dx12CopyBufferRegion(Dx12ListBufferWrites *writes, ID3D12Resource *dst, UIN
 	Dx12DumpBuffer(dst, dst_offset, &result);
 }
 
-void Dx12CopyBuffer(Dx12ListBufferWrites *writes, ID3D12Resource *dst, ID3D12Resource *src)
+void Dx12CopyBuffer(Dx12ListBufferWrites *writes, ID3D12Resource *dst, ID3D12Resource *src, bool sample)
 {
 	Dx12ResourceInfo info;
 
 	if (dst && src && Dx12GetResourceInfo(dst, &info) && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-		Dx12CopyBufferRegion(writes, dst, 0, src, 0, info.desc.Width);
+		Dx12CopyBufferRegion(writes, dst, 0, src, 0, info.desc.Width, sample);
 }
 
-bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash *hash)
+bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash *hash, ID3D12CommandQueue *consumer)
 {
 	bool found = false;
 
@@ -754,7 +812,8 @@ bool Dx12FindBufferHash(ID3D12Resource *resource, UINT64 offset, Dx12BufferHash 
 	auto i = buffer_ranges.find(resource);
 	if (i != buffer_ranges.end()) {
 		auto range = i->second.find(offset);
-		if (range != i->second.end() && range->second.valid) {
+		if (range != i->second.end() && range->second.valid && (!consumer ||
+				(!range->second.pending && range->second.order && Dx12QueueAfter(consumer, range->second.queue, range->second.order)))) {
 			hash->bytes = range->second.bytes;
 			hash->data_hash = range->second.data_hash;
 			hash->frame = range->second.frame;
@@ -858,6 +917,8 @@ void Dx12DescribeBufferRange(ID3D12Resource *resource, UINT64 offset, char *text
 void Dx12ForgetBufferHashes(ID3D12Resource *resource)
 {
 	AcquireSRWLockExclusive(&buffer_lock);
+	if (!buffer_samples.empty())
+		buffer_samples.erase(resource);
 	if (buffer_ranges.erase(resource)) {
 		InterlockedDecrement(with_ranges(resource));
 		InterlockedIncrement64(resource_stamp(resource));

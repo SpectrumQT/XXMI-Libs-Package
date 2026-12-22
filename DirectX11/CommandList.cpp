@@ -18145,6 +18145,694 @@ static void visit_command_lists(CommandList *list, unsigned depth, std::unordere
 	}
 }
 
+static bool palette_runs(CommandList *list, const CommandListVariable *count, const std::unordered_map<const float*, UINT> &writes,
+		PaletteDeclaration &range, PaletteDeclaration::Files &files);
+
+static bool palette_input(CommandListEvaluatable *node, const std::unordered_map<const float*, UINT> &writes,
+		const PaletteDeclaration::Guard::Assignments *assignments = nullptr)
+{
+	if (auto *op = dynamic_cast<CommandListOperator*>(node))
+		return is_deterministic_operator(op) && (!op->lhs || palette_input(op->lhs.get(), writes, assignments)) &&
+			palette_input(op->rhs.get(), writes, assignments);
+	auto *operand = dynamic_cast<CommandListOperand*>(node);
+	return operand && (operand->type == ParamOverrideType::VALUE ||
+		(operand->type == ParamOverrideType::VARIABLE && expression_is_stateless(operand) &&
+			(!writes.contains(operand->var_ftarget) || (assignments && assignments->contains(operand->var_ftarget)))));
+}
+
+// This describes an INI declaration. Traversing both sides of a condition
+// cannot establish whether the override or the merger actually ran.
+bool CommandListPaletteRange(CommandList *list, const PaletteDeclaration::Inputs &inputs,
+		PaletteDeclaration &range, PaletteDeclaration::Files &files)
+{
+	const auto &[offset, count, scale, merger] = inputs;
+	std::unordered_set<CommandList*> seen;
+	std::unordered_map<const float*, UINT> writes;
+	bool found = false, ambiguous = false;
+	visit_command_lists(list, 0, seen, [&](CommandList *child) {
+		VariableAssignment *previous = nullptr;
+		VariableAssignment *factor = nullptr;
+		for (const auto &command : child->commands) {
+			auto *assignment = dynamic_cast<VariableAssignment*>(command.get());
+			if (assignment && assignment->var)
+				++writes[&assignment->var->fval];
+			if (scale && assignment && assignment->var == scale) {
+				factor = assignment;
+			} else if (auto *run = dynamic_cast<RunCustomShaderCommand*>(command.get());
+					merger && run && run->custom_shader == merger) {
+				if (factor)
+					range.scales.push_back(factor->expression.evaluatable);
+				else
+					range.scale_known = false;
+			} else if (!assignment && !dynamic_cast<ResourceCopyOperation*>(command.get())) {
+				factor = nullptr;
+			}
+			if (assignment && (assignment->var == offset || assignment->var == count)) {
+				if (!previous) {
+					previous = assignment;
+					continue;
+				}
+				auto *a = previous, *b = assignment;
+				if (a->var == count)
+					std::swap(a, b);
+				float start, size;
+				if (a->var != offset || b->var != count || !a->expression.static_evaluate(&start) ||
+						!b->expression.static_evaluate(&size) || !(start >= 0 && start < 16777216 &&
+						size >= 1 && size <= 256 && start == UINT(start) && size == UINT(size)) ||
+						(found && (range.first != UINT(start) || range.count != UINT(size)))) {
+					ambiguous = true;
+					return;
+				}
+				range.first = UINT(start);
+				range.count = UINT(size);
+				found = true;
+				previous = nullptr;
+			} else if (previous) {
+				ambiguous = true;
+				return;
+			}
+		}
+		ambiguous |= previous != nullptr;
+	});
+	if (!found || ambiguous)
+		return false;
+	if ((scale || merger) && range.scales.empty())
+		range.scale_known = false;
+	for (const auto &expression : range.scales)
+		if (!palette_input(expression.get(), writes))
+			range.scale_known = false;
+	if (!palette_runs(list, count, writes, range, files))
+		range.runs.clear();
+	return true;
+}
+
+CustomResource *ResourceCopyOperation::StaticFileReference() const
+{
+	if (typeid(*this) != typeid(ResourceCopyOperation) || options != ResourceCopyOptions::REFERENCE ||
+			src.type != ResourceCopyTargetType::CUSTOM_RESOURCE || src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
+		return nullptr;
+	auto *file = src.StaticCustomResource();
+	if (!file || file->filename.empty() || file->written_by_command_list || file->pool)
+		return nullptr;
+	return file;
+}
+
+std::optional<PaletteDeclaration::Texture> PaletteDeclaration::Texture::FromOverride(
+		TextureOverride &override, const CommandListVariable *detected)
+{
+	if (override.has_draw_context_match || !override.iterations.empty())
+		return std::nullopt;
+	Texture texture;
+	std::vector<Guard> guards;
+	auto visit = [&](auto &self, CommandList *list) -> bool {
+		if (!list)
+			return true;
+		if (guards.size() > MAX_COMMAND_LIST_RECURSION)
+			return false;
+		for (const auto &entry : list->ResolveCommandList()->commands) {
+			if (auto *branch = dynamic_cast<IfCommand*>(entry.get())) {
+				auto *condition = branch->expression.evaluatable.get();
+				// The registered section detects this owner at draw time, after projection.
+				if (condition && condition->as_operand && condition->as_operand->type == ParamOverrideType::VARIABLE &&
+						condition->as_operand->var_ftarget == &detected->fval) {
+					if (!self(self, branch->true_commands_pre.get()))
+						return false;
+					continue;
+				}
+				if (!palette_input(condition, {}))
+					return false;
+				guards.push_back({branch->expression.evaluatable, true});
+				if (!self(self, branch->true_commands_pre.get()))
+					return false;
+				guards.back().nonzero = false;
+				if (!self(self, branch->false_commands_pre.get()))
+					return false;
+				guards.pop_back();
+			} else {
+				auto *copy = dynamic_cast<ResourceCopyOperation*>(entry.get());
+				if (!copy || copy->dst.type != ResourceCopyTargetType::THIS_RESOURCE)
+					return false;
+				auto *file = copy->StaticFileReference();
+				if (!file)
+					return false;
+				texture.choices.push_back({{file}, guards});
+			}
+		}
+		return true;
+	};
+	if (!visit(visit, &override.command_list) || texture.choices.empty())
+		return std::nullopt;
+	return texture;
+}
+
+static bool palette_value(CommandListEvaluatable *node, const PaletteDeclaration::Guard::Assignments &assignments, float &value)
+{
+	if (auto *op = dynamic_cast<CommandListOperator*>(node)) {
+		float lhs = std::numeric_limits<float>::quiet_NaN(), rhs;
+		if ((op->lhs && !palette_value(op->lhs.get(), assignments, lhs)) || !palette_value(op->rhs.get(), assignments, rhs))
+			return false;
+		value = op->evaluate(lhs, rhs);
+		return true;
+	}
+	if (auto *operand = node->as_operand; operand && operand->type == ParamOverrideType::VARIABLE) {
+		auto it = assignments.find(operand->var_ftarget);
+		if (it != assignments.end()) {
+			const auto &[condition, yes, no] = it->second;
+			float test;
+			return condition->static_evaluate(&test, StaticEvaluation::CONFIG_VALUE) &&
+				(test ? yes : no)->static_evaluate(&value, StaticEvaluation::CONFIG_VALUE);
+		}
+	}
+	return node->static_evaluate(&value, StaticEvaluation::CONFIG_VALUE);
+}
+
+static std::optional<bool> palette_selected(const std::vector<PaletteDeclaration::Guard> &guards,
+		const PaletteDeclaration::Registration *registration = nullptr)
+{
+	for (const auto &guard : guards) {
+		// Registration needs the projection even before the mod is enabled.
+		const auto *operand = guard.expression->as_operand;
+		if (registration && guard.nonzero && operand && operand->type == ParamOverrideType::VARIABLE &&
+				operand->var_ftarget == &registration->enabled->fval)
+			continue;
+		float value;
+		if (!(guard.assignments ? palette_value(guard.expression.get(), *guard.assignments, value) :
+				guard.expression->static_evaluate(&value, StaticEvaluation::CONFIG_VALUE)))
+			return std::nullopt;
+		if (bool(value) != guard.nonzero)
+			return false;
+	}
+	return true;
+}
+
+std::optional<PaletteDeclaration::Texture::Binding> PaletteDeclaration::Texture::Resolve(UINT run, const FilterValues &filters) const
+{
+	for (const auto &choice : std::views::reverse(choices)) {
+		if (choice.first_run > run)
+			continue;
+		auto active = palette_selected(choice.guards);
+		if (!active)
+			return Binding{};
+		if (!*active)
+			continue;
+		bool matched = true;
+		for (const auto &filter : choice.filters) {
+			auto it = filters.find(filter.slot);
+			if (it == filters.end())
+				return Binding{};
+			if ((it->second == filter.index) != filter.equal) {
+				matched = false;
+				break;
+			}
+		}
+		if (matched)
+			return choice.binding;
+	}
+	return std::nullopt;
+}
+
+// Only a whole-buffer reference can relate a file range to an IA binding.
+struct PaletteBindings {
+	PaletteDeclaration &range;
+	const std::unordered_map<const float*, UINT> &writes;
+	std::vector<PaletteDeclaration::Guard> guards;
+	std::vector<PaletteDeclaration::Texture::Filter> filters;
+	std::unordered_set<const CustomResource*> references;
+	std::shared_ptr<PaletteDeclaration::Guard::Assignments> assignments;
+	UINT remaining = 4096;
+	void CheckTexture(const CheckTextureOverrideCommand &command)
+	{
+		const auto &target = command.target;
+		if (!command.run_pre_and_post_together && target.type == ResourceCopyTargetType::SHADER_RESOURCE &&
+				target.shader_type == L'p' && target.slot < 32 && !target.slot_expression && !target.slot_filter &&
+				target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE)
+			range.pixel_checks |= 1u << target.slot;
+	}
+	void Project(CommandListCommand *command, PaletteDeclaration::Files &current, UINT depth, bool known = true);
+};
+
+void PaletteBindings::Project(CommandListCommand *command, PaletteDeclaration::Files &current, UINT depth, bool known)
+{
+	using Type = ResourceCopyTargetType;
+	if (!remaining || depth > MAX_COMMAND_LIST_RECURSION) {
+		current = {};
+		return;
+	}
+	--remaining;
+	auto visit = [&](CommandList *list, PaletteDeclaration::Files &state) {
+		if (list)
+			for (auto &child : list->ResolveCommandList()->commands) {
+				Project(child.get(), state, depth + 1, known);
+				if (!remaining)
+					break;
+			}
+	};
+	if (auto *run = dynamic_cast<RunExplicitCommandList*>(command)) {
+		if (run->run_pre_and_post_together || !run->command_list_section)
+			current = {};
+		else
+			visit(&run->command_list_section->command_list, current);
+	} else if (auto *link = dynamic_cast<RunLinkedCommandList*>(command)) {
+		visit(link->link, current);
+	} else if (auto *branch = dynamic_cast<IfCommand*>(command)) {
+		auto other = current;
+		const auto &test = branch->expression.evaluatable;
+		if (auto *op = known ? dynamic_cast<equality_operatorT*>(test.get()) : nullptr) {
+			auto *left = op->lhs->as_operand;
+			float index;
+			if (left && left->type == ParamOverrideType::TEXTURE && op->rhs->static_evaluate(&index)) {
+				const auto &target = left->texture_filter_target;
+				if (target.type == Type::SHADER_RESOURCE && target.shader_type == L'p' && target.slot < 32 &&
+						!target.slot_expression && !target.slot_filter && !target.IsRange() &&
+						target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE) {
+					range.filter_slots |= 1u << target.slot;
+					filters.push_back({target.slot, index, true});
+					visit(branch->true_commands_pre.get(), current);
+					filters.back().equal = false;
+					visit(branch->false_commands_pre.get(), other);
+					filters.pop_back();
+					if (current != other)
+						current = {};
+					return;
+				}
+			}
+		}
+		known = known && palette_input(test.get(), writes);
+		// Both arms of an unconditional selector must define the same variable
+		// from stable inputs. Never execute assignments against live INI state.
+		if (known && guards.empty() && branch->true_commands_pre && branch->false_commands_pre) {
+			const auto &yes = branch->true_commands_pre->ResolveCommandList()->commands;
+			const auto &no = branch->false_commands_pre->ResolveCommandList()->commands;
+			for (size_t i = 0; i < yes.size() && i < no.size(); ++i) {
+				auto *a = dynamic_cast<VariableAssignment*>(yes[i].get());
+				auto *b = dynamic_cast<VariableAssignment*>(no[i].get());
+				if (!a || !b || !a->var || a->var != b->var)
+					continue;
+				auto count = writes.find(&a->var->fval);
+				if (count == writes.end() || count->second != 2 ||
+						!palette_input(a->expression.evaluatable.get(), writes) || !palette_input(b->expression.evaluatable.get(), writes))
+					continue;
+				if (!assignments)
+					assignments = std::make_shared<PaletteDeclaration::Guard::Assignments>();
+				assignments->try_emplace(&a->var->fval, test, a->expression.evaluatable, b->expression.evaluatable);
+			}
+		}
+		if (known)
+			guards.push_back({test, true});
+		visit(branch->true_commands_pre.get(), current);
+		if (known)
+			guards.back().nonzero = false;
+		visit(branch->false_commands_pre.get(), other);
+		if (known)
+			guards.pop_back();
+		if (current == other)
+			return;
+		// A generated position stream may replace a file-backed rest pose.
+		// The private skinning pass consumes the rest pose, not the generated UAV.
+		for (auto &[slot, base] : other.streams) {
+			auto it = current.streams.find(slot);
+			if (it == current.streams.end() || base->override_format != DXGI_FORMAT_R32G32B32_FLOAT ||
+					base->override_stride != 12 || base->filename.empty())
+				continue;
+			auto *output = it->second;
+			if (output->override_type != CustomResourceType::BUFFER || !output->filename.empty() ||
+					output->override_stride != base->override_stride || !output->written_by_command_list)
+				continue;
+			it->second = base;
+			if (current == other)
+				return;
+			it->second = output;
+		}
+		// A WWMI blend override changes the group numbers, but preserves the
+		// weights and all other mesh streams. The loader verifies the maps.
+		auto *op = dynamic_cast<identical_operatorT*>(branch->expression.evaluatable.get());
+		auto *left = op && op->lhs ? op->lhs->as_operand : nullptr;
+		auto *right = op && op->rhs ? op->rhs->as_operand : nullptr;
+		if (left && right && left->type == ParamOverrideType::TEXTURE && right->type == ParamOverrideType::TEXTURE &&
+				left->texture_filter_target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE &&
+				right->texture_filter_target.type == Type::EMPTY && !current.blend_override) {
+			auto *target = left->texture_filter_target.StaticCustomResource();
+			for (auto &[slot, resource] : other.streams) {
+				auto it = current.streams.find(slot);
+				if (!target || resource != target || it == current.streams.end() || it->second->override_format != DXGI_FORMAT_R8_UINT)
+					continue;
+				resource = it->second;
+				if (current == other) {
+					current.blend_override = target;
+					current.remapped = references.contains(target);
+					return;
+				}
+				break;
+			}
+		}
+		current = {};
+	} else if (auto *copy = dynamic_cast<ResourceCopyOperation*>(command)) {
+		const auto &dst = copy->dst;
+		if (dst.type == Type::THIS_RESOURCE) {
+			current = {};
+			return;
+		}
+		if (dst.type == Type::SHADER_RESOURCE && dst.shader_type == L'p') {
+			if (dst.slot_expression || dst.IsRange())
+				range.unsupported_pixels = UINT_MAX;
+			else if (dst.slot < 32) {
+				if (!known || dst.slot_filter || dst.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE) {
+					range.unsupported_pixels |= 1u << dst.slot;
+					return;
+				}
+				const UINT first = UINT(range.runs.size());
+				if (first && (range.material_starts.empty() || range.material_starts.back() != first))
+					range.material_starts.push_back(first);
+				PaletteDeclaration::Texture::Binding binding{copy->StaticFileReference()};
+				if (typeid(*copy) == typeid(ResourceCopyOperation)) {
+					binding.clear = copy->src.type == Type::EMPTY;
+					auto *source = copy->src.StaticCustomResource();
+					if (source && !source->pool && source->filename.empty() && source->override_type == CustomResourceType::TEXTURE2D &&
+							copy->options == ResourceCopyOptions::REFERENCE && copy->src.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE)
+						binding.resource = source;
+				}
+				range.pixel_bindings[dst.slot].choices.push_back({binding, guards, first, filters});
+			}
+			return;
+		}
+		if (dst.type != Type::INDEX_BUFFER && dst.type != Type::VERTEX_BUFFER)
+			return;
+		if (dst.type == Type::VERTEX_BUFFER && copy->src.type == Type::EMPTY &&
+				!dst.IsRange() && !dst.slot_expression && !dst.slot_filter) {
+			current.streams.erase(dst.slot);
+			return;
+		}
+		const auto *source = copy->src.StaticCustomResource();
+		if (typeid(*copy) != typeid(ResourceCopyOperation) || copy->options != ResourceCopyOptions::REFERENCE ||
+				!source || copy->src.type != Type::CUSTOM_RESOURCE || dst.IsRange() || dst.slot_expression || dst.slot_filter ||
+				copy->src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE ||
+				dst.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE) {
+			current = {};
+			return;
+		}
+		if (dst.type == Type::INDEX_BUFFER)
+			current.indices = source;
+		else
+			current.streams[dst.slot] = source;
+	} else if (auto *run = dynamic_cast<RunCustomShaderCommand*>(command); run && run->custom_shader) {
+		visit(&run->custom_shader->command_list, current);
+		visit(&run->custom_shader->post_command_list, current);
+	} else if (dynamic_cast<DrawCommand*>(command) || dynamic_cast<SkipCommand*>(command) ||
+			dynamic_cast<LayoutElementOperation*>(command)) {
+		return;
+	} else if (!dynamic_cast<AssignmentCommand*>(command) && !dynamic_cast<ConstantAssignmentBatch*>(command)) {
+		// A section-wide check must precede every draw on the selected path.
+		if (known && guards.empty() && filters.empty() && range.runs.empty()) {
+			if (auto *single = dynamic_cast<CheckTextureOverrideCommand*>(command))
+				CheckTexture(*single);
+			else if (auto *batch = dynamic_cast<CheckTextureOverrideBatch*>(command))
+				for (const auto &item : batch->checks)
+					CheckTexture(*item.command);
+		}
+		current = {};
+	}
+}
+
+// A merge helper can initialize the count only when it is zero. In that
+// case the following nonzero test is true even before the first VM run.
+static bool initialized_palette_count(CommandListCommand *previous, CommandListEvaluatable *test, const CommandListVariable *count)
+{
+	auto *run = dynamic_cast<RunExplicitCommandList*>(previous);
+	if (!run || run->run_pre_and_post_together || !run->command_list_section)
+		return false;
+	auto zero_test = [count](CommandListOperator *op) {
+		auto *left = op && op->lhs ? op->lhs->as_operand : nullptr;
+		float value;
+		return left && left->type == ParamOverrideType::VARIABLE && left->var_ftarget == &count->fval &&
+			op->rhs && op->rhs->static_evaluate(&value) && value == 0;
+	};
+	const auto &commands = run->command_list_section->command_list.ResolveCommandList()->commands;
+	auto *branch = commands.empty() ? nullptr : dynamic_cast<IfCommand*>(commands.back().get());
+	if (!branch || !branch->true_commands_pre || !zero_test(dynamic_cast<inequality_operatorT*>(test)) ||
+			!zero_test(dynamic_cast<equality_operatorT*>(branch->expression.evaluatable.get())) ||
+			(branch->false_commands_pre && !branch->false_commands_pre->ResolveCommandList()->commands.empty()))
+		return false;
+	const auto &body = branch->true_commands_pre->ResolveCommandList()->commands;
+	auto *set = body.empty() ? nullptr : dynamic_cast<VariableAssignment*>(body.back().get());
+	float value;
+	return set && set->var == count && set->expression.static_evaluate(&value) && value != 0;
+}
+
+// Project indexed draws on the path through a single handling=skip.
+// Activation and the effective bindings still require the actual VM.
+static bool palette_runs(CommandList *list, const CommandListVariable *count, const std::unordered_map<const float*, UINT> &writes,
+		PaletteDeclaration &range, PaletteDeclaration::Files &files)
+{
+	PaletteBindings bindings{range, writes};
+	auto &guards = bindings.guards;
+	auto &references = bindings.references;
+	auto &remaining = bindings.remaining;
+	PaletteDeclaration::Files current;
+	bool skip = false;
+	auto visit = [&](auto &self, CommandList *body, bool selected, UINT depth, bool known = true) -> bool {
+		if (!body)
+			return true;
+		if (depth > MAX_COMMAND_LIST_RECURSION)
+			return false;
+		CommandListCommand *last = nullptr;
+		for (const auto &command : body->ResolveCommandList()->commands) {
+			auto *previous = std::exchange(last, command.get());
+			if (!known && !dynamic_cast<IfCommand*>(command.get())) {
+				// A draw-time texture test can leave geometry unconditional.
+				auto *copy = dynamic_cast<ResourceCopyOperation*>(command.get());
+				if (!copy)
+					return false;
+				if (auto *target = copy->dst.StaticCustomResource(); target && copy->StaticFileReference()) {
+					references.erase(target);
+					continue;
+				}
+				if (copy->dst.type != ResourceCopyTargetType::SHADER_RESOURCE || copy->dst.shader_type != L'p')
+					return false;
+				bindings.Project(copy, current, depth, false);
+				continue;
+			}
+			if (dynamic_cast<SkipCommand*>(command.get())) {
+				if (skip)
+					return false;
+				skip = selected = true;
+			} else if (auto *branch = dynamic_cast<IfCommand*>(command.get())) {
+				const bool before = skip;
+				auto other = current;
+				const bool resolved = !selected || (known && palette_input(branch->expression.evaluatable.get(), writes, bindings.assignments.get()));
+				if (!resolved && known) {
+					auto pixel_writes = [](CommandList *list) {
+						return !list || std::ranges::all_of(list->ResolveCommandList()->commands, [](const auto &entry) {
+							auto *copy = dynamic_cast<ResourceCopyOperation*>(entry.get());
+							return copy && copy->dst.type == ResourceCopyTargetType::SHADER_RESOURCE && copy->dst.shader_type == L'p';
+						});
+					};
+					if (pixel_writes(branch->true_commands_pre.get()) && pixel_writes(branch->false_commands_pre.get())) {
+						bindings.Project(branch, current, depth);
+						continue;
+					}
+				}
+				if (selected && resolved)
+					guards.push_back({branch->expression.evaluatable, true, bindings.assignments});
+				if (!self(self, branch->true_commands_pre.get(), selected, depth + 1, resolved))
+					return false;
+				const bool true_skip = !before && skip;
+				if (selected && resolved) {
+					guards.back().nonzero = false;
+					std::swap(current, other);
+				}
+				if (!self(self, branch->false_commands_pre.get(), selected, depth + 1, resolved))
+					return false;
+				if (selected && resolved) {
+					guards.pop_back();
+					if (other != current)
+						current = {};
+				}
+				if (!before && skip) {
+					const auto &test = branch->expression.evaluatable;
+					auto *op = dynamic_cast<not_identical_operatorT*>(test.get());
+					auto *left = op && op->lhs ? op->lhs->as_operand : nullptr;
+					if (palette_input(test.get(), writes) || (left && left->type == ParamOverrideType::TEXTURE))
+						range.skip_guards.push_back({test, true_skip});
+					else if (!true_skip || !initialized_palette_count(previous, test.get(), count))
+						return false;
+					selected = true;
+				}
+			} else if (auto *draw = dynamic_cast<DrawCommand*>(command.get())) {
+				if (!selected || draw->type != DrawCommandType::DRAW_INDEXED || range.runs.size() >= 4096)
+					return false;
+				INT args[3];
+				for (UINT i = 0; i < ARRAYSIZE(args); ++i) {
+					float value;
+					if (!draw->args[i].evaluatable || !draw->args[i].static_evaluate(&value) ||
+							!(value >= -16777216 && value <= 16777216 && value == INT(value)))
+						return false;
+					args[i] = INT(value);
+				}
+				if (!args[0])
+					continue;
+				if (args[0] < 0 || args[0] % 3 || args[1] < 0)
+					return false;
+				if (!remaining)
+					current = {};
+				if (range.runs.empty())
+					files = current;
+				else if (files != current)
+					files = {};
+				range.runs.push_back({{UINT(args[0]), 1, UINT(args[1]), args[2], 0}, guards});
+			} else if (dynamic_cast<AbortCommand*>(command.get())) {
+				return false;
+			} else if (selected) {
+				CommandList *nested = nullptr;
+				if (auto *run = dynamic_cast<RunExplicitCommandList*>(command.get());
+						run && !run->run_pre_and_post_together && run->command_list_section)
+					nested = &run->command_list_section->command_list;
+				else if (auto *link = dynamic_cast<RunLinkedCommandList*>(command.get()))
+					nested = link->link;
+				if (nested) {
+					bool draws = false;
+					std::unordered_set<CommandList*> seen;
+					visit_command_lists(nested, depth + 1, seen, [&](CommandList *child) {
+						for (const auto &entry : child->commands) {
+							auto *draw = dynamic_cast<DrawCommand*>(entry.get());
+							draws |= draw && draw->type != DrawCommandType::DISPATCH;
+						}
+					});
+					if (draws) {
+						if (!remaining)
+							return false;
+						--remaining;
+						if (!self(self, nested, true, depth + 1))
+							return false;
+						continue;
+					}
+				}
+				auto *copy = dynamic_cast<ResourceCopyOperation*>(command.get());
+				if (copy && copy->dst.StaticCustomResource()) {
+					auto *dst = copy->dst.StaticCustomResource();
+					if (guards.empty() && copy->options == ResourceCopyOptions::REFERENCE && copy->src.StaticCustomResource())
+						references.insert(dst);
+					else
+						references.erase(dst);
+				}
+				bindings.Project(command.get(), current, depth);
+				// A skip-only section can restore the game's streams without
+				// drawing. Preserve the setup helper's bindings for its guard.
+				if (nested && !files.indices && range.runs.empty() && guards.empty() && current.indices && !current.streams.empty())
+					files = current;
+			}
+		}
+		return true;
+	};
+	const bool valid = visit(visit, list, false, 0);
+	range.skip_only = valid && skip && range.runs.empty();
+	if (range.skip_only && !files.indices)
+		files = std::move(current);
+	return valid;
+}
+
+// Private skinning supplies the merged skeleton. Other conditions around
+// handling=skip still belong to the game draw and may prevent the skip.
+void CommandListSkinSection(CommandList *enabled, const std::wstring &ini_namespace, PaletteDeclaration &range)
+{
+	if (!enabled)
+		return;
+	for (const auto &command : enabled->ResolveCommandList()->commands) {
+		if (dynamic_cast<SkipCommand*>(command.get())) {
+			range.skip_when_empty = true;
+			return;
+		}
+		auto *branch = dynamic_cast<IfCommand*>(command.get());
+		auto *op = branch ? dynamic_cast<not_identical_operatorT*>(branch->expression.evaluatable.get()) : nullptr;
+		if (!op || !branch->true_commands_pre || !op->lhs || !op->rhs)
+			continue;
+		auto *left = op->lhs->as_operand;
+		auto *right = op->rhs->as_operand;
+		if (!left || !right || left->type != ParamOverrideType::TEXTURE || right->type != ParamOverrideType::TEXTURE ||
+				left->texture_filter_target.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE ||
+				right->texture_filter_target.type != ResourceCopyTargetType::EMPTY)
+			continue;
+		const std::wstring section = L"ResourceMergedSkeleton";
+		std::wstring key;
+		if (!get_namespaced_section_name_lower(&section, &ini_namespace, &key))
+			continue;
+		auto skeleton = customResources.find(key);
+		if (skeleton == customResources.end() || left->texture_filter_target.StaticCustomResource() != &skeleton->second)
+			continue;
+		const auto &body = branch->true_commands_pre->ResolveCommandList()->commands;
+		if (std::ranges::none_of(body, [](const auto &entry) { return dynamic_cast<SkipCommand*>(entry.get()) != nullptr; }))
+			continue;
+		std::erase_if(range.skip_guards, [&](const auto &guard) { return guard.expression == branch->expression.evaluatable; });
+		range.skip_when_empty = true;
+		if (range.skip_only && body.size() > 1) {
+			std::unordered_set<CommandList*> seen;
+			visit_command_lists(branch->true_commands_pre.get(), 0, seen, [&](CommandList *child) {
+				for (const auto &entry : child->commands)
+					if (auto *draw = dynamic_cast<DrawCommand*>(entry.get()); draw && draw->type != DrawCommandType::DISPATCH)
+						range.skip_only = false;
+			});
+		}
+		return;
+	}
+}
+
+std::optional<ProjectedDraws> PaletteDeclaration::Project() const
+{
+	if (runs.empty() && !skip_source && !(skip_only && skip_when_empty && index_file))
+		return std::nullopt;
+	if (palette_selected(skip_guards, registration) != true)
+		return std::nullopt;
+	const auto &source = skip_source ? *skip_source : *this;
+	if (source.index_file)
+		source.PrepareMesh();
+	ProjectedDraws projection;
+	projection.mesh = source.mesh;
+	if (scale_known) {
+		if (scales.empty())
+			projection.mesh_scale = 1.0f;
+		for (const auto &expression : scales) {
+			float value;
+			if (!expression->static_evaluate(&value, StaticEvaluation::CONFIG_VALUE) || !std::isfinite(value) ||
+					(projection.mesh_scale && *projection.mesh_scale != value)) {
+				projection.mesh_scale.reset();
+				break;
+			}
+			projection.mesh_scale = value;
+		}
+	}
+	if (registration && (detects_object || registration->enabled->fval))
+		projection.mod_enabled = bool(registration->enabled->fval);
+	if (mesh && mesh->blend_source)
+		projection.blend_groups.emplace();
+	auto next = material_starts.begin();
+	UINT material = 0;
+	for (UINT i = 0; i < runs.size(); ++i) {
+		if (next != material_starts.end() && *next == i)
+			material = *next++;
+		const auto &run = runs[i];
+		auto active = palette_selected(run.guards);
+		if (!active)
+			return std::nullopt;
+		if (*active) {
+			auto draw = run.draw;
+			if (mesh)
+				draw.count = (std::min)(draw.count, mesh->indices - draw.start);
+			projection.draws.push_back(draw);
+			if (!material_starts.empty())
+				projection.materials.push_back(material);
+			if (mesh)
+				projection.bounds.push_back(run.bounds);
+			if (projection.blend_groups) {
+				if (run.blend_groups.none())
+					projection.blend_groups.reset();
+				else
+					*projection.blend_groups |= run.blend_groups;
+			}
+		}
+	}
+	projection.hidden = skip_when_empty && projection.mod_enabled == true && projection.draws.empty();
+	return projection;
+}
+
 void CommandListCollectLocalVariables(CommandList *list, std::vector<float*> &locals)
 {
 	std::unordered_set<CommandList*> seen;

@@ -423,8 +423,18 @@ buffer size, a read while the ini has its own buffer bound, and the read after
 `cs-cb0 = null`. The result is 256 red when every value matches. It is 256
 green with a DLL that drops the `->Uint` lines: every batch then falls back to
 `THREAD_GROUP_COUNT_Y`. `dx11/cb` draws the red triangle only if
-`vs-cb0->Uint(0)` and `vs-cb0->Float(0)` return `-1` under D3D11. Run both
-cases alone with `--cb-only`.
+`vs-cb0->Uint(0)` and `vs-cb0->Float(0)` return `-1` under D3D11.
+
+`dx12/slices` uses three adjacent 64-byte typed views in a 192-byte
+buffer. The mod accumulates 701 and 703 into the second range and 702
+into the third. Each expanded stream needs 96 bytes. A native dispatch
+writes the first range. The left half must draw red using both expanded
+streams. A four-byte copy inside the third range invalidates that output
+before the right draw, leaving the right half black. `dx12/indirect`
+uses a dispatch-only command signature for the disjoint write to the
+first range and the overlapping write to the third range. It must
+produce the same two halves. Run the four constant-buffer cases with
+`--cb-only`.
 
 This is a narrow direct indexed-draw contract test. It does not cover
 bundles, indirect or mesh draws, multi-queue recording, arbitrary state

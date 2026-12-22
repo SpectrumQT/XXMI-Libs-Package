@@ -138,6 +138,8 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Close()
 	Dx12FlushFastDraws(this);
 
 	HRESULT hr = mOrig->Close();
+	if (mRays.Captured() && SUCCEEDED(hr))
+		QueryPerformanceCounter(&mRays.closed);
 	if (SUCCEEDED(hr))
 		mRecordedDraws = mDraws + mBundleDraws;
 	mDraws = mDispatches = 0;
@@ -172,6 +174,16 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mBundleWrites.clear();
 	mBundleWritesUnknown = false;
 	mResets++;
+	auto commands = std::move(mRays.meshes.commands);
+	auto triangles = std::move(mRays.meshes.triangles);
+	commands.clear();
+	triangles.clear();
+	mRays = {};
+	if (mRays.session && commands.capacity() * sizeof(Dx12Ray::Recording::Entry) +
+			triangles.capacity() * sizeof(Dx12Ray::Triangle) <= 512 * 1024) {
+		mRays.meshes.commands = std::move(commands);
+		mRays.meshes.triangles = std::move(triangles);
+	}
 	Dx12ResetCmdState(&mState, pInitialState);
 	mInRenderPass = false;
 	mShimReads.clear();
@@ -199,6 +211,8 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearState(ID3D12PipelineState *pPipelineState)
 {
+	mRays.pipeline = nullptr;
+	mRays.predicated = false;
 	Dx12ResetCmdState(&mState, pPipelineState);
 	ForgetInfo();
 	mOrig->ClearState(pPipelineState);
@@ -206,6 +220,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearState(ID3D12PipelineState *
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation)
 {
+	if (mRays.TracksScene())
+		mRays.Graphics(this);
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "draw", VertexCountPerInstance, InstanceCount, StartVertexLocation, 0);
 	mDraws++;
@@ -216,12 +232,17 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawInstanced(UINT VertexCountPe
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawIndexedInstanced(UINT IndexCountPerInstance, UINT InstanceCount, UINT StartIndexLocation, INT BaseVertexLocation, UINT StartInstanceLocation)
 {
+	if (mRays.TracksCommands())
+		mRays.Draw(this, Dx12RayRecording::DrawKind::Original, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "indexed", IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation);
 	mDraws++;
 	if (Dx12DrawWanted(this) && Dx12Draw(this, true, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation))
 		return;
-	mOrig->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+	if (!mRays.TracksCommands() || !mRays.DrawRaster(this, IndexCountPerInstance, StartIndexLocation))
+		mOrig->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
+	if (mRays.TracksCommands())
+		mRays.Draw(this, Dx12RayRecording::DrawKind::Native, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
@@ -231,7 +252,10 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX,
 	mDispatches++;
 	if (Dx12DrawWanted(this) && Dx12Dispatch(this, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ))
 		return;
-	mOrig->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+	if (mRays.TracksCommands())
+		mRays.Dispatch(this, ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+	else
+		mOrig->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 	// A bundle's writes are when it is executed, see ExecuteBundle
 	if (mBundle)
 		Dx12BundleDispatched(this);
@@ -244,15 +268,35 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "indirect", MaxCommandCount, 0, 0, 0);
 	mDraws++;
-	mOrig->ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset);
-	// ExecuteIndirect leaves the constants its command signature writes at zero.
-	Dx12IndirectConstants reset;
-	UINT size = sizeof(reset);
-	if (SUCCEEDED(pCommandSignature->GetPrivateData(Dx12IndirectConstants::key, &size, &reset))) {
-		auto &arguments = reset.compute ? mState.compute : mState.graphics;
-		arguments.constants_set |= reset.mask;
-		for (auto mask = reset.mask; mask; mask &= mask - 1)
+	Dx12IndirectSignature info;
+	UINT size = sizeof(info);
+	if (FAILED(pCommandSignature->GetPrivateData(Dx12IndirectSignature::key, &size, &info)) || size != sizeof(info))
+		info = {};
+	if (MaxCommandCount && info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)
+		mRays.RecordDXR();
+	if (!mRays.TracksCommands() || !mRays.Indirect(this, info, pCommandSignature, MaxCommandCount, pArgumentBuffer,
+			ArgumentBufferOffset, pCountBuffer, CountBufferOffset))
+		mOrig->ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset);
+	const bool dispatch = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+	if (MaxCommandCount && (dispatch || !info.arguments)) {
+		const bool unknown = !info.arguments || info.writes_uav;
+		if (mBundle) {
+			if (unknown)
+				mBundleWritesUnknown = true;
+			else
+				Dx12BundleDispatched(this);
+		} else if (dx12_standins_live)
+			Dx12GameDispatched(this, unknown);
+	}
+	// ExecuteIndirect resets every root argument supplied by the argument buffer.
+	if (info.constants || info.descriptors) {
+		auto &arguments = dispatch || info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS ? mState.compute : mState.graphics;
+		arguments.constants_set |= info.constants;
+		for (auto mask = info.constants; mask; mask &= mask - 1)
 			arguments.constants[std::countr_zero(mask)] = 0;
+		arguments.set |= info.descriptors;
+		for (auto mask = info.descriptors; mask; mask &= mask - 1)
+			arguments.values[std::countr_zero(mask)] = 0;
 	}
 }
 
@@ -260,21 +304,39 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCou
 {
 	mDraws++;
 	mOrig->DispatchMesh(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
+	if (mRays.TracksCommands())
+		mRays.Unsupported(this, "mesh");
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPredication(ID3D12Resource *buffer, UINT64 offset, D3D12_PREDICATION_OP operation)
+{
+	mRays.predicated = buffer != nullptr;
+	mOrig->SetPredication(buffer, offset, operation);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyRaytracingAccelerationStructure(UINT64 dst, UINT64 src, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE mode)
+{
+	if (mRays.Active())
+		mRays.CopyAS(this, dst, src, mode);
+	mOrig->CopyRaytracingAccelerationStructure(dst, src, mode);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc)
 {
 	mDispatches++;
-	// + 1 so that frame 0 counts as seen
-	dx12_raytracing_frame = dx12_frame + 1;
+	mRays.RecordDXR();
 	InterlockedIncrement64(&dx12_stats.dispatch_rays);
+	if (mRays.TracksScene() && pDesc)
+		mRays.Trace(this, *pDesc);
 	mOrig->DispatchRays(pDesc);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::BuildRaytracingAccelerationStructure(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, UINT NumPostbuildInfoDescs, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs)
 {
-	dx12_raytracing_frame = dx12_frame + 1;
+	mRays.RecordDXR();
 	InterlockedIncrement64(&dx12_stats.blas_builds);
+	if (mRays.Active() && pDesc)
+		mRays.Build(this, *pDesc);
 	mOrig->BuildRaytracingAccelerationStructure(pDesc, NumPostbuildInfoDescs, pPostbuildInfoDescs);
 }
 
@@ -343,6 +405,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsComm
 		Dx12GraphicsCommandList *bundle = static_cast<Dx12GraphicsCommandList*>(pCommandList);
 
 		mBundleDraws += bundle->mRecordedDraws;
+		mRays.has_dxr |= bundle->mRays.has_dxr;
 		if (!bundle->mPins.empty())
 			Dx12ShimPinsInherited(this, bundle);
 		bundle->mQueue = mQueue;
@@ -351,10 +414,16 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsComm
 			Dx12BundleExecuted(bundle);
 	}
 	mOrig->ExecuteBundle(orig);
+	mRays.pipeline = nullptr;
+	mRays.graphics_tables = mRays.graphics_view_tables = mRays.compute_tables = 0;
+	if (mRays.TracksCommands())
+		mRays.Unsupported(this, "bundle");
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetDescriptorHeaps(UINT NumDescriptorHeaps, ID3D12DescriptorHeap *const *ppDescriptorHeaps)
 {
+	auto *previous = mState.view_heap;
+	auto *samplers = mState.sampler_heap;
 	// D3D12 accepts one heap per shader visible type
 	ID3D12DescriptorHeap *stack[4], **heaps = stack;
 	std::vector<ID3D12DescriptorHeap*> large;
@@ -364,6 +433,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetDescriptorHeaps(UINT NumDescr
 	mState.heap_count = 0;
 
 	if (!ppDescriptorHeaps) {
+		mRays.graphics_tables = mRays.graphics_view_tables = mRays.compute_tables = 0;
 		mOrig->SetDescriptorHeaps(NumDescriptorHeaps, ppDescriptorHeaps);
 		return;
 	}
@@ -391,6 +461,12 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetDescriptorHeaps(UINT NumDescr
 			mState.heaps[i] = heaps[i];
 	}
 
+	// A sampler-only switch leaves the application's vertex SRV handles
+	// in the same view heap. Compute replay still requires both heaps.
+	if (previous != mState.view_heap)
+		mRays.graphics_view_tables = 0;
+	if (previous != mState.view_heap || samplers != mState.sampler_heap)
+		mRays.graphics_tables = mRays.compute_tables = 0;
 	mOrig->SetDescriptorHeaps(NumDescriptorHeaps, heaps);
 }
 
@@ -485,9 +561,20 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::EndRenderPass()
 // -----------------------------------------------------------------------------
 // State the game sets, see CmdState.h
 
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetProgram(const D3D12_SET_PROGRAM_DESC *desc)
+{
+	mState.pipeline = nullptr;
+	mState.sets |= DX12_SET_PIPELINE;
+	mRays.pipeline = nullptr;
+	mOrig->SetProgram(desc);
+	if (mRays.TracksCommands())
+		mRays.Unsupported(this, "set_program");
+}
+
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPipelineState(ID3D12PipelineState *pPipelineState)
 {
 	mState.pipeline = pPipelineState;
+	mRays.pipeline = nullptr;
 	mState.sets |= DX12_SET_PIPELINE;
 	mOrig->SetPipelineState(pPipelineState);
 }
@@ -496,6 +583,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPipelineState(ID3D12PipelineS
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPipelineState1(ID3D12StateObject *pStateObject)
 {
 	mState.pipeline = NULL;
+	mRays.pipeline = pStateObject;
 	mState.sets |= DX12_SET_PIPELINE;
 	mOrig->SetPipelineState1(pStateObject);
 }
@@ -557,6 +645,10 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRoot32BitConstants(UI
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetGraphicsRootDescriptorTable(UINT RootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
 {
 	set_root_argument(&mState.graphics, RootParameterIndex, BaseDescriptor.ptr);
+	if (RootParameterIndex < DX12_MAX_ROOT_ARGUMENTS) {
+		mRays.graphics_tables |= 1ull << RootParameterIndex;
+		mRays.graphics_view_tables |= 1ull << RootParameterIndex;
+	}
 	mOrig->SetGraphicsRootDescriptorTable(RootParameterIndex, BaseDescriptor);
 }
 
@@ -600,6 +692,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRoot32BitConstants(UIN
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetComputeRootDescriptorTable(UINT RootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor)
 {
 	set_root_argument(&mState.compute, RootParameterIndex, BaseDescriptor.ptr);
+	if (RootParameterIndex < DX12_MAX_ROOT_ARGUMENTS)
+		mRays.compute_tables |= 1ull << RootParameterIndex;
 	mOrig->SetComputeRootDescriptorTable(RootParameterIndex, BaseDescriptor);
 }
 
@@ -743,6 +837,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearUnorderedAccessViewUint(D3D
 	if (G->track_texture_subresources)
 		RecordUavClear(cpu, resource, count);
 	mOrig->ClearUnorderedAccessViewUint(gpu, Dx12OrigCpuHandle(cpu), resource, values, count, rects);
+	if (dx12_standins_live || mRays.TracksCommands())
+		Dx12GameBufferCleared(this, resource, target_descriptor(cpu));
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearUnorderedAccessViewFloat(D3D12_GPU_DESCRIPTOR_HANDLE gpu,
@@ -751,6 +847,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearUnorderedAccessViewFloat(D3
 	if (G->track_texture_subresources)
 		RecordUavClear(cpu, resource, count);
 	mOrig->ClearUnorderedAccessViewFloat(gpu, Dx12OrigCpuHandle(cpu), resource, values, count, rects);
+	if (dx12_standins_live || mRays.TracksCommands())
+		Dx12GameBufferCleared(this, resource, target_descriptor(cpu));
 }
 
 void Dx12GraphicsCommandList::RecordUavClear(D3D12_CPU_DESCRIPTOR_HANDLE handle, ID3D12Resource *resource, UINT count)
@@ -799,7 +897,11 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers
 
 	for (i = 0; pBarriers && i < NumBarriers; i++) {
 		const auto &barrier = pBarriers[i];
+		if (mRays.TracksCommands())
+			mRays.Barrier(this, barrier);
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+			if (mRays.Active())
+				mRays.TrackGeometry({});
 			mAfterAliasing = mTransitions.size();
 			mState.targets_aliased = true;
 			if (G->track_texture_subresources)
@@ -818,11 +920,19 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers
 	}
 
 	mOrig->ResourceBarrier(NumBarriers, pBarriers);
+	if (dx12_sample_rays && mRays.Active() && pBarriers) {
+		for (const auto &barrier : std::span(pBarriers, NumBarriers))
+			if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && !barrier.Flags &&
+					(barrier.Transition.StateAfter & D3D12_RESOURCE_STATE_COPY_SOURCE))
+				mRays.IndexRead(this, barrier.Transition.pResource);
+	}
 }
 
 // Enhanced barriers work with layouts, which are not followed
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups)
 {
+	if (mRays.TracksCommands())
+		mRays.Unsupported(this, "enhanced_barriers");
 	UINT32 i, j;
 
 	for (i = 0; pBarrierGroups && i < NumBarrierGroups; i++) {
@@ -880,12 +990,14 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyTextureRegion(const D3D12_TE
 				mTransitions.push_back({loc->pResource, loc->SubresourceIndex, DX12_STATE_COPY_ACCESS});
 	}
 	Dx12CopyTextureRegion(&mTextureUploads, pDst, DstX, DstY, DstZ, pSrc, pSrcBox);
+	if (mRays.TracksCommands() && pDst && pSrc)
+		mRays.Copy(this, pDst->pResource, pSrc->pResource);
 	mOrig->CopyTextureRegion(pDst, DstX, DstY, DstZ, pSrc, pSrcBox);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource)
 {
-	Dx12CopyBuffer(&mBufferWrites, pDstResource, pSrcResource);
+	Dx12CopyBuffer(&mBufferWrites, pDstResource, pSrcResource, dx12_sample_rays && mRays.Active() && dx12_track_ray_meshes && !mRays.predicated);
 	if (G->track_texture_subresources && pDstResource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
 		RecordTextureWrite({pDstResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, {}, pSrcResource});
 	if (mCopyList) {
@@ -893,13 +1005,21 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyResource(ID3D12Resource *pDs
 			mTransitions.push_back({resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, DX12_STATE_COPY_ACCESS});
 	}
 	Dx12CopyResource(pDstResource, pSrcResource);
+	if (mRays.TracksCommands())
+		mRays.Copy(this, pDstResource, pSrcResource);
 	mOrig->CopyResource(pDstResource, pSrcResource);
+	if (dx12_standins_live)
+		Dx12GameBufferWritten(pDstResource);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyBufferRegion(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT64 NumBytes)
 {
-	Dx12CopyBufferRegion(&mBufferWrites, pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes);
+	Dx12CopyBufferRegion(&mBufferWrites, pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes, dx12_sample_rays && mRays.Active() && dx12_track_ray_meshes && !mRays.predicated);
+	if (mRays.TracksCommands())
+		mRays.Copy(this, pDstBuffer, pSrcBuffer, DstOffset, SrcOffset, NumBytes);
 	mOrig->CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes);
+	if (dx12_standins_live && NumBytes)
+		Dx12GameBufferWritten(pDstBuffer, DstOffset, NumBytes);
 }
 
 #include "generated/Dx12GraphicsCommandList.fwd.inl"

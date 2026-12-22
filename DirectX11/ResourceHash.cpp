@@ -2297,6 +2297,30 @@ TextureOverrideFuzzyMatches* get_fuzzy_matches_by_draw_info(DrawCallInfo* call_i
 	return nullptr;
 }
 
+std::vector<IndexedOverride> indexed_overrides(DrawCallInfo *call_info, bool project_draws)
+{
+	CriticalSectionGuard(&G->mCriticalSection);
+	std::vector<IndexedOverride> matches;
+	if (auto *candidates = get_fuzzy_matches_by_draw_info(call_info)) {
+		for (const auto &candidate : *candidates) {
+			if (!matches_draw_info(candidate.texture_override, call_info))
+				continue;
+			auto &match = matches.emplace_back(IndexedOverride{candidate.hash});
+			auto it = G->dx12_palette_ranges.find(candidate.texture_override);
+			if (it != G->dx12_palette_ranges.end()) {
+				const auto &range = it->second;
+				match.owner = range.owner;
+				match.first = range.first;
+				match.count = range.count;
+				match.source = candidate.texture_override;
+				if (project_draws)
+					match.projected_draws = range.Project();
+			}
+		}
+	}
+	return matches;
+}
+
 void find_texture_overrides_by_hash_from_fuzzy_matches(uint32_t hash, TextureOverrideFuzzyMatches* fuzzy_matches, TextureOverrideMatches* matches, DrawCallInfo* call_info)
 {
 	TextureOverrideFuzzyMatches::iterator it;

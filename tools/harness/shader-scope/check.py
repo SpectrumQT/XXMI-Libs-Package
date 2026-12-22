@@ -171,18 +171,48 @@ endif
     return dict(api="dx11", mode="cb", pixels=actual, passed=True)
 
 
+def check_written_ranges(exe, dll, dependencies, output, shaders, mode):
+    directory = output / f"dx12_{mode}"
+    prepare_cb_case(exe, dll, dependencies, directory)
+    text(directory / "Mods" / "probe.ini", f"""[ShaderOverrideLoader]
+hash = {fnv64((shaders / 'cb_cs.bin').read_bytes())}
+if THREAD_GROUP_COUNT_X < 4
+    checktextureoverride = cs-u0
+endif
+
+[TextureOverrideOffsets]
+hash = 535777c1
+override_byte_stride = 32
+override_vertex_count = 3
+handling = skip
+run = CustomShaderAccumulate
+
+[CustomShaderAccumulate]
+cs = accumulate.hlsl
+dispatch = 1, 1, 1
+
+[ShaderOverrideDraw]
+hash = {fnv64((shaders / 'slices.bin').read_bytes())}
+handling = skip
+draw = from_caller
+""")
+    text(directory / "Mods" / "accumulate.hlsl", """cbuffer Batch : register(b0) { uint4 batch[66]; }
+RWBuffer<uint> offsets : register(u0);
+[numthreads(3,1,1)]
+void main(uint id : SV_DispatchThreadID) { offsets[id * 8] += batch[65].y; }
+""")
+    actual = json.loads(execute(exe, [f"dx12-{mode}", directory / "d3d11.dll", shaders], directory))
+    check_cb_log(directory)
+    if actual != dict(red=128, green=0, black=128, other=0):
+        raise AssertionError(f"dx12/{mode}: expected expanded streams only before the overlapping write, got {actual}")
+    print(f"dx12/{mode}: PASS {actual}", flush=True)
+    return dict(api="dx12", mode=mode, pixels=actual, passed=True)
+
+
 def check_constant_reads(exe, dll, dependencies, output, shaders, vs):
     directory = output / "dx12_cb"
     prepare_cb_case(exe, dll, dependencies, directory)
 
-    text(shaders / "cb_cs.hlsl", """cbuffer GameBatch : register(b0) { uint4 batch[66]; }
-RWBuffer<uint> offsets : register(u0);
-[numthreads(1,1,1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x == 0 && id.y == 0) offsets[0] = batch[0].x + batch[1].x + batch[65].y;
-}
-""")
-    execute(exe, ["compile-shim", shaders / "cb_cs.hlsl", shaders / "cb_cs.bin"], shaders)
     cs = fnv64((shaders / "cb_cs.bin").read_bytes())
     text(directory / "Mods" / "core.ini", CORE_INI.replace("{cs}", cs))
 
@@ -411,6 +441,8 @@ bind_flags = {'depth_stencil' if depth else 'render_target'} shader_resource
             print(f"{api}/{mode}: PASS {actual}", flush=True)
     cases.append(check_constant_reads_dx11(exe, dll, dependencies, output, shaders, vs))
     cases.append(check_constant_reads(exe, dll, dependencies, output, shaders, vs))
+    for mode in ("slices", "indirect"):
+        cases.append(check_written_ranges(exe, dll, dependencies, output, shaders, mode))
     summary = dict(passed=True, dll_sha256=hashlib.sha256(dll.read_bytes()).hexdigest(),
                    vs_hash=vs, ps_hash=ps, cases=cases)
     text(output / "results.json", json.dumps(summary, indent=2))

@@ -1,8 +1,12 @@
 #include "ResourceTracker.h"
 #include "../TextureDHash.h"
 
+#include <algorithm>
+#include <bit>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -115,10 +119,57 @@ static ResourceShard shards[64];
 struct BufferRange {
 	UINT64 end;
 	ID3D12Resource *resource;
+	UINT64 serial;
+	D3D12_RESOURCE_FLAGS flags;
 };
 
 static SRWLOCK buffer_lock = SRWLOCK_INIT;
 static std::map<UINT64, BufferRange> buffers;
+
+// The fast VA lookup keeps only one resource at an address. Placement
+// checks also need older aliases, nested ranges and readback buffers.
+struct PlacementIndex {
+	using Start = std::pair<UINT64, UINT64>; // GPU address and resource serial
+	std::map<UINT64, std::map<Start, UINT64>> ranges;
+	std::unordered_map<ID3D12Heap*, size_t> opaque;
+};
+
+static std::shared_mutex placement_lock;
+static std::unordered_map<Dx12Device*, PlacementIndex> placements;
+
+static void add_placement(const Dx12ResourceInfo &info)
+{
+	if (!info.va && !info.placement)
+		return;
+	std::unique_lock lock(placement_lock);
+	auto &index = placements[info.device];
+	if (info.va) {
+		auto &ranges = index.ranges[std::bit_ceil(info.desc.Width)];
+		ranges.emplace(PlacementIndex::Start{info.va, info.serial}, info.va + info.desc.Width);
+	} else
+		++index.opaque[info.placement];
+}
+
+static void remove_placement(const Dx12ResourceInfo &info)
+{
+	if (!info.va && !info.placement)
+		return;
+	std::unique_lock lock(placement_lock);
+	auto device = placements.find(info.device);
+	auto &index = device->second;
+	if (info.va) {
+		auto group = index.ranges.find(std::bit_ceil(info.desc.Width));
+		group->second.erase({info.va, info.serial});
+		if (group->second.empty())
+			index.ranges.erase(group);
+	} else {
+		auto heap = index.opaque.find(info.placement);
+		if (!--heap->second)
+			index.opaque.erase(heap);
+	}
+	if (index.ranges.empty() && index.opaque.empty())
+		placements.erase(device);
+}
 
 // Each address depends on a hashed 64 KiB counter, a hashed 16 MiB counter,
 // and the global counter. Updating only one tier bounds the work of stamping
@@ -131,9 +182,14 @@ static volatile LONG64 va_stamps[16384];
 static volatile LONG64 va_coarse_stamps[4096];
 static volatile LONG64 va_stamp_all;
 
+static size_t va_stamp_index(UINT64 granule)
+{
+	return (granule * 0x9e3779b97f4a7c15ull) >> 50;
+}
+
 static volatile LONG64* va_stamp(UINT64 granule)
 {
-	return &va_stamps[(granule * 0x9e3779b97f4a7c15ull) >> 50];
+	return &va_stamps[va_stamp_index(granule)];
 }
 
 static volatile LONG64* va_coarse_stamp(UINT64 granule)
@@ -212,6 +268,7 @@ static void resource_destroyed(void *object)
 	if (i != shard->resources.end()) {
 		va = i->second.va;
 		readback = i->second.heap_type == D3D12_HEAP_TYPE_READBACK;
+		remove_placement(i->second);
 		shard->mips.erase(resource);
 		shard->resources.erase(i);
 	}
@@ -243,7 +300,8 @@ static bool decays(const Dx12ResourceInfo &info)
 		 || (info.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS));
 }
 
-void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12DHashTracking tracking = Dx12DHashTracking::none)
+void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12DHashTracking tracking,
+	Dx12Device *device, ID3D12Heap *placement)
 {
 	ID3D12Resource *resource = NULL;
 	D3D12_HEAP_PROPERTIES heap = {};
@@ -256,6 +314,8 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 		return;
 
 	info.desc = resource->GetDesc();
+	info.device = device;
+	info.placement = placement;
 	info.placed = tracking == Dx12DHashTracking::placed;
 	info.serial = InterlockedIncrement64(&resource_serial);
 	// Fails for reserved resources, which have no heap of their own
@@ -280,7 +340,12 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 
 	shard = shard_of(resource);
 	AcquireSRWLockExclusive(&shard->lock);
-	shard->resources[resource] = info;
+	auto [entry, inserted] = shard->resources.try_emplace(resource, info);
+	add_placement(info);
+	if (!inserted) {
+		remove_placement(entry->second);
+		entry->second = info;
+	}
 	shard->mips.erase(resource);
 	// Subresource transitions are applied before the first upload or clear.
 	// Only a single-mip output can recover its state from the resource alone.
@@ -296,7 +361,7 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 		auto previous = buffers.find(info.va);
 		if (previous != buffers.end())
 			stamp_buffer(info.va, previous->second.end);
-		buffers[info.va] = { info.va + info.desc.Width, resource };
+		buffers[info.va] = { info.va + info.desc.Width, resource, info.serial, info.desc.Flags };
 		stamp_buffer(info.va, info.va + info.desc.Width);
 		ReleaseSRWLockExclusive(&buffer_lock);
 	}
@@ -306,23 +371,49 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 	resource->Release();
 }
 
-bool Dx12GetResourceInfo(ID3D12Resource *resource, Dx12ResourceInfo *info)
+bool Dx12UniquePlacement(const Dx12ResourceInfo &buffer, UINT64 address, UINT64 bytes)
 {
-	ResourceShard *shard = shard_of(resource);
-	bool found = false;
-
-	if (!resource)
+	if (!buffer.placement || !bytes || bytes > UINT64_MAX - address)
 		return false;
+	std::shared_lock lock(placement_lock);
+	auto device = placements.find(buffer.device);
+	if (device == placements.end() || device->second.opaque.contains(buffer.placement))
+		return false;
+	for (const auto &[width, ranges] : device->second.ranges) {
+		// At or before address - width even the longest buffer ends before the query.
+		UINT64 first = address >= width ? address - width + 1 : 0;
+		for (auto it = ranges.lower_bound({first, 0}); it != ranges.end() && it->first.first < address + bytes; ++it)
+			if (it->first.second != buffer.serial && it->second > address)
+				return false;
+	}
+	return true;
+}
 
+static UINT64 lookup_resource(ID3D12Resource *resource, Dx12ResourceInfo *info)
+{
+	if (!resource)
+		return 0;
+	ResourceShard *shard = shard_of(resource);
+	UINT64 serial = 0;
 	AcquireSRWLockShared(&shard->lock);
 	auto i = shard->resources.find(resource);
 	if (i != shard->resources.end()) {
-		*info = i->second;
-		found = true;
+		serial = i->second.serial;
+		if (info)
+			*info = i->second;
 	}
 	ReleaseSRWLockShared(&shard->lock);
+	return serial;
+}
 
-	return found;
+UINT64 Dx12ResourceSerial(ID3D12Resource *resource)
+{
+	return lookup_resource(resource, nullptr);
+}
+
+bool Dx12GetResourceInfo(ID3D12Resource *resource, Dx12ResourceInfo *info)
+{
+	return lookup_resource(resource, info) != 0;
 }
 
 bool Dx12FindReadbackBuffer(UINT64 va, ID3D12Resource **resource, Dx12ResourceInfo *info)
@@ -630,35 +721,40 @@ void Dx12MarkCubeTexture(ID3D12Resource *resource)
 // before asking. seq is odd while a slot is being written.
 struct alignas(64) FoundBuffer {
 	volatile LONG seq;
-	UINT64 granule, start, end, stamp;
+	D3D12_RESOURCE_FLAGS flags;
+	UINT64 granule, start, end, stamp, serial;
 	ID3D12Resource *resource;
 };
-static FoundBuffer found_buffers[4096];
+static FoundBuffer found_buffers[std::size(va_stamps)];
 
-bool Dx12FindBuffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset)
+static UINT64 lookup_buffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset, D3D12_RESOURCE_FLAGS *flags)
 {
 	FoundBuffer *slot, remembered;
 	UINT64 stamp;
-	bool found = false;
+	UINT64 serial = 0;
 	LONG seq;
 
 	if (!va)
-		return false;
+		return 0;
 
 	stamp = Dx12FindBufferStamp(va);
-	slot = &found_buffers[((va >> VA_STAMP_SHIFT) * 0x9e3779b97f4a7c15ull) >> 52];
+	slot = &found_buffers[va_stamp_index(va >> VA_STAMP_SHIFT)];
 	seq = slot->seq;
 	if (!(seq & 1)) {
 		remembered.granule = slot->granule;
 		remembered.start = slot->start;
 		remembered.end = slot->end;
 		remembered.stamp = slot->stamp;
+		remembered.serial = slot->serial;
+		remembered.flags = slot->flags;
 		remembered.resource = slot->resource;
 		if (slot->seq == seq && remembered.granule == va >> VA_STAMP_SHIFT && remembered.stamp == stamp
 		    && va >= remembered.start && va < remembered.end) {
 			*resource = remembered.resource;
 			*offset = va - remembered.start;
-			return true;
+			if (flags)
+				*flags = remembered.flags;
+			return remembered.serial;
 		}
 	}
 
@@ -671,21 +767,40 @@ bool Dx12FindBuffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset)
 			*offset = va - i->first;
 			remembered.start = i->first;
 			remembered.end = i->second.end;
-			found = true;
+			serial = i->second.serial;
+			remembered.flags = i->second.flags;
 		}
 	}
 	ReleaseSRWLockShared(&buffer_lock);
 
-	if (found && !(seq & 1) && InterlockedCompareExchange(&slot->seq, seq + 1, seq) == seq) {
+	if (!serial)
+		return 0;
+	if (flags)
+		*flags = remembered.flags;
+	if (!(seq & 1) && InterlockedCompareExchange(&slot->seq, seq + 1, seq) == seq) {
 		slot->granule = va >> VA_STAMP_SHIFT;
 		slot->start = remembered.start;
 		slot->end = remembered.end;
 		slot->stamp = stamp;
+		slot->serial = serial;
+		slot->flags = remembered.flags;
 		slot->resource = *resource;
 		InterlockedExchange(&slot->seq, seq + 2);
 	}
 
-	return found;
+	return serial;
+}
+
+bool Dx12FindBuffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset)
+{
+	return lookup_buffer(va, resource, offset, nullptr) != 0;
+}
+
+UINT64 Dx12BufferSerial(UINT64 va, D3D12_RESOURCE_FLAGS *flags)
+{
+	ID3D12Resource *resource;
+	UINT64 offset;
+	return lookup_buffer(va, &resource, &offset, flags);
 }
 
 static DHashMipHistory copy_mip_history(ID3D12Resource *src)

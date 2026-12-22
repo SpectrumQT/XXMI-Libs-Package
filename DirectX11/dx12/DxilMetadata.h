@@ -1,8 +1,11 @@
 #pragma once
 
 #include <array>
+#include <map>
+#include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "Dx12Common.h"
@@ -29,7 +32,84 @@ struct DxilInputRow {
 };
 using DxilInputRows = std::array<DxilInputRow, D3D12_PS_INPUT_REGISTER_COUNT>;
 
+struct DxilRayQuery {
+	enum class Access { Unresolved, Status, Distance, HitAttributes, CandidateHandling };
+	struct Binding {
+		UINT space, reg;
+	};
+	std::optional<Binding> scene;
+	std::optional<UINT> constant_flags, flags, mask;
+	std::vector<UINT> operations;
+	Access Classify() const;
+};
+
+struct DxilTraceCall {
+	std::string function;
+	std::optional<UINT> flags, mask, contribution, multiplier, miss;
+};
+
+// Address dependencies only. This does not establish the pose or the
+// coordinate space of the values written to the position stream.
+struct DxilSkinCache {
+	struct ExtraStream {
+		UINT reg, first;
+	};
+	struct VectorStreams {
+		UINT input, output;
+	};
+	UINT constants, threads;
+	UINT input_first, output_first, count, blend_first, blend_stride;
+	UINT blends, palette, output;
+	std::vector<UINT> positions;
+	std::optional<ExtraStream> extra;
+	std::optional<VectorStreams> vectors;
+};
+
+struct DxilRayLibrary {
+	struct Selector {
+		bool cbuffer;
+		UINT space, reg, element, offset;
+		UINT shift = 0, mask = UINT_MAX;
+		bool operator==(const Selector &) const = default;
+	};
+	struct Read {
+		UINT opcode, space, reg, count;
+		// Bit zero is PrimitiveIndex. Bit n references read n (one-based).
+		UINT64 inputs;
+		UINT64 descriptor_inputs = 0;
+		std::optional<Selector> selector;
+		bool operator==(const Read &) const = default;
+	};
+	bool standard_hit_indexing = false;
+	bool uses_geometry_index = false;
+	bool independent_of_primitive_index = false;
+	std::vector<DxilTraceCall> calls;
+	std::map<std::string, std::vector<Read>> primitive_reads;
+};
+
+std::optional<DxilRayLibrary> Dx12ReadRayLibrary(std::span<const BYTE> program, bool mesh);
+
+struct DxilVertexFetch {
+	struct Pair {
+		UINT reg, cb, word;
+	};
+	struct Channels {
+		UINT reg, width_word, mask;
+	};
+	struct Masked {
+		UINT reg, mask_word;
+	};
+	std::optional<UINT> xyz;
+	std::optional<Pair> pair;
+	std::optional<Channels> channels;
+	std::optional<Masked> masked;
+};
+
 struct Dx12DxilResources {
+	std::shared_ptr<const DxilSkinCache> skin_cache;
+	std::shared_ptr<const DxilVertexFetch> vertex_fetch;
+	// Empty when the intrinsic was declared but call provenance is unresolved.
+	std::shared_ptr<const std::vector<DxilRayQuery>> queries;
 	std::vector<Dx12DxilCBuffer> cbuffers;
 	std::vector<Dx12DxilStructuredBuffer> structured;
 	std::array<BYTE, 128> srv_dimensions{};
@@ -39,4 +119,4 @@ struct Dx12DxilResources {
 };
 
 // Reads sizes and strides from the DXIL part of the container. PSV0 omits them.
-bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles);
+bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays = false);

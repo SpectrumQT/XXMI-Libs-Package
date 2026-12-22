@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <optional>
@@ -9,6 +10,8 @@
 
 #include "Dx12Common.h"
 #include "DxilMetadata.h"
+
+std::span<const BYTE> Dx12DxilProgram(const D3D12_SHADER_BYTECODE &bytecode);
 
 // What a pipeline state or root signature was created from cannot be read
 // back from the object, so it is recorded when the device proxy creates one:
@@ -59,6 +62,9 @@ struct Dx12ShaderInfo {
 	// DXIL (shader model 6) as opposed to the DXBC that D3D11 also takes
 	bool dxil;
 	bool optional_patch_textures = false;
+	std::shared_ptr<const std::vector<DxilRayQuery>> queries;
+	std::shared_ptr<const DxilSkinCache> skin_cache;
+	std::shared_ptr<const DxilVertexFetch> vertex_fetch;
 	std::span<const Dx12RawRead> raw_reads;
 	// Whether the registers below could be read from the shader: PSV0
 	// for DXIL, RDEF for DXBC
@@ -76,6 +82,8 @@ struct Dx12ShaderInfo {
 	bool has_uav;
 	// Registers of space 0 the shader declares: t0-t127, b0-b63, u0-u63
 	UINT64 srv[2];
+	// Unlike srv, this excludes original slots removed by a DXIL patch.
+	std::array<UINT64, 2> retained_textures{};
 	// The dimensions of SRVs added to a patched DXIL shader, and of SRVs in
 	// a mod shader, for a null descriptor where the draw binds nothing.
 	BYTE srv_dimension[128] = {};
@@ -158,6 +166,7 @@ struct Dx12ExtendedSignature : Dx12ExtensionLayout {
 };
 
 struct Dx12RootSignatureInfo {
+	UINT64 uav_parameters = 0;
 	std::vector<Dx12RootParameter> parameters;
 	D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
 	UINT cbv_registers[DX12_STAGE_COUNT] = {};

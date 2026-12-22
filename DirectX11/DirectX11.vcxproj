@@ -67,6 +67,58 @@
     <ClCompile Include="dx12\Dx12PipelineLibrary.cpp" />
     <ClCompile Include="dx12\FrameDump.cpp" />
     <ClCompile Include="dx12\HashDump.cpp" />
+    <ClCompile Include="dx12\RayTrace.cpp" />
+    <ClCompile Include="dx12\RasterDiagnostics.cpp" />
+    <ClCompile Include="dx12\RasterCapture.cpp" />
+    <ClCompile Include="dx12\RayMesh.cpp" />
+    <ClCompile Include="dx12\RayGeometry.cpp" />
+    <ClCompile Include="dx12\RayScene.cpp">
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <FxCompile Include="dx12\RayGeometryCopy.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayGeometryCopyShader.h</HeaderFileOutput>
+      <VariableName>ray_geometry_copy_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="dx12\RayIndexBounds.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayIndexBoundsShader.h</HeaderFileOutput>
+      <VariableName>ray_index_bounds_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="dx12\RaySkin.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RaySkinShader.h</HeaderFileOutput>
+      <VariableName>ray_skin_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="dx12\RayTables.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayTablesShader.h</HeaderFileOutput>
+      <VariableName>ray_tables_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="dx12\RayDispatch.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayDispatchShader.h</HeaderFileOutput>
+      <VariableName>ray_dispatch_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
+    <None Include="dx12\RayMaterial.hlsl" />
+    <None Include="dx12\RaySurface.hlsli" />
+    <FxCompile Include="dx12\RayInstance.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.0</ShaderModel>
+      <HeaderFileOutput>$(IntDir)RayInstanceShader.h</HeaderFileOutput>
+      <VariableName>ray_instance_shader</VariableName>
+      <ObjectFileOutput></ObjectFileOutput>
+    </FxCompile>
     <ClCompile Include="dx12\PipelineRegistry.cpp" />
     <ClCompile Include="dx12\ResourceTracker.cpp" />
     <ClCompile Include="dx12\TextureHash.cpp" />
@@ -173,6 +225,12 @@
     <ClInclude Include="dx12\Dx12PipelineLibrary.h" />
     <ClInclude Include="dx12\FrameDump.h" />
     <ClInclude Include="dx12\HashDump.h" />
+    <ClInclude Include="dx12\RayTrace.h" />
+    <ClInclude Include="dx12\RasterDiagnostics.h" />
+    <ClInclude Include="dx12\RasterCapture.h" />
+    <ClInclude Include="dx12\IndexBuffer.h" />
+    <ClInclude Include="dx12\RayMesh.h" />
+    <ClInclude Include="dx12\RayScene.h" />
     <ClInclude Include="dx12\PipelineRegistry.h" />
     <ClInclude Include="dx12\ResourceTracker.h" />
     <ClInclude Include="dx12\TextureHash.h" />
@@ -484,6 +542,10 @@
   </Target>
   <Target Name="CompileTextureDHashDxil" BeforeTargets="ClCompile" Inputs="$(ProjectDir)DHash64.hlsl" Outputs="$(IntDir)DHash64Dx12.h">
     <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_0 -E main -D DHASH_DX12 -Fh &quot;$(IntDir)DHash64Dx12.h&quot; -Vn dhash_dx12 &quot;$(ProjectDir)DHash64.hlsl&quot;" />
+  </Target>
+  <Target Name="CompileRayMaterial" BeforeTargets="ClCompile" Inputs="$(ProjectDir)dx12\RayMaterial.hlsl;$(ProjectDir)dx12\RaySurface.hlsli" Outputs="$(IntDir)RayMaterialShader.h;$(IntDir)RayMaterialUintShader.h">
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_5 -Gis -Fh &quot;$(IntDir)RayMaterialShader.h&quot; -Vn ray_material_shader &quot;$(ProjectDir)dx12\RayMaterial.hlsl&quot;" />
+    <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_5 -Gis -D UINT_MAP -Fh &quot;$(IntDir)RayMaterialUintShader.h&quot; -Vn ray_material_uint_shader &quot;$(ProjectDir)dx12\RayMaterial.hlsl&quot;" />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="RestoreVcpkgDependencies"

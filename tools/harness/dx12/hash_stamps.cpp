@@ -2,12 +2,17 @@
 #include "DirectX11/TextureDHash.h"
 #include "crc32c.h"
 
+#include <array>
 #include <atomic>
+#include <deque>
+#include <bit>
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <utility>
 
@@ -310,10 +315,34 @@ static void test_texture_rows(UINT row_bytes, UINT pitch, size_t pause_at, UINT 
 	assert(dx12_texture_stats.hashed == finished_before + 1);
 }
 
+namespace ordering {
+struct ID3D12CommandQueue {};
+struct ID3D12Fence {
+	UINT64 completed = 0;
+	UINT64 GetCompletedValue() { return std::exchange(completed, 1); }
+};
+
+#include "queue.inc"
+
+static void test_completion_during_lookup()
+{
+	ID3D12Fence fence;
+	ID3D12CommandQueue source, destination;
+	auto *writer = &source, *reader = &destination;
+	recent_signals[writer][0] = {&fence, 1, 2};
+	queued_signals[&fence].push_back({1, writer, 2});
+	queued_waits.push_back({&fence, 1, reader, 3});
+	assert(Dx12QueueAfter(reader, writer, 1));
+	assert(!Dx12QueueAfter(reader, writer, 4));
+}
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc == 2);
-	if (!strcmp(argv[1], "va")) {
+	if (!strcmp(argv[1], "fence")) {
+		ordering::test_completion_during_lookup();
+	} else if (!strcmp(argv[1], "va")) {
 		test_va_stamps();
 	} else if (!strcmp(argv[1], "dred")) {
 		test_dred_readback();

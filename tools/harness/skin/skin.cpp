@@ -53,6 +53,7 @@
 // bindings: adds a 768-byte vertex constant buffer with distinct values in
 // its 256-byte regions, and a pixel SRV at t0 for binding checks.
 // skinmotion: alternate the bone position and publish a value in the draw's CBV.
+// merged: rotate two skin outputs, with the previous pose at vb3 and a partial bone view.
 // twopass: draw the square twice on the same list.
 
 #include <windows.h>
@@ -347,7 +348,7 @@ int main(int argc, char **argv)
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
 	UINT second_shader_at = 0;
 	bool draw_first = false, nonindexed = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
-	bool skin_motion = false, root_bones = false, two_pass = false, uv = false, shared_ib = false;
+	bool skin_motion = false, merged = false, root_bones = false, two_pass = false, uv = false, shared_ib = false;
 	bool rays = false, private_rays = false, palette_rays = false, visibility_rays = false, partial_blas = false;
 	bool registration = false, short_indices = false, toggle_pose = false, search_hits = false, alias_texture = false, written_deltas = false;
 	bool pause_rays = false, warmup_rays = false;
@@ -424,6 +425,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "rigid")) rigid = true;
 		else if (!strcmp(argv[a], "unusedblend")) unused_blend = true;
 		else if (!strcmp(argv[a], "skinmotion")) skin_motion = place_vector = true;
+		else if (!strcmp(argv[a], "merged")) merged = skin_motion = true;
 		else if (!strcmp(argv[a], "rootbones")) root_bones = true;
 		else if (!strcmp(argv[a], "twopass")) two_pass = true;
 		else if (!strcmp(argv[a], "uv")) uv = true;
@@ -638,7 +640,7 @@ int main(int argc, char **argv)
 	skin_signature_desc.NumParameters = root_bones ? 3 : 2;
 	skin_signature_desc.pParameters = skin_parameters;
 	ID3D12RootSignature *skin_signature = root_signature(&skin_signature_desc);
-	std::vector<char> skin_cs = read_file(rigid ? "skin_rigid_cs.cso" : "skin_cs.cso");
+	std::vector<char> skin_cs = read_file(merged ? "skin_merged_cs.cso" : rigid ? "skin_rigid_cs.cso" : "skin_cs.cso");
 	D3D12_COMPUTE_PIPELINE_STATE_DESC skin_pso_desc = {};
 	skin_pso_desc.pRootSignature = skin_signature;
 	skin_pso_desc.CS = { skin_cs.data(), skin_cs.size() };
@@ -676,7 +678,7 @@ int main(int argc, char **argv)
 		draw_signature_desc.NumParameters = ARRAYSIZE(draw_parameters);
 	}
 	ID3D12RootSignature *draw_signature = root_signature(&draw_signature_desc);
-	std::vector<char> vs = read_file(private_rays ? "draw_vs_capture.cso" :
+	std::vector<char> vs = read_file(merged ? "draw_vs_merged.cso" : private_rays ? "draw_vs_capture.cso" :
 		bindings ? "draw_vs_bindings.cso" : place_vector ? "draw_vs_place.cso" : "draw_vs.cso");
 	std::vector<char> ps = read_file(private_rays ? "draw_ps_capture.cso" : bindings ? "draw_ps_bindings.cso" : "draw_ps.cso");
 	UINT place_offset = skin_motion ? 256 : 0;
@@ -703,6 +705,12 @@ int main(int argc, char **argv)
 		layout.push_back({ "TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
 	if (unused_blend)
 		layout.push_back({ "BLENDINDICES", 0, DXGI_FORMAT_R32_UINT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+	if (merged) {
+		layout.push_back({ "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, offsetof(Vertex, n), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+		// Every mod vertex carries the transformed first game vertex for comparison.
+		layout.push_back({ "POSITION", 2, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 });
+		layout.push_back({ "POSITION", 1, DXGI_FORMAT_R32G32B32_FLOAT, 3, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC draw_pso_desc = {};
 	draw_pso_desc.pRootSignature = draw_signature;
 	draw_pso_desc.VS = { vs.data(), vs.size() };
@@ -743,8 +751,16 @@ int main(int argc, char **argv)
 			indices.insert(indices.end(), { a, b, c, b, d, c });
 		}
 	}
-	float bones[2 * 4 * 4] = {};
-	bones[16 + 7] = 0.8f;
+	float bones[3][16] = {};
+	if (merged) {
+		bones[0][0] = bones[0][5] = bones[0][10] = bones[0][15] = 1;
+		bones[1][1] = 1;
+		bones[1][4] = -1;
+		bones[1][10] = bones[1][15] = 1;
+		bones[1][12] = 0.1f;
+		bones[1][13] = 0.8f;
+	} else
+		bones[1][7] = 0.8f;
 
 	// The second mesh: a square from y 0.45 to 0.85, its weights split over
 	// two entries of bone 0 and its triangles wound the other way
@@ -770,11 +786,16 @@ int main(int argc, char **argv)
 	ID3D12Resource *vertex_buffer = upload(list, &staging, vertices.data(), vertices.size() * sizeof(Vertex), read);
 	std::vector<UINT> rigid_weights(GAME_VERTICES, 0);
 	ID3D12Resource *weight_buffer = rigid ? upload(list, &staging, rigid_weights.data(), rigid_weights.size() * sizeof(UINT), read) : (unhashed ? upload_unhashed : upload)(list, &staging, weights.data(), weights.size() * sizeof(Weight), read);
-	ID3D12Resource *bone_buffer = upload(list, &staging, bones, sizeof(bones), read);
+	ID3D12Resource *bone_buffer = upload(list, &staging, bones, 2 * sizeof(bones[0]), read);
 	ID3D12Resource *moved_bone = NULL;
 	if (skin_motion) {
-		bones[16 + 7] = 0.85f;
-		moved_bone = upload(list, &staging, bones, sizeof(bones), read);
+		if (merged) {
+			std::swap(bones[1], bones[2]);
+			std::swap(bones[0], bones[1]);
+			bones[1][13] = 0.85f;
+		} else
+			bones[1][7] = 0.85f;
+		moved_bone = upload(list, &staging, bones, (merged ? 3 : 2) * sizeof(bones[0]), read);
 	}
 	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
 	Microsoft::WRL::ComPtr<ID3D12Resource> cache_indices;
@@ -822,6 +843,8 @@ int main(int argc, char **argv)
 		index_gpu = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_COPY_SOURCE);
 	ID3D12Resource *skinned = create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
 		D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true);
+	ID3D12Resource *previous_skin = merged ? create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
+		D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, true) : nullptr;
 	ID3D12Resource *vertex_buffer2 = NULL, *weight_buffer2 = NULL, *index_buffer2 = NULL;
 	std::vector<ID3D12Resource*> skinned2;
 	if (second || reuse_at || replace_at) {
@@ -845,7 +868,7 @@ int main(int argc, char **argv)
 		device->CreateShaderResourceView(palette_rays ? nullptr : texture.detail.Get(), &texture.view, {cpu.ptr + 6 * view_size});
 	}
 	ID3D12Resource *srv_buffers[3] = { vertex_buffer, weight_buffer, bone_buffer };
-	UINT srv_counts[3] = { GAME_VERTICES, GAME_VERTICES, rigid ? 2u : 1u }, srv_strides[3] = { sizeof(Vertex), rigid ? 4u : (UINT)sizeof(Weight), 64 };
+	UINT srv_counts[3] = { GAME_VERTICES, GAME_VERTICES, rigid || merged ? 2u : 1u }, srv_strides[3] = { sizeof(Vertex), rigid ? 4u : (UINT)sizeof(Weight), 64 };
 	for (i = 0; i < 3; i++) {
 		D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
 		srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -894,7 +917,7 @@ int main(int argc, char **argv)
 	auto write_table = [&](UINT at, ID3D12Resource *source, ID3D12Resource *weight, UINT count,
 			ID3D12Resource *output, ID3D12Resource *bone = nullptr) {
 		ID3D12Resource *buffers[3] = { source, weight, bone ? bone : bone_buffer };
-		UINT counts[3] = { count, count, 1 };
+		UINT counts[3] = { count, count, merged ? 2u : 1u };
 		D3D12_UNORDERED_ACCESS_VIEW_DESC output_uav = uav;
 		for (UINT v = 0; v < 3; v++) {
 			D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
@@ -912,7 +935,7 @@ int main(int argc, char **argv)
 	if (native_parts && second)
 		write_table(4, vertex_buffer, weight_buffer, GAME_VERTICES, skinned2.front());
 	if (skin_motion)
-		write_table(motion_table, vertex_buffer, weight_buffer, GAME_VERTICES, skinned, moved_bone);
+		write_table(motion_table, vertex_buffer, weight_buffer, GAME_VERTICES, merged ? previous_skin : skinned, moved_bone);
 	// replace_at: the mesh of 320 vertices, the heap the two placed buffers
 	// share their address in and the second mesh's buffer of its own
 	const UINT REPLACE_VERTICES = 320;
@@ -1004,6 +1027,8 @@ int main(int argc, char **argv)
 			write_table(1008, vertex_buffer3, weight_buffer3, REPLACE_VERTICES, placed);
 		}
 		D3D12_VERTEX_BUFFER_VIEW vb_square = vb_view;
+		if (merged && f % 2)
+			vb_square.BufferLocation = previous_skin->GetGPUVirtualAddress();
 		if (fault_at && f == fault_at) {
 			wait_for(signal());
 			ID3D12Resource *gone = create_buffer(GAME_VERTICES * sizeof(Vertex), D3D12_HEAP_TYPE_DEFAULT,
@@ -1039,7 +1064,8 @@ int main(int argc, char **argv)
 		UINT meshes2 = f >= second_at ? (UINT)skinned2.size() : 0;
 		auto skin_meshes = [&]() {
 			list->SetDescriptorHeaps(1, &gpu_heap);
-			transition(list, skinned, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+			auto *output = merged && f % 2 ? previous_skin : skinned;
+			transition(list, output, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 			list->SetComputeRootSignature(skin_signature);
 			list->SetPipelineState(skin_pso);
 			list->SetComputeRoot32BitConstant(0, GAME_VERTICES, 0);
@@ -1051,7 +1077,7 @@ int main(int argc, char **argv)
 				list->SetComputeRootShaderResourceView(2, skin_motion && f % 2
 					? moved_bone->GetGPUVirtualAddress() + srv_strides[2] : bone_buffer->GetGPUVirtualAddress());
 			list->Dispatch((GAME_VERTICES + 63) / 64, 1, 1);
-			transition(list, skinned, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			transition(list, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			if (replace_at) {
 				transition(list, replace_output, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 				list->SetComputeRoot32BitConstant(0, replace_count, 0);
@@ -1089,6 +1115,12 @@ int main(int argc, char **argv)
 			list->SetPipelineState(draw_pso);
 			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 			list->IASetVertexBuffers(0, 1, &vb_square);
+			if (merged) {
+				list->IASetVertexBuffers(1, 1, &vb_square);
+				auto last = vb_view;
+				last.BufferLocation = (f % 2 ? skinned : previous_skin)->GetGPUVirtualAddress();
+				list->IASetVertexBuffers(3, 1, &last);
+			}
 			if (uv)
 				list->IASetVertexBuffers(1, 1, &uv_views[0]);
 			list->IASetIndexBuffer(f < reuse_at ? &ib_view_reuse : &ib_view);

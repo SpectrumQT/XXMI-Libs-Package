@@ -18,6 +18,10 @@ void main(uint3 id : SV_DispatchThreadID)
 	Vertex v = source[id.x];
 #ifdef RIGID
 	v.p += bones[weights[id.x]][3].xyz;
+#elif defined(MERGED)
+	uint parent = weights[id.x].i.x;
+	float4 local = mul(bones[parent + 1], float4(v.p, 1));
+	v.p = mul(bones[parent], local).xyz;
 #else
 	Weight w = weights[id.x];
 	v.p += bones[w.i.x][3].xyz * w.w.x;

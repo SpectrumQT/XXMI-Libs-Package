@@ -791,9 +791,12 @@ static UINT64 lookup_buffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset
 	return serial;
 }
 
-bool Dx12FindBuffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset)
+bool Dx12FindBuffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset, UINT64 *serial)
 {
-	return lookup_buffer(va, resource, offset, nullptr) != 0;
+	const UINT64 allocation = lookup_buffer(va, resource, offset, nullptr);
+	if (serial)
+		*serial = allocation;
+	return allocation != 0;
 }
 
 UINT64 Dx12BufferSerial(UINT64 va, D3D12_RESOURCE_FLAGS *flags)

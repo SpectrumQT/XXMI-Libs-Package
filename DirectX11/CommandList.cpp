@@ -14059,6 +14059,13 @@ float ResourceCopyTarget::GetResourceId(CommandListState* state)
 	if (!resolved->info.resource)
 		return 0.0f;
 
+	// Stream output and vertex bindings can wrap the same game range with different sizes.
+	if (state->shim && !ShimNative() && ShimResourceOf(resolved->info.resource)->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+		const auto &identity = static_cast<ShimBuffer*>(resolved->info.resource)->game_identity;
+		if (identity.serial)
+			return EncodeFloat30(crc32c_hw(0, &identity, sizeof(identity)));
+	}
+
 	// Hash 64-bit pointer to mix bits
 	uint64_t hash = HashPointer(resolved->info.resource);
 

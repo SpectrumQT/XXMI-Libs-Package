@@ -285,6 +285,9 @@ class ShimBuffer final : public ShimResourceObject<ID3D11Buffer>
 {
 public:
 	D3D11_BUFFER_DESC mDesc;
+	struct {
+		UINT64 serial, offset;
+	} game_identity = {};
 	UINT64 id = 0;
 	struct {
 		UINT64 source, source_version, version, fence;

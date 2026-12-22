@@ -49,6 +49,7 @@
 # Mode 74 uses the large replacement index count from a mixed four-slot BLAS.
 # Modes 76–79 select a palette range, animate game bones, chain a vertex-dependent transform,
 # or reject a shader whose input is larger than the game view.
+# Mode 80 matches a stream output to the draw and skins with the D3D11 bone rows.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 bone_mode = mode if 76 <= mode <= 79 else None
@@ -214,7 +215,48 @@ StructuredBuffer<Vertex> Live : register(t50);
 RWStructuredBuffer<Vertex> Output : register(u5);
 '''
 animate = '\trun = CustomShaderAnim\n\tvb0 = ResourceAnimated'
-if mode == 65:
+if mode == 80:
+    animation_groups = (V + 63) // 64
+    animation_inputs = 'cs-t50 = ref ResourcePalette'
+    animation = '''struct Vertex { float3 position; float3 normal; float4 tangent; };
+tbuffer Bones : register(t50) { float4 rows[6]; };
+RWStructuredBuffer<Vertex> Output : register(u5);
+float3 transform(uint first, float3 p) {
+    float4 position = float4(p, 1);
+    return float3(dot(rows[first], position), dot(rows[first + 1], position), dot(rows[first + 2], position));
+}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= %d) return;
+    Vertex v = Output[id.x];
+    v.normal = transform(0, transform(3, float3(-0.8, -0.3, 0.5)));
+    v.position.xy += v.normal.xy;
+    Output[id.x] = v;
+}
+''' % V
+    animate = '''	$previous = $claim
+	$claim = @so0
+	$source = @vb0
+	ResourcePalette = ref vs-t0
+	if @ResourcePalette != 0 && @ResourcePalette == @vs-t0
+		run = CustomShaderAnim
+	endif'''
+    binding = '''handling = skip
+if $claim != 0 && @vb0 == $claim && @vb0 != $source && @vb3 == $previous && @vb3 != $claim
+    ResourceGameVb0 = ref vb0
+    vb0 = ref ResourceAnimated
+    ib = ResourceSkinIB'''
+    draws += '''
+    vb0 = ref ResourceGameVb0
+endif
+
+[Constants]
+global $claim = 0
+global $previous = 0
+global $source = 0
+
+[ResourcePalette]'''
+elif mode == 65:
     open(os.path.join(out, 'zero.buf'), 'wb').write(bytes(len(pos)))
     animation += '''Texture1D<float4> params : register(t120);
 [numthreads(1, 1, 1)]
@@ -270,7 +312,7 @@ hash = 69bfccb7
 vb2 = ResourceSkinBlend
 if DRAW_TYPE == 1
 %s%s
-%s	draw = %d, 0
+%s%s
 %sendif
 
 [TextureOverrideSkinIB]
@@ -313,7 +355,7 @@ filename = ib.buf
       '\tResourceGameVb0 = ref vb0\n\tvb0 = ResourceSkinPosition' if mode == 3 else
       '\tResourceGameVb0 = copy vb0\n\tvb0 = ResourceSkinPosition' if mode == 4 else
       '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26) else animate,
-      bone_commands, V, '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
+      bone_commands, '' if mode == 80 else f'\tdraw = {V}, 0', '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
       binding, draws, animation_inputs, animation_groups, 16 if split_draws else 32))
 
 if bone_mode:

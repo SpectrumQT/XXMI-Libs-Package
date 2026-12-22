@@ -160,7 +160,7 @@ bool Dx12NoteTopMipUpload(ID3D12Resource *resource);
 // that. Taken before asking.
 UINT64 Dx12TextureStamp(ID3D12Resource *resource);
 
-bool Dx12FindBuffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset);
+bool Dx12FindBuffer(UINT64 va, ID3D12Resource **resource, UINT64 *offset, UINT64 *serial = nullptr);
 UINT64 Dx12BufferSerial(UINT64 va, D3D12_RESOURCE_FLAGS *flags = nullptr);
 // DRED fallback for buffers excluded from the binding VA index. Prefers the
 // highest matching start VA, then the highest serial at that address.

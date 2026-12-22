@@ -59,6 +59,7 @@ static struct {
 	// again, and how many of those the report has no line for
 	unsigned republished, republished_unnoted;
 	unsigned skin_dispatches, skin_unconfirmed, skin_replaced, skin_swapped, skin_failed;
+	unsigned bone_reads, bone_conversions, bone_failures;
 	// Tables copied for what mods replace: in the game's reserve, and in
 	// the side heap for a mod's changes and for the game's own tables
 	unsigned table_copies, side_copies, side_base_copies, table_descriptors, side_switches;
@@ -1154,6 +1155,7 @@ struct BufferCacheEntry {
 	// the counters it is made of are shared, and the game writes
 	// hundreds of other ranges every frame
 	Dx12BufferHash data, ib_data;
+	UINT64 serial;
 };
 
 // Written with the lock held. The threads recording read it without, to tell
@@ -1292,9 +1294,10 @@ static bool unhashed_buffer_is_boring(const Dx12ListBufferWrites *writes, UINT64
 static bool buffer_as_remembered(const BufferCacheEntry *cached)
 {
 	ID3D12Resource *resource;
-	UINT64 offset;
+	UINT64 offset, serial;
 
-	if (!Dx12FindBuffer(cached->va, &resource, &offset) || resource != cached->resource || offset != cached->offset)
+	if (!Dx12FindBuffer(cached->va, &resource, &offset, &serial) || serial != cached->serial
+	    || resource != cached->resource || offset != cached->offset)
 		return false;
 	if (!same_buffer_hash(cached->has_hash, &cached->data, cached->resource, cached->offset))
 		return false;
@@ -1447,7 +1450,7 @@ static Published* look_up_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride
 	bucket = buffer_cache_slot(&asked, va, bytes, kind, stride, indices, &tag);
 	stats.buffers_looked_up++;
 
-	if (!Dx12FindBuffer(va, &resource, &offset)) {
+	if (!Dx12FindBuffer(va, &resource, &offset, &asked.serial)) {
 		stats.lookups_missing++;
 		return NULL;
 	}
@@ -1476,7 +1479,7 @@ static Published* look_up_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride
 		asked.config = config_generation;
 	}
 
-	if (entry->resource && entry->bytes == bytes) {
+	if (entry->resource && entry->bytes == bytes && entry->serial == asked.serial) {
 		if (entry->has_data_hash == has_hash && entry->data_hash == data.data_hash && entry->config == config_generation
 		    && entry->reach_bytes == (reach ? reach->bytes : 0) && entry->reach_hash == (reach ? reach->data_hash : 0)) {
 			if (remember) {
@@ -1520,6 +1523,9 @@ static Published* look_up_buffer(UINT64 va, UINT64 bytes, UINT kind, UINT stride
 		entry->resource = new_game_buffer(&desc, bytes,
 			kind == PUBLISHED_INDEX_BUFFER ? D3D11_BIND_INDEX_BUFFER : D3D11_BIND_VERTEX_BUFFER);
 		ShimResourceOf(entry->resource)->game_va = va;
+		entry->serial = asked.serial;
+		if (kind == PUBLISHED_VERTEX_BUFFER || kind == PUBLISHED_SKIN_BUFFER)
+			static_cast<ShimBuffer*>(entry->resource)->game_identity = { asked.serial, offset };
 		entry->bytes = bytes;
 	}
 
@@ -1842,6 +1848,7 @@ struct Dx12DrawScope {
 	};
 	SkinInput skin_inputs[3];
 	UINT skin_inputs_read;
+	std::optional<Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>> bone_rows;
 	const TextureOverride *skin_draw_override;
 	bool direct_skin_draw;
 	uint32_t learned_skin_hash;
@@ -2541,10 +2548,8 @@ ID3D11Resource* Dx12ScopePixelResource(UINT slot)
 	return entry->resource;
 }
 
-ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT slot)
+static ID3D11ShaderResourceView* game_shader_resource(Dx12ShaderStage stage, UINT slot)
 {
-	if (!scope)
-		return VkScopeShaderResource(stage, slot);
 	Dx12DescriptorSlot view;
 	Published *entry = publish_scope_srv(stage, slot, &view);
 	if (!entry)
@@ -2590,6 +2595,147 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 		entry->srv = srv;
 	}
 	return entry->srv;
+}
+
+template<size_t N>
+static Microsoft::WRL::ComPtr<ID3D11ComputeShader> skin_shader(const char (&source)[N], const char *name)
+{
+	Microsoft::WRL::ComPtr<ID3DBlob> blob, errors;
+	Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
+	HRESULT hr = D3DCompile(source, N - 1, name, nullptr, nullptr, "main", "cs_5_0",
+		D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
+	if (SUCCEEDED(hr))
+		hr = dx12_shim->shim_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader);
+	if (FAILED(hr))
+		Dx12DumpNote("*** Failed to build %s (0x%x): %s\n", name, hr, errors ? (const char*)errors->GetBufferPointer() : "");
+	return shader;
+}
+
+// D3D11 tbuffer consumers expect three affine rows, including translation from the fourth column.
+static const char bone_rows_hlsl[] = R"(
+struct Bone { float4 x, y, z, translation; };
+StructuredBuffer<Bone> bones : register(t0);
+RWBuffer<float4> rows : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+	uint count, stride;
+	bones.GetDimensions(count, stride);
+	uint i = id.x + id.y * (65535u * 64u);
+	if (i >= count)
+		return;
+	Bone b = bones[i];
+	rows[3*i]     = float4(b.x.x, b.y.x, b.z.x, b.translation.x);
+	rows[3*i + 1] = float4(b.x.y, b.y.y, b.z.y, b.translation.y);
+	rows[3*i + 2] = float4(b.x.z, b.y.z, b.z.z, b.translation.z);
+}
+)";
+
+static std::unordered_multimap<UINT, Microsoft::WRL::ComPtr<ID3D11Buffer>> bone_buffers;
+
+static ID3D11Buffer *bone_buffer(UINT count)
+{
+	// A saved ref can outlive the dispatch. Only reuse a wrapper held solely by the pool.
+	// Game lists pin the underlying D3D12 resource, which a full overwrite can rename.
+	auto [first, last] = bone_buffers.equal_range(count);
+	for (; first != last; ++first) {
+		auto *buffer = static_cast<ShimBuffer*>(first->second.Get());
+		if (buffer->mRef == 1)
+			return buffer;
+	}
+	D3D11_BUFFER_DESC desc = {};
+	desc.ByteWidth = count * 48;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+	if (FAILED(dx12_shim->shim_device->CreateBuffer(&desc, nullptr, &buffer)))
+		return nullptr;
+	return bone_buffers.emplace(count, std::move(buffer))->second.Get();
+}
+
+static Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> convert_bones()
+{
+	if (!scope->signature || scope->list->mInRenderPass || scope->list->mOrig->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+		static bool reported;
+		log_once(&reported, "Skinning vs-t0 requires a known root signature and a direct list outside a render pass.");
+		return {};
+	}
+	const auto &input = skin_input(2);
+	const auto &view = input.view;
+	Dx12ResourceInfo info;
+	if (!view.resource || view.dimension != D3D12_SRV_DIMENSION_BUFFER || view.format != DXGI_FORMAT_UNKNOWN ||
+	    input.stride != 64 || !view.size || view.size > (1u << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP) / 3 ||
+	    !Dx12GetResourceInfo(view.resource, &info) || info.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+	    info.heap_type == D3D12_HEAP_TYPE_READBACK || (info.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+	    view.offset > info.desc.Width / 64 || view.size > info.desc.Width / 64 - view.offset) {
+		static bool reported;
+		if (!reported) {
+			reported = true;
+			Dx12DumpNote("*** Cannot supply skinning vs-t0 from CS t2: dimension %u format %u stride %u first %llu count %u\n",
+				(UINT)view.dimension, (UINT)view.format, (UINT)input.stride, view.offset, view.size);
+		}
+		return {};
+	}
+
+	static const auto shader = skin_shader(bone_rows_hlsl, "SkinBoneRows");
+	auto *source = game_shader_resource(DX12_STAGE_CS, 2);
+	if (!shader || !source)
+		return {};
+
+	D3D11_SHADER_RESOURCE_VIEW_DESC read = {};
+	read.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+	read.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+	read.Buffer.NumElements = view.size * 3;
+	D3D11_UNORDERED_ACCESS_VIEW_DESC write = {};
+	write.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+	write.Format = read.Format;
+	write.Buffer.NumElements = read.Buffer.NumElements;
+	Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> rows;
+	Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> output;
+	auto *device = dx12_shim->shim_device;
+	auto *buffer = bone_buffer(view.size);
+	if (!buffer || FAILED(device->CreateShaderResourceView(buffer, &read, &rows)) ||
+	    FAILED(device->CreateUnorderedAccessView(buffer, &write, &output))) {
+		static bool reported;
+		log_once(&reported, "Unable to allocate the skinning vs-t0 buffer or its views.");
+		return {};
+	}
+
+	ShimState state = {};
+	auto &cs = state.stages[DX12_STAGE_CS];
+	cs.shader = shader.Get();
+	cs.srvs[0] = source;
+	cs.srv_mask[0] = 1;
+	state.cs_uavs[0] = output.Get();
+	state.cs_uav_mask = 1;
+	const UINT groups = (view.size + 63) / 64;
+	constexpr UINT limit = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+	if (!ShimContext::DispatchOnList(&state, scope->list, min(groups, limit), (groups + limit - 1) / limit, 1,
+			ShimViewOf(output.Get()))) {
+		static bool reported;
+		log_once(&reported, "Unable to record the skinning vs-t0 conversion.");
+		Dx12ScopeGameListFailed();
+		return {};
+	}
+	return rows;
+}
+
+ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT slot)
+{
+	if (!scope)
+		return VkScopeShaderResource(stage, slot);
+	if (!scope->skin || stage != DX12_STAGE_VS || slot != 0)
+		return game_shader_resource(stage, slot);
+
+	++stats.bone_reads;
+	if (!scope->bone_rows) {
+		scope->bone_rows.emplace(convert_bones());
+		if (*scope->bone_rows)
+			++stats.bone_conversions;
+		else
+			++stats.bone_failures;
+	}
+	return scope->bone_rows->Get();
 }
 
 template <class View, class Desc>
@@ -5722,8 +5868,6 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )";
 
-static ID3D11ComputeShader *unpack_shader;
-static bool unpack_failed;
 struct UnpackedBuffer {
 	// NULL where it could not be done
 	ID3D11Buffer *copy;
@@ -5776,29 +5920,13 @@ static ID3D11Buffer* unpack_buffer(ID3D11Buffer *buffer, UINT stride, ID3D11Buff
 	ID3D11ShaderResourceView *srv = NULL;
 	ID3D11UnorderedAccessView *uav = NULL;
 	ID3D11Buffer *out = into, *params = NULL;
-	ID3DBlob *blob = NULL, *errors = NULL;
 	ShimResource *resource = ShimResourceOf(buffer);
 	ShimState state = {};
 	UINT values[4] = {};
 	bool done = false;
-	HRESULT hr;
 
 	*retry = false;
-	if (!unpack_shader && !unpack_failed) {
-		hr = D3DCompile(unpack_hlsl, sizeof(unpack_hlsl) - 1, "UnpackPositions", NULL, NULL, "main", "cs_5_0",
-			D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
-		if (SUCCEEDED(hr))
-			hr = dx12_shim->shim_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &unpack_shader);
-		if (FAILED(hr)) {
-			unpack_failed = true;
-			Dx12DumpNote("*** Failed to build the shader that turns the positions of a mod's vertices into floats (0x%x): %s\n", hr,
-				errors ? (const char*)errors->GetBufferPointer() : "");
-		}
-		if (blob)
-			blob->Release();
-		if (errors)
-			errors->Release();
-	}
+	static const auto unpack_shader = skin_shader(unpack_hlsl, "UnpackPositions");
 	buffer->GetDesc(&desc);
 	if (!unpack_shader || !resource->resource || resource->foreign || stride % 4 || desc.ByteWidth < stride)
 		return NULL;
@@ -5825,7 +5953,7 @@ static ID3D11Buffer* unpack_buffer(ID3D11Buffer *buffer, UINT stride, ID3D11Buff
 	    && SUCCEEDED(dx12_shim->shim_device->CreateBuffer(&params_desc, &initial, &params))
 	    && SUCCEEDED(dx12_shim->shim_device->CreateShaderResourceView(buffer, &srv_desc, &srv))
 	    && SUCCEEDED(dx12_shim->shim_device->CreateUnorderedAccessView(out, &uav_desc, &uav))) {
-		state.stages[DX12_STAGE_CS].shader = unpack_shader;
+		state.stages[DX12_STAGE_CS].shader = unpack_shader.Get();
 		state.stages[DX12_STAGE_CS].cbs[0] = params;
 		state.stages[DX12_STAGE_CS].cb_mask = 1;
 		state.stages[DX12_STAGE_CS].srvs[0] = srv;
@@ -5864,8 +5992,6 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x < count) result[id.x] = source[id.x * words];
 }
 )";
-static ID3D11ComputeShader *rigid_pack_shader;
-static bool rigid_pack_failed;
 static std::unordered_map<ID3D11Buffer*, UnpackedBuffer> rigid_weights_copies;
 
 static void forget_rigid_weights_copies()
@@ -5888,12 +6014,10 @@ static ID3D11Buffer* pack_rigid_buffer(ID3D11Buffer *buffer, UINT stride, ID3D11
 	ID3D11ShaderResourceView *srv = NULL;
 	ID3D11UnorderedAccessView *uav = NULL;
 	ID3D11Buffer *out = into, *params = NULL;
-	ID3DBlob *blob = NULL, *errors = NULL;
 	ShimResource *resource = ShimResourceOf(buffer);
 	ShimState state = {};
 	UINT values[4] = {};
 	bool done = false;
-	HRESULT hr;
 
 	*retry = false;
 	buffer->GetDesc(&desc);
@@ -5918,21 +6042,7 @@ static ID3D11Buffer* pack_rigid_buffer(ID3D11Buffer *buffer, UINT stride, ID3D11
 		if (FAILED(dx12_shim->shim_device->CreateBuffer(&packed, &data, &copy))) return NULL;
 		return copy;
 	}
-	if (!rigid_pack_shader && !rigid_pack_failed) {
-		hr = D3DCompile(rigid_pack_hlsl, sizeof(rigid_pack_hlsl) - 1, "PackRigidWeights", NULL, NULL, "main", "cs_5_0",
-			D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
-		if (SUCCEEDED(hr))
-			hr = dx12_shim->shim_device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &rigid_pack_shader);
-		if (FAILED(hr)) {
-			rigid_pack_failed = true;
-			Dx12DumpNote("*** Failed to build the shader that compacts rigid skin weights (0x%x): %s\n", hr,
-				errors ? (const char*)errors->GetBufferPointer() : "");
-		}
-		if (blob)
-			blob->Release();
-		if (errors)
-			errors->Release();
-	}
+	static const auto rigid_pack_shader = skin_shader(rigid_pack_hlsl, "PackRigidWeights");
 	buffer->GetDesc(&desc);
 	if (!rigid_pack_shader || !resource->resource || resource->foreign || stride % 4 || desc.ByteWidth < stride)
 		return NULL;
@@ -5959,7 +6069,7 @@ static ID3D11Buffer* pack_rigid_buffer(ID3D11Buffer *buffer, UINT stride, ID3D11
 	    && SUCCEEDED(dx12_shim->shim_device->CreateBuffer(&params_desc, &initial, &params))
 	    && SUCCEEDED(dx12_shim->shim_device->CreateShaderResourceView(buffer, &srv_desc, &srv))
 	    && SUCCEEDED(dx12_shim->shim_device->CreateUnorderedAccessView(out, &uav_desc, &uav))) {
-		state.stages[DX12_STAGE_CS].shader = rigid_pack_shader;
+		state.stages[DX12_STAGE_CS].shader = rigid_pack_shader.Get();
 		state.stages[DX12_STAGE_CS].cbs[0] = params;
 		state.stages[DX12_STAGE_CS].cb_mask = 1;
 		state.stages[DX12_STAGE_CS].srvs[0] = srv;
@@ -7601,6 +7711,7 @@ void Dx12CloseForeignScope()
 static void close_scope()
 {
 	restore_list();
+	scope->bone_rows.reset();
 	dx12_skin_variable_tracking = false;
 	scope->inferred_skin_variables.clear();
 	scope->targets.reset();
@@ -8408,9 +8519,9 @@ static SlowReason skin_is_boring(Dx12GraphicsCommandList *list, const Dx12Pipeli
 		if (worked_out.cbs[i].stage == DX12_STAGE_CS)
 			return SLOW_CB;
 	}
-	// The scope of a dispatch has none for the other stages
 	for (i = 0; i < worked_out.texture_count; i++) {
-		if (worked_out.textures[i].stage == DX12_STAGE_CS)
+		const auto &texture = worked_out.textures[i];
+		if (texture.stage == DX12_STAGE_CS || (texture.stage == DX12_STAGE_VS && !texture.slot))
 			return SLOW_TEXTURE;
 	}
 	return SLOW_NOT;
@@ -8443,7 +8554,7 @@ static void prime_filter(const Dx12PipelineInfo *pipeline)
 			publish_constants(stage, cb, bytes);
 	}
 	for (i = 0; i < filter->texture_count; i++)
-		Dx12ScopeShaderResource((Dx12ShaderStage)filter->textures[i].stage, filter->textures[i].slot);
+		game_shader_resource((Dx12ShaderStage)filter->textures[i].stage, filter->textures[i].slot);
 }
 
 // -----------------------------------------------------------------------------
@@ -8902,6 +9013,7 @@ void Dx12DrawPathConfigReloaded()
 	Dx12PrepareExistingPipelines();
 	forget_unpacked_buffers();
 	forget_rigid_weights_copies();
+	bone_buffers.clear();
 	// What the mods wrote before is not what the ones there now would
 	// write, if they write at all. The lists that use it have it pinned.
 	for (auto &entry : published)
@@ -9052,6 +9164,9 @@ void Dx12DrawPathFrameEnded()
 			stats.skin_dispatches, stats.skin_unconfirmed, stats.skin_replaced, stats.skin_failed, stats.skin_swapped,
 			skin_outputs.size(), stats.skin_filter_misses, stats.table_copies, stats.side_copies, stats.side_base_copies,
 			stats.table_descriptors, stats.side_switches, stats.table_unbounded, stats.table_no_room);
+		if (stats.bone_reads)
+			Dx12DumpNote("  Skinning vs-t0: %u reads, %u conversions, %u failed conversions\n",
+				stats.bone_reads, stats.bone_conversions, stats.bone_failures);
 		Dx12DumpNote("  Buffers of the game that mods write: %u have one of ours standing in, which %u vertex buffers of mod draws were swapped for\n",
 			dx12_standins_live, stats.written_swapped);
 		Dx12DumpNote("  Mod draws with shaders of their own: %u made with them, %u of those with the game's root signature extended for them, %u with the game's for want of a pipeline with them\n",
@@ -9116,6 +9231,9 @@ void Dx12DrawPathFrameEnded()
 	if (!(G->frame_no & 255)) {
 		forget_unused_published();
 		forget_unused_skin_outputs();
+		std::erase_if(bone_buffers, [frame = (UINT64)G->frame_no.load()](const auto &entry) {
+			return ShimResourceOf(entry.second.Get())->game_write_frame + 256 < frame;
+		});
 	}
 	if (!skin_noted.empty())
 		expire_skin_candidates();

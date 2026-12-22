@@ -30,7 +30,12 @@ float4 ps(float4 position : SV_Position, float2 coords : TEXCOORD) : SV_Target0
         reference.Load(int3(texel, 0)) != secondary ? float4(0.9, 0.6, 0.2, 1) : 0;
 }
 #else
-#ifdef PLACE
+#ifdef MERGED
+float4 vs(float3 p : POSITION, float3 modAnchor : NORMAL, float3 gameAnchor : POSITION2) : SV_Position
+{
+    return float4(p, all(abs(modAnchor - gameAnchor) < 1e-5) ? 1 : -1);
+}
+#elif defined(PLACE)
 cbuffer Place : register(b0) { float4 place; };
 float4 vs(float3 p : POSITION) : SV_Position { return float4(p + place.xyz, 1); }
 #else

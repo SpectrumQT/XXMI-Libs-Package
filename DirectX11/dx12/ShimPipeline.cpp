@@ -430,6 +430,38 @@ static bool write_srv(const ShimShader *shader, ID3D11ShaderResourceView *srv, U
 		dx12_shim->device->CreateShaderResourceView(source, &desc, handle);
 		return true;
 	}
+	if (game && view && view->resource->foreign && view->resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER && !view->resource->skin_va) {
+		UINT64 byte_offset = 0, byte_size = 0;
+		DXGI_FORMAT bone_format = DXGI_FORMAT_UNKNOWN;
+		ID3D12Resource *source = Dx12ScopeSkinBoneSource(view->resource->game_va, &byte_offset, &byte_size, &bone_format);
+		if (!source)
+			return false;
+		UINT16 binding = shader->srv_buffer[slot];
+		if (!binding)
+			return false;
+		D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
+		desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+		desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		desc.Format = null_buffer_format(binding);
+		UINT stride = 0;
+		if (binding == DX12_BUFFER_RAW) {
+			desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+			stride = 4;
+		} else if (desc.Format != DXGI_FORMAT_UNKNOWN) {
+			if (bone_format != DXGI_FORMAT_UNKNOWN)
+				desc.Format = bone_format;
+			stride = dxgi_format_size(desc.Format);
+		} else {
+			desc.Buffer.StructureByteStride = binding;
+			stride = binding;
+		}
+		if (!stride || byte_offset % stride || byte_size < stride)
+			return false;
+		desc.Buffer.FirstElement = byte_offset / stride;
+		desc.Buffer.NumElements = (UINT)(byte_size / stride);
+		dx12_shim->device->CreateShaderResourceView(source, &desc, handle);
+		return true;
+	}
 
 	if (view && view->resource->upload_pending) {
 		const auto &desc = view->desc12.srv;

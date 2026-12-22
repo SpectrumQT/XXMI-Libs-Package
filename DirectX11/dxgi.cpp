@@ -14,6 +14,7 @@
 #include "addon_manager.hpp"
 
 #include "HackerSwapChain.h"
+#include "GameInput.h"
 
 extern bool is_windows7();
 
@@ -714,6 +715,7 @@ HRESULT STDMETHODCALLTYPE IDXGIFactory_CreateSwapChain_Impl(IDXGIFactory *pFacto
 		return hr;
 	}
 
+	InstallGameInputSubclass(desc.OutputWindow);
 	init_swapchain_proxy(pFactory, direct3d_version, device_proxy, *ppSwapChain, desc.BufferUsage, sync_interval, *pDesc, modified);
 
 	return hr;
@@ -764,6 +766,7 @@ HRESULT STDMETHODCALLTYPE IDXGIFactory2_CreateSwapChainForHwnd_Impl(IDXGIFactory
 		return hr;
 	}
 
+	InstallGameInputSubclass(hWnd);
 	init_swapchain_proxy(pFactory, direct3d_version, device_proxy, *ppSwapChain, desc.BufferUsage, sync_interval,
 		DXGI_SWAP_CHAIN_DESC {
 			{ pDesc->Width, pDesc->Height, pFullscreenDesc != nullptr ? pFullscreenDesc->RefreshRate : DXGI_RATIONAL { 0, 1 }, pDesc->Format },

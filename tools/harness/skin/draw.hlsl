@@ -35,6 +35,10 @@ float4 vs(float3 p : POSITION, float3 modAnchor : NORMAL, float3 gameAnchor : PO
 {
     return float4(p, all(abs(modAnchor - gameAnchor) < 1e-5) ? 1 : -1);
 }
+#elif defined(UV)
+float4 vs(float3 p : POSITION, float uv : TEXCOORD) : SV_Position { return float4(p.xy, uv, 1); }
+#elif defined(UNUSED_UV)
+float4 vs(float3 p : POSITION, float uv : TEXCOORD, float color : COLOR) : SV_Position { return float4(p.xy, color, 1); }
 #elif defined(PLACE)
 cbuffer Place : register(b0) { float4 place; };
 float4 vs(float3 p : POSITION) : SV_Position { return float4(p + place.xyz, 1); }

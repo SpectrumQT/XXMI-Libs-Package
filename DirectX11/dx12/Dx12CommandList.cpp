@@ -174,6 +174,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mBundleWrites.clear();
 	mBundleWritesUnknown = false;
 	mResets++;
+	mSkinObservations.clear();
 	auto commands = std::move(mRays.meshes.commands);
 	auto triangles = std::move(mRays.meshes.triangles);
 	commands.clear();

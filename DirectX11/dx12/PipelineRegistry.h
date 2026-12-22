@@ -307,6 +307,7 @@ struct Dx12PipelineInfo {
 	// Slots with an input that the vertex shader signature actually consumes.
 	UINT vb_read_slots = 0;
 	bool vb_reads_known = false;
+	bool reads_skin_texcoord = false;
 	mutable Dx12DrawFilter filter = {};
 
 	// What a graphics pipeline was created from, for creating it again

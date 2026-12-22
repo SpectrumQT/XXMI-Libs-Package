@@ -210,6 +210,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	size_t upload_count;
 	bool buffer_writes = false, locked;
 	bool trace = false;
+	bool skin_observations = false;
 	UINT i;
 
 	if (!ppCommandLists) {
@@ -240,6 +241,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		// executed later is concerned
 		Dx12GraphicsCommandList *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
 		draws += proxy->mRecordedDraws;
+		skin_observations |= !proxy->mSkinObservations.empty();
 		if (proxy->mRays.has_dxr)
 			Dx12RaySubmitted();
 		if (proxy->mRays.id || proxy->mRays.late_visibility || !proxy->mRays.geometry_changes.empty()) {
@@ -324,10 +326,10 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			}
 		}
 	}
-	locked = buffer_writes || !texture_uploads.empty() || trace;
+	locked = buffer_writes || !texture_uploads.empty() || trace || skin_observations;
 	if (locked)
 		Dx12QueueLock(mOrig);
-	if (buffer_writes || trace)
+	if (buffer_writes || trace || skin_observations)
 		order = Dx12QueueExecutes(mOrig);
 	if (buffer_writes) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_WRITES);
@@ -395,11 +397,13 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			QueryPerformanceCounter(&submitted);
 		mOrig->ExecuteCommandLists(timed.count, timed.lists);
 	}
-	if (trace) {
+	if (trace || skin_observations) {
 		for (i = 0; i < NumCommandLists; i++) {
 			if (lists[i] == ppCommandLists[i])
 				continue;
 			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
+			if (!proxy->mSkinObservations.empty())
+				dx12_skin_meshes.Submit(proxy->mSkinObservations, mOrig, order, G->frame_no);
 			if (proxy->mRays.id || !proxy->mRays.geometry_changes.empty())
 				proxy->mRays.Submit(proxy, mOrig, order, i, submitted.QuadPart);
 		}

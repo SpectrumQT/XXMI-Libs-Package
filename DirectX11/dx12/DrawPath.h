@@ -200,6 +200,7 @@ class ResourceCopyOperation;
 void Dx12NoteSkinBinding(bool index, const TextureOverride *override, const ResourceCopyOperation *binding);
 const TextureOverride *Dx12SetSkinDrawOverride(const TextureOverride *override);
 bool Dx12InSkinDispatch();
+const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override);
 bool Dx12SkinCheckNeedsNativeWeights(UINT slot);
 void Dx12NoteSkinVertexWrite(UINT slot, bool was_unbound);
 

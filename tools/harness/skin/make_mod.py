@@ -210,6 +210,39 @@ open(os.path.join(out, 'pos.buf'), 'wb').write(pos)
 open(os.path.join(out, 'blend.buf'), 'wb').write(blend)
 open(os.path.join(out, 'ib.buf'), 'wb').write(ib)
 V = GX * GY
+if mode == 81:
+    with open(os.path.join(out, 'skin.ini'), 'w') as f:
+        f.write(f'''[TextureOverrideCoordinates]
+hash = bac59802
+filter_index = 37
+
+[TextureOverrideWeights]
+hash = 69bfccb7
+match_vertex_count = 300
+checktextureoverride = vb1
+if vb1 == 37 && vb1->size == 1200 && vb1->stride == 4
+    ResourceSaved = ref vb1
+    if ResourceSaved === null
+        vb0 = ResourcePosition
+        vb2 = ResourceWeights
+        handling = skip
+        draw = {V}, 0
+    endif
+endif
+
+[ResourceSaved]
+
+[ResourcePosition]
+type = Buffer
+stride = 40
+filename = pos.buf
+
+[ResourceWeights]
+type = Buffer
+stride = 32
+filename = blend.buf
+''')
+    sys.exit(0)
 animation = '''struct Vertex { float3 position; float3 normal; float4 tangent; };
 StructuredBuffer<Vertex> Live : register(t50);
 RWStructuredBuffer<Vertex> Output : register(u5);

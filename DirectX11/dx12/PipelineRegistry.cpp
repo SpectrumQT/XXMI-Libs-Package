@@ -1448,16 +1448,22 @@ static void set_input_slots_read(Dx12PipelineInfo *info, const D3D12_SHADER_BYTE
 	    || !Dx12ReadSignature(shader->pShaderBytecode, shader->BytecodeLength, false, &inputs))
 		return;
 	info->vb_reads_known = true;
+	bool position = false, texcoord = false;
 	for (const Dx12InputElement &layout : info->input_layout) {
 		if (layout.slot >= 32)
 			continue;
 		for (const Dx12SignatureElement &input : inputs) {
 			if (input.read_write_mask && input.index == layout.index && !_stricmp(input.name, layout.semantic.c_str())) {
 				info->vb_read_slots |= 1u << layout.slot;
+				if (!layout.per_instance) {
+					position |= layout.slot == 0 && !layout.index && !_stricmp(input.name, "POSITION");
+					texcoord |= layout.slot == 1 && !_stricmp(input.name, "TEXCOORD");
+				}
 				break;
 			}
 		}
 	}
+	info->reads_skin_texcoord = position && texcoord;
 }
 
 Dx12PipelineInfo::~Dx12PipelineInfo()

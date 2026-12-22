@@ -141,6 +141,7 @@
     <ClCompile Include="dx12\Bridge.cpp" />
     <ClCompile Include="dx12\DeviceRemoved.cpp" />
     <ClCompile Include="dx12\DrawPath.cpp" />
+    <ClCompile Include="dx12\SkinMeshTracker.cpp" />
     <ClCompile Include="dx12\Dxc.cpp" />
     <ClCompile Include="dx12\HlslSignature.cpp" />
     <ClCompile Include="dx12\DxilPatch.cpp" />
@@ -248,6 +249,7 @@
     <ClInclude Include="dx12\Bridge.h" />
     <ClInclude Include="dx12\DeviceRemoved.h" />
     <ClInclude Include="dx12\DrawPath.h" />
+    <ClInclude Include="dx12\SkinMeshTracker.h" />
     <ClInclude Include="dx12\Dxc.h" />
     <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />

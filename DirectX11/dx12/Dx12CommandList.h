@@ -9,6 +9,7 @@
 #include "BufferHash.h"
 #include "CmdState.h"
 #include "RayTrace.h"
+#include "SkinMeshTracker.h"
 #include "TextureHash.h"
 
 class Dx12Device;
@@ -61,6 +62,7 @@ public:
 
 	Dx12CmdState mState;
 	Dx12RayRecording mRays;
+	std::vector<SkinObservation> mSkinObservations;
 
 	// What mods had this list use, see Dx12ShimPin. Kept until the list is
 	// reset: a closed list may be executed more than once.

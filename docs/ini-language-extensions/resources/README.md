@@ -15,6 +15,16 @@
 
 ## Direct3D 12 skinning
 
+### UV checks during compute skinning
+
+During a skinning `TextureOverride`, a mod can check the filter index of `vb1`, `vb1->size` and `vb1->stride` even when the game's compute shader only takes positions and weights. The DLL learns the UV stream from a submitted indexed draw that reads the skinned positions in `vb0` and texture coordinates in `vb1`. The UV view must cover one complete hashed upload with one record per vertex.
+
+The first dispatch can see an unbound slot. Later dispatches with the same input mesh can use the observed metadata even if the output buffer rotates. Conflicting UV streams disable the lookup. Reloading the configuration clears learned associations.
+
+The observed stream is available only to these queries. It does not bind a GPU buffer for `ref` or `copy`, or run UV override commands through `checktextureoverride`. An explicit mod binding takes precedence.
+
+### Position overrides
+
 Hash-based `TextureOverride` sections can identify a mesh through `dx12_skin_group` and `dx12_skin_role`. Give the related sections the same group name within the same INI namespace. Group names are case-insensitive and cannot contain a backslash. Section names can be arbitrary, including numbers.
 
 ```ini

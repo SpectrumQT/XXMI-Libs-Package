@@ -4469,8 +4469,27 @@ static void UpdateScissorInfo(CommandListState *state)
 static bool find_native_output_filter_overrides(ResourceCopyTarget &target, CommandListState *state,
 		TextureOverrideMatches *matches);
 
+static float matches_filter_index(TextureOverrideMatches &matches);
+
 float CommandListOperand::process_texture_filter(CommandListState *state)
 {
+	// A skinning dispatch has no GPU binding for the draw's UV stream.
+	// Keep its observed identity out of resource copies and command execution.
+	const auto mode = texture_filter_target.evaluation_mode;
+	if (texture_filter_target.type == ResourceCopyTargetType::VERTEX_BUFFER && state->texture_override &&
+		dx12_shim && state->mOrigContext1 == dx12_shim->shim_context && Dx12InSkinDispatch() &&
+		(mode == ResourceCopyTargetEvaluationMode::RESOURCE || mode == ResourceCopyTargetEvaluationMode::RESOURCE_SIZE ||
+		 mode == ResourceCopyTargetEvaluationMode::RESOURCE_STRIDE) && texture_filter_target.ResolveSlot(state) == 1) {
+		if (const auto *uv = Dx12SkinTexcoord(state->texture_override)) {
+			if (mode == ResourceCopyTargetEvaluationMode::RESOURCE_SIZE)
+				return float(uv->bytes);
+			if (mode == ResourceCopyTargetEvaluationMode::RESOURCE_STRIDE)
+				return float(uv->stride);
+			TextureOverrideMatches matches;
+			find_texture_override_for_hash(uv->hash, &matches, state->call_info);
+			return matches_filter_index(matches);
+		}
+	}
 	switch (texture_filter_target.evaluation_mode)
 	{
 		case ResourceCopyTargetEvaluationMode::RESOURCE:

@@ -1831,6 +1831,7 @@ struct Dx12DrawScope {
 	};
 	std::optional<Targets> targets;
 	bool confirm_skin;
+	UINT64 rejected_skin_output;
 	bool skin_vb0_replaced;
 	bool skin_vb0_for_game;
 	bool skin_uv_applied;
@@ -1842,6 +1843,10 @@ struct Dx12DrawScope {
 	// Set for a dispatch that skins: compute as far as the list goes, a
 	// draw as far as the engine does
 	const SkinDispatch *skin;
+	bool requested_texcoord;
+	const TextureOverride *texcoord_override;
+	std::optional<SkinMesh> skin_mesh;
+	std::optional<SkinTexcoord> skin_texcoord;
 	struct SkinInput {
 		Dx12DescriptorSlot view;
 		UINT16 stride;
@@ -4447,6 +4452,7 @@ const UINT SKIN_GROUP_VERTICES = 64;
 
 struct SkinOutput {
 	UINT64 ray_skin;
+	std::optional<SkinMesh> texcoord_mesh;
 	// Referenced. The vertices as they were last skinned, which draws read.
 	ID3D12Resource *buffer;
 	UINT64 bytes;
@@ -4561,6 +4567,7 @@ static bool resolve_skin(Dx12GraphicsCommandList *list, const Dx12RootSignatureI
 }
 
 static void rebuild_skin_filter();
+static void forget_unused_skin_outputs();
 
 static void forget_skin_output(UINT64 va)
 {
@@ -4580,6 +4587,8 @@ static void forget_skin_output(UINT64 va)
 // What stands in for the game's buffer at the address, if anything does
 static SkinOutput* find_skin_output(UINT64 va)
 {
+	if (scope && scope->rejected_skin_output == va)
+		return nullptr;
 	auto found = skin_outputs.find(va);
 	ID3D12Resource *resource;
 	UINT64 stamp, offset;
@@ -4668,6 +4677,9 @@ struct SkinNoted {
 };
 // By the address skinned to
 static std::unordered_map<UINT64, SkinNoted> skin_noted;
+// A direct weight override may query the missing stream without participating
+// in position inference. Its output stays observable after a successful skin.
+static std::unordered_map<UINT64, UINT> skin_texcoord_outputs;
 // For draw_is_boring to tell without the lock which draws to look at for that:
 // a bit per address. Such a draw may be one the mods have nothing for until
 // the mesh is known to be theirs.
@@ -4675,7 +4687,7 @@ static volatile LONG64 skin_noted_filter[64];
 static volatile LONG skin_noted_live;
 // Stop tracking outputs that haven't been dispatched recently. An active
 // mesh can acquire matching bindings when its INI toggles change.
-const UINT SKIN_NOTED_IDLE_FRAMES = 60;
+const UINT SKIN_NOTED_IDLE_FRAMES = SkinMeshTracker::idle_frames;
 
 // The weights of the meshes that draws said are the mods', and the hash of the
 // vertices they go with
@@ -4730,16 +4742,19 @@ static void rebuild_noted_filter()
 	LONG64 filter[ARRAYSIZE(skin_noted_filter)] = {};
 	size_t i;
 
-	for (const auto &noted : skin_noted) {
-		UINT bit = skin_filter_bit(noted.first);
-
-		filter[bit >> 6] |= 1ll << (bit & 63);
-	}
+	const auto include = [&](const auto &outputs) {
+		for (const auto &entry : outputs) {
+			UINT bit = skin_filter_bit(entry.first);
+			filter[bit >> 6] |= 1ll << (bit & 63);
+		}
+	};
+	include(skin_noted);
+	include(skin_texcoord_outputs);
 	for (i = 0; i < ARRAYSIZE(filter); i++) {
 		if (skin_noted_filter[i] != filter[i])
 			InterlockedExchange64(&skin_noted_filter[i], filter[i]);
 	}
-	InterlockedExchange(&skin_noted_live, !skin_noted.empty());
+	InterlockedExchange(&skin_noted_live, !skin_noted.empty() || !skin_texcoord_outputs.empty());
 }
 
 static void collect_skin_aliases()
@@ -4805,6 +4820,11 @@ static void refresh_skin_state()
 		return;
 
 	collect_skin_aliases();
+	if (!skin_texcoord_outputs.empty()) {
+		skin_texcoord_outputs.clear();
+		forget_unused_skin_outputs();
+	}
+	dx12_skin_meshes.Reset(generation);
 	for (auto noted = skin_noted.begin(); noted != skin_noted.end();) {
 		const auto candidates = find_skin_candidates(noted->second.output_hash);
 		if (candidates.explicit_candidates.empty() && candidates.inferred_groups.empty()) {
@@ -4821,6 +4841,92 @@ static void refresh_skin_state()
 	InterlockedExchange(&skin_learned_live, 0);
 
 	skin_config_generation = generation;
+}
+
+// A complete upload identifies the stream without starting a GPU readback.
+static SkinTexcoord skin_texcoord_view(UINT64 va, UINT bytes, UINT stride)
+{
+	ID3D12Resource *resource;
+	UINT64 offset, serial;
+	Dx12BufferHash upload;
+	bool own;
+	if (!Dx12FindBuffer(va, &resource, &offset, &serial) ||
+		!Dx12FindListBufferHash(scope_writes(), resource, offset, &upload, &own) || upload.bytes != bytes)
+		return {};
+	return {va, serial, bytes, stride, pick_buffer_hash(&upload, nullptr, PUBLISHED_VERTEX_BUFFER), upload.data_hash};
+}
+
+const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override)
+{
+	if (!scope || !scope->skin || dx12_shim->shim_context->mState->vbs[1])
+		return nullptr;
+	scope->texcoord_override = override;
+	if (scope->requested_texcoord)
+		return scope->skin_texcoord ? &*scope->skin_texcoord : nullptr;
+	scope->requested_texcoord = true;
+	refresh_skin_state();
+	const auto &skin = *scope->skin;
+	if (skin_texcoord_outputs.size() >= SkinMeshTracker::limit && !skin_texcoord_outputs.contains(skin.output_va))
+		return nullptr;
+	const auto *weights = publish_buffer(skin.weights_va, UINT64(skin.count) * skin.weight_stride, PUBLISHED_SKIN_BUFFER,
+		skin.weight_stride, nullptr);
+	if (!weights || !weights->has_data_hash)
+		return nullptr;
+	const auto source = Dx12BufferSerial(skin.source_va);
+	if (!source)
+		return nullptr;
+	scope->skin_mesh = SkinMesh{skin.source_va, source, skin.weights_va, weights->serial, skin.count, skin.stride,
+		skin.weight_stride, weights->data_hash};
+	const auto uv = dx12_skin_meshes.Lookup(*scope->skin_mesh, G->frame_no);
+	if (!uv)
+		return nullptr;
+
+	const auto current = skin_texcoord_view(uv->va, uv->bytes, uv->stride);
+	if (current.serial != uv->serial || !current.SameView(*uv))
+		return nullptr;
+	scope->skin_texcoord = uv;
+	return &*scope->skin_texcoord;
+}
+
+static void record_skin_producer(const SkinDispatch &skin)
+{
+	if (scope->skin_mesh) {
+		if (skin_texcoord_outputs.insert_or_assign(skin.output_va, G->frame_no.load()).second)
+			va_filter_add(skin_noted_filter, &skin_noted_live, skin.output_va);
+	} else if (!skin_texcoord_outputs.contains(skin.output_va)) {
+		return;
+	}
+	auto &events = scope->list->mSkinObservations;
+	if (events.size() <= SkinMeshTracker::limit)
+		events.push_back({skin_config_generation, skin.output_va, Dx12BufferSerial(skin.output_va),
+			UINT64(skin.count) * skin.stride, skin.stride, scope->skin_mesh});
+}
+
+static void check_skin_texcoord(bool indexed)
+{
+	const auto &pipeline = *scope->pipeline;
+	const auto &game = scope->list->mState;
+	const auto &position = game.vertex_buffers[0];
+	const auto &view = game.vertex_buffers[1];
+	if (!(pipeline.vb_slots & 1) || !skin_texcoord_outputs.contains(position.BufferLocation))
+		return;
+
+	std::optional<SkinTexcoord> observed;
+	if (indexed && pipeline.reads_skin_texcoord && view.BufferLocation && view.StrideInBytes) {
+		observed = skin_texcoord_view(view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
+		auto &events = scope->list->mSkinObservations;
+		if (events.size() <= SkinMeshTracker::limit)
+			events.push_back({skin_config_generation, position.BufferLocation, Dx12BufferSerial(position.BufferLocation),
+				position.SizeInBytes, position.StrideInBytes, *observed});
+	}
+
+	// A recorded mismatch affects only this draw until the list is submitted.
+	auto *output = find_skin_output(position.BufferLocation);
+	if (!output || !output->texcoord_mesh)
+		return;
+	const auto expected = dx12_skin_meshes.Lookup(*output->texcoord_mesh, G->frame_no);
+	if (!expected || (observed && !expected->SameView(*observed)))
+		scope->rejected_skin_output = position.BufferLocation;
 }
 
 static uint32_t skin_output_hash(const SkinDispatch *skin)
@@ -5148,7 +5254,11 @@ static void confirm_skin_candidate(bool indexed, DrawCallInfo *draw)
 
 static void expire_skin_candidates()
 {
-	bool expired = false;
+	bool expired = std::erase_if(skin_texcoord_outputs, [](const auto &entry) {
+		return G->frame_no - entry.second > SKIN_NOTED_IDLE_FRAMES;
+	}) != 0;
+	if (expired)
+		forget_unused_skin_outputs();
 
 	for (auto i = skin_noted.begin(); i != skin_noted.end();) {
 		if (G->frame_no - i->second.frame > SKIN_NOTED_IDLE_FRAMES) {
@@ -5319,7 +5429,8 @@ static void forget_unused_skin_outputs()
 	bool removed = false;
 
 	for (auto j = skin_outputs.begin(); j != skin_outputs.end();) {
-		if (dx12_frame - j->second.frame > 600) {
+		if (dx12_frame - j->second.frame > 600 ||
+			(j->second.texcoord_mesh && !skin_texcoord_outputs.contains(j->first))) {
 			if (j->second.buffer)
 				j->second.buffer->Release();
 			if (j->second.spare)
@@ -5669,6 +5780,8 @@ static void skin_draw(UINT vertices)
 
 	Dx12ShimPin(scope->list, output->buffer);
 	output->vertices = vertices;
+	output->texcoord_mesh = scope->skin_texcoord && scope->texcoord_override == scope->skin_draw_override
+		? scope->skin_mesh : std::nullopt;
 	output->weights_va = skin->weights_va;
 	output->weights_stamp = Dx12FindBufferStamp(skin->weights_va);
 	UINT64 weights_offset;
@@ -7636,6 +7749,7 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 	opened->list = list;
 	opened->compute = compute;
 	opened->confirm_skin = !compute && (pipeline->vb_slots & 1) && skin_noted.contains(list->mState.vertex_buffers[0].BufferLocation);
+	opened->rejected_skin_output = 0;
 	opened->skin_vb0_replaced = false;
 	opened->skin_vb0_for_game = false;
 	opened->skin_uv_applied = false;
@@ -8720,7 +8834,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 			    && skin_output_at(list->mState.vertex_buffers[slot].BufferLocation))
 				any = true;
 		}
-		if (skin_noted.count(list->mState.vertex_buffers[0].BufferLocation))
+		if (skin_noted.count(list->mState.vertex_buffers[0].BufferLocation)
+		    || skin_texcoord_outputs.contains(list->mState.vertex_buffers[0].BufferLocation))
 			any = true;
 		stats.skin_filter_misses += !any;
 	}
@@ -8731,6 +8846,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 
 	open_scope(&scope_storage, list, pipeline, false);
 
+	if (count && instances && !skin_texcoord_outputs.empty())
+		check_skin_texcoord(indexed);
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, hashes);
 	std::optional<MaterialDrawCallbacks> callbacks;
 	if (!c.call_info.skip && !(indexed && dx12_shim->shim_context->mState->ib_unbound))
@@ -8897,6 +9014,10 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 		open_scope(&scope_storage, list, pipeline, true);
 		scope_storage.skin = &skin;
 		scope_storage.skin_inputs_read = 0;
+		scope_storage.requested_texcoord = false;
+		scope_storage.texcoord_override = nullptr;
+		scope_storage.skin_mesh.reset();
+		scope_storage.skin_texcoord.reset();
 
 		dx12_shim->hacker_context->Dx12BeforeDraw(draw, hashes);
 		stats.skin_dispatches++;
@@ -8921,6 +9042,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 				dump_skin_source(&skin, hashes[DX12_STAGE_VS]);
 		}
 		dx12_shim->hacker_context->Dx12AfterDraw(draw);
+		if (scope->skin_mesh || !skin_texcoord_outputs.empty())
+			record_skin_producer(skin);
 
 		prime_filter(pipeline);
 		close_scope();
@@ -9235,7 +9358,9 @@ void Dx12DrawPathFrameEnded()
 			return ShimResourceOf(entry.second.Get())->game_write_frame + 256 < frame;
 		});
 	}
-	if (!skin_noted.empty())
+	if (!skin_texcoord_outputs.empty())
+		dx12_skin_meshes.Expire(G->frame_no);
+	if (skin_noted_live)
 		expire_skin_candidates();
 
 	refresh_guards();

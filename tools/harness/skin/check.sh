@@ -86,7 +86,19 @@ cases="0||bar low
 78|skinmotion|moved-second-bone||2
 79||square||2
 80|merged|moved||3
-80|merged|moved-second-bone||4"
+80|merged|moved-second-bone||4
+81|uv|square||1
+81|uv splitskin sharedweights|low second||8
+81|uv rotate|low||3
+81|uv drawfirst|low||8
+81|uv place|square||8
+81|unuseduv|square||3
+81|discarduv|low||3
+81|submituv|square||3
+81|submituv|square||130
+81|partialuv|square||3
+81|conflictinguv|square||8
+81||square||8"
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:

@@ -184,6 +184,7 @@ struct Published {
 	// What the object and its hash were made from, to notice when the
 	// address has passed on to something else
 	D3D12_RESOURCE_DESC desc;
+	UINT64 serial;
 	UINT64 bytes;
 	bool has_data_hash;
 	bool default_target;
@@ -1084,26 +1085,19 @@ static Published* publish_resource(ID3D12Resource *resource)
 	memo->entry = entry;
 	memo->remembered = false;
 
-	if (entry->resource && entry->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-	    && static_cast<ShimTexture2D*>(entry->resource)->dhash_serial != info.serial)
-		release_published(entry);
-	if (entry->resource && !memcmp(&entry->desc, &info.desc, sizeof(info.desc))) {
+	if (entry->resource && entry->serial == info.serial && !memcmp(&entry->desc, &info.desc, sizeof(info.desc))) {
 		if (entry->has_data_hash == info.has_data_hash && entry->data_hash == info.data_hash
 		    && entry->hash_pending == info.hash_pending && entry->config == config_generation)
 			return entry;
 	} else {
 		release_published(entry);
 		entry->resource = new_game_texture(&info, &desc2d);
+		entry->serial = info.serial;
 		if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
 			auto *texture = static_cast<ShimTexture2D*>(entry->resource);
 			texture->dhash_source = resource;
 			texture->dhash_serial = info.serial;
 			texture->dhash_placed = info.placed;
-		} else if (info.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && info.va) {
-			auto *buffer = static_cast<ShimBuffer*>(entry->resource);
-			buffer->r.game_va = info.va;
-			if (info.heap_type == D3D12_HEAP_TYPE_UPLOAD)
-				buffer->r.foreign_va = info.va;
 		}
 		entry->desc = info.desc;
 	}
@@ -1801,12 +1795,6 @@ struct SkinDispatch {
 	UINT64 source_va, weights_va, output_va;
 	ID3D12Resource *output;
 	UINT count, stride, weight_stride;
-	// Bone matrix buffer bound at cs-t2 (if resolved as a buffer SRV)
-	ID3D12Resource *bones_resource;
-	UINT64 bones_va;
-	UINT64 bones_byte_offset, bones_byte_size;
-	UINT bones_stride;
-	DXGI_FORMAT bones_format;
 	// Of the vertex count, if that is a root constant. -1 otherwise.
 	int constants_parameter;
 };
@@ -1848,6 +1836,12 @@ struct Dx12DrawScope {
 	// Set for a dispatch that skins: compute as far as the list goes, a
 	// draw as far as the engine does
 	const SkinDispatch *skin;
+	struct SkinInput {
+		Dx12DescriptorSlot view;
+		UINT16 stride;
+	};
+	SkinInput skin_inputs[3];
+	UINT skin_inputs_read;
 	const TextureOverride *skin_draw_override;
 	bool direct_skin_draw;
 	uint32_t learned_skin_hash;
@@ -2400,6 +2394,18 @@ bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, I
 	return mapped != nullptr;
 }
 
+static const Dx12DrawScope::SkinInput &skin_input(UINT slot)
+{
+	auto &input = scope->skin_inputs[slot];
+	if (!(scope->skin_inputs_read & (1u << slot))) {
+		scope->skin_inputs_read |= 1u << slot;
+		if (!Dx12ResolveRegister(&scope->list->mState, scope->signature, DX12_STAGE_CS,
+				D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, &input.view, &input.stride) || input.view.kind != DX12_VIEW_SRV)
+			input = {};
+	}
+	return input;
+}
+
 static Published* publish_register(Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type, UINT slot, Dx12DescriptorSlot *view)
 {
 	if (!scope || scope->compute != (stage == DX12_STAGE_CS))
@@ -2454,6 +2460,10 @@ static Published* publish_scope_srv(Dx12ShaderStage stage, UINT slot, Dx12Descri
 	if (!srv_may_be_declared(shader, slot))
 		return NULL;
 
+	if (scope->skin && stage == DX12_STAGE_CS && slot < ARRAYSIZE(scope->skin_inputs)) {
+		*view = skin_input(slot).view;
+		return view->resource ? publish_resource(view->resource) : nullptr;
+	}
 	if (stage != DX12_STAGE_PS || slot >= SCOPE_PIXEL_SRVS)
 		return publish_register(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, slot, view);
 	if (scope->compute || !scope->signature)
@@ -2547,12 +2557,12 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 		view.size = entry->desc.MipLevels;
 	}
 
-	// The entry outlives the game's resource where its address passes on to
-	// another of the same description, a normal map to a colour texture
-	// for one, which differ in nothing but the format of their views. A
-	// mod that picks its textures by that format has to see this view's.
+	const UINT skin_slot = scope->skin && stage == DX12_STAGE_CS && slot < ARRAYSIZE(scope->skin_inputs)
+		&& view.dimension == D3D12_SRV_DIMENSION_BUFFER ? slot : UINT_MAX;
 	ShimShaderResourceView *srv = static_cast<ShimShaderResourceView*>(entry->srv);
 	if (srv && (srv->mDesc.Format != (DXGI_FORMAT)view.format || srv->mDesc.ViewDimension != (D3D11_SRV_DIMENSION)view.dimension
+	    || srv->skin_slot != skin_slot
+	    || (skin_slot != UINT_MAX && (srv->mDesc.Buffer.FirstElement != view.offset || srv->mDesc.Buffer.NumElements != view.size))
 	    || (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D && (srv->mDesc.Texture2D.MostDetailedMip != view.texture.first_mip
 		|| srv->dhash_component_mapping != view.texture.component_mapping
 		|| srv->dhash_min_mip != view.texture.min_mip
@@ -2566,7 +2576,11 @@ ID3D11ShaderResourceView* Dx12ScopeShaderResource(Dx12ShaderStage stage, UINT sl
 		srv->mDesc.Format = (DXGI_FORMAT)view.format;
 		// D3D12_SRV_DIMENSION has the values of D3D11_SRV_DIMENSION
 		srv->mDesc.ViewDimension = (D3D11_SRV_DIMENSION)view.dimension;
-		if (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+		if (skin_slot != UINT_MAX) {
+			srv->skin_slot = skin_slot;
+			srv->mDesc.Buffer.FirstElement = (UINT)view.offset;
+			srv->mDesc.Buffer.NumElements = view.size;
+		} else if (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
 			srv->dhash_component_mapping = view.texture.component_mapping;
 			srv->dhash_min_mip = view.texture.min_mip;
 			srv->mDesc.Texture2D.MostDetailedMip = view.texture.first_mip;
@@ -4386,42 +4400,6 @@ static bool resolve_skin(Dx12GraphicsCommandList *list, const Dx12RootSignatureI
 	    || stride != skin->stride)
 		return false;
 
-	skin->bones_resource = NULL;
-	skin->bones_va = 0;
-	skin->bones_byte_offset = 0;
-	skin->bones_byte_size = 0;
-	skin->bones_stride = 0;
-	skin->bones_format = DXGI_FORMAT_UNKNOWN;
-	Dx12DescriptorSlot bones;
-	if (Dx12ResolveRegister(state, signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, &bones)
-	    && bones.kind == DX12_VIEW_SRV && bones.resource && bones.dimension == D3D12_SRV_DIMENSION_BUFFER) {
-		Dx12ResourceInfo binfo;
-		if (Dx12GetResourceInfo(bones.resource, &binfo)
-		    && binfo.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && binfo.va) {
-			UINT64 total_elems = bones.offset + bones.size;
-			UINT bstride = 0;
-			if (bones.format != DXGI_FORMAT_UNKNOWN)
-				bstride = dxgi_format_size((DXGI_FORMAT)bones.format);
-			else if (total_elems && (binfo.desc.Width % total_elems) == 0 && binfo.desc.Width / total_elems <= 2048)
-				bstride = (UINT)(binfo.desc.Width / total_elems);
-			skin->bones_resource = bones.resource;
-			skin->bones_va = binfo.va;
-			skin->bones_format = (DXGI_FORMAT)bones.format;
-			skin->bones_stride = bstride;
-			if (bstride && bones.size) {
-				UINT64 boff = bones.offset * bstride;
-				UINT64 bsize = (UINT64)bones.size * bstride;
-				if (boff < binfo.desc.Width) {
-					skin->bones_byte_offset = boff;
-					skin->bones_byte_size = min(bsize, binfo.desc.Width - boff);
-				}
-			} else {
-				skin->bones_byte_offset = 0;
-				skin->bones_byte_size = binfo.desc.Width;
-			}
-		}
-	}
-
 	skin->constants_parameter = -1;
 	if (Dx12LocateRegister(signature, DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 0, &location))
 		return true;
@@ -5055,21 +5033,11 @@ static UINT64 skin_output_bytes(UINT64 va)
 
 Dx12GraphicsCommandList* Dx12ScopeGameList(const ShimResource *resource)
 {
-	if (!scope)
+	if (!scope || (scope->compute && !scope->skin))
 		return nullptr;
-	if (scope->compute) {
-		if (!scope->skin)
-			return nullptr;
-		if (resource && scope->game_list == Dx12DrawScope::GameList::Inactive) {
-			const bool bone_input = resource->foreign && resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER
-				&& scope->skin->bones_va && resource->game_va == scope->skin->bones_va;
-			if (bone_input || resource->game_write_frame == (UINT64)G->frame_no.load() + 1)
-				scope->game_list = Dx12DrawScope::GameList::Active;
-		}
-		return scope->game_list != Dx12DrawScope::GameList::Inactive ? scope->list : nullptr;
-	}
 	if (resource && scope->game_list == Dx12DrawScope::GameList::Inactive) {
-		const bool game_input = resource->foreign && (resource->skin_va || resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D);
+		const bool game_input = !scope->compute && resource->foreign &&
+			(resource->skin_va || resource->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D);
 		if (game_input || resource->game_write_frame == (UINT64)G->frame_no.load() + 1)
 			scope->game_list = Dx12DrawScope::GameList::Active;
 	}
@@ -5094,6 +5062,11 @@ Dx12GraphicsCommandList* Dx12ScopeShaderList(const ShimState &state, Dx12ShaderS
 			const auto *view = ShimViewOf(stage.srvs[slot]);
 			if (!view)
 				continue;
+			if (scope->skin && view->resource->foreign &&
+				static_cast<ShimShaderResourceView*>(stage.srvs[slot])->skin_slot < ARRAYSIZE(scope->skin_inputs)) {
+				scope->game_list = Dx12DrawScope::GameList::Active;
+				return scope->list;
+			}
 			if (auto *list = Dx12ScopeGameList(view->resource))
 				return list;
 		}
@@ -5152,19 +5125,26 @@ ID3D12Resource* Dx12ScopeSkinSource(UINT64 va, UINT64 *bytes)
 	return output->buffer;
 }
 
-ID3D12Resource* Dx12ScopeSkinBoneSource(UINT64 va, UINT64 *byte_offset, UINT64 *byte_size, DXGI_FORMAT *format)
+ID3D12Resource* Dx12ScopeSkinInput(ID3D11ShaderResourceView *srv, UINT64 *offset, UINT64 *bytes)
 {
-	if (!scope || !scope->skin || !scope->skin->bones_resource || !va || scope->skin->bones_va != va)
+	auto *source = static_cast<ShimShaderResourceView*>(srv);
+	if (!scope || !scope->skin || source->skin_slot >= ARRAYSIZE(scope->skin_inputs))
 		return nullptr;
-	if (!scope->skin->bones_byte_size)
+	const auto &input = skin_input(source->skin_slot);
+	const auto &view = input.view;
+	if (!view.resource || view.dimension != D3D12_SRV_DIMENSION_BUFFER || !view.size ||
+		view.offset != source->mDesc.Buffer.FirstElement || view.size != source->mDesc.Buffer.NumElements ||
+		view.format != source->mDesc.Format)
 		return nullptr;
-	if (byte_offset)
-		*byte_offset = scope->skin->bones_byte_offset;
-	if (byte_size)
-		*byte_size = scope->skin->bones_byte_size;
-	if (format)
-		*format = scope->skin->bones_format;
-	return scope->skin->bones_resource;
+	auto *entry = publish_resource(view.resource);
+	if (!entry || entry->resource != source->v.resource11)
+		return nullptr;
+	const UINT stride = view.format ? dxgi_format_size((DXGI_FORMAT)view.format) : input.stride;
+	if (!stride || view.offset + view.size > entry->desc.Width / stride)
+		return nullptr;
+	*offset = view.offset * stride;
+	*bytes = UINT64(view.size) * stride;
+	return view.resource;
 }
 
 // After outputs were taken out, so that the threads recording do not stop for
@@ -5262,7 +5242,7 @@ static UINT64 skin_count_va(UINT vertices)
 
 // Has the dispatch read or write elements of a buffer of ours through a t or
 // u register
-static bool skin_bind_buffer(UINT reg, bool uav, ID3D12Resource *resource, UINT64 first, UINT elements, UINT stride)
+static bool skin_bind_buffer(UINT reg, bool uav, ID3D12Resource *resource, UINT64 first, UINT elements, UINT stride, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN)
 {
 	D3D12_DESCRIPTOR_RANGE_TYPE type = uav ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
 	D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
@@ -5292,7 +5272,11 @@ static bool skin_bind_buffer(UINT reg, bool uav, ID3D12Resource *resource, UINT6
 		srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 		srv_desc.Buffer.FirstElement = first;
 		srv_desc.Buffer.NumElements = elements;
-		srv_desc.Buffer.StructureByteStride = stride;
+		srv_desc.Format = format;
+		if (format == DXGI_FORMAT_UNKNOWN)
+			srv_desc.Buffer.StructureByteStride = stride;
+		else if (format == DXGI_FORMAT_R32_TYPELESS)
+			srv_desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 		dx12_shim->device->CreateShaderResourceView(resource, &srv_desc, descriptor);
 	}
 	return true;
@@ -5329,62 +5313,37 @@ static bool skin_bind_mod_buffer(UINT reg, UINT slot, UINT stride, UINT vertices
 	return skin_bind_buffer(reg, false, resource, (offset + start) / stride, min(vertices, (size - start) / stride), stride);
 }
 
-// If the mod bound its own bone matrix buffer to cs-t2, give that to the
-// game's skinning dispatch in place of the game's bone buffer.
-static bool skin_bind_mod_bones(const SkinDispatch *skin)
+static bool skin_bind_mod_bones()
 {
-	const ShimState *mod = dx12_shim->shim_context->mState;
-	ID3D11ShaderResourceView *srv = mod->stages[DX12_STAGE_CS].srvs[2];
-	if (!srv)
+	const auto &stage = dx12_shim->shim_context->mState->stages[DX12_STAGE_CS];
+	const auto *view = ShimViewOf(stage.srvs[2]);
+	if (!view || view->resource->foreign)
 		return true;
-	const ShimView *view = ShimViewOf(srv);
-	if (!view || !view->resource || view->resource->foreign
-	    || view->resource->dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
-		return true;
-
-	ID3D11Buffer *buffer = static_cast<ID3D11Buffer*>(view->resource11);
-	UINT stride = skin->bones_format != DXGI_FORMAT_UNKNOWN
-		? dxgi_format_size(skin->bones_format) : skin->bones_stride;
-	if (!stride)
-		stride = view->desc12.srv.Buffer.StructureByteStride
-			? view->desc12.srv.Buffer.StructureByteStride : 4;
+	const auto &desc = view->desc12.srv;
+	if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER || view->incomplete())
+		return false;
+	const auto &input = skin_input(2);
+	const auto format = (DXGI_FORMAT)input.view.format;
+	const UINT element = desc.Buffer.StructureByteStride ? desc.Buffer.StructureByteStride : dxgi_format_size(desc.Format);
+	// Root SRVs carry an address only. A replacement can supply its own range.
+	const bool root = input.view.kind == DX12_VIEW_SRV && !input.view.dimension && input.view.offset;
+	const UINT stride = root ? element : (format != DXGI_FORMAT_UNKNOWN ? dxgi_format_size(format) : input.stride);
+	if (!element || !desc.Buffer.NumElements || !stride || (!root && input.view.dimension != D3D12_SRV_DIMENSION_BUFFER))
+		return false;
 
 	ID3D12Resource *resource;
 	UINT64 offset;
 	UINT size;
-	if (!Dx12ShimGameBufferView(buffer, scope->list, stride, &resource, &offset, &size))
+	if (!Dx12ShimGameBufferView(static_cast<ID3D11Buffer*>(view->resource11), scope->list, stride, &resource, &offset, &size))
 		return false;
-	if (offset % stride || size < stride)
+	if (desc.Buffer.FirstElement >= size / element || desc.Buffer.NumElements > size / element - desc.Buffer.FirstElement)
 		return false;
-
-	Dx12RegisterLocation location;
-	if (!locate(DX12_STAGE_CS, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, &location))
+	offset += desc.Buffer.FirstElement * element;
+	const UINT bytes = desc.Buffer.NumElements * element;
+	if (offset % stride || bytes % stride)
 		return false;
-	if (!location.table) {
-		root_descriptor(&location, D3D12_ROOT_PARAMETER_TYPE_SRV, resource->GetGPUVirtualAddress() + offset);
-		return true;
-	}
-	D3D12_CPU_DESCRIPTOR_HANDLE descriptor;
-	if (!table_descriptor(&location, &descriptor))
-		return false;
-
-	D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
-	srv_desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-	srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-	if (skin->bones_format != DXGI_FORMAT_UNKNOWN) {
-		srv_desc.Format = skin->bones_format;
-		if (skin->bones_format == DXGI_FORMAT_R32_TYPELESS)
-			srv_desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-	} else {
-		srv_desc.Format = DXGI_FORMAT_UNKNOWN;
-		srv_desc.Buffer.StructureByteStride = stride;
-	}
-	srv_desc.Buffer.FirstElement = offset / stride;
-	srv_desc.Buffer.NumElements = size / stride;
-	dx12_shim->device->CreateShaderResourceView(resource, &srv_desc, descriptor);
-	return true;
+	return skin_bind_buffer(2, false, resource, offset / stride, bytes / stride, stride, format);
 }
-
 
 static void note_skin_inputs()
 {
@@ -5509,11 +5468,13 @@ static void skin_draw(UINT vertices)
 	// shader cannot be given fails that way every frame, and a buffer made
 	// to skin to would be let go of again every time
 	restore_overrides();
-	if (!skin_bind_mod_buffer(0, 0, skin->stride, vertices))
+	if (scope->game_list == Dx12DrawScope::GameList::Failed)
+		failed = "the result of a failed mod command";
+	else if (!skin_bind_mod_buffer(0, 0, skin->stride, vertices))
 		failed = "the mod's vertices";
 	else if (!skin_bind_mod_buffer(1, SKIN_BLEND_SLOT, skin->weight_stride, vertices))
 		failed = "the mod's bone weights";
-	else if (!skin_bind_mod_bones(skin))
+	else if (!skin_bind_mod_bones())
 		failed = "the mod's bone matrices";
 	else if (!skin_bind_count(skin, vertices))
 		failed = "the number of vertices";
@@ -8824,6 +8785,7 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 
 		open_scope(&scope_storage, list, pipeline, true);
 		scope_storage.skin = &skin;
+		scope_storage.skin_inputs_read = 0;
 
 		dx12_shim->hacker_context->Dx12BeforeDraw(draw, hashes);
 		stats.skin_dispatches++;

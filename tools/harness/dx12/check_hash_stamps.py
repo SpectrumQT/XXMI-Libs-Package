@@ -35,6 +35,7 @@ def main():
     tracker = source("ResourceTracker.cpp")
     (build / "tracker.inc").write_text(
         source_between(tracker, "struct ResourceShard {", "// The resources with Evict")
+        + source_between(source("ResourceTracker.h"), "bool Dx12FindBuffer(", "UINT64 Dx12BufferSerial(")
         + source_between(tracker, "// The buffers found before"),
         encoding="utf-8",
     )

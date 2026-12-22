@@ -19,6 +19,9 @@
     <ClCompile Include="Input.cpp">
       <Filter>Input</Filter>
     </ClCompile>
+    <ClCompile Include="GameInput.cpp">
+      <Filter>Input</Filter>
+    </ClCompile>
     <ClCompile Include="lock.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
@@ -219,6 +222,9 @@
       <Filter>Input</Filter>
     </ClInclude>
     <ClInclude Include="Input.h">
+      <Filter>Input</Filter>
+    </ClInclude>
+    <ClInclude Include="GameInput.h">
       <Filter>Input</Filter>
     </ClInclude>
     <ClInclude Include="lock.h">

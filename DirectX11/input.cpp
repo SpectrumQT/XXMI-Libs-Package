@@ -4,11 +4,28 @@
 #include <vector>
 #include <algorithm>
 #include <sstream>
+#include <atomic>
 
 #include "log.h"
 #include "util.h"
 #include "vkeys.h"
 #include "IniHandler.h"
+
+static std::atomic<uint32_t> game_input_block_mask{ GAME_INPUT_BLOCK_NONE };
+
+void SetGameInputBlockMask(uint32_t mask)
+{
+	mask &= GAME_INPUT_BLOCK_ALL;
+	const uint32_t previous = game_input_block_mask.exchange(mask, std::memory_order_acq_rel);
+
+	if (previous != mask)
+		LogInfo("CommandList block_game_input changed: mask=0x%X\n", mask);
+}
+
+uint32_t GetGameInputBlockMask()
+{
+	return game_input_block_mask.load(std::memory_order_acquire);
+}
 
 // Set a function pointer to the xinput get state call. By default, set it to
 // XInputGetState() in whichever xinput we are linked to (xinput9_1_0.dll). If
@@ -96,9 +113,38 @@ InputAction::~InputAction()
 	delete button;
 }
 
+void InputAction::SynchronizeState(bool state)
+{
+	last_state = state;
+}
+
+void InputAction::Suppress()
+{
+	bool state = button->CheckState();
+
+	ignore_until_release = state;
+	SynchronizeState(state);
+}
+
+bool InputAction::ConsumeSuppressedState(bool state)
+{
+	if (!ignore_until_release)
+		return false;
+
+	SynchronizeState(state);
+
+	if (!state)
+		ignore_until_release = false;
+
+	return true;
+}
+
 bool InputAction::Dispatch(HackerDevice *device)
 {
 	bool state = button->CheckState();
+
+	if (ConsumeSuppressedState(state))
+		return false;
 
 	if (state == last_state)
 		return false;
@@ -160,13 +206,22 @@ RepeatingInputAction::RepeatingInputAction(InputButton *button, shared_ptr<Input
 	InputAction(button, listener)
 {}
 
+void RepeatingInputAction::SynchronizeState(bool state)
+{
+	InputAction::SynchronizeState(state);
+	lastTick = state ? GetTickCount64() : 0;
+}
+
 bool RepeatingInputAction::Dispatch(HackerDevice *device)
 {
+	bool state = button->CheckState();
+
+	if (ConsumeSuppressedState(state))
+		return false;
+
 	int ms = (1000 / repeatRate);
 	if (GetTickCount64() < (lastTick + ms))
 		return false;
-
-	bool state = button->CheckState();
 
 	// Only allow auto-repeat for down events.
 	if (state || (state != last_state))
@@ -193,10 +248,20 @@ DelayedInputAction::DelayedInputAction(InputButton *button, shared_ptr<InputList
 	InputAction(button, listener)
 {}
 
+void DelayedInputAction::SynchronizeState(bool state)
+{
+	InputAction::SynchronizeState(state);
+	effective_state = state;
+	state_change_time = GetTickCount64();
+}
+
 bool DelayedInputAction::Dispatch(HackerDevice *device)
 {
 	ULONGLONG now = GetTickCount64();
 	bool state = button->CheckState();
+
+	if (ConsumeSuppressedState(state))
+		return false;
 
 	if (state != last_state)
 		state_change_time = now;
@@ -531,6 +596,9 @@ wstring user_friendly_ini_key_binding(LPCWSTR app, LPCWSTR iniKey)
 
 void ClearKeyBindings()
 {
+	// Do not carry transient game-input blocking into a reloaded configuration.
+	SetGameInputBlockMask(GAME_INPUT_BLOCK_NONE);
+
 	std::vector<class InputAction *>::iterator i;
 
 	for (i = actions.begin(); i != actions.end(); i++)
@@ -597,10 +665,15 @@ bool DispatchInputEvents(HackerDevice *device)
 	for (i = actions.begin(); i != actions.end(); i++) {
 		action = *i;
 
-		if (G->disable_input 
-			&& action->disable_scope >= InputDisableScope::MODS 
-			&& G->input_disable_scope >= action->disable_scope)
+		bool disabled_by_user = G->disable_input
+			&& action->disable_scope >= InputDisableScope::MODS
+			&& G->input_disable_scope >= action->disable_scope;
+
+		if (disabled_by_user)
+		{
+			action->Suppress();
 			continue;
+		}
 
 		input_processed |= action->Dispatch(device);
 	}

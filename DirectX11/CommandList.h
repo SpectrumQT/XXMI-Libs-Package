@@ -2188,6 +2188,14 @@ public:
 	void run(CommandListState*) override;
 };
 
+class BlockGameInputCommand : public CommandListCommand {
+public:
+	UINT block_mask;
+
+	explicit BlockGameInputCommand(UINT mask) : block_mask(mask) {}
+	void run(CommandListState*) override;
+};
+
 class StoreCommand : public CommandListCommand {
 public:
 	ResourceCopyTarget src;

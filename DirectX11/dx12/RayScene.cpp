@@ -378,7 +378,9 @@ std::optional<SkinPlan> SkinPlan::Resolve(std::span<const Section> sections, std
 	return plan;
 }
 
-static const auto predicate_reads = D3D12_RESOURCE_STATE_PREDICATION | D3D12_RESOURCE_STATE_COPY_SOURCE;
+static const auto predicate_reads = D3D12_RESOURCE_STATE_PREDICATION | D3D12_RESOURCE_STATE_COPY_SOURCE |
+	D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+static constexpr UINT64 constants_offset = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
 
 struct RasterUpload {
 	UINT64 disabled;
@@ -393,11 +395,11 @@ static UINT index_groups(UINT count)
 	return (std::min)((count + 127) / 128, UINT(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION));
 }
 
-std::unique_ptr<SkinGuard> SkinGuard::Prepare(ID3D12Device5 *device, ID3D12Resource *indices,
+std::unique_ptr<SkinGuard> SkinGuard::Prepare(const SceneDevice &context, ID3D12Resource *indices,
 		const D3D12_INDEX_BUFFER_VIEW &view, std::span<const SkinWindow> windows, const SkinRaster &raster, UINT64 &budget)
 {
 	const UINT width = Dx12IndexWidth(view.Format);
-	if (!device || !indices || windows.empty() || !width || view.BufferLocation % width)
+	if (!context.device || !indices || windows.empty() || !width || view.BufferLocation % width)
 		return {};
 	const auto desc = indices->GetDesc();
 	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
@@ -422,12 +424,14 @@ std::unique_ptr<SkinGuard> SkinGuard::Prepare(ID3D12Device5 *device, ID3D12Resou
 				((view.BufferLocation + offset) & 15) + UINT64(count) * width > UINT_MAX)
 			return {};
 	}
-	std::unique_ptr<SkinGuard> guard(new SkinGuard);
+	std::unique_ptr<SkinGuard> guard(new SkinGuard(raster));
 	UINT64 remaining = budget;
-	if (!allocate(device, remaining, guard->predicate, offsetof(RasterUpload, fields), predicate_reads))
+	// The predicate and patched constants share the copy and read phases.
+	static_assert(offsetof(RasterUpload, fields) <= constants_offset);
+	const UINT64 bytes = constants_offset + raster.constant_bytes;
+	if (!acquire(context, remaining, guard->predicate, bytes, predicate_reads))
 		return {};
 	guard->indices = indices;
-	guard->arguments = raster.arguments;
 	guard->view = view;
 	guard->windows.assign(windows.begin(), windows.end());
 	if (windows.size() == 1) {
@@ -443,10 +447,29 @@ void SkinGuard::Record(ID3D12GraphicsCommandList *list, const IndexBounds &progr
 		DecisionReadback decision) const
 {
 	D3D12_RESOURCE_BARRIER barrier = {};
-	barrier.Transition = {predicate.Get(), 0, predicate_reads, D3D12_RESOURCE_STATE_COPY_DEST};
+	barrier.Transition = {predicate.get(), 0, predicate_reads, D3D12_RESOURCE_STATE_COPY_DEST};
 	list->ResourceBarrier(1, &barrier);
-	list->CopyBufferRegion(predicate.Get(), 0, arguments.Get(), 0, submitted_range ? offsetof(RasterUpload, fields) : sizeof(UINT64));
-	barrier.Transition = {predicate.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+	const auto &arguments = raster.arguments;
+	list->CopyBufferRegion(predicate.get(), 0, arguments.get(), 0, submitted_range ? offsetof(RasterUpload, fields) : sizeof(UINT64));
+	// Unpatched words may change after Close and between submissions.
+	const auto fields = std::span(raster.layout.fields, raster.layout.count);
+	UINT cursor = 0;
+	for (UINT i = 0; i < fields.size();) {
+		const UINT first = fields[i].word;
+		if (first > cursor)
+			list->CopyBufferRegion(predicate.get(), constants_offset + cursor * 4, raster.source.Get(),
+				raster.source_offset + cursor * 4, (first - cursor) * 4);
+		const UINT start_field = i++;
+		while (i < fields.size() && fields[i].word == fields[i - 1].word + 1)
+			++i;
+		list->CopyBufferRegion(predicate.get(), constants_offset + first * 4, arguments.get(),
+			offsetof(RasterUpload, fields) + start_field * 4, (i - start_field) * 4);
+		cursor = fields[i - 1].word + 1;
+	}
+	if (cursor * 4 < raster.constant_bytes)
+		list->CopyBufferRegion(predicate.get(), constants_offset + cursor * 4, raster.source.Get(),
+			raster.source_offset + cursor * 4, raster.constant_bytes - cursor * 4);
+	barrier.Transition = {predicate.get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
 	list->ResourceBarrier(1, &barrier);
 	list->SetComputeRootSignature(program.root.Get());
 	list->SetPipelineState(program.pipeline.Get());
@@ -462,17 +485,17 @@ void SkinGuard::Record(ID3D12GraphicsCommandList *list, const IndexBounds &progr
 		if (submitted_range && windows.size() == 1) {
 			// A preceding list in this submission can leave the IB unreadable
 			// as an SRV. In that case neither bind it nor dispatch the check.
-			list->ExecuteIndirect(program.guard_signature.Get(), 1, arguments.Get(), offsetof(RasterUpload, check),
-				arguments.Get(), offsetof(RasterUpload, enabled));
+			list->ExecuteIndirect(program.guard_signature.Get(), 1, arguments.get(), offsetof(RasterUpload, check),
+				arguments.get(), offsetof(RasterUpload, enabled));
 		} else {
 			list->SetComputeRootShaderResourceView(1, address & ~15ull);
 			list->Dispatch(groups, 1, 1);
 		}
 	}
-	barrier.Transition = {predicate.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, predicate_reads};
+	barrier.Transition = {predicate.get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, predicate_reads};
 	list->ResourceBarrier(1, &barrier);
 	if (decision.buffer)
-		list->CopyBufferRegion(decision.buffer, decision.offset, predicate.Get(), 0, sizeof(UINT64));
+		list->CopyBufferRegion(decision.buffer, decision.offset, predicate.get(), 0, sizeof(UINT64));
 }
 
 struct SkinVertex {
@@ -706,19 +729,27 @@ std::shared_ptr<SkinProgram> SkinProgram::Create(ID3D12Device5 *device)
 static const auto mesh_reads = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
 	D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_COPY_SOURCE;
 
-static Microsoft::WRL::ComPtr<ID3D12Resource> upload_buffer(ID3D12Device5 *device,
-		std::span<const std::byte> bytes, UINT64 &budget)
+static bool write_upload(ID3D12Resource *buffer, std::span<const std::byte> bytes)
 {
-	Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
-	UINT64 remaining = budget;
-	if (!allocate(device, remaining, buffer, bytes.size(), D3D12_RESOURCE_STATE_GENERIC_READ))
-		return {};
 	D3D12_RANGE no_read = {};
 	void *mapped;
 	if (FAILED(buffer->Map(0, &no_read, &mapped)))
-		return {};
+		return false;
 	memcpy(mapped, bytes.data(), bytes.size());
-	buffer->Unmap(0, nullptr);
+	const D3D12_RANGE written = {0, bytes.size()};
+	buffer->Unmap(0, &written);
+	return true;
+}
+
+std::shared_ptr<ID3D12Resource> SkinnedMesh::UploadPalette(const SceneDevice &context,
+		std::span<const std::byte> bytes, UINT64 &budget)
+{
+	std::shared_ptr<ID3D12Resource> buffer;
+	UINT64 remaining = budget;
+	if (bytes.size() > UINT_MAX || bytes.size() % matrix_bytes ||
+			!acquire(context, remaining, buffer, bytes.size(), D3D12_RESOURCE_STATE_GENERIC_READ) ||
+			!write_upload(buffer.get(), bytes))
+		return {};
 	budget = remaining;
 	return buffer;
 }
@@ -728,9 +759,12 @@ std::optional<VertexStream> VertexStream::Upload(ID3D12Device5 *device, std::spa
 {
 	if (!stride || bytes.size() > UINT_MAX || bytes.size() % stride)
 		return {};
-	auto buffer = upload_buffer(device, bytes, budget);
-	if (!buffer)
+	Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+	UINT64 remaining = budget;
+	if (!allocate(device, remaining, buffer, bytes.size(), D3D12_RESOURCE_STATE_GENERIC_READ) ||
+			!write_upload(buffer.Get(), bytes))
 		return {};
+	budget = remaining;
 	return VertexStream{buffer, {buffer->GetGPUVirtualAddress(), UINT(bytes.size()), stride}};
 }
 
@@ -747,12 +781,12 @@ static bool valid_stream(const VertexStream &stream, UINT count, UINT min_stride
 		view.BufferLocation - start <= desc.Width - view.SizeInBytes;
 }
 
-std::unique_ptr<SkinnedMesh> SkinnedMesh::Prepare(ID3D12Device5 *device, std::shared_ptr<SkinProgram> program,
+std::unique_ptr<SkinnedMesh> SkinnedMesh::Prepare(const SceneDevice &context, std::shared_ptr<SkinProgram> program,
 		std::shared_ptr<const SkinWeights> weights, const SkinStreams &streams,
 		std::span<const PaletteWindow> windows, float scale, UINT64 &budget)
 {
 	const auto &[source, deltas, vectors] = streams;
-	if (!device || !program || !weights || !std::isfinite(scale) || windows.empty() ||
+	if (!context.device || !program || !weights || !std::isfinite(scale) || windows.empty() ||
 			!valid_stream(source, weights->count, 12) || (deltas && !valid_stream(*deltas, weights->count, vectors ? 24 : 12)) ||
 			(vectors && (vectors->view.StrideInBytes != 8 || !valid_stream(*vectors, weights->count, 8))))
 		return {};
@@ -791,8 +825,8 @@ std::unique_ptr<SkinnedMesh> SkinnedMesh::Prepare(ID3D12Device5 *device, std::sh
 	if (!ForEachPaletteSlice(weights->groups, windows, copy))
 		return {};
 	UINT64 remaining = budget;
-	if (!allocate(device, remaining, pose->palette, destination, D3D12_RESOURCE_STATE_COMMON) ||
-			!allocate(device, remaining, pose->output, bytes, D3D12_RESOURCE_STATE_COMMON))
+	if (!acquire(context, remaining, pose->palette, destination, D3D12_RESOURCE_STATE_COMMON) ||
+			!acquire(context, remaining, pose->output, bytes, D3D12_RESOURCE_STATE_COMMON))
 		return {};
 	pose->weights = std::move(weights);
 	pose->program = std::move(program);
@@ -806,11 +840,11 @@ std::unique_ptr<SkinnedMesh> SkinnedMesh::Prepare(ID3D12Device5 *device, std::sh
 void SkinnedMesh::Record(ID3D12GraphicsCommandList *list) const
 {
 	for (const auto &copy : copies)
-		list->CopyBufferRegion(palette.Get(), copy.destination, copy.source.Get(), copy.offset, copy.bytes);
+		list->CopyBufferRegion(palette.get(), copy.destination, copy.source.Get(), copy.offset, copy.bytes);
 	D3D12_RESOURCE_BARRIER barriers[2] = {};
-	barriers[0].Transition = {palette.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+	barriers[0].Transition = {palette.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
 		D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
-	barriers[1].Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+	barriers[1].Transition = {output.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
 		mesh_reads, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
 	list->ResourceBarrier(2, barriers);
 	list->SetPipelineState(program->pipeline.Get());
@@ -974,7 +1008,13 @@ static void raster_view(ID3D12Device *device, D3D12_CPU_DESCRIPTOR_HANDLE handle
 	device->CreateShaderResourceView(buffer, &view, handle);
 }
 
-std::unique_ptr<SkinRaster> SkinRaster::Prepare(ID3D12Device5 *device, ID3D12GraphicsCommandList *list,
+SkinRaster::~SkinRaster()
+{
+	if (mapped)
+		arguments->Unmap(0, nullptr);
+}
+
+std::unique_ptr<SkinRaster> SkinRaster::Prepare(const SceneDevice &context,
 		const VertexStream &positions, std::span<const UINT> run_limits, const DxilVertexFetch &fetch, RasterFormat format,
 		ID3D12Resource *source, UINT bytes, const RasterTable &table, const RasterBindings &native, UINT64 &budget, const char **failure)
 {
@@ -991,7 +1031,8 @@ std::unique_ptr<SkinRaster> SkinRaster::Prepare(ID3D12Device5 *device, ID3D12Gra
 	const auto layout = RasterLayout::Resolve(fetch, format, count, bytes, failure);
 	if (!layout)
 		return {};
-	if (!device || !list || !source || !table.heap || table.table_parameter == table.cb_parameter ||
+	auto *device = context.device;
+	if (!device || !source || !table.heap || table.table_parameter == table.cb_parameter ||
 			!native.constants || native.constants % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
 		return reject("raster_bindings");
 	const auto cb = source->GetDesc();
@@ -1026,15 +1067,25 @@ std::unique_ptr<SkinRaster> SkinRaster::Prepare(ID3D12Device5 *device, ID3D12Gra
 			size += block;
 		}
 	}
-	D3D12_INDIRECT_ARGUMENT_DESC actions[3] = {};
-	actions[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
-	actions[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW;
-	actions[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
-	D3D12_COMMAND_SIGNATURE_DESC signature = {sizeof(RasterDraw), ARRAYSIZE(actions), actions};
-	if (FAILED(device->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&raster->signature))) ||
-			!allocate(device, remaining, raster->constants, (bytes + 255u) & ~255u,
-				D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_NONE) ||
-			!allocate(device, remaining, raster->arguments, size, D3D12_RESOURCE_STATE_GENERIC_READ))
+	if (context.pool) {
+		std::lock_guard guard(context.pool->lock);
+		raster->signature = context.pool->raster_signature;
+	}
+	if (!raster->signature) {
+		D3D12_INDIRECT_ARGUMENT_DESC actions[3] = {};
+		actions[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
+		actions[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW;
+		actions[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+		D3D12_COMMAND_SIGNATURE_DESC signature = {sizeof(RasterDraw), ARRAYSIZE(actions), actions};
+		if (FAILED(device->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&raster->signature))))
+			return reject("raster_allocation");
+		if (context.pool) {
+			std::lock_guard guard(context.pool->lock);
+			if (!context.pool->raster_signature)
+				context.pool->raster_signature = raster->signature;
+		}
+	}
+	if (!acquire(context, remaining, raster->arguments, size, D3D12_RESOURCE_STATE_GENERIC_READ))
 		return reject("raster_allocation");
 	D3D12_RANGE no_read = {};
 	if (FAILED(raster->arguments->Map(0, &no_read, reinterpret_cast<void**>(&raster->mapped))))
@@ -1043,29 +1094,9 @@ std::unique_ptr<SkinRaster> SkinRaster::Prepare(ID3D12Device5 *device, ID3D12Gra
 	auto *header = reinterpret_cast<RasterUpload*>(raster->mapped);
 	std::ranges::transform(fields, header->fields, &RasterLayout::Field::value);
 	raster->source = source;
-	// The game can change unrelated constants after Close and between
-	// submissions. Copy disjoint runs so each word has exactly one writer.
-	D3D12_RESOURCE_BARRIER barrier = {};
-	barrier.Transition = {raster->constants.Get(), 0, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-		D3D12_RESOURCE_STATE_COPY_DEST};
-	list->ResourceBarrier(1, &barrier);
-	UINT cursor = 0;
-	for (UINT i = 0; i < fields.size();) {
-		const UINT first = fields[i].word;
-		if (first > cursor)
-			list->CopyBufferRegion(raster->constants.Get(), cursor * 4, source, native.constants - base + cursor * 4, (first - cursor) * 4);
-		const UINT start_field = i++;
-		while (i < fields.size() && fields[i].word == fields[i - 1].word + 1)
-			++i;
-		list->CopyBufferRegion(raster->constants.Get(), first * 4, raster->arguments.Get(),
-			offsetof(RasterUpload, fields) + start_field * 4, (i - start_field) * 4);
-		cursor = fields[i - 1].word + 1;
-	}
-	if (cursor * 4 < bytes)
-		list->CopyBufferRegion(raster->constants.Get(), cursor * 4, source, native.constants - base + cursor * 4, bytes - cursor * 4);
-	std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-	list->ResourceBarrier(1, &barrier);
-
+	raster->source_offset = native.constants - base;
+	raster->constant_bytes = bytes;
+	raster->layout = *layout;
 	raster->positions = positions;
 	raster->heap = table.heap;
 	raster->native = native;
@@ -1136,8 +1167,8 @@ bool SkinRaster::BindPose(ID3D12Device *device, const SkinnedMesh *pose, const S
 	valid = valid && (!channels.ptr || have_channels) && (!colors.ptr || format.colors);
 	const bool keep_attributes = valid || !pose || pose->weights->CompactIndices().empty();
 	selection = valid ? pose->weights : nullptr;
-	current = valid ? pose->Resource() : nullptr;
-	previous = valid ? previous_pose->Resource() : nullptr;
+	current = valid ? pose->output : nullptr;
+	previous = valid ? previous_pose->output : nullptr;
 	auto bind = [&](D3D12_CPU_DESCRIPTOR_HANDLE handle, const VertexStream *stream, DXGI_FORMAT format,
 			UINT stride, UINT elements) {
 		auto *buffer = stream ? stream->buffer.Get() : nullptr;
@@ -1149,8 +1180,8 @@ bool SkinRaster::BindPose(ID3D12Device *device, const SkinnedMesh *pose, const S
 	if (colors.ptr)
 		bind(colors, keep_attributes && format.colors ? &*attributes.rgba8 : nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, 4, count);
 	if (xyz.ptr)
-		raster_view(device, xyz, previous.Get(), DXGI_FORMAT_R32_FLOAT, 0, count * 3);
-	raster_view(device, vectors, current.Get(), DXGI_FORMAT_R16G16B16A16_SNORM,
+		raster_view(device, xyz, previous.get(), DXGI_FORMAT_R32_FLOAT, 0, count * 3);
+	raster_view(device, vectors, current.get(), DXGI_FORMAT_R16G16B16A16_SNORM,
 		valid ? pose->vector_offset / 8 : 0, count * 2);
 	for (UINT i = 0; i < sections.size(); ++i) {
 		if (!sections[i].limit)
@@ -1173,7 +1204,7 @@ bool SkinRaster::BindPose(ID3D12Device *device, const SkinnedMesh *pose, const S
 bool SkinRaster::Record(ID3D12GraphicsCommandList *list, const SkinGuard &guard, UINT section,
 		const PixelTable *material) const
 {
-	if (guard.arguments != arguments || section >= guard.windows.size() || guard.windows.size() != sections.size())
+	if (&guard.raster != this || section >= guard.windows.size() || guard.windows.size() != sections.size())
 		return false;
 	const auto &window = guard.windows[section];
 	if (guard.view.BufferLocation != native.indices.BufferLocation || guard.view.Format != native.indices.Format ||
@@ -1182,13 +1213,13 @@ bool SkinRaster::Record(ID3D12GraphicsCommandList *list, const SkinGuard &guard,
 			window.positions.SizeInBytes != native.positions.SizeInBytes ||
 			window.positions.StrideInBytes != native.positions.StrideInBytes)
 		return false;
-	list->SetPredication(guard.predicate.Get(), 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+	list->SetPredication(guard.predicate.get(), 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
 	list->DrawIndexedInstanced(window.index_count, 1, window.first_index, window.base_vertex, 0);
 	const auto [offset, limit] = sections[section];
 	if (limit) {
-		list->SetPredication(guard.predicate.Get(), 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+		list->SetPredication(guard.predicate.get(), 0, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
 		list->SetGraphicsRootDescriptorTable(table_parameter, replacement);
-		list->SetGraphicsRootConstantBufferView(cb_parameter, constants->GetGPUVirtualAddress());
+		list->SetGraphicsRootConstantBufferView(cb_parameter, guard.predicate->GetGPUVirtualAddress() + constants_offset);
 		const UINT64 start = offset + sizeof(UINT64);
 		if (material && material->replacements.size() > 1) {
 			for (UINT i = 0; i < material->replacements.size();) {
@@ -1198,13 +1229,13 @@ bool SkinRaster::Record(ID3D12GraphicsCommandList *list, const SkinGuard &guard,
 					++end;
 				list->SetGraphicsRootDescriptorTable(material->parameter, table);
 				// Material groups are fixed at recording, but BindHidden can zero the entire section on replay.
-				list->ExecuteIndirect(signature.Get(), end - i, arguments.Get(), start + i * sizeof(RasterDraw), arguments.Get(), offset);
+				list->ExecuteIndirect(signature.Get(), end - i, arguments.get(), start + i * sizeof(RasterDraw), arguments.get(), offset);
 				i = end;
 			}
 		} else {
 			if (material)
 				list->SetGraphicsRootDescriptorTable(material->parameter, material->replacements.front());
-			list->ExecuteIndirect(signature.Get(), limit, arguments.Get(), start, arguments.Get(), offset);
+			list->ExecuteIndirect(signature.Get(), limit, arguments.get(), start, arguments.get(), offset);
 		}
 		list->IASetVertexBuffers(0, 1, &native.positions);
 		list->IASetIndexBuffer(&native.indices);
@@ -1832,7 +1863,7 @@ void PrivateScene::Record(ID3D12GraphicsCommandList4 *list) const
 		UINT64(source_count) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
 	// Keep the decision with this TLAS even when a later pass reuses the predicate.
 	if (predicate)
-		list->CopyBufferRegion(rows.get(), guard_offset, predicate.Get(), 0, sizeof(UINT64));
+		list->CopyBufferRegion(rows.get(), guard_offset, predicate.get(), 0, sizeof(UINT64));
 	auto transition = [&](D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
 		D3D12_RESOURCE_BARRIER barrier = {};
 		barrier.Transition = {rows.get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};

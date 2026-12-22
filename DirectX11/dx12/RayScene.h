@@ -28,15 +28,30 @@ struct ScenePool {
 		Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
 		Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> list;
 	};
+	struct CommandCache {
+		std::array<Commands, 4> entries;
+		size_t available = 0;
+	};
+	struct Readback;
 	std::mutex lock;
-	std::array<Commands, 4> direct;
-	size_t available = 0;
+	CommandCache direct, compute;
+	struct ReadbackCache {
+		UINT64 capacity;
+		size_t limit;
+		std::vector<std::shared_ptr<Readback>> idle;
+	};
+	ReadbackCache small_readbacks{65536, 32}, large_readbacks{(2 << 20) + 65536, 2};
+	ReadbackCache &Readbacks(UINT64 bytes)
+	{
+		return bytes <= small_readbacks.capacity ? small_readbacks : large_readbacks;
+	}
 	std::list<Buffer> idle;
 	std::multimap<Key, std::list<Buffer>::iterator> free;
 	UINT64 bytes = 0;
 	void Recycle(Buffer buffer);
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> patch;
+	Microsoft::WRL::ComPtr<ID3D12CommandSignature> raster_signature;
 	std::shared_ptr<GeometryCopyProgram> geometry_copy;
 };
 
@@ -208,13 +223,12 @@ public:
 
 class SkinnedMesh {
 	friend class SkinRaster;
-	using Buffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
 	std::shared_ptr<SkinProgram> program;
 	std::shared_ptr<const SkinWeights> weights;
 	SkinStreams streams;
-	Buffer palette, output;
+	std::shared_ptr<ID3D12Resource> palette, output;
 	struct Copy {
-		Buffer source;
+		Microsoft::WRL::ComPtr<ID3D12Resource> source;
 		UINT64 offset;
 		UINT destination, bytes;
 	};
@@ -223,7 +237,9 @@ class SkinnedMesh {
 	float scale;
 	SkinnedMesh() = default;
 public:
-	static std::unique_ptr<SkinnedMesh> Prepare(ID3D12Device5 *device, std::shared_ptr<SkinProgram> program,
+	static std::shared_ptr<ID3D12Resource> UploadPalette(const SceneDevice &context,
+		std::span<const std::byte> bytes, UINT64 &budget);
+	static std::unique_ptr<SkinnedMesh> Prepare(const SceneDevice &context, std::shared_ptr<SkinProgram> program,
 		std::shared_ptr<const SkinWeights> weights, const SkinStreams &streams,
 		std::span<const PaletteWindow> windows, float scale, UINT64 &budget);
 
@@ -231,7 +247,7 @@ public:
 	// Palette windows must be copy-readable. Serialize replays and consume
 	// only vertices from the validated selection.
 	void Record(ID3D12GraphicsCommandList *list) const;
-	ID3D12Resource *Resource() const { return output.Get(); }
+	ID3D12Resource *Resource() const { return output.get(); }
 	const std::optional<VertexStream> &Deltas() const { return streams.deltas; }
 	D3D12_VERTEX_BUFFER_VIEW Positions() const;
 	D3D12_VERTEX_BUFFER_VIEW Vectors() const;
@@ -278,12 +294,15 @@ class SkinRaster;
 class SkinGuard {
 	friend class SkinRaster;
 	friend class PrivateScene;
-	Microsoft::WRL::ComPtr<ID3D12Resource> indices, predicate, arguments;
+	Microsoft::WRL::ComPtr<ID3D12Resource> indices;
+	const SkinRaster &raster;
+	std::shared_ptr<ID3D12Resource> predicate;
 	D3D12_INDEX_BUFFER_VIEW view;
 	std::vector<SkinWindow> windows;
-	SkinGuard() = default;
+	explicit SkinGuard(const SkinRaster &raster) : raster(raster) {}
 public:
-	static std::unique_ptr<SkinGuard> Prepare(ID3D12Device5 *device, ID3D12Resource *indices,
+	// The raster owns the upload and must outlive its guards.
+	static std::unique_ptr<SkinGuard> Prepare(const SceneDevice &context, ID3D12Resource *indices,
 		const D3D12_INDEX_BUFFER_VIEW &view, std::span<const SkinWindow> windows, const SkinRaster &raster, UINT64 &budget);
 	// Record once before the dependent passes on each replay. Keep the index
 	// range shader-readable and unchanged until all guarded draws finish.
@@ -333,23 +352,31 @@ class SkinRaster {
 	std::vector<Section> sections;
 	VertexStream positions;
 	std::shared_ptr<const SkinWeights> selection;
-	Microsoft::WRL::ComPtr<ID3D12Resource> current, previous, source, arguments, constants;
+	std::shared_ptr<ID3D12Resource> current, previous;
+	Microsoft::WRL::ComPtr<ID3D12Resource> source;
+	std::shared_ptr<ID3D12Resource> arguments;
+	RasterLayout layout;
+	UINT64 source_offset;
+	UINT constant_bytes;
 	Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
 	Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap;
 	D3D12_CPU_DESCRIPTOR_HANDLE xyz{}, vectors, channels{}, colors{};
 	DXGI_FORMAT channel_format = DXGI_FORMAT_UNKNOWN;
 	UINT channel_bytes = 0, width = 0;
-	BYTE *mapped;
+	BYTE *mapped = nullptr;
 	RasterBindings native;
 	D3D12_GPU_DESCRIPTOR_HANDLE replacement;
 	UINT table_parameter, cb_parameter;
 	SkinRaster() = default;
+	SkinRaster(const SkinRaster &) = delete;
+	SkinRaster &operator=(const SkinRaster &) = delete;
 public:
+	~SkinRaster();
 	// Reserve the complete VS table in the active heap and populate unrelated
 	// descriptors. The reflected CB range must be copy-readable through the draws.
 	// Each section needs room for its largest compatible selection, including
 	// sections hidden at recording time that may become visible on replay.
-	static std::unique_ptr<SkinRaster> Prepare(ID3D12Device5 *device, ID3D12GraphicsCommandList *list,
+	static std::unique_ptr<SkinRaster> Prepare(const SceneDevice &context,
 		const VertexStream &positions, std::span<const UINT> run_limits, const DxilVertexFetch &fetch, RasterFormat format,
 		ID3D12Resource *source, UINT bytes, const RasterTable &table, const RasterBindings &native, UINT64 &budget, const char **failure = nullptr);
 	// Refresh before submission after prior GPU use retires. Missing or
@@ -535,8 +562,8 @@ class PrivateScene : public AccelerationStructure {
 	using Buffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
 	Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> patch;
-	Buffer source, predicate;
-	std::shared_ptr<ID3D12Resource> snapshot, rows, top, patches;
+	Buffer source;
+	std::shared_ptr<ID3D12Resource> predicate, snapshot, rows, top, patches;
 	std::unique_ptr<BottomLevel> combined;
 	struct PatchedRow {
 		UINT row, geometries;

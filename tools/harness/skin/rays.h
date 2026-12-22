@@ -539,7 +539,7 @@ struct PaletteProbe {
 		auto remaining = budget;
 		const UINT limits[] = {1, 0, 1};
 		auto prepare = [&](const RasterStreams &streams, const RasterTable &layout) {
-			return SkinRaster::Prepare(dxr, list, positions, limits, fetch, RasterFormat::From(streams, count),
+			return SkinRaster::Prepare(dxr, positions, limits, fetch, RasterFormat::From(streams, count),
 				attributes.Get(), sizeof(words), layout, native, budget);
 		};
 		if (prepare(streams_in, overlap) || prepare(truncated, table) || prepare(short_colors, table) ||

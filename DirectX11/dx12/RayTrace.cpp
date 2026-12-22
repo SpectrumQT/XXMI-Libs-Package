@@ -17,6 +17,7 @@
 #include "../../ThirdPartyLibs/nlohmann/json.hpp"
 #include "../ResourceHash.h"
 #include "../globals.h"
+#include "../profiling.h"
 #include "Dx12CommandList.h"
 #include "Dx12Device.h"
 #include "DrawPath.h"
@@ -652,6 +653,7 @@ static void raster_inputs(json *event, Dx12GraphicsCommandList *list, DrawCallIn
 	auto *shader = pipeline ? pipeline->shaders[DX12_STAGE_VS] : nullptr;
 	if (!shader || (!event && !shader->vertex_fetch))
 		return;
+	Profiling::Spike::Scope spike(Profiling::Spike::DX12_RASTER_INPUTS);
 	auto *inputs = event ? &(*event)["raster_inputs"] : nullptr;
 	const char *failure = dx12_track_ray_meshes && shader->reflected && shader->vertex_fetch ?
 		vertex_fetch(inputs, list, *shader) : "vertex_reflection";
@@ -1385,6 +1387,13 @@ struct RaygenScene {
 
 using RaygenScenes = std::map<std::string, RaygenScene>;
 
+struct Dx12Ray::ScenePool::Readback {
+	Dx12ReadbackRing ring;
+	ComPtr<ID3D12Fence> fence;
+	UINT64 last = 0;
+	~Readback() { ring.Release(); }
+};
+
 struct Dx12RaySamples {
 	enum class Kind { Instances, Raygen, Hits, Arguments, Table, Groups, Constants, Indices, Mesh, Selector, Material,
 		RasterDecision, DispatchDecision };
@@ -1398,8 +1407,9 @@ struct Dx12RaySamples {
 		UINT64 resource = 0;
 		const BYTE *tables = nullptr;
 	};
-	Dx12ReadbackRing ring;
-	ComPtr<ID3D12Fence> fence;
+	std::shared_ptr<Dx12Ray::ScenePool::Readback> readback;
+	std::weak_ptr<Dx12Ray::ScenePool> owner;
+	Dx12ReadbackRing &ring;
 	std::vector<Sample> reads;
 	struct UploadSelector {
 		UINT slot, stride;
@@ -1424,7 +1434,7 @@ struct Dx12RaySamples {
 	std::vector<Dx12Ray::Scene> scenes;
 	Dx12Ray::GeometryHistory::Snapshots layouts;
 	std::vector<std::shared_ptr<Dx12Ray::SceneStorage>> storage;
-	UINT64 generation = 0;
+	UINT64 generation;
 	UINT64 record = 0, order = 0;
 	UINT index = 0, submitted_frame = 0;
 	const char *raster_rejection = nullptr;
@@ -1461,6 +1471,11 @@ struct Dx12RaySamples {
 		return bounds(reinterpret_cast<const UINT*>(data));
 	}
 
+	Dx12RaySamples(std::shared_ptr<Dx12Ray::ScenePool::Readback> storage, const std::shared_ptr<Dx12Ray::ScenePool> &pool)
+		: readback(std::move(storage)), owner(pool), ring(readback->ring), generation(readback->last) {}
+
+	bool FirstSubmission() const { return generation == readback->last + 1; }
+
 	~Dx12RaySamples()
 	{
 		for (auto &page : table_pages)
@@ -1468,7 +1483,15 @@ struct Dx12RaySamples {
 		allocated -= ring.size + table_bytes;
 		if (index_bounds)
 			allocated -= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-		ring.Release();
+		if (auto pool = owner.lock(); pool && !pending && generation < UINT64_MAX - 1) {
+			ring.head = 0;
+			ring.starts.clear();
+			readback->last = generation;
+			std::lock_guard guard(pool->lock);
+			auto &cache = pool->Readbacks(ring.size);
+			if (cache.idle.size() < cache.limit)
+				cache.idle.push_back(std::move(readback));
+		}
 	}
 };
 
@@ -1479,30 +1502,43 @@ static const char *reserve_sample(Dx12GraphicsCommandList *list, Dx12RaySamples:
 {
 	auto &samples = list->mRays.samples;
 	if (!samples) {
-		UINT64 capacity = kind == Dx12RaySamples::Kind::Instances || kind == Dx12RaySamples::Kind::Arguments ||
-			kind == Dx12RaySamples::Kind::Constants || kind == Dx12RaySamples::Kind::Indices || bytes > 65536 ?
-			(2 << 20) + 65536 : 65536;
+		const auto context = list->mDevice->RayScene();
+		const bool large = kind == Dx12RaySamples::Kind::Instances || kind == Dx12RaySamples::Kind::Arguments ||
+			kind == Dx12RaySamples::Kind::Constants || kind == Dx12RaySamples::Kind::Indices;
+		auto &cache = large ? context.pool->large_readbacks : context.pool->Readbacks(bytes);
+		const UINT64 capacity = cache.capacity;
 		if (allocated.fetch_add(capacity) + capacity > (32 << 20)) {
 			allocated -= capacity;
 			return "budget";
 		}
-		auto batch = std::make_shared<Dx12RaySamples>();
-		auto *device = list->mDevice->mOrig;
-		if (!batch->ring.Create(device, capacity)) {
-			allocated -= capacity;
-			return "readback";
+		std::shared_ptr<Dx12Ray::ScenePool::Readback> readback;
+		{
+			std::lock_guard guard(context.pool->lock);
+			if (!cache.idle.empty()) {
+				readback = std::move(cache.idle.back());
+				cache.idle.pop_back();
+			}
 		}
-		if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&batch->fence))))
-			return "fence";
-		samples = std::move(batch);
+		if (!readback) {
+			readback = std::make_shared<Dx12Ray::ScenePool::Readback>();
+			if (!readback->ring.Create(context.device, capacity)) {
+				allocated -= capacity;
+				return "readback";
+			}
+			if (FAILED(context.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&readback->fence)))) {
+				allocated -= capacity;
+				return "fence";
+			}
+		}
+		samples = std::make_shared<Dx12RaySamples>(std::move(readback), context.pool);
 	}
 	return samples->ring.Alloc(bytes, dst) ? nullptr : "full";
 }
 
-static Dx12Ray::DecisionReadback sample_decision(Dx12GraphicsCommandList *list, Dx12RaySamples::Kind kind, UINT ordinal)
+static Dx12Ray::DecisionReadback sample_decision(Dx12GraphicsCommandList *list, Dx12RaySamples::Kind kind,
+		UINT ordinal, bool feedback = false)
 {
 	UINT64 offset;
-	const bool feedback = kind == Dx12RaySamples::Kind::RasterDecision && (ray_registration || Dx12RasterLog::enabled);
 	if ((!feedback && (!trace_enabled || trace_bytes >= trace_limit)) ||
 			reserve_sample(list, kind, sizeof(UINT64), &offset))
 		return {};
@@ -2528,6 +2564,23 @@ static std::shared_ptr<const SkinSource> upload_skin_source(Dx12Device *proxy, c
 	return source;
 }
 
+// Bound the number of snapshots sharing one process-wide barrier so writers can resume between batches.
+class DescriptorSnapshotBatch {
+	std::unique_lock<Dx12Ray::DescriptorLock> lock;
+	UINT remaining = 0;
+public:
+	void Next(Dx12Device *device)
+	{
+		auto &descriptors = device->mRayDescriptors;
+		if (!remaining || lock.mutex() != &descriptors) {
+			lock = {};
+			lock = std::unique_lock(descriptors);
+			remaining = 32;
+		}
+		--remaining;
+	}
+};
+
 class Dx12RasterPin final : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
 public:
 	std::shared_ptr<const SkinSource> source;
@@ -2724,12 +2777,10 @@ public:
 	}
 	~Dx12RasterPin() { mesh_bytes -= bytes; }
 
-	void Reset(Dx12DescriptorHeap *heap)
+	void CopyDescriptors(Dx12DescriptorHeap *heap, DescriptorSnapshotBatch &batch)
 	{
 		auto *device = heap->mDevice->mOrig;
-		raster->BindPose(device, nullptr, nullptr);
-		full_attributes.reset();
-		std::unique_lock snapshot(heap->mDevice->mRayDescriptors);
+		batch.Next(heap->mDevice);
 		if (pixel_count) {
 			const auto base = pixel_source;
 			const bool filters_valid = std::ranges::all_of(filter_sources, [&](const auto &input) { return input.Matches(heap, base); });
@@ -2780,6 +2831,7 @@ bool Dx12RayRecording::DrawRaster(Dx12GraphicsCommandList *list, UINT count, UIN
 	};
 	if (!ray_raster || fetch.requests.empty())
 		return reject("raster_disabled");
+	Profiling::Spike::Scope spike(Profiling::Spike::DX12_RASTER_DRAW);
 	if (pipeline)
 		return reject("ray_pipeline");
 	if (list->mInRenderPass || list->mBundle || list->mDevice->mVersion < 5)
@@ -2934,21 +2986,23 @@ bool Dx12RayRecording::DrawRaster(Dx12GraphicsCommandList *list, UINT count, UIN
 	const RasterTable table{heap->mOrig, slot, ranges, fetch.table_parameter, fetch.cb_parameter};
 	const UINT64 remaining = available_mesh_bytes();
 	UINT64 budget = remaining;
-	pin->raster = SkinRaster::Prepare(device, list->mOrig, pin->source->streams.positions, {&limit, 1},
+	const auto context = list->mDevice->RayScene();
+	pin->raster = SkinRaster::Prepare(context, pin->source->streams.positions, {&limit, 1},
 		*fetch.layout, pin->source->format, constants, fetch.cb_bytes, table, native, budget,
 		fetch.diagnostic ? &fetch.diagnostic->fallback : nullptr);
 	if (!pin->raster)
 		return reject("raster_layout");
 	const SkinWindow window{start, count, 0, 0, fetch.native_vertices, native.positions};
-	pin->guard = SkinGuard::Prepare(device, indices, view, {&window, 1}, *pin->raster, budget);
+	pin->guard = SkinGuard::Prepare(context, indices, view, {&window, 1}, *pin->raster, budget);
 	pin->bytes = remaining - budget;
 	mesh_bytes += pin->bytes;
 	if (!pin->guard)
 		return reject("index_guard");
-	const auto decision = sample_decision(list, Dx12RaySamples::Kind::RasterDecision, ordinal);
+	const bool detect = ray_registration && detects_object;
+	const auto decision = sample_decision(list, Dx12RaySamples::Kind::RasterDecision, ordinal, detect || fetch.diagnostic);
 	if (fetch.diagnostic && decision.buffer)
 		fetch.diagnostic->decision = decision.offset;
-	if (ray_registration && detects_object && decision.buffer)
+	if (detect && decision.buffer)
 		pin->detection_offset = decision.offset;
 	pin->guard->Record(list->mOrig, *pin->source->bounds, true, decision);
 	// The guard changes the compute pipeline. Both draw alternatives must
@@ -4134,10 +4188,12 @@ static void finish_diagnostics(Dx12RaySamples &samples, bool completed)
 
 static bool collect(Dx12RaySamples &samples)
 {
-	UINT64 completed = samples.fence->GetCompletedValue();
+	UINT64 completed = samples.readback->fence->GetCompletedValue();
 	if (completed < samples.generation)
 		return false;
 	samples.pending = false;
+	if (completed == UINT64_MAX)
+		samples.owner.reset();
 	finish_diagnostics(samples, completed != UINT64_MAX);
 	// Present can retire the readback before the next registration attempt.
 	for (auto &weak : samples.deferred_checks)
@@ -4351,12 +4407,12 @@ static constexpr UINT64 pose_capacity = in_flight_scenes * pose_limit;
 static std::atomic<UINT64> pose_budget{pose_capacity};
 
 struct Dx12SkinBatch::Palette {
-	ComPtr<ID3D12Resource> upload;
+	std::shared_ptr<ID3D12Resource> upload;
 	std::vector<Dx12Ray::PaletteWindow> windows;
 	UINT64 bytes;
 	~Palette()
 	{
-		upload.Reset();
+		upload.reset();
 		pose_budget += bytes;
 	}
 };
@@ -4446,14 +4502,24 @@ void Dx12RayRecording::PrepareReplay()
 	if (ray_call)
 		ray_call->dispatch->Reset();
 	position_writes.clear();
-	for (auto &fetch : vertex_fetches) {
-		if (fetch.diagnostic)
-			fetch.diagnostic->binding = {};
-		if (fetch.raster) {
+	if (submissions) {
+		for (auto &fetch : vertex_fetches) {
+			if (fetch.diagnostic)
+				fetch.diagnostic->binding = {};
+			auto *pin = fetch.raster;
+			if (!pin)
+				continue;
 			fetch.indices_readable = true;
-			fetch.raster->enabled = false;
-			fetch.raster->Reset(static_cast<Dx12DescriptorHeap*>(fetch.heap.Get()));
+			pin->enabled = false;
+			pin->raster->BindPose(pin->source->device->mOrig, nullptr, nullptr);
+			pin->full_attributes.reset();
 		}
+	}
+	{
+		DescriptorSnapshotBatch batch;
+		for (auto &fetch : vertex_fetches)
+			if (fetch.raster)
+				fetch.raster->CopyDescriptors(static_cast<Dx12DescriptorHeap*>(fetch.heap.Get()), batch);
 	}
 	for (auto &build : cache_builds) {
 		build.windows.clear();
@@ -4484,8 +4550,13 @@ void Dx12RayRecording::PrepareReplay()
 	if (samples) {
 		std::lock_guard lock(pending_lock);
 		samples->deferred_checks.clear();
-		if (samples->pending && collect(*samples))
-			std::erase(pending, samples);
+		if (samples->pending) {
+			if (collect(*samples))
+				std::erase(pending, samples);
+			else
+				// Overlapping replays can signal out of order on different queues.
+				samples->owner.reset();
+		}
 		finish_diagnostics(*samples, false);
 		samples->raster_rejection = nullptr;
 		samples->hit_objects = samples->hit_draws = samples->paired_streams = 0;
@@ -4497,13 +4568,29 @@ void Dx12RayRecording::PrepareReplay()
 }
 
 class SubmittedCommands : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+	std::weak_ptr<Dx12Ray::ScenePool> owner;
 public:
 	Dx12Ray::ScenePool::Commands recording;
 	UINT64 bytes = 0;
-	bool Begin(ID3D12Device5 *device, D3D12_COMMAND_LIST_TYPE type)
+	bool Begin(const Dx12Ray::SceneDevice &context, D3D12_COMMAND_LIST_TYPE type)
 	{
-		return SUCCEEDED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&recording.allocator))) &&
-			SUCCEEDED(device->CreateCommandList(0, type, recording.allocator.Get(), nullptr, IID_PPV_ARGS(&recording.list)));
+		{
+			std::lock_guard guard(context.pool->lock);
+			auto &cache = type == D3D12_COMMAND_LIST_TYPE_DIRECT ? context.pool->direct : context.pool->compute;
+			if (cache.available)
+				recording = std::move(cache.entries[--cache.available]);
+		}
+		if (recording.list)
+			return SUCCEEDED(recording.allocator->Reset()) && SUCCEEDED(recording.list->Reset(recording.allocator.Get(), nullptr));
+		return SUCCEEDED(context.device->CreateCommandAllocator(type, IID_PPV_ARGS(&recording.allocator))) &&
+			SUCCEEDED(context.device->CreateCommandList(0, type, recording.allocator.Get(), nullptr, IID_PPV_ARGS(&recording.list)));
+	}
+	bool Close(const Dx12Ray::SceneDevice &context)
+	{
+		if (FAILED(recording.list->Close()))
+			return false;
+		owner = context.pool;
+		return true;
 	}
 	bool Reserve(UINT64 required)
 	{
@@ -4514,6 +4601,12 @@ public:
 	}
 	virtual ~SubmittedCommands()
 	{
+		if (auto pool = owner.lock()) {
+			auto &cache = recording.list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT ? pool->direct : pool->compute;
+			std::lock_guard guard(pool->lock);
+			if (cache.available < cache.entries.size())
+				cache.entries[cache.available++] = std::move(recording);
+		}
 		if (bytes)
 			submission_budget += bytes;
 	}
@@ -4526,26 +4619,7 @@ public:
 };
 
 class SubmittedScenePin final : public SubmittedCommands {
-	std::weak_ptr<Dx12Ray::ScenePool> owner;
 public:
-	bool BeginScene(const Dx12Ray::SceneDevice &context)
-	{
-		{
-			std::lock_guard guard(context.pool->lock);
-			if (context.pool->available)
-				recording = std::move(context.pool->direct[--context.pool->available]);
-		}
-		if (!recording.list)
-			return Begin(context.device, D3D12_COMMAND_LIST_TYPE_DIRECT);
-		return SUCCEEDED(recording.allocator->Reset()) && SUCCEEDED(recording.list->Reset(recording.allocator.Get(), nullptr));
-	}
-	bool CloseScene(const Dx12Ray::SceneDevice &context)
-	{
-		if (FAILED(recording.list->Close()))
-			return false;
-		owner = context.pool;
-		return true;
-	}
 	Dx12Ray::SubmittedScene inputs;
 	std::vector<std::unique_ptr<Dx12Ray::BottomLevel>> visibility_levels, draw_levels;
 	std::unique_ptr<Dx12Ray::PrivateScene> scene, hit_scene, material_scene, draw_scene;
@@ -4563,12 +4637,6 @@ public:
 	}
 	~SubmittedScenePin()
 	{
-		draw_commands.Reset();
-		if (auto pool = owner.lock()) {
-			std::lock_guard guard(pool->lock);
-			if (pool->available < pool->direct.size())
-				pool->direct[pool->available++] = std::move(recording);
-		}
 		draw_scene.reset();
 		material_scene.reset();
 		hit_scene.reset();
@@ -4742,7 +4810,7 @@ static ComPtr<SubmittedScenePin> prepare_submission(Dx12Device *device, UINT64 a
 	UINT64 budget = remaining;
 	auto *orig = device->mOrig;
 	const auto context = device->RayScene();
-	if (!pin->BeginScene(context))
+	if (!pin->Begin(context, D3D12_COMMAND_LIST_TYPE_DIRECT))
 		return {};
 	// Status-only opaque queries ignore hit table contributions. A lone
 	// multi-geometry object also needs its native-layout material fallback.
@@ -4756,7 +4824,7 @@ static ComPtr<SubmittedScenePin> prepare_submission(Dx12Device *device, UINT64 a
 	if (share) {
 		prepare_hit_geometry(context, *pin.Get(), false, consumer.queue);
 		if (pin->draw_scene) {
-			if (!pin->CloseScene(context))
+			if (!pin->Close(context))
 				return {};
 			commands = pin->recording.list.Get();
 			return pin;
@@ -4858,10 +4926,10 @@ static ComPtr<SubmittedScenePin> prepare_submission(Dx12Device *device, UINT64 a
 	}
 	if (draw_tables)
 		prepare_hit_geometry(context, *pin.Get(), false, consumer.queue);
-	if (samples && samples->material_offset && samples->generation == 1 && ray_materials)
+	if (samples && samples->material_offset && samples->FirstSubmission() && ray_materials)
 		pin->probe = Dx12Ray::MaterialProbe::Record(orig, pin->recording.list.Get(), *pin->scene,
 			samples->ring.resource, *samples->material_offset, budget);
-	if (!pin->CloseScene(context) || !pin->Reserve(remaining - budget))
+	if (!pin->Close(context) || !pin->Reserve(remaining - budget))
 		return {};
 	commands = pin->recording.list.Get();
 	return pin;
@@ -5045,9 +5113,9 @@ ID3D12CommandList *Dx12SkinBatch::Prepare(Dx12Device *device, ID3D12CommandQueue
 	const auto type = queue->GetDesc().Type;
 	if (type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COMPUTE)
 		return nullptr;
-	auto *orig = device->mOrig;
+	const auto context = device->RayScene();
 	auto pin = Microsoft::WRL::Make<SubmittedSkinPin>();
-	if (!pin || !pin->Begin(orig, type))
+	if (!pin || !pin->Begin(context, type))
 		return nullptr;
 	auto *list = pin->recording.list.Get();
 	pin->poses.reserve(jobs.size());
@@ -5062,22 +5130,22 @@ ID3D12CommandList *Dx12SkinBatch::Prepare(Dx12Device *device, ID3D12CommandQueue
 				build->pose_budget = capacity;
 			}
 		};
-		std::optional<VertexStream> upload;
+		std::shared_ptr<ID3D12Resource> upload;
 		if (!job.retained) {
-			upload = VertexStream::Upload(orig, std::as_bytes(std::span(job.palette)), matrix_bytes, space);
+			upload = SkinnedMesh::UploadPalette(context, std::as_bytes(std::span(job.palette)), space);
 			if (!upload) {
 				failure("palette_upload");
 				continue;
 			}
 			for (auto &window : job.windows)
-				window.buffer = upload->buffer.Get();
+				window.buffer = upload.get();
 		}
 		const UINT64 upload_bytes = capacity - space;
 		const auto &windows = job.retained ? job.retained->windows : job.windows;
 		auto streams = skin.source->streams;
 		if (job.deltas)
 			streams.deltas = *job.deltas;
-		auto pose = SkinnedMesh::Prepare(orig, skin.source->program, skin.weights, streams, windows, 1.0f, space);
+		auto pose = SkinnedMesh::Prepare(context, skin.source->program, skin.weights, streams, windows, 1.0f, space);
 		if (!pose || !reserve_bytes(pose_budget, capacity - space)) {
 			const UINT64 output = UINT64(skin.weights->OutputCount()) * (streams.vectors ? 28 : 12);
 			failure(!pose && output > space ? "pose_output_budget" : !pose ? "pose_prepare" : "pose_pool");
@@ -5090,10 +5158,10 @@ ID3D12CommandList *Dx12SkinBatch::Prepare(Dx12Device *device, ID3D12CommandQueue
 		result->sections = std::move(job.sections);
 		if (job.retained) {
 			result->palette = job.retained;
-		} else if (ray_raster) {
+		} else {
 			// Refreshes share this immutable upload. Charge it until the last pose retires.
 			auto palette = std::make_shared<Palette>();
-			palette->upload = std::move(upload->buffer);
+			palette->upload = std::move(upload);
 			palette->windows = std::move(job.windows);
 			palette->bytes = upload_bytes;
 			result->bytes -= upload_bytes;
@@ -5126,8 +5194,8 @@ ID3D12CommandList *Dx12SkinBatch::Prepare(Dx12Device *device, ID3D12CommandQueue
 		const UINT64 capacity_left = (std::min)(budget, submission_budget.load());
 		UINT64 available = capacity_left;
 		const auto *previous = pin->measurements.empty() ? nullptr : pin->measurements.back().get();
-		auto bottom = BottomLevel::Prepare(device->RayScene(), {}, parts, available, previous);
-		if (!bottom || !bottom->EnableSizeQuery(orig, available) || !pin->Reserve(capacity_left - available))
+		auto bottom = BottomLevel::Prepare(context, {}, parts, available, previous);
+		if (!bottom || !bottom->EnableSizeQuery(context.device, available) || !pin->Reserve(capacity_left - available))
 			continue;
 		auto *readback = job.samples->ring.resource;
 		bottom->Record(list, readback, read_offset);
@@ -5147,7 +5215,7 @@ ID3D12CommandList *Dx12SkinBatch::Prepare(Dx12Device *device, ID3D12CommandQueue
 			read.builds.push_back(build->ordinal);
 		budget = available;
 	}
-	if (FAILED(list->Close())) {
+	if (!pin->Close(context)) {
 		for (auto &job : jobs)
 			if (job.samples)
 				job.samples->poses.clear();
@@ -5338,7 +5406,7 @@ static json submitted_skin(const Dx12RayRecording &record, Dx12RayRecording::Cac
 	if (capture)
 		result["projected_palette"] = {{"source", source}, {"slices", std::move(slices)}};
 	if (build.skin && std::ranges::any_of(plan->writers, [&](UINT i) { return record.cache_dispatches[i].deformation.has_value(); })) {
-		const bool stale = (record.samples && record.samples->generation != 1) || record.first_frame != dx12_frame;
+		const bool stale = (record.samples && !record.samples->FirstSubmission()) || record.first_frame != dx12_frame;
 		for (UINT i : plan->writers) {
 			const auto &dispatch = record.cache_dispatches[i];
 			if (!dispatch.layout->extra)
@@ -5587,8 +5655,9 @@ bool Dx12RayCall::BindMaterials(const Dx12RaySamples::RayUpload &upload, const S
 		// Assign each possible table to its first matching SRV. All overlapping
 		// starts in that window can use the same private copy.
 		UINT next = 0;
+		DescriptorSnapshotBatch batch;
 		for (auto it = textures.begin(); it != textures.end(); ++it) {
-			std::unique_lock snapshot(views->mDevice->mRayDescriptors);
+			batch.Next(views->mDevice);
 			const UINT index = it->first;
 			UINT first = index, end = index + 1;
 			while (first > next && index - first + 1 < width && views->ReadSlot(views->mSlots + first - 1).kind == DX12_VIEW_SRV)
@@ -5695,8 +5764,9 @@ bool Dx12RayCall::BindGeometry(const Dx12RaySamples::RayUpload &upload, const Su
 		counts.push_back(slots);
 		all.resize(all.size() + slots);
 		auto edits = std::span(all).last(slots);
+		DescriptorSnapshotBatch batch;
 		for (UINT index : indices.at(input.indices.resource)) {
-			std::unique_lock snapshot(views->mDevice->mRayDescriptors);
+			batch.Next(views->mDevice);
 			const auto ib = views->ReadSlot(views->mSlots + index);
 			Dx12ResourceInfo info;
 			if (!ib.IsRawBuffer() || UINT64(ib.size) * 4 < input.IndexBytes() || !Dx12GetResourceInfo(ib.resource, &info) ||
@@ -6231,7 +6301,7 @@ static Dx12Ray::SkinIndexCheck::Status check_indices(const std::shared_ptr<const
 		return check->status;
 	if (!data || !data->pending)
 		return Status::Replayed;
-	const auto completed = data->fence->GetCompletedValue();
+	const auto completed = data->readback->fence->GetCompletedValue();
 	if (completed >= check->generation || check->generation == UINT64_MAX)
 		check->Complete(*data, completed);
 	else if (defer)
@@ -6537,6 +6607,7 @@ void Dx12RayRecording::ResolveRaster(Dx12Device *device, Dx12Ray::Location locat
 	using namespace Dx12Ray;
 	if (!id || (meshes.commands.empty() && !writes_changed) || (!track_skin_cache() && !dx12_sample_rays && vertex_fetches.empty()))
 		return;
+	Profiling::Spike::Scope spike(Profiling::Spike::DX12_RASTER_RESOLVE);
 	std::lock_guard lock(pending_lock);
 	if (cache_builds.empty() && !raster_history.contains(device) &&
 			std::ranges::none_of(vertex_fetches, &VertexFetch::raster))
@@ -6699,7 +6770,7 @@ void Dx12RayRecording::Submit(Dx12GraphicsCommandList *list, ID3D12CommandQueue 
 			samples->submitted_frame = dx12_frame;
 			samples->order = order;
 			samples->index = index;
-			if (samples->generation != UINT64_MAX && FAILED(queue->Signal(samples->fence.Get(), samples->generation))) {
+			if (samples->generation != UINT64_MAX && FAILED(queue->Signal(samples->readback->fence.Get(), samples->generation))) {
 				samples->generation = UINT64_MAX;
 				finish_diagnostics(*samples, false);
 			}

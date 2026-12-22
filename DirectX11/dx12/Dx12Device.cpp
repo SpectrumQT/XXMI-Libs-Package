@@ -377,7 +377,71 @@ static void mirror_descriptors(ID3D12Device *device, UINT dest_range_count, cons
 }
 #endif
 
-static std::shared_lock<std::shared_mutex> descriptor_write(Dx12Device *device,
+#if defined(_M_X64)
+unsigned Dx12Ray::DescriptorLock::WriterIndex()
+{
+	static std::atomic<bool> claimed[capacity]{};
+	struct Reservation {
+		unsigned index = 0;
+		Reservation()
+		{
+			while (index < capacity && claimed[index].exchange(true, std::memory_order_acquire))
+				++index;
+		}
+		~Reservation()
+		{
+			if (index < capacity)
+				claimed[index].store(false, std::memory_order_release);
+		}
+	};
+	static thread_local Reservation writer;
+	return writer.index;
+}
+
+// Locked instructions drain write-combined descriptor stores. Put the
+// store/load barrier on the much rarer snapshot path instead.
+void Dx12Ray::DescriptorLock::lock_shared()
+{
+	const auto index = WriterIndex();
+	if (index < capacity) {
+		writers[index].active.store(true, std::memory_order_release);
+		std::atomic_signal_fence(std::memory_order_seq_cst);
+		if (!snapshot.load(std::memory_order_acquire))
+			return;
+		writers[index].active.store(false, std::memory_order_release);
+	}
+	gate.lock_shared();
+}
+
+void Dx12Ray::DescriptorLock::unlock_shared()
+{
+	const auto index = WriterIndex();
+	if (index < capacity && writers[index].active.load(std::memory_order_relaxed))
+		writers[index].active.store(false, std::memory_order_release);
+	else
+		gate.unlock_shared();
+}
+
+void Dx12Ray::DescriptorLock::lock()
+{
+	gate.lock();
+	snapshot.store(true, std::memory_order_release);
+	// After the process-wide barrier each writer must either see the
+	// closed gate or have made its active flag visible to this thread.
+	FlushProcessWriteBuffers();
+	for (unsigned i = 0; i < capacity; ++i)
+		while (writers[i].active.load(std::memory_order_acquire))
+			SwitchToThread();
+}
+
+void Dx12Ray::DescriptorLock::unlock()
+{
+	snapshot.store(false, std::memory_order_release);
+	gate.unlock();
+}
+#endif
+
+static std::shared_lock<Dx12Ray::DescriptorLock> descriptor_write(Dx12Device *device,
 		std::span<const D3D12_CPU_DESCRIPTOR_HANDLE> destinations)
 {
 #ifdef _WIN64

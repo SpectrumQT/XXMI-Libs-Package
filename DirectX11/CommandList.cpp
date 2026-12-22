@@ -1434,7 +1434,6 @@ static bool ParseBlockGameInputMask(
 
 		if (!_wcsicmp(token.c_str(), L"NONE") || !_wcsicmp(token.c_str(), L"ALL"))
 		{
-			// NONE and ALL are standalone options, not combinable flags.
 			if (token_start != 0 || separator != wstring::npos)
 			{
 				LogOverlayW(LOG_WARNING, L"block_game_input options NONE and ALL must be used alone - [%ls] %ls = %ls\n", section, key, value.c_str());

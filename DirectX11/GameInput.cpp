@@ -236,7 +236,7 @@ LRESULT CALLBACK GameInputSubclassProc(HWND hWnd, UINT message, WPARAM wParam, L
 			return 0;
 	}
 
-	// Keep the normal system close shortcut (Alt+F4) available.
+	// Keep Alt+F4 available.
 	if (message == WM_SYSKEYDOWN && wParam == VK_F4)
 	{
 		forwarded_keys[VK_F4] = true;

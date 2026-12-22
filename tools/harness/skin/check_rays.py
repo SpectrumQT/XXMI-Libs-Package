@@ -501,7 +501,8 @@ dx12_match_registers = t0
 %zz_red = fmul float ${value}, 5.000000e-01\n
 ${head}%zz_red${tail}
 """)
-    animated = command in ("private_rays", "palette_rays")
+    split = command in ("private_rays", "palette_rays")
+    animated = split or mode == 77
     args = (f"frames={max(3, frames)}", "registration") if registration else (f"frames={frames}", *(probe or (command,)))
     if registration and "--automatic" in sys.argv:
         args += ("warmup_rays",)
@@ -602,6 +603,8 @@ dispatch = 1, 1, 1
         original = "0 0" if "late_scene" in probe else "1 0"
         redirected = "--visibility" in sys.argv and not {
             "partial_blas", "late_scene", "share_after_close", "overwrite_part", "indirect_overwrite"}.intersection(probe)
+        if mode == 77:
+            assert f"visibility moved bar: {int(redirected)} 0" in picture, picture
         if "trace_surface" in probe:
             surface = "0 2 1 3" if redirected and "--materials" in sys.argv else "1 0 1 0"
             assert f"indirect surface: {surface}, inline: {int(not redirected)}" in picture, picture
@@ -629,7 +632,7 @@ dispatch = 1, 1, 1
     assert expected in next(line for line in picture.splitlines() if "mod bar where it is in its file" in line)
     assert ("DRAWN" if animated else "empty") in next(
         line for line in picture.splitlines() if "mod bar where its compute shader moves it" in line)
-    if animated:
+    if split:
         registered = (registration and "--registration" in sys.argv and registration_result >= 0
                       and not short_indices and delayed_presents <= 2)
         assert ("empty" if registered else "DRAWN") in next(
@@ -649,6 +652,7 @@ dispatch = 1, 1, 1
 if "--runtime" in sys.argv:
     outputs = (trace, run / "dx12_raster.jsonl", run / "dx12_diagnostics")
     before = [p.stat().st_mtime_ns if p.exists() else None for p in outputs]
+    capture(77, "empty", probe=("visibility_rays", "multiple_rows"), frames=5)
     capture(73, "empty", "palette_rays", probe=("palette_rays", "visibility_rays", "visibility_table",
                                                "split_visibility", "joined_parts", "multiple_rows", "trace_surface"), frames=5)
     capture(67, "empty", "private_rays", pose=True, raster_pose=True, raster_guards=True)

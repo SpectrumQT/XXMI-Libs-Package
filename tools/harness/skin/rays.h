@@ -384,6 +384,7 @@ struct VisibilityProbe {
 		const auto *second = hits + bytes / sizeof(float);
 		printf("visibility square/bar: %.0f %.0f then %.0f %.0f, translated square: %.0f %.0f\n",
 			hits[0], hits[2], second[0], second[2], hits[6], second[6]);
+		printf("visibility moved bar: %.0f %.0f\n", hits[8], second[8]);
 		if (planes)
 			printf("visibility left cell: %.0f %.0f\n", hits[4], second[4]);
 		readback->Unmap(0, nullptr);

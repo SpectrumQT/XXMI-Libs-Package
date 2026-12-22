@@ -47,15 +47,18 @@
 # Mode 72 uses the same two index runs with opposite texture assignments in two slots.
 # Mode 73 rewrites one UAV texture between the two material runs.
 # Mode 74 uses the large replacement index count from a mixed four-slot BLAS.
+# Modes 76–79 select a palette range, animate game bones, chain a vertex-dependent transform,
+# or reject a shader whose input is larger than the game view.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
+bone_mode = mode if 76 <= mode <= 79 else None
 skip_only = mode == 66
 split_draws = mode in (67, 71, 72, 73, 75)
 inherited = mode == 68
 padding = mode == 69
 large_scene = mode == 74
 joined_parts = mode == 70 or large_scene
-if skip_only or inherited or padding or joined_parts:
+if skip_only or inherited or padding or joined_parts or bone_mode:
     mode = 0
 candidate_fanout = mode == 60
 decoration_with_pending_skin = mode in (61, 63)
@@ -249,13 +252,25 @@ void main(uint3 id : SV_DispatchThreadID) {
 	Output[i] = v;
 }
 ''' % V
+bone_commands = ''
+if bone_mode == 76:
+    matrices = [0.0] * 64
+    matrices[2 * 16 + 3] = 0.4
+    with open(os.path.join(out, 'bones.buf'), 'wb') as f:
+        f.write(struct.pack('<64f', *matrices))
+    bone_commands = '\tcs-t2 = ref ResourceBones->Region(128, 64)\n'
+elif bone_mode:
+    bone_commands = '\trun = CustomShaderBones\n'
+    if bone_mode == 78:
+        bone_commands += '\trun = CustomShaderScaleBones\n'
+    bone_commands += '\tcs-t2 = ref ResourceBones\n'
 open(os.path.join(out, 'anim.hlsl'), 'w').write(animation)
 open(os.path.join(out, 'skin.ini'), 'w').write('''[TextureOverrideSkinBlend]
 hash = 69bfccb7
 vb2 = ResourceSkinBlend
 if DRAW_TYPE == 1
 %s%s
-	draw = %d, 0
+%s	draw = %d, 0
 %sendif
 
 [TextureOverrideSkinIB]
@@ -298,8 +313,55 @@ filename = ib.buf
       '\tResourceGameVb0 = ref vb0\n\tvb0 = ResourceSkinPosition' if mode == 3 else
       '\tResourceGameVb0 = copy vb0\n\tvb0 = ResourceSkinPosition' if mode == 4 else
       '\tvb0 = ResourceSkinPosition' if mode in (0, 2, 12, 13, 14, 15, 17, 19, 20, 21, 24, 25, 26) else animate,
-      V, '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
+      bone_commands, V, '\tvb0 = ResourceGameVb0\n' if mode in (3, 4) else '\tResourceSkinCopy = copy so0\n' if mode == 12 else '',
       binding, draws, animation_inputs, animation_groups, 16 if split_draws else 32))
+
+if bone_mode:
+    with open(os.path.join(out, 'skin.ini'), 'a') as f:
+        f.write('\n[ResourceBones]\nstride = 64\n')
+        if bone_mode == 76:
+            f.write('type = StructuredBuffer\nfilename = bones.buf\n')
+        else:
+            f.write('''type = RWStructuredBuffer
+array = 2
+
+[CustomShaderBones]
+cs = bones.hlsl
+cs-t50 = ref cs-t2
+cs-u5 = ref ResourceBones
+''')
+            if bone_mode == 78:
+                f.write('cs-t51 = ref cs-t0\n')
+            f.write('Dispatch = 1, 1, 1\ncs-u5 = null\ncs-t50 = null\ncs-t51 = null\n')
+            if bone_mode == 78:
+                f.write('''
+[CustomShaderScaleBones]
+cs = scale.hlsl
+cs-u5 = ref ResourceBones
+Dispatch = 1, 1, 1
+cs-u5 = null
+''')
+    if bone_mode == 78:
+        with open(os.path.join(out, 'scale.hlsl'), 'w') as f:
+            f.write('''RWStructuredBuffer<float4x4> Output : register(u5);
+[numthreads(1, 1, 1)]
+void main() { Output[0][3].x *= 0.5; }
+''')
+    if bone_mode != 76:
+        with open(os.path.join(out, 'bones.hlsl'), 'w') as f:
+            if bone_mode == 78:
+                f.write('struct Vertex { float3 p; float3 n; float4 t; };\nStructuredBuffer<Vertex> Vertices : register(t51);\n')
+            f.write('struct Palette { float4x4 bone; ' + ('float4x4 extra[2];' if bone_mode == 79 else '') + ' };\n')
+            f.write('''StructuredBuffer<Palette> Input : register(t50);
+RWStructuredBuffer<float4x4> Output : register(u5);
+[numthreads(1, 1, 1)]
+void main() {
+    uint count, stride;
+    Input.GetDimensions(count, stride);
+    float4x4 bone = Input[0].bone;
+''')
+            delta = '-Vertices[0].p.x' if bone_mode == 78 else '0.4'
+            f.write(f'    bone[3].x += count == 1 ? {delta} : -0.4;\n    Output[0] = bone;\n}}\n')
 
 if mode == 65:
     with open(os.path.join(out, 'skin.ini'), 'a') as f:

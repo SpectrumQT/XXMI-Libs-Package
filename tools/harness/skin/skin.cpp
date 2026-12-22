@@ -347,7 +347,7 @@ int main(int argc, char **argv)
 	UINT others = 0, second_at = 0, reuse_at = 0, replace_at = 0, reupload_at = 0, fault_at = 0, stall_at = 0;
 	UINT second_shader_at = 0;
 	bool draw_first = false, nonindexed = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
-	bool skin_motion = false, two_pass = false, uv = false, shared_ib = false;
+	bool skin_motion = false, root_bones = false, two_pass = false, uv = false, shared_ib = false;
 	bool rays = false, private_rays = false, palette_rays = false, visibility_rays = false, partial_blas = false;
 	bool registration = false, short_indices = false, toggle_pose = false, search_hits = false, alias_texture = false, written_deltas = false;
 	bool pause_rays = false, warmup_rays = false;
@@ -424,6 +424,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "rigid")) rigid = true;
 		else if (!strcmp(argv[a], "unusedblend")) unused_blend = true;
 		else if (!strcmp(argv[a], "skinmotion")) skin_motion = place_vector = true;
+		else if (!strcmp(argv[a], "rootbones")) root_bones = true;
 		else if (!strcmp(argv[a], "twopass")) two_pass = true;
 		else if (!strcmp(argv[a], "uv")) uv = true;
 		else if (!strcmp(argv[a], "sameib")) shared_ib = true;
@@ -616,15 +617,14 @@ int main(int argc, char **argv)
 	CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
 	fence_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
-	// The skinning pipeline: table of t0-t2 and u0, root constant b0
 	D3D12_DESCRIPTOR_RANGE ranges[3] = {};
 	ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-	ranges[0].NumDescriptors = 3;
+	ranges[0].NumDescriptors = root_bones ? 2 : 3;
 	ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
 	ranges[1].NumDescriptors = 1;
 	ranges[1].OffsetInDescriptorsFromTableStart = 3;
 	ranges[2] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1, 0, 8};
-	D3D12_ROOT_PARAMETER skin_parameters[2] = {};
+	D3D12_ROOT_PARAMETER skin_parameters[3] = {};
 	skin_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	skin_parameters[0].Constants.Num32BitValues = 1;
 	skin_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -632,8 +632,10 @@ int main(int argc, char **argv)
 	skin_parameters[1].DescriptorTable.NumDescriptorRanges = indirect_unused ? 3 : 2;
 	skin_parameters[1].DescriptorTable.pDescriptorRanges = ranges;
 	skin_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	skin_parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+	skin_parameters[2].Descriptor.ShaderRegister = 2;
 	D3D12_ROOT_SIGNATURE_DESC skin_signature_desc = {};
-	skin_signature_desc.NumParameters = 2;
+	skin_signature_desc.NumParameters = root_bones ? 3 : 2;
 	skin_signature_desc.pParameters = skin_parameters;
 	ID3D12RootSignature *skin_signature = root_signature(&skin_signature_desc);
 	std::vector<char> skin_cs = read_file(rigid ? "skin_rigid_cs.cso" : "skin_cs.cso");
@@ -771,7 +773,7 @@ int main(int argc, char **argv)
 	ID3D12Resource *bone_buffer = upload(list, &staging, bones, sizeof(bones), read);
 	ID3D12Resource *moved_bone = NULL;
 	if (skin_motion) {
-		bones[7] = 0.85f;
+		bones[16 + 7] = 0.85f;
 		moved_bone = upload(list, &staging, bones, sizeof(bones), read);
 	}
 	ID3D12Resource *index_buffer = upload(list, &staging, indices.data(), indices.size() * sizeof(UINT), D3D12_RESOURCE_STATE_INDEX_BUFFER);
@@ -898,6 +900,7 @@ int main(int argc, char **argv)
 			D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
 			srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
 			srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			srv.Buffer.FirstElement = v == 2 && bone ? 1 : 0;
 			srv.Buffer.NumElements = counts[v];
 			srv.Buffer.StructureByteStride = srv_strides[v];
 			device->CreateShaderResourceView(buffers[v], &srv, { cpu.ptr + (at + v) * view_size });
@@ -1044,6 +1047,9 @@ int main(int argc, char **argv)
 			if (skin_motion && f % 2)
 				active.ptr += motion_table * view_size;
 			list->SetComputeRootDescriptorTable(1, active);
+			if (root_bones)
+				list->SetComputeRootShaderResourceView(2, skin_motion && f % 2
+					? moved_bone->GetGPUVirtualAddress() + srv_strides[2] : bone_buffer->GetGPUVirtualAddress());
 			list->Dispatch((GAME_VERTICES + 63) / 64, 1, 1);
 			transition(list, skinned, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			if (replace_at) {
@@ -1183,6 +1189,8 @@ int main(int argc, char **argv)
 				tail->SetComputeRootSignature(skin_signature);
 				tail->SetPipelineState(skin_pso);
 				tail->SetComputeRoot32BitConstant(0, GAME_VERTICES, 0);
+				if (root_bones)
+					tail->SetComputeRootShaderResourceView(2, bone_buffer->GetGPUVirtualAddress());
 				tail->SetComputeRootDescriptorTable(1, {table.ptr + (indirect_unused ? 4 * view_size : 0)});
 				probe.DispatchIndirect(tail, false);
 				transition(tail, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);

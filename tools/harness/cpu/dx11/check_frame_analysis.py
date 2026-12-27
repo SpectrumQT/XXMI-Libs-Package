@@ -1,6 +1,7 @@
 """Run after build.bat with the reference and candidate d3d11.dll paths."""
 import argparse
 import difflib
+import os
 from itertools import islice
 from pathlib import Path
 import re
@@ -22,7 +23,7 @@ def prepare(directory, dll, level, hunting, options="", *, spike_threshold=0, fi
     shutil.copy2(dll, directory / "d3d11.dll")
     for library in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
         shutil.copy2(DEPENDENCIES / library, directory)
-    shutil.copy2(HERE / "bin" / "harness.exe", directory)
+    shutil.copy2(os.environ.get("XXMI_DX11_HARNESS", HERE / "bin" / "harness.exe"), directory / "harness.exe")
     subprocess.run([sys.executable, COMMON / "make_ini.py", directory / "d3dx.ini",
                     "Loader.target=harness.exe", "Loader.require_admin=false",
                     "System.config_initialization_delay=-1", "System.check_foreground_window=0",
@@ -125,8 +126,24 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--bench-pairs", type=int, default=0)
     args = parser.parse_args()
-    root = Path(tempfile.mkdtemp(prefix="fa-", dir=HERE / "bin"))
-    print(root, flush=True)
+    with tempfile.TemporaryDirectory(prefix="fa-") as temp:
+        root = Path(temp)
+        try:
+            check(root, args)
+        except Exception:
+            try:
+                diagnostics = Path(tempfile.mkdtemp(prefix="fa-failure-"))
+                print(f"Frame analysis diagnostics: {diagnostics}", file=sys.stderr, flush=True)
+                for log in root.rglob("*.txt"):
+                    target = diagnostics / log.relative_to(root)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    log.replace(target)
+            except OSError as error:
+                print(f"Could not preserve all diagnostics: {error}", file=sys.stderr)
+            raise
+
+
+def check(root, args):
     dlls = (args.reference.resolve(), args.candidate.resolve())
     # A wait during DLL teardown can outlive the spike profiler's caller table.
     shutdown = root / "spike-shutdown"
@@ -144,7 +161,6 @@ def main():
         print(case, {name: len(lines) for name, lines in runs[0].items()}, flush=True)
     if args.bench_pairs:
         bench(root, dlls, args.bench_pairs)
-    shutil.rmtree(root)
 
 
 if __name__ == "__main__":

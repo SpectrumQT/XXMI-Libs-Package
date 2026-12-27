@@ -1995,7 +1995,7 @@ public:
 // op is NULL when that branch makes no assignment at all:
 // a missing else leaves the current binding, the same as unless_null.
 struct ConditionalSlotBranch {
-	CommandListExpression *condition;
+	class IfCommand *condition;
 	std::shared_ptr<ResourceCopyOperation> op;
 };
 
@@ -2012,7 +2012,7 @@ public:
 	BatchDirection direction = BatchDirection::Bind;
 	std::vector<ConditionalSlotBranch> branches;
 	// The chain this was folded from, held for two reasons:
-	// `branches` points into its CommandListExpressions,
+	// `branches` borrows the original conditions,
 	// and an operation left out of a batch goes back in as the chain itself:
 	std::shared_ptr<CommandListCommand> source_if;
 

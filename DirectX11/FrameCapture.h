@@ -59,6 +59,8 @@ public:
 	static void Trigger(FrameAnalysisOptions options);
 	static FrameCapture &Begin(const char *api, const void *commands, const DrawCallInfo &call, const UINT64 *hashes,
 		bool mod = false, const std::string *entries = nullptr);
+	static FrameCapture &RecordIssued(const char *api, const void *commands, const DrawCallInfo &call, const UINT64 *hashes,
+		const std::string *entries = nullptr);
 	static FrameCapture *Current();
 	static FrameCapture &Open(const char *api);
 	void Command(ID3D11Resource *resource, FrameAnalysisOptions formats, const wchar_t *target, DXGI_FORMAT format, UINT stride, UINT offset);

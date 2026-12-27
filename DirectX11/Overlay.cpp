@@ -159,6 +159,10 @@ Overlay::Overlay(HackerDevice *pDevice, HackerContext *pContext, IDXGISwapChain 
 	// Must use trampoline context to prevent 3DMigoto hunting its own overlay:
 	mOrigDevice = mHackerDevice->GetPassThroughOrigDevice1();
 	mOrigContext = pContext->GetPassThroughOrigContext1();
+	D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+	if (SUCCEEDED(mOrigDevice->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof(options)))
+			&& options.ConstantBufferOffsetting)
+		mOrigContext->QueryInterface(IID_PPV_ARGS(mRangeContext.GetAddressOf()));
 
 	// We are actively using the Device and Context, so we need to make
 	// sure they do not get Released without us.  This happened in FFXIV.
@@ -315,8 +319,13 @@ void Overlay::SaveState()
 	mOrigContext->PSGetShader(&state.pPixelShader, state.pPSClassInstances, &state.PSNumClassInstances);
 	mOrigContext->IAGetVertexBuffers(0, 1, state.pVertexBuffers, state.Strides, state.Offsets);
 	mOrigContext->IAGetIndexBuffer(&state.IndexBuffer, &state.Format, &state.Offset);
-	mOrigContext->VSGetConstantBuffers(0, 1, state.pVSConstantBuffers);
-	mOrigContext->PSGetConstantBuffers(0, 1, state.pPSConstantBuffers);
+	if (mRangeContext) {
+		mRangeContext->VSGetConstantBuffers1(0, 1, state.pVSConstantBuffers, &state.vsFirst, &state.vsLength);
+		mRangeContext->PSGetConstantBuffers1(0, 1, state.pPSConstantBuffers, &state.psFirst, &state.psLength);
+	} else {
+		mOrigContext->VSGetConstantBuffers(0, 1, state.pVSConstantBuffers);
+		mOrigContext->PSGetConstantBuffers(0, 1, state.pPSConstantBuffers);
+	}
 	mOrigContext->PSGetShaderResources(0, 1, state.pShaderResourceViews);
 	// SpriteBatch sets only the vertex and pixel shaders: a geometry or
 	// tessellation shader the game left bound would take its draws
@@ -401,11 +410,16 @@ void Overlay::RestoreState()
 	if (state.IndexBuffer)
 		state.IndexBuffer->Release();
 
-	mOrigContext->VSSetConstantBuffers(0, 1, state.pVSConstantBuffers);
+	if (mRangeContext) {
+		mRangeContext->VSSetConstantBuffers1(0, 1, state.pVSConstantBuffers, &state.vsFirst, &state.vsLength);
+		mRangeContext->PSSetConstantBuffers1(0, 1, state.pPSConstantBuffers, &state.psFirst, &state.psLength);
+	} else {
+		mOrigContext->VSSetConstantBuffers(0, 1, state.pVSConstantBuffers);
+		mOrigContext->PSSetConstantBuffers(0, 1, state.pPSConstantBuffers);
+	}
 	if (state.pVSConstantBuffers[0])
 		state.pVSConstantBuffers[0]->Release();
 
-	mOrigContext->PSSetConstantBuffers(0, 1, state.pPSConstantBuffers);
 	if (state.pPSConstantBuffers[0])
 		state.pPSConstantBuffers[0]->Release();
 

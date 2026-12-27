@@ -7,6 +7,7 @@
 #include "VkTextureDHash.h"
 #include "../FrameCapture.h"
 #include "../desktop/Analysis.h"
+#include "../desktop/Commands.h"
 #include <format>
 
 #include <immintrin.h>
@@ -5623,7 +5624,7 @@ void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws, bool indexed)
 		Dx12ShimLock();
 		DrawCallInfo call;
 		call.type = indexed ? DrawCall::DrawIndexedInstancedIndirect : DrawCall::DrawInstancedIndirect;
-		auto &session = FrameCapture::Begin("Vulkan", cmd, call, state->pipeline->shaders, false, state->pipeline->entries);
+		auto &session = FrameCapture::RecordIssued("Vulkan", cmd, call, state->pipeline->shaders, state->pipeline->entries);
 		if (session.log)
 			fprintf(session.log, "       maximum draws=%u\n", draws);
 		Dx12ShimUnlock();
@@ -7383,7 +7384,8 @@ ID3D11InputLayout* VkScopeGameLayout()
 
 // The buffer the draw has at a binding. If the game has not been seen to set
 // one there, why not.
-static const char* bound_buffer(const SpirvBinding *slot, SetBuffer *bound, const BoundSets *capture = nullptr)
+static const char* bound_buffer(const SpirvBinding *slot, SetBuffer *bound, const BoundSets *capture = nullptr,
+		int64_t *dynamic = nullptr)
 {
 	const auto *game = capture ? capture : &scope->state;
 	const SetBinding *binding = NULL;
@@ -7409,8 +7411,11 @@ static const char* bound_buffer(const SpirvBinding *slot, SetBuffer *bound, cons
 			why = "the binding was not seen being written";
 		else if (binding->dynamic && binding->first_dynamic >= game->dynamic_count[slot->set])
 			why = "the offset its descriptor set was bound with is not known";
-		else if (binding->dynamic)
+		else if (binding->dynamic) {
+			if (dynamic)
+				*dynamic = game->dynamic[slot->set][binding->first_dynamic];
 			bound->offset += game->dynamic[slot->set][binding->first_dynamic];
+		}
 	}
 	ReleaseSRWLockShared(&descriptor_lock);
 	return why;
@@ -10534,7 +10539,7 @@ static void submit_early()
 	since = now;
 }
 
-static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source)
+static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source, uint64_t *bytes = nullptr)
 {
 	AcquireSRWLockShared(&memory_lock);
 	auto it = buffers.find(source.buffer);
@@ -10544,6 +10549,8 @@ static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetB
 	if (source.offset >= size)
 		return {};
 	size = (std::min)(size - source.offset, source.range);
+	if (bytes)
+		*bytes = size;
 	VkBuffer dst;
 	VkBufferCopy region{source.offset, 0, size};
 	auto data = VkCaptureStorage(cmd, size, dst, region.dstOffset);
@@ -10688,7 +10695,8 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 				if (!(session.options & Options::FMT_BUF_MASK))
 					continue;
 				SetBuffer source{};
-				if (auto why = bound_buffer(&view, &source, &state)) {
+				int64_t dynamic = -1;
+				if (auto why = bound_buffer(&view, &source, &state, &dynamic)) {
 					session.Missing(session.Name(name), why);
 					continue;
 				}
@@ -10697,8 +10705,18 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 				bool constant = view.kind == SPIRV_UBO;
 				if (constant && view.bytes)
 					source.range = (std::min)(source.range, VkDeviceSize(view.bytes));
-				session.Buffer(session.Name(name), {constant ? Kind::Constant : Kind::Resource, i, view.stride},
-					capture_buffer(cmd, source));
+				uint64_t bytes = 0;
+				auto data = capture_buffer(cmd, source, &bytes);
+				if (auto *batch = DesktopAnalysis::Bindings()) {
+					DesktopAnalysis::BufferBinding row{session.frame, session.number,
+						std::string(dx12_stage_names[stage]) + "-" + (constant ? "cb" : *type == L'u' ? "u" : "t") + std::to_string(i),
+						constant ? "cb" : "ssbo", bytes, 0, source.offset, constant ? 16u : view.stride};
+					row.space = view.set;
+					row.binding = view.binding;
+					row.dynamic_offset = dynamic;
+					batch->Add(std::move(row));
+				}
+				session.Buffer(session.Name(name), {constant ? Kind::Constant : Kind::Resource, i, view.stride}, std::move(data));
 			} else {
 				SetImage bound{};
 				AcquireSRWLockShared(&descriptor_lock);
@@ -10742,7 +10760,7 @@ void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirec
 	auto *shader = layout == shader_layouts.end() ? nullptr : layout->second;
 	ReleaseSRWLockShared(&registry_lock);
 	DrawCallInfo call(indirect ? DrawCall::DispatchIndirect : DrawCall::Dispatch, 0, 0, 0, 0, 0, 0, nullptr, 0, x, y, z);
-	auto &session = FrameCapture::Begin("Vulkan", cmd, call, shaders, false, entries);
+	auto &session = FrameCapture::RecordIssued("Vulkan", cmd, call, shaders, entries);
 	if (shader && state.compute_sets) {
 		capture_transfers(cmd, [&] { capture_stage(session, cmd, *state.compute_sets, *shader, DX12_STAGE_CS); });
 	}
@@ -10792,10 +10810,17 @@ static void capture_draw(DrawCallInfo &call)
 		std::vector<D3D11_INPUT_ELEMENT_DESC> elements;
 		if ((options & Options::DUMP_VB) && !VkScopeInputElements(&elements))
 			elements.clear();
+		auto *batch = DesktopAnalysis::Bindings();
+		auto layout = batch ? batch->Layout(elements) : 0;
 		session.Mesh(call, pipeline->vbs & state.vbs_bound, primitive, elements, [&](const CapturedBuffer &desc) {
-			if (desc.kind == Kind::Index)
-				return capture_buffer(cmd, {state.ib, state.ib_offset, VK_WHOLE_SIZE});
-			return capture_buffer(cmd, {state.vbs[desc.slot], state.vb_offsets[desc.slot], VK_WHOLE_SIZE});
+			bool ib = desc.kind == Kind::Index;
+			auto offset = ib ? state.ib_offset : state.vb_offsets[desc.slot];
+			uint64_t bytes = 0;
+			auto data = capture_buffer(cmd, {ib ? state.ib : state.vbs[desc.slot], offset, VK_WHOLE_SIZE}, &bytes);
+			if (batch)
+				batch->Add({session.frame, session.number, ib ? "ib" : "vb" + std::to_string(desc.slot), ib ? "ib" : "vb",
+					bytes, 0, offset, desc.stride, ib ? 0 : layout, unsigned(desc.format), unsigned(primitive)});
+			return data;
 		});
 		for (int stage = 0; stage < DX12_STAGE_CS; ++stage)
 			if (auto *shader = pipeline->layouts[stage])
@@ -10932,6 +10957,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		: DrawContext(DrawCall::DrawInstanced, count, 0, instances, first, 0, first_instance, NULL, 0);
 
 	mod_draws_before = stats.mod_draws;
+	DesktopAnalysis::CommandScope trace(G->analyse_frame);
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, opened.state.pipeline->shaders, hunting_only);
 	stats.draws++;
 	stats.skipped += c.call_info.skip;
@@ -10972,6 +10998,8 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	else if (!game_drawn && G->analyse_frame)
 		FrameCapture::Begin("Vulkan", cmd, c.call_info, opened.state.pipeline->shaders, false, opened.state.pipeline->entries);
 	stats.idle_draws += game_drawn && stats.mod_draws == mod_draws_before;
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome(opened.mod_draws_failed ? "fallback" : game_drawn ? "issued" : "skipped");
 
 	if (set_checkpoint && (recorded_pre_draws || recorded_remaining_draws)) {
 		Checkpoint *point = checkpoint(cmd, "past the draws of mods and the game's draw they were for");
@@ -10984,6 +11012,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	scope = NULL;
 	opened.constant_copy = {};
+	trace.Finish();
 	Dx12CloseForeignScope();
 
 	if (timed) {

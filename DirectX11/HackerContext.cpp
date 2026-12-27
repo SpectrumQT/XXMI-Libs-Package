@@ -27,6 +27,7 @@
 #include "GpuWatch.h"
 #include "BindingProxy.h"
 #include "desktop/Channel.h"
+#include "desktop/Commands.h"
 
 #include <algorithm>
 #include <immintrin.h>
@@ -1308,6 +1309,8 @@ void HackerContext::GetShaderHashes(UINT64 hashes[5])
 
 void HackerContext::AfterDraw(DrawContext &data)
 {
+	if (G->analyse_frame && DesktopAnalysis::commands && !IsDx12ShimContext())
+		DesktopAnalysis::commands->Outcome(data.call_info.skip ? "skipped" : "issued");
 	int i;
 	Profiling::State profiling_state;
 	Profiling::Spike::Scope spike(Profiling::Spike::DRAW_POST);
@@ -2364,7 +2367,10 @@ STDMETHODIMP_(void) HackerContext::Dispatch(THIS_
 {
 	DispatchContext context{ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ};
 
-	if (BeforeDispatch(&context))
+	const bool ran = BeforeDispatch(&context);
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome(ran ? "issued" : "skipped");
+	if (ran)
 		mOrigContext1->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 	else
 		Profiling::skipped_draw_calls++;
@@ -2380,7 +2386,10 @@ STDMETHODIMP_(void) HackerContext::DispatchIndirect(THIS_
 {
 	DispatchContext context{&pBufferForArgs, AlignedByteOffsetForArgs};
 
-	if (BeforeDispatch(&context))
+	const bool ran = BeforeDispatch(&context);
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome(ran ? "issued" : "skipped");
+	if (ran)
 		mOrigContext1->DispatchIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 	else
 		Profiling::skipped_draw_calls++;

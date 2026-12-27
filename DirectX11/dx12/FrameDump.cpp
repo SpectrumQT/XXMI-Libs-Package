@@ -430,6 +430,7 @@ void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pi
 		if (pipeline->shaders[stage])
 			hashes[stage] = pipeline->shaders[stage]->hash;
 	auto &session = FrameCapture::Begin("D3D12", list, call, hashes);
+	auto *batch = DesktopAnalysis::Bindings();
 	const auto &state = list->mState;
 	bool compute = pipeline->shaders[DX12_STAGE_CS] != nullptr;
 	if (!compute) {
@@ -439,13 +440,20 @@ void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pi
 				elements.push_back({e.semantic.c_str(), e.index, e.format, e.slot, e.offset,
 					e.per_instance ? D3D11_INPUT_PER_INSTANCE_DATA : D3D11_INPUT_PER_VERTEX_DATA, e.step_rate});
 		}
+		auto layout = batch ? batch->Layout(elements) : 0;
 		session.Mesh(call, pipeline->vb_slots, D3D11_PRIMITIVE_TOPOLOGY(state.topology), elements,
 			[&](const CapturedBuffer &desc) {
 				if (desc.kind == Kind::Index) {
 					const auto &ib = state.index_buffer;
+					if (batch)
+						batch->Add({session.frame, session.number, "ib", "ib", ib.SizeInBytes, 0, 0, 0, 0,
+							unsigned(ib.Format), unsigned(state.topology)});
 					return copy_buffer(list, ib.BufferLocation, ib.SizeInBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER);
 				}
 				const auto &vb = state.vertex_buffers[desc.slot];
+				if (batch)
+					batch->Add({session.frame, session.number, "vb" + std::to_string(desc.slot), "vb",
+						vb.SizeInBytes, 0, 0, vb.StrideInBytes, layout, 0, unsigned(state.topology)});
 				return copy_buffer(list, vb.BufferLocation, vb.SizeInBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			});
 	}
@@ -467,6 +475,14 @@ void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pi
 					bytes = view.size;
 				wchar_t name[32];
 				swprintf_s(name, L"%S-cb%d", dx12_stage_names[stage], slot);
+				if (batch) {
+					DesktopAnalysis::BufferBinding row{session.frame, session.number,
+						std::string(dx12_stage_names[stage]) + "-cb" + std::to_string(slot), "cb", bytes};
+					row.space = 0;
+					row.binding = slot;
+					row.stride = 16;
+					batch->Add(std::move(row));
+				}
 				session.Buffer(session.Name(name), {Kind::Constant, slot},
 					copy_buffer(list, view.offset, bytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
 			}

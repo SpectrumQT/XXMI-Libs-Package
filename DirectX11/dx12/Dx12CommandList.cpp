@@ -288,7 +288,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 			for (UINT i = 0; i < DX12_STAGE_COUNT; ++i)
 				if (pipeline->shaders[i])
 					hashes[i] = pipeline->shaders[i]->hash;
-		auto &session = FrameCapture::Begin("D3D12", this, call, hashes);
+		auto &session = FrameCapture::RecordIssued("D3D12", this, call, hashes);
 		if (session.log)
 			fprintf(session.log, "       maximum commands=%u stride=%u argument offset=%llu\n",
 				MaxCommandCount, info.stride, ArgumentBufferOffset);

@@ -8,6 +8,7 @@
 #include "FrameAnalysis.h"
 #include "FrameCapture.h"
 #include "desktop/Analysis.h"
+#include "desktop/Commands.h"
 #include "Globals.h"
 #include "input.h"
 
@@ -2413,35 +2414,56 @@ void FrameAnalysisContext::_DumpTextures(char shader_type, bool compute,
 
 void FrameAnalysisContext::DumpCBs(bool compute)
 {
-	ID3D11Buffer *buffers[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
-
+	constexpr UINT count = D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT;
+	ID3D11Buffer *buffers[count];
+	auto *context = GetPassThroughOrigContext1();
+	auto *batch = DesktopAnalysis::Bindings();
+	ID3D11DeviceContext1 *extended = nullptr;
+	if (batch)
+		context->QueryInterface(IID_PPV_ARGS(&extended));
+	auto dump = [&](char stage, auto get, auto get_range) {
+		UINT first[count], lengths[count];
+		if (extended)
+			(extended->*get_range)(0, count, buffers, first, lengths);
+		else
+			(context->*get)(0, count, buffers);
+		if (batch) {
+			for (UINT i = 0; i < count; ++i) {
+				if (!buffers[i])
+					continue;
+				D3D11_BUFFER_DESC desc{};
+				buffers[i]->GetDesc(&desc);
+				uint64_t offset = 0, bytes = desc.ByteWidth;
+				if (extended) {
+					offset = uint64_t(first[i]) * 16;
+					bytes = offset < desc.ByteWidth ? (std::min)(desc.ByteWidth - offset, uint64_t(lengths[i]) * 16) : 0;
+				}
+				DesktopAnalysis::BufferBinding row{G->analyse_frame_no, draw_call,
+					std::string(1, stage) + "s-cb" + std::to_string(i), "cb", bytes, offset, offset, 16};
+				row.space = 0;
+				row.binding = i;
+				batch->Add(std::move(row));
+			}
+		}
+		_DumpCBs(stage, compute, buffers);
+	};
 	if (compute) {
-		if (mCurrentComputeShader) {
-			GetPassThroughOrigContext1()->CSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('c', compute, buffers);
-		}
+		if (mCurrentComputeShader)
+			dump('c', &ID3D11DeviceContext::CSGetConstantBuffers, &ID3D11DeviceContext1::CSGetConstantBuffers1);
 	} else {
-		if (mCurrentVertexShader) {
-			GetPassThroughOrigContext1()->VSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('v', compute, buffers);
-		}
-		if (mCurrentHullShader) {
-			GetPassThroughOrigContext1()->HSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('h', compute, buffers);
-		}
-		if (mCurrentDomainShader) {
-			GetPassThroughOrigContext1()->DSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('d', compute, buffers);
-		}
-		if (mCurrentGeometryShader) {
-			GetPassThroughOrigContext1()->GSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('g', compute, buffers);
-		}
-		if (mCurrentPixelShader) {
-			GetPassThroughOrigContext1()->PSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, buffers);
-			_DumpCBs('p', compute, buffers);
-		}
+		if (mCurrentVertexShader)
+			dump('v', &ID3D11DeviceContext::VSGetConstantBuffers, &ID3D11DeviceContext1::VSGetConstantBuffers1);
+		if (mCurrentHullShader)
+			dump('h', &ID3D11DeviceContext::HSGetConstantBuffers, &ID3D11DeviceContext1::HSGetConstantBuffers1);
+		if (mCurrentDomainShader)
+			dump('d', &ID3D11DeviceContext::DSGetConstantBuffers, &ID3D11DeviceContext1::DSGetConstantBuffers1);
+		if (mCurrentGeometryShader)
+			dump('g', &ID3D11DeviceContext::GSGetConstantBuffers, &ID3D11DeviceContext1::GSGetConstantBuffers1);
+		if (mCurrentPixelShader)
+			dump('p', &ID3D11DeviceContext::PSGetConstantBuffers, &ID3D11DeviceContext1::PSGetConstantBuffers1);
 	}
+	if (extended)
+		extended->Release();
 }
 
 void FrameAnalysisContext::DumpMesh(DrawCallInfo *call_info)
@@ -2512,6 +2534,8 @@ void FrameAnalysisContext::DumpVBs(DrawCallInfo *call_info, ID3D11Buffer *staged
 
 	GetPassThroughOrigContext1()->IAGetVertexBuffers(0, D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT, buffers, strides, offsets);
 	GetPassThroughOrigContext1()->IAGetPrimitiveTopology(&topology);
+	auto *batch = DesktopAnalysis::Bindings();
+	auto layout_id = batch && layout ? batch->Layout({layout->GetElements(), layout->GetElementCount()}) : 0;
 
 	for (i = 0; i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
 
@@ -2522,6 +2546,13 @@ void FrameAnalysisContext::DumpVBs(DrawCallInfo *call_info, ID3D11Buffer *staged
 		// Skip this vertex buffer if it is not used in the IA layout:
 		if (!vb_slot_in_layout(i, layout))
 			goto continue_release;
+		if (batch) {
+			D3D11_BUFFER_DESC desc{};
+			buffers[i]->GetDesc(&desc);
+			batch->Add({G->analyse_frame_no, draw_call, "vb" + std::to_string(i), "vb",
+				desc.ByteWidth - (std::min)(offsets[i], desc.ByteWidth), offsets[i], offsets[i], strides[i],
+				layout_id, 0, unsigned(topology)});
+		}
 		if (G->track_region_hashes && strides[i]) {
 			UINT region_offset = GetVertexBufferRegionOffset(strides[i], call_info, offsets[i]);
 			UINT region_size = GetVertexBufferRegionSize(strides[i], call_info);
@@ -2562,6 +2593,12 @@ void FrameAnalysisContext::DumpIB(DrawCallInfo *call_info, ID3D11Buffer **staged
 	if (!buffer)
 		return;
 	GetPassThroughOrigContext1()->IAGetPrimitiveTopology(&topology);
+	if (auto *batch = DesktopAnalysis::Bindings()) {
+		D3D11_BUFFER_DESC desc{};
+		buffer->GetDesc(&desc);
+		batch->Add({G->analyse_frame_no, draw_call, "ib", "ib", desc.ByteWidth - (std::min)(*offset, desc.ByteWidth),
+			*offset, *offset, 0, 0, unsigned(*format), unsigned(topology)});
+	}
 
 	uint32_t region_hash = 0;
 	if (G->track_region_hashes) {
@@ -2863,6 +2900,8 @@ void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *ca
 			++draw_call;
 			return;
 		}
+		if (DesktopAnalysis::commands)
+			DesktopAnalysis::commands->Link(G->analyse_frame_no, draw_call, false);
 	}
 	update_per_draw_analyse_options();
 
@@ -3437,6 +3476,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::Dispatch(THIS_
 		FrameAnalysisLog("Dispatch(ThreadGroupCountX:%u, ThreadGroupCountY:%u, ThreadGroupCountZ:%u)\n",
 				ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 
 	if (G->analyse_frame)
@@ -3457,6 +3497,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DispatchIndirect(THIS_
 		FrameAnalysisLogResourceHash(pBufferForArgs);
 	}
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DispatchIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
 	if (G->analyse_frame)
@@ -4699,6 +4740,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawIndexed(THIS_
 		FrameAnalysisLog("DrawIndexed(IndexCount:%u, StartIndexLocation:%u, BaseVertexLocation:%u)\n",
 				IndexCount, StartIndexLocation, BaseVertexLocation);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation);
 
 	if (G->analyse_frame) {
@@ -4719,6 +4761,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::Draw(THIS_
 		FrameAnalysisLog("Draw(VertexCount:%u, StartVertexLocation:%u)\n",
 				VertexCount, StartVertexLocation);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::Draw(VertexCount, StartVertexLocation);
 
 	if (G->analyse_frame) {
@@ -4762,6 +4805,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawIndexedInstanced(THIS_
 		FrameAnalysisLog("DrawIndexedInstanced(IndexCountPerInstance:%u, InstanceCount:%u, StartIndexLocation:%u, BaseVertexLocation:%i, StartInstanceLocation:%u)\n",
 				IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation,
 			BaseVertexLocation, StartInstanceLocation);
 
@@ -4787,6 +4831,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawInstanced(THIS_
 		FrameAnalysisLog("DrawInstanced(VertexCountPerInstance:%u, InstanceCount:%u, StartVertexLocation:%u, StartInstanceLocation:%u)\n",
 				VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 
 	if (G->analyse_frame) {
@@ -4892,6 +4937,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawAuto(THIS)
 	if (ShouldLogFrameAnalysis())
 		FrameAnalysisLog("DrawAuto()\n");
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawAuto();
 
 	if (G->analyse_frame) {
@@ -4914,6 +4960,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawIndexedInstancedIndirect(THIS_
 		FrameAnalysisLogResourceHash(pBufferForArgs);
 	}
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawIndexedInstancedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
 	if (G->analyse_frame) {
@@ -4936,6 +4983,7 @@ STDMETHODIMP_(void) FrameAnalysisContext::DrawInstancedIndirect(THIS_
 		FrameAnalysisLogResourceHash(pBufferForArgs);
 	}
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame && DesktopAnalysis::IncludesContext(this));
 	HackerContext::DrawInstancedIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 
 	if (G->analyse_frame) {

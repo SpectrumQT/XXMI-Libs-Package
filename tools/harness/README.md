@@ -5,6 +5,20 @@ does, without a game. Each folder builds its own program, makes a run folder
 with the DLL to test, and has a check script that exits with 1 when a check
 fails.
 
+For isolated frame analysis and shader record checks, set `XXMI_DX11_HARNESS`
+to the WARP harness executable. `shader-scope/check_hunting.py` accepts
+`XXMI_DX12_HARNESS` and `XXMI_VK_HARNESS` for the corresponding executables.
+Keep the Vulkan SPIR-V fixtures in `vk/bin`. Set `XXMI_HARNESS_RELEASE` to
+the release directory for hunting and shader fingerprint checks.
+
+The DX11 Desktop channel check requests `bindings.jsonl` and `commands.jsonl`.
+It checks the constant buffer window across Present and a nested command list.
+For Vulkan on a D3D12 presenter, request one frame through the Desktop channel
+while the harness draws continuously. Check that the capture contains commands
+even if a present precedes the first recorded draw. Match the frame and draw
+numbers in the metadata to `log.txt`. Check each reported missing descriptor
+against the shader and the descriptor set layout.
+
 For memory comparisons, set `Logging.log_level=info` and
 `Logging.resource_memory_stats=1` before startup. Compare the same scene and
 frame numbers. Local usage and budget are process estimates from DXGI or

@@ -1,5 +1,6 @@
 #include "ShaderRecords.h"
 #include "FrameCapture.h"
+#include "desktop/Commands.h"
 #include "desktop/Analysis.h"
 #include "util.h"
 #include "globals.h"
@@ -151,8 +152,11 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 		session.options |= Options::FMT_BUF_TXT;
 	session.frame = G->def_analyse_options & Options::HOLD ? G->analyse_frame_no : 0;
 	++session.number;
-	if (!DesktopAnalysis::Matches(session.number, hashes, DX12_STAGE_COUNT))
+	const bool matched = DesktopAnalysis::Matches(session.number, hashes, DX12_STAGE_COUNT);
+	if (!matched)
 		session.options = Options::INVALID;
+	else if (DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Link(session.frame, session.number, mod);
 	session.suffix.clear();
 	constexpr Dx12ShaderStage order[] = { DX12_STAGE_VS, DX12_STAGE_HS, DX12_STAGE_DS, DX12_STAGE_GS, DX12_STAGE_PS, DX12_STAGE_CS };
 	for (auto stage : order) {
@@ -160,7 +164,7 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 			wchar_t name[32];
 			swprintf_s(name, L"-%S=%016llx", dx12_stage_names[stage], hashes[stage]);
 			session.suffix += name;
-			if (session.options != Options::INVALID && ShaderRecords::capture.load(std::memory_order_relaxed))
+			if (matched && ShaderRecords::capture.load(std::memory_order_relaxed))
 				ShaderRecords::Save(api, session.frame, session.number, hashes[stage],
 					dx12_stage_names[stage], entries ? std::string_view(entries[stage]) : std::string_view{});
 		}
@@ -197,6 +201,16 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 			fputs(" skipped", file);
 		fprintf(file, " list=0x%p\n       %S\n", commands, session.suffix.empty() ? L"" : session.suffix.c_str() + 1);
 	}
+	return session;
+}
+
+FrameCapture &FrameCapture::RecordIssued(const char *api, const void *commands, const DrawCallInfo &call, const UINT64 *hashes,
+	const std::string *entries)
+{
+	DesktopAnalysis::CommandScope trace(G->analyse_frame);
+	auto &session = Begin(api, commands, call, hashes, false, entries);
+	if (DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome("issued");
 	return session;
 }
 
@@ -459,6 +473,9 @@ void FrameCapture::Advance()
 {
 	if (!G->analyse_frame)
 		return;
+	// A D3D12 present can precede the first Vulkan command recorded after arming.
+	if (!capture && ++idle_presents < max_idle_presents)
+		return;
 	if (DesktopAnalysis::Recording()) {
 		DesktopAnalysis::Advance();
 		idle_presents = 0;
@@ -466,8 +483,6 @@ void FrameCapture::Advance()
 		return;
 	}
 	if (!capture) {
-		if (++idle_presents < max_idle_presents)
-			return;
 		write_status("No draw or dispatch was recorded during the capture window.\n");
 		LogOverlay(LOG_NOTICE, "Frame analysis: no draw or dispatch within %u presents\n", max_idle_presents);
 	} else if (G->def_analyse_options & Options::HOLD) {

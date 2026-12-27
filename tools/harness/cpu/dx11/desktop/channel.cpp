@@ -27,6 +27,11 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
+#include <fstream>
+#include <map>
+#include "../../../../../ThirdPartyLibs/nlohmann/json.hpp"
+#include "../../../../../ShaderFingerprint/Fnv.h"
 #include <d3dcompiler.h>
 #include <math.h>
 #include <stdio.h>
@@ -308,6 +313,54 @@ static void check_analysis(HANDLE h)
 	cmd.id++;
 	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
 		&& result.phase == ANALYSIS_COMPLETE && result.draws == 1);
+	cmd.id++;
+	cmd.options = (1u << 26) | (1u << 25) | 0x208;
+	cmd.max_resources = 1;
+	bool saved = capture(ANALYSIS_BEGIN);
+	for (int i = 0; saved && i < 200; ++i) {
+		saved = capture(ANALYSIS_QUERY);
+		if (result.phase != ANALYSIS_RECORDING && result.phase != ANALYSIS_SAVING)
+			break;
+	}
+	expect("metadata does not count against the buffer limit", saved && result.phase == ANALYSIS_COMPLETE
+		&& result.resources == 1 && result.options == cmd.options);
+	std::ifstream bindings(run_folder + "\\" + result.directory + "\\bindings.jsonl");
+	std::string line;
+	bool window = false;
+	while (std::getline(bindings, line)) {
+		auto row = nlohmann::json::parse(line);
+		if (row.value("slot", "") == "vs-cb0")
+			window = row["draw"] == 1 && row["dump_offset"] == 256 && row["bytes"] == 256;
+	}
+	expect("the CBV preserves the visible DX11.1 range", window);
+	std::ifstream commands(run_folder + "\\" + result.directory + "\\commands.jsonl");
+	bool branch = false, assignment = false, second = false, outcome = false;
+	std::map<int, std::string> definitions;
+	unsigned slots = 0;
+	int condition = 0, seq = 0;
+	while (std::getline(commands, line)) {
+		auto row = nlohmann::json::parse(line);
+		if (row.contains("id"))
+			definitions.emplace(row["id"].get<int>(), row["text"].get<std::string>());
+		outcome |= row.value("outcome", "") == "issued" && row.value("draw", 0) == 1;
+		if (!row.contains("definition"))
+			continue;
+		++seq;
+		auto &text = definitions.at(row["definition"].get<int>());
+		branch |= text.ends_with("if $trace >= 0") && row.value("result", "") == "true";
+		assignment |= text.ends_with("$trace = 7") && row.value("value", "") == "7" && row.value("parent", 0) > 0;
+		second |= text.ends_with("$trace_second = 13") && row.value("value", "") == "13";
+		if (text.ends_with("if $trace == 7") && row.value("result", "") == "true")
+			condition = seq;
+		for (int i = 0; i < 4; ++i)
+			if (row.value("slot", "") == "ps-t" + std::to_string(i) &&
+					(i != 1 || (condition && row.value("parent", 0) == condition)))
+				slots |= 1u << i;
+	}
+	expect("the command trace records the evaluated branch and assignment on the submitted draw",
+		branch && assignment && second && outcome);
+	expect("batched and ranged bindings retain their slots and condition", slots == 15);
+	cmd.max_resources = 10;
 	InterlockedExchange(&analysis_scene, VOLUME_TEXTURE);
 	cmd.id++;
 	cmd.options = 0x104; // DUMP_SRV | FMT_2D_DDS
@@ -1365,6 +1418,14 @@ static HWND create_secondary(IDXGISwapChain *swap, CreateFn create, IDXGISwapCha
 	return other;
 }
 
+static ID3DBlob *analysis_vertex_shader()
+{
+	const char source[] = "Texture3D<float4> t; float4 main(uint i:SV_VertexID):SV_Position { return t.Load(int4(i,0,0,0)); }";
+	ID3DBlob *blob;
+	CHECK(D3DCompile(source, sizeof(source) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &blob, NULL));
+	return blob;
+}
+
 static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
 	IDXGISwapChain *secondary;
@@ -1376,10 +1437,8 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 	CHECK(dev->CreateTexture3D(&desc, NULL, &volume));
 	CHECK(dev->CreateShaderResourceView(volume, NULL, &view));
 	volume->Release();
-	const char source[] = "Texture3D<float4> t; float4 main(uint i:SV_VertexID):SV_Position { return t.Load(int4(i,0,0,0)); }";
-	ID3DBlob *blob;
+	ID3DBlob *blob = analysis_vertex_shader();
 	ID3D11VertexShader *vs, *other_vs;
-	CHECK(D3DCompile(source, sizeof(source) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &blob, NULL));
 	CHECK(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &vs));
 	CHECK(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &other_vs));
 	blob->Release();
@@ -1387,6 +1446,13 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 	device->GetImmediateContext(&other_context);
 	other_context->VSSetShader(other_vs, NULL, 0);
 	other_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ID3D11DeviceContext1 *extended;
+	CHECK(ctx->QueryInterface(IID_PPV_ARGS(&extended)));
+	ID3D11Buffer *constants;
+	D3D11_BUFFER_DESC cb = {768, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+	CHECK(dev->CreateBuffer(&cb, nullptr, &constants));
+	UINT first = 16, length = 16;
+	extended->VSSetConstantBuffers1(0, 1, &constants, &first, &length);
 	while (analysis_scene && !client_done && GetTickCount() - launch_tick < 120000) {
 		if (analysis_scene == TWO_SWAP_CHAINS) {
 			CHECK(secondary->Present(0, 0));
@@ -1399,6 +1465,8 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 		CHECK(swap->Present(0, 0));
 		InterlockedIncrement(&analysis_frames);
 	}
+	constants->Release();
+	extended->Release();
 	ctx->ClearState();
 	other_context->ClearState();
 	other_context->Release();
@@ -1603,6 +1671,12 @@ static void write_mod_ini(const std::string &folder)
 	fprintf(f, "[Constants]\nglobal $test = 2\nglobal persist $preview = 3\nglobal persist $other = 1\n");
 	for (unsigned i = 0; i < 256; i++)
 		fprintf(f, "global $pressure%u = 0\n", i);
+	ID3DBlob *blob = analysis_vertex_shader();
+	fprintf(f, "global $trace = 0\nglobal $trace_second = 0\n[ShaderOverrideAnalysis]\nhash = %016llx\n"
+		"if $trace >= 0\nrun = CommandListObserved\nendif\n[CommandListObserved]\n"
+		"$trace = 7\n$trace_second = 13\nps-t0 = null\nif $trace == 7\nps-t1 = null\nendif\nps-t[2:3] = null\n",
+		fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize()));
+	blob->Release();
 	fclose(f);
 }
 

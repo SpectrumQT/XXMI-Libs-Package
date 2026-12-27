@@ -1,5 +1,6 @@
 """Check original shader capture and offline replay with the DX11 WARP harness."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,7 +9,7 @@ from check_frame_analysis import HERE, prepare, replay
 
 
 def main():
-    release = HERE.parents[3] / "x64" / "Release"
+    release = Path(os.environ.get("XXMI_HARNESS_RELEASE", HERE.parents[3] / "x64" / "Release"))
     tool = release / "ShaderFingerprintTool.exe"
     with tempfile.TemporaryDirectory() as root:
         directory = Path(root) / "game"

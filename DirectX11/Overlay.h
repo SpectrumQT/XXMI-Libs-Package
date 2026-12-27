@@ -32,6 +32,7 @@ private:
 	IDXGISwapChain* mOrigSwapChain;
 	ID3D11Device* mOrigDevice;
 	ID3D11DeviceContext* mOrigContext;
+	Microsoft::WRL::ComPtr<ID3D11DeviceContext1> mRangeContext;
 	HackerDevice* mHackerDevice;
 	HackerContext* mHackerContext;
 
@@ -78,6 +79,7 @@ private:
 		ID3D11ClassInstance *pVSClassInstances[256];
 		UINT VSNumClassInstances;
 		ID3D11Buffer *pVSConstantBuffers[1];
+		UINT vsFirst, vsLength, psFirst, psLength;
 
 		ID3D11PixelShader *pPixelShader;
 		ID3D11ClassInstance *pPSClassInstances[256];

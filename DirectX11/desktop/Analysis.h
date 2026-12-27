@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Protocol.h"
+#include "Bindings.h"
 #include <functional>
 
 class HackerDevice;

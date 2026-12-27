@@ -40,6 +40,7 @@
 #include "../HackerContext.h"
 #include "../Hunting.h"
 #include "../FrameCapture.h"
+#include "../desktop/Commands.h"
 #include "../Overlay.h"
 #include "../profiling.h"
 #include "../ResourceHash.h"
@@ -9226,6 +9227,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	std::optional<SkinObservation> observation;
 	if (count && instances && !skin_texcoord_outputs.empty())
 		observation = check_skin_texcoord(indexed);
+	DesktopAnalysis::CommandScope trace(G->analyse_frame);
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, hashes);
 	scope->marking = c.marking;
 	std::optional<MaterialDrawCallbacks> callbacks;
@@ -9262,20 +9264,27 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 			list->mOrig->DrawInstanced(count, instances, start, start_instance);
 	};
 	stats.skipped += skip_draw;
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome(index_unbound ? "index_unbound" : skip_draw ? "skipped" : "issued");
 	if (!skip_draw) {
 		Profiling::Spike::Scope spike_apply(Profiling::Spike::DX12_APPLY);
 		bool deferred = false;
 		std::optional<Dx12GameListResources> writes;
-		if (scope->game_list == Dx12DrawScope::GameList::Failed || scope->rejected_indices)
+		if (scope->game_list == Dx12DrawScope::GameList::Failed || scope->rejected_indices) {
+			if (G->analyse_frame && DesktopAnalysis::commands)
+				DesktopAnalysis::commands->Outcome("restored");
 			restore_list();
-		else if (apply_overrides(false, writes)) {
+		} else if (apply_overrides(false, writes)) {
 			const ModDraw args{count, instances, start, base_vertex, start_instance};
 			if (indexed && dx12_shim->shim_context->mState->ib && !check_mod_indices({&args, 1}, true)) {
+				if (G->analyse_frame && DesktopAnalysis::commands)
+					DesktopAnalysis::commands->Outcome("restored");
 				writes.reset();
 				restore_list();
 			} else
 				deferred = !writes && indexed && count && instances && defer_skin_index_draw();
-		}
+		} else if (G->analyse_frame && DesktopAnalysis::commands)
+			DesktopAnalysis::commands->Outcome("override_failed");
 		draw_game();
 		if (writes)
 			writes->CommitWrites();
@@ -9300,6 +9309,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		restore_list();
 		draw_game();
 		stats.skipped--;
+		if (G->analyse_frame && DesktopAnalysis::commands)
+			DesktopAnalysis::commands->Outcome("fallback");
 	} else if (list->mRays.TracksScene() && indexed && skip_draw && !index_unbound &&
 			scope->game_list != Dx12DrawScope::GameList::Failed) {
 		list->mRays.Skipped(list);
@@ -9317,6 +9328,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	if (scope->confirm_skin)
 		confirm_skin_candidate(indexed || !scope->deferred_skin_draws.empty(), &c.call_info);
 
+	trace.Finish();
 	prime_filter(pipeline);
 	close_scope();
 	if (timed) {
@@ -9411,7 +9423,10 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 			visit_shader(G->mVisitedComputeShaders, hash);
 			skip_dispatch = G->mSelectedComputeShader == hash && G->marking_mode == MarkingMode::SKIP;
 		}
+		DesktopAnalysis::CommandScope trace(G->analyse_frame);
 		dx12_shim->hacker_context->Dx12BeforeDraw(draw, hashes);
+		if (G->analyse_frame && DesktopAnalysis::commands)
+			DesktopAnalysis::commands->Outcome(skip_dispatch ? "skipped" : "issued");
 		stats.skin_dispatches++;
 		if (G->analyse_frame)
 			Dx12FrameDumpDraw(list, pipeline, c.call_info);
@@ -9442,6 +9457,7 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 		if (scope->skin_mesh || !skin_texcoord_outputs.empty())
 			record_skin_producer(skin);
 
+		trace.Finish();
 		prime_filter(pipeline);
 		close_scope();
 		Dx12ShimUnlock();
@@ -9450,7 +9466,10 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 
 	open_scope(&scope_storage, list, pipeline, true);
 
+	DesktopAnalysis::CommandScope trace(G->analyse_frame);
 	ran = dx12_shim->hacker_context->Dx12BeforeDispatch(&c, pipeline->shaders[DX12_STAGE_CS]->hash);
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome(ran ? "issued" : "skipped");
 	if (G->analyse_frame)
 		Dx12FrameDumpDraw(list, pipeline, c.call_info);
 	if (ran) {
@@ -9467,6 +9486,7 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 	if (ran && x && y && z && Dx12TrackGameWrites())
 		game_wrote_buffers(list, scope_serial);
 
+	trace.Finish();
 	close_scope();
 	Dx12ShimUnlock();
 	return true;

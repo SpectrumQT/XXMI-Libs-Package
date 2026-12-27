@@ -73,7 +73,7 @@ extern "C" __declspec(dllexport) DWORD RTSSHooksCompatibility = 0;
 	X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) X(GetPhysicalDeviceProperties) X(EnumerateDeviceExtensionProperties)
 
 #define DEVICE_FUNCS(X) \
-	X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) \
+	X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) \
 	X(DestroyDevice) X(GetDeviceQueue) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) \
 	X(AcquireNextImageKHR) X(QueuePresentKHR) X(CreateImageView) X(DestroyImageView) X(CreateRenderPass) \
 	X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateShaderModule) X(DestroyShaderModule) \
@@ -2315,6 +2315,11 @@ int main(int argc, char **argv)
 	}
 
 	vk.DeviceWaitIdle(device);
+	if (queries) {
+		uint64_t samples = 0;
+		CHECK(vk.GetQueryPoolResults(device, queries, 0, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT));
+		printf("occlusion samples %llu\n", (unsigned long long)samples);
+	}
 	if (efmi_pipeline) {
 		vk.DestroyPipeline(device, efmi_pipeline, NULL);
 		vk.DestroyPipelineLayout(device, efmi_layout, NULL);

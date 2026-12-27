@@ -726,12 +726,17 @@ ShaderRegexGroup::Inference ShaderRegexGroup::infer_patch() const
 	}
 	if (!shader_models.contains("ps_5_0"))
 		return NoInference;
-	if (patterns.size() == 1 && patterns.begin()->second.do_replace && patterns.begin()->second.mentions_dither &&
-	    std::ranges::contains(spirv_declarations, SpirvDeclarationKind::INI_PARAMS, &SpirvDeclaration::kind) &&
-	    std::ranges::all_of(spirv_declarations, [](auto resource) {
-		    return resource.kind == SpirvDeclarationKind::TEXTURE2D || resource.kind == SpirvDeclarationKind::INI_PARAMS;
-	    }))
-		return GuardInstruction;
+	if (patterns.size() == 1) {
+		const auto &pattern = patterns.begin()->second;
+		const bool conditional = pattern.mentions_discard && !pattern.mentions_sample &&
+			pattern.replace.contains(R"(\nif_)") && !pattern.replace.contains(R"(else\n)");
+		if (pattern.do_replace && (conditional || pattern.mentions_dither) &&
+		    std::ranges::contains(spirv_declarations, SpirvDeclarationKind::INI_PARAMS, &SpirvDeclaration::kind) &&
+		    std::ranges::all_of(spirv_declarations, [](auto resource) {
+			    return resource.kind == SpirvDeclarationKind::TEXTURE2D || resource.kind == SpirvDeclarationKind::INI_PARAMS;
+		    }))
+			return GuardInstruction;
+	}
 	if (patterns.size() == 1 && patterns.begin()->second.do_replace && patterns.begin()->second.mentions_sample &&
 	    std::ranges::count(spirv_declarations, SpirvDeclarationKind::TEXTURE2D, &SpirvDeclaration::kind) >= 2 &&
 	    spirv_declarations.size() > 2 && patterns.begin()->second.replace.contains("resinfo_indexable(texture2d)") &&
@@ -829,6 +834,7 @@ bool ShaderRegexGroup::inference_matches(const std::string &header, ShaderRegexS
 			return false;
 		if (!prior && !pattern.replace.contains(R"(else\n)"))
 			return pattern.matches(header + "discard_nz r0.x\n", scratch) ||
+			       (pattern.mentions_discard && pattern.matches(header, scratch, true)) ||
 			       pattern.matches(header + "ge r0.x, cb", scratch, true);
 		// A lookahead may need the dependent arithmetic from the native instructions.
 		return pattern.matches(header + "min r0.x, r1.x, r2.x\n", scratch, true) ||

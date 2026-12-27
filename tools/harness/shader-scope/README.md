@@ -567,6 +567,22 @@ to a second interpolator. Use `transfer-matrix`, `transfer-uv` and
 Compare each variant with its own unmodified and skipped captures. The
 matrix variant changes depth and can produce the same color as the original.
 
+## Conditional discard
+
+Use the same harnesses and DXC installation as the vertex transfer check.
+
+```bat
+python -B tools\harness\shader-scope\check_discard.py --dll x64\Release\d3d11.dll --output C:\temp\discard-results
+```
+
+The check compares a dot product, an indexed constant-buffer difference
+and a maximum gated by a comparison. It varies the original condition,
+the IniParams switch, and the presence and activation of an optional mask.
+The Vulkan dot-product pass has no color output and uses an occlusion
+query. The DXIL version uses a color target and starts without resources.
+The conjunction uses eager evaluation. Short-circuit branches do not
+prove that the same operations run on every path.
+
 ## Shader rule inventory
 
 Run the inventory against one or more Mods folders. Use a new path for the report.

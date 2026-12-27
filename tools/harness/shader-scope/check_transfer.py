@@ -40,7 +40,7 @@ mov\h+o\d+\.xyzw,\h+l\(0,\h*0,\h*0,\h*0\)\nret
 """
 
 
-def render(root, dll, api, mode, case, rule):
+def render(root, dll, api, mode, case, rule, pixel=None, occlusion=False):
     scope = Path(__file__).resolve().parent
     harness = scope.parent
     directory = root / f"{api}-{mode}-{case}"
@@ -53,10 +53,14 @@ def render(root, dll, api, mode, case, rule):
     for name in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
         shutil.copy2(harness.parents[1] / "Dependencies" / name, directory)
     shutil.copy2(dll, directory / "d3d11.dll")
-    source = scope / "transfer.hlsl"
+    source = directory / "transfer.hlsl"
+    shader = (scope / "transfer.hlsl").read_text(encoding="utf-8")
+    if pixel:
+        shader = "#define DISCARD_TEST\n" + shader + pixel
+        shutil.copy2(harness / "vk/case/Mods/tex_rgba.dds", directory / "Mods")
+    text(source, shader)
     if api == "dxil":
         exe = shutil.copy2(harness / "dx12/bin/harness.exe", directory)
-        shutil.copy2(source, directory)
         execute(exe, ["frames=8", "meshes=70", "passes=1", "dxil", "late-pipelines", mode,
                       "dump=picture.bmp"], directory)
         return (directory / "picture.bmp").read_bytes()
@@ -66,9 +70,10 @@ def render(root, dll, api, mode, case, rule):
         subprocess.run(["dxc", "-spirv", "-fvk-b-shift", "1", "0", "-fspv-entrypoint-name=main",
                         "-E", stage, "-T", stage + "_6_0", "-D", f"TRANSFER={variant}",
                         source, "-Fo", directory / f"{stage}.spv"], check=True)
-    result = execute(exe, ["--transfer", "--pool", "--immediate", "--frames", "30", "--min-seconds", "0.3",
-                           "--tail"], directory)
-    return next(line for line in result.splitlines() if line.startswith(b"picture checksum"))
+    options = ["--transfer", "--pool", "--immediate", "--frames", "30", "--min-seconds", "0.3"]
+    result = execute(exe, options + (["--occlusion"] if occlusion else ["--tail"]), directory)
+    prefix = b"occlusion samples" if occlusion else b"picture checksum"
+    return next(line for line in result.splitlines() if line.startswith(prefix))
 
 
 def main():

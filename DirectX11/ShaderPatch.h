@@ -168,6 +168,20 @@ struct GuardSite {
 		std::variant<std::monostate, NextDiscard, float, Mask> next;
 	};
 	std::optional<Predicate> predicate;
+	struct DiscardTest {
+		struct Dot2 {};
+		struct Difference {
+			ConstantBufferComponent indexed;
+		};
+		struct Maximum {
+			ConstantBufferComponent input, left, right;
+			float reference;
+		};
+		std::variant<Dot2, Difference, Maximum> source;
+		float threshold;
+		bool terminal;
+	};
+	std::optional<DiscardTest> discard_test;
 	bool single_discard = true;
 	struct Clip {
 		Kind inner, outer;
@@ -396,6 +410,7 @@ struct ShaderPatch {
 			bool operator==(const Literal &) const = default;
 		};
 		std::variant<std::monostate, std::string, Assignment, Literal> operand;
+		unsigned additional_discard = 0;
 
 		Guard(const GuardSite::DiscardOffset &site, unsigned condition, Literal update) :
 			instruction(site.instruction), result(site.literal), condition(condition), operand(update) {}

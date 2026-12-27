@@ -76,6 +76,7 @@ enum : uint32_t {
 	OP_BRANCH_CONDITIONAL = 250,
 	OP_SWITCH = 251,
 	OP_KILL = 252,
+	OP_RETURN = 253,
 	OP_SAMPLED_IMAGE = 86,
 	OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87,
 	OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88,
@@ -445,6 +446,7 @@ struct SpirvOutputs {
 		ConstantBufferRow row() const { return {slot, offset / 16}; }
 	};
 	std::unordered_map<uint32_t, Buffer> buffers;
+	std::unordered_map<uint32_t, Buffer> indexed_buffers;
 	void index_buffers(const SpirvInfo &info, std::span<const SpirvBufferAccess> accesses);
 	std::optional<ConstantBufferComponent> component(uint32_t id) const;
 	std::optional<ConstantBufferRow> row(uint32_t id) const;
@@ -698,7 +700,48 @@ std::vector<GuardSite> SpirvOutputs::guard_sites(const std::vector<std::string> 
 			return {};
 		return GuardSite::DiscardOffset{lines[mad], arg, *offset, *reference};
 	};
+	auto discard_test = [&](uint32_t condition, bool terminal) -> std::optional<GuardSite::DiscardTest> {
+		using Test = GuardSite::DiscardTest;
+		auto both = operands(condition, OP_LOGICAL_AND, 4);
+		auto less = operands(both ? both[3] : condition, OP_FORD_LESS_THAN, 4);
+		if (!less)
+			return {};
+		auto threshold = literal(less[3]);
+		if (!threshold)
+			return {};
+		if (both) {
+			auto compare = operands(both[2], OP_FORD_GREATER_THAN_EQUAL, 4);
+			auto bound = operands(less[2], OP_EXT_INST, 6);
+			if (!compare || !bound || limit(bound) != GuardSite::Maximum || compare >= bound)
+				return {};
+			auto input = component(compare[2]), left = component(bound[4]), right = component(bound[5]);
+			auto reference = literal(compare[3]);
+			if (input && left && right && reference)
+				return Test{Test::Maximum{*input, *left, *right, *reference}, *threshold, terminal};
+			return {};
+		}
+		if (auto dot = operands(less[2], OP_DOT, 4)) {
+			auto source = definition(dot[2]);
+			if (source && named(module.operands(*source)[0], "zz_v2float"))
+				return Test{Test::Dot2{}, *threshold, terminal};
+		}
+		auto sub = operands(less[2], OP_FSUB, 4);
+		if (!sub || literal(sub[3]))
+			return {};
+		auto extract = operands(sub[2], OP_COMPOSITE_EXTRACT, 4);
+		auto load = operands(extract ? extract[2] : sub[2], OP_LOAD, 3);
+		if (!load || !named(load[0], extract ? "zz_v4float" : "zz_float"))
+			return {};
+		auto it = indexed_buffers.find(load[2]);
+		if (it == indexed_buffers.end() || (extract && extract[3] >= 4))
+			return {};
+		return Test{Test::Difference{{it->second.row(), extract ? extract[3] : it->second.offset % 16 / 4}},
+			*threshold, terminal};
+	};
 	auto predicate = [&](size_t i, const uint32_t *branch, GuardSite &site) {
+		site.discard_test = discard_test(branch[0], i + 2 < instructions.size() &&
+			instructions[i + 1].opcode == OP_LABEL && instructions[i + 1].words == 2 &&
+			module.operands(instructions[i + 1])[0] == branch[2] && instructions[i + 2].opcode == OP_RETURN);
 		auto compare = operands(branch[0], OP_FORD_GREATER_THAN_EQUAL, 4);
 		if (!compare) {
 			clip(i, branch[0]);
@@ -1340,7 +1383,8 @@ void SpirvOutputs::index_buffers(const SpirvInfo &info, std::span<const SpirvBuf
 		if (info.bindings[i].kind == SPIRV_UBO)
 			registers[i] = slot++;
 	for (const auto &access : accesses)
-		buffers.emplace(access.pointer, Buffer{registers[access.binding], access.offset, access.scalar_in_vec4, access.array_remaining});
+		(access.indexed ? indexed_buffers : buffers).emplace(access.pointer,
+			Buffer{registers[access.binding], access.offset, access.scalar_in_vec4, access.array_remaining});
 }
 
 std::optional<ConstantBufferComponent> SpirvOutputs::component(uint32_t id) const

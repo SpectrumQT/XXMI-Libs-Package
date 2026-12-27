@@ -627,7 +627,8 @@ static std::string shader_declarations(const Dx12ShaderInfo &shader, Blob code, 
 			if (element.reg == UINT_MAX || !element.mask)
 				continue;
 			declarations.signature(output, shader.stage == DX12_STAGE_PS, element.reg, element.mask,
-				element.system_value == D3D_NAME_POSITION);
+				element.system_value == D3D_NAME_POSITION, !output && element.reg < shader.input_rows.size() &&
+					shader.input_rows[element.reg].interpolation == D3D_INTERPOLATION_CONSTANT);
 		}
 	}
 	return declarations.finish();

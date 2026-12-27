@@ -388,7 +388,7 @@ static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 		declarations.signature(false, true, 0, 15, true);
 	for (const SpirvVarying &varying : in)
 		declarations.signature(false, stage == DX12_STAGE_PS, varying.location + (stage == DX12_STAGE_PS),
-			(1u << varying.components) - 1, false);
+			(1u << varying.components) - 1, false, varying.flat);
 	if (stage == DX12_STAGE_VS)
 		declarations.signature(true, false, 0, 15, true);
 	for (const SpirvVarying &varying : out)

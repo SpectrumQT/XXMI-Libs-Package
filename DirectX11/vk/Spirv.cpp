@@ -93,7 +93,7 @@ struct Id {
 	const uint32_t *name_instruction;
 	uint32_t set = NONE, binding = NONE, location = NONE;
 	uint32_t array_stride;
-	bool buffer_block, non_writable;
+	bool buffer_block, non_writable, flat;
 	// By member, for a struct
 	std::vector<uint32_t> offsets;
 	struct MatrixLayout {
@@ -109,7 +109,7 @@ struct EntryId : Id {
 	uint32_t component = 0;
 	uint32_t index = 0;
 	uint32_t builtin = NONE;
-	bool flat = false, no_perspective = false, centroid = false, sample = false;
+	bool no_perspective = false, centroid = false, sample = false;
 	bool depth_image = false, comparison_sampler = false;
 };
 
@@ -436,6 +436,19 @@ static void note_access(const auto &ids, const uint32_t *chain, uint32_t count, 
 			// The whole array counts where the index is not known
 			if (index->op != OpConstant) {
 				binding->dynamic = true;
+				if (accesses && type->array_stride == 16 && offset % 16 == 0 && offset < binding->bytes &&
+				    type->operands[0] < ids.size() && ids[type->operands[0]].op == OpTypeVector &&
+				    ids[type->operands[0]].count == 2 && ids[type->operands[0]].operands[1] == 4) {
+					SpirvBufferAccess access{pointer, variable->described, offset};
+					access.indexed = true;
+					if (i + 2 == count && chain[i + 1] < ids.size() && ids[chain[i + 1]].op == OpConstant &&
+					    ids[chain[i + 1]].value < 4) {
+						access.offset += ids[chain[i + 1]].value * 4;
+						access.scalar_in_vec4 = true;
+					}
+					if (i + 1 == count || access.scalar_in_vec4)
+						accesses->push_back(access);
+				}
 				break;
 			}
 			if (accesses && i + 1 == count && type->array_stride == 16 && type->count >= 2 && type->operands[1] < ids.size()) {
@@ -490,6 +503,7 @@ static void describe_varying(const std::vector<T> &ids, const T *variable, std::
 {
 	Varying varying{};
 	varying.location = variable->location;
+	varying.flat = variable->flat;
 	varying.components = 4;
 	const Id *type;
 
@@ -503,7 +517,6 @@ static void describe_varying(const std::vector<T> &ids, const T *variable, std::
 		varying.component = variable->component;
 		varying.index = variable->index;
 		varying.builtin = variable->builtin;
-		varying.flat = variable->flat;
 		varying.no_perspective = variable->no_perspective;
 		varying.centroid = variable->centroid;
 		varying.sample = variable->sample;
@@ -624,9 +637,9 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 					ids[ins[1]].buffer_block = true;
 				if (ins[2] == DecorationNonWritable)
 					ids[ins[1]].non_writable = true;
+				if (ins[2] == DecorationFlat)
+					ids[ins[1]].flat = true;
 				if constexpr (fingerprint) {
-					if (ins[2] == DecorationFlat)
-						ids[ins[1]].flat = true;
 					if (ins[2] == DecorationNoPerspective)
 						ids[ins[1]].no_perspective = true;
 					if (ins[2] == DecorationCentroid)

@@ -2554,6 +2554,29 @@ static std::unique_ptr<ShaderPatch> infer_discard_offset(const std::string &head
 	return found;
 }
 
+static bool additional_discard(View body, Compiler &compiler, ShaderPatch &program)
+{
+	if (!compiler.control("endif", {}))
+		return false;
+	while (!body.empty()) {
+		auto instruction = assembly_instruction(take(body));
+		auto op = instruction.opcode;
+		if (op != "endif" && op != "if_nz" && op != "if_z" && op != "discard_nz" && op != "discard_z" &&
+		    op != ini_load && op != "resinfo_indexable(texture2d)(float,float,float,float)" && op != "add")
+			return false;
+		if (!compiler.instruction(std::move(instruction), false) || compiler.failed || program.has_color())
+			return false;
+		if (op.starts_with("discard_")) {
+			auto &extra = program.guards.back().additional_discard;
+			if (extra || program.values.empty() || program.values.back().op != Op::Discard)
+				return false;
+			extra = program.values.back().a;
+			program.values.pop_back();
+		}
+	}
+	return compiler.stack.empty() && program.guards.back().additional_discard;
+}
+
 static std::unique_ptr<ShaderPatch> infer_guard(const std::string &header, const ShaderRegexGroup &provider,
 	std::span<const GuardSite> sites, ShaderRegexScratch &scratch)
 {
@@ -2566,8 +2589,9 @@ static std::unique_ptr<ShaderPatch> infer_guard(const std::string &header, const
 	const bool combined = !discard && pattern.mentions_discard;
 	const bool standalone = discard && pattern.matches(header + "discard_nz r0.x\n", scratch);
 	for (const auto &site : sites) {
+		const auto *test = discard && !standalone && site.discard_test ? &*site.discard_test : nullptr;
 		if (discard != (site.kind == GuardSite::Discard) ||
-		    (discard && (standalone ? !site.single_discard : !site.predicate)))
+		    (discard && (standalone || test ? !site.single_discard : !site.predicate)))
 			continue;
 		if (combined && !site.clip)
 			continue;
@@ -2581,7 +2605,8 @@ static std::unique_ptr<ShaderPatch> infer_guard(const std::string &header, const
 			prior_right = bounded == site.bound->right;
 		}
 		bool matched = false;
-		for (unsigned base : {0u, 8u}) {
+		// Keep both register assignments within one digit for legacy selectors.
+		for (unsigned base : {0u, test ? 4u : 8u}) {
 			auto lane = base ? 'w' : 'x';
 			auto dest = std::format("r{}.{}", base, lane);
 			auto left = std::format("r{}.{}", base + 1, lane);
@@ -2591,7 +2616,21 @@ static std::unique_ptr<ShaderPatch> infer_guard(const std::string &header, const
 			auto original = site.kind == GuardSite::Discard ? "discard_nz " + dest :
 				std::format("{} {}, {}, {}", site.kind == GuardSite::Minimum ? "min" : "max", dest, left, right);
 			std::string prefix, middle, tail, suffix;
-			if (discard && !standalone) {
+			if (test) {
+				using Test = GuardSite::DiscardTest;
+				if (auto diff = std::get_if<Test::Difference>(&test->source)) {
+					const auto &cb = diff->indexed;
+					prefix = std::format("add {}, -{}, cb{}[{} + {}].{}\n", left, right, cb.row.slot,
+						dest, cb.row.index, channels[cb.lane]);
+				} else if (auto limit = std::get_if<Test::Maximum>(&test->source)) {
+					prefix = std::format("ge {}, {}, l({})\nmax {}, {}, {}\n", right, buffer_operand(limit->input),
+						projected_literal(limit->reference), left, buffer_operand(limit->left), buffer_operand(limit->right));
+				} else
+					prefix = std::format("dp2 {}, r{}.xyxx, r{}.xyxx\n", left, base + 2, base + 3);
+				prefix += std::format("lt {}, {}, l({})\n", dest, left, projected_literal(test->threshold));
+				if (std::holds_alternative<Test::Maximum>(test->source))
+					prefix += std::format("and {}, {}, {}\n", dest, dest, right);
+			} else if (discard && !standalone) {
 				const auto &predicate = *site.predicate;
 				prefix = std::format("ge {}, {}, l({})\n", dest, buffer_operand(predicate.input), projected_literal(predicate.reference));
 				if (std::holds_alternative<GuardSite::Predicate::NextDiscard>(predicate.next))
@@ -2614,7 +2653,7 @@ static std::unique_ptr<ShaderPatch> infer_guard(const std::string &header, const
 					range.outer == GuardSite::Minimum ? "min" : "max", base + 9, base + 10, base + 11,
 					projected_literal(range.offset), base + 12, projected_literal(range.reference));
 			}
-			if (base)
+			if (test ? test->terminal : base != 0)
 				suffix += "ret\n";
 			auto patched = header + prefix + original + "\n" + middle + tail + suffix;
 			if (!apply_insertions(provider, patched, scratch)) {
@@ -2630,6 +2669,12 @@ static std::unique_ptr<ShaderPatch> infer_guard(const std::string &header, const
 			program->resources = provider.spirv_declarations;
 			const ShaderRegexGroup::Projection projection{.shared = true};
 			Compiler compiler{*program, provider, &projection};
+			if (test) {
+				if (!body.starts_with(prefix))
+					return {};
+				body.remove_prefix(prefix.size());
+				prefix.clear();
+			}
 			if (!guard_condition(body, compiler))
 				return {};
 			bool use_right = prior_right;
@@ -2653,10 +2698,13 @@ static std::unique_ptr<ShaderPatch> infer_guard(const std::string &header, const
 			if (take(body) != original || !body.starts_with(middle + tail))
 				return {};
 			body.remove_prefix(middle.size() + tail.size());
-			if (take(body) != "endif" || body != suffix)
+			if (take(body) != "endif" || !body.ends_with(suffix))
 				return {};
+			body.remove_suffix(suffix.size());
 			auto condition = prior && !combined ? compiler.emit(Op::Not, compiler.predicate, 0, 0, Type::Bool) : compiler.predicate;
 			program->guards.emplace_back(site, condition, use_right);
+			if (!body.empty() && (!test || !additional_discard(body, compiler, *program)))
+				return {};
 			if (combined) {
 				auto alternate = compiler.emit(Op::Not, compiler.predicate, 0, 0, Type::Bool);
 				program->guards.emplace_back(sites[site.clip->discard], alternate);
@@ -4280,7 +4328,10 @@ bool PatchDxilProgram(std::string &text, size_t entry, const Dx12ShaderInfo &sha
 			code += std::format("  {} = select i1 {}, float {}, float {}\n",
 				value, ids[guard.condition], guard.result, ids[literal->value]);
 		} else if (auto replacement = guard.replacement(ids); !replacement) {
-			auto gate = std::format("  {} = and i1 {}, {}\n", value, ids[guard.condition], guard.result);
+			auto original = guard.additional_discard ? value + "_original" : value;
+			auto gate = std::format("  {} = and i1 {}, {}\n", original, ids[guard.condition], guard.result);
+			if (guard.additional_discard)
+				gate += std::format("  {} = or i1 {}, {}\n", value, original, ids[guard.additional_discard]);
 			text.replace(start + guard.instruction.find(guard.result), guard.result.size(), value);
 			text.insert(start, gate);
 		} else {
@@ -4732,7 +4783,10 @@ bool PatchSpirvProgram(std::string &text, const ShaderPatch &program, unsigned o
 			const auto operand = guard.instruction.find("OpBranchConditional " + guard.result + " ");
 			if (operand == std::string::npos)
 				return false;
-			auto gate = std::format("{} = OpLogicalAnd %zz_bool {} {}\n", value, ids[guard.condition], guard.result);
+			auto original = guard.additional_discard ? value + "_original" : value;
+			auto gate = std::format("{} = OpLogicalAnd %zz_bool {} {}\n", original, ids[guard.condition], guard.result);
+			if (guard.additional_discard)
+				gate += std::format("{} = OpLogicalOr %zz_bool {} {}\n", value, original, ids[guard.additional_discard]);
 			text.replace(at + operand + View("OpBranchConditional ").size(), guard.result.size(), value);
 			text.insert(at, gate);
 		} else {

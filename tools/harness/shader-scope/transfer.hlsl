@@ -15,4 +15,6 @@ VSOut vs(float3 pos : POSITION, float2 uv : TEXCOORD0) {
     o.extra = TRANSFER == 4 ? 1 : 0;
     return o;
 }
+#ifndef DISCARD_TEST
 float4 ps(VSOut i) : SV_Target { return float4(i.uv, 1, 1) + i.extra; }
+#endif

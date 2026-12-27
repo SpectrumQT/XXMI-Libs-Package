@@ -47,13 +47,13 @@ struct ShaderDeclarations {
 		text += std::format("dcl_resource_{} (float,float,float,float) t{}\n", type, slot);
 	}
 
-	void signature(bool output, bool pixel, unsigned slot, unsigned mask, bool position)
+	void signature(bool output, bool pixel, unsigned slot, unsigned mask, bool position, bool flat = false)
 	{
 		static constexpr const char *components[] = {
 			"", "x", "y", "xy", "z", "xz", "yz", "xyz", "w", "xw", "yw", "xyw", "zw", "xzw", "yzw", "xyzw"
 		};
 		const char *op = output ? (position ? "output_siv" : "output")
-			: !pixel ? "input" : position ? "input_ps_siv linear noperspective" : "input_ps linear";
+			: !pixel ? "input" : position ? "input_ps_siv linear noperspective" : flat ? "input_ps constant" : "input_ps linear";
 		text += std::format("dcl_{} {}{}.{}{}\n", op, output ? 'o' : 'v', slot, components[mask & 15],
 			position ? ", position" : "");
 	}

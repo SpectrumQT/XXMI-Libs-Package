@@ -1368,7 +1368,9 @@ void ShaderPatchInference::commit_texture(const std::string &original, unsigned 
 	if (declarations.empty())
 		declarations = original;
 	occupied.include(slot);
-	declarations += std::format("dcl_resource_texture2d (float,float,float,float) t{}\n", slot);
+	const auto temps = declarations.rfind("dcl_temps ");
+	declarations.insert(temps == std::string::npos ? declarations.size() : temps,
+		std::format("dcl_resource_texture2d (float,float,float,float) t{}\n", slot));
 }
 
 void ShaderPatchInference::commit(const std::string &original, std::span<const SampleReplacement> replacements)

@@ -300,7 +300,7 @@ def main():
                 comparisons["emission"] += ("projected",)
                 comparisons["original"] += ("projected_missing", "translated_multi")
             comparisons["skip"] += ("translated_clip", "translated_kill", "translated_offset_rg", "ir_chain_kill")
-            comparisons["skip"] += ("header_clip",)
+            comparisons["skip"] += ("header_clip", "header_chain")
             comparisons["pair_original"] += ("guard_limit", "guard_both", "guard_threshold")
             comparisons["pair_green"] += ("guard_limit_off", "guard_discard", "guard_unproven", "guard_wrong_threshold")
             comparisons["skip"] += ("guard_discard_off", "limits_partial", "dither_off", "dither_mask", "dither_invalid")
@@ -1649,28 +1649,30 @@ ${ret}
             if case.startswith("header_"):
                 prefix = "" if case == "header_changed" else r"${prefix}"
                 sampler = "s15" if case == "header_missing_sampler" else r"${sampler}"
-                text(mods / "translate.ini", fr"""[ShaderRegexEntry]
+                slots = (61, 62) if case == "header_chain" else (61,)
+                trailing = "" if case == "header_chain" else r"(?:dcl_[^\n]*\n)*"
+                text(mods / "translate.ini", "\n".join(fr"""[ShaderRegexEntry{slot}]
 shader_model = ps_5_0
 temps = dims value flag
-[ShaderRegexEntry.InsertDeclarations]
+[ShaderRegexEntry{slot}.InsertDeclarations]
 dcl_resource_texture1d (float,float,float,float) t120
-dcl_resource_texture2d (float,float,float,float) t61
-[ShaderRegexEntry.Pattern]
-\A(?![\s\S]*^dcl_resource_\w+[^\n]*\bt61\b)
+dcl_resource_texture2d (float,float,float,float) t{slot}
+[ShaderRegexEntry{slot}.Pattern]
+\A(?![\s\S]*^dcl_resource_\w+[^\n]*\bt{slot}\b)
 (?=[\s\S]*?^dcl_sampler\h+(?<sampler>s\d+),\h*mode_default)
 (?=[\s\S]*?^dcl_input_ps\h+linear\h+(?<uv>v\d+)\.xy[zw]*\n)
 (?<prefix>[\s\S]*?)(?=^dcl_input_)
 (?<position>dcl_input_ps_siv[^\n]+\n)?
-(?<inputs>(?:dcl_[^\n]*\n)*?dcl_temps\h+\d+\n(?:dcl_[^\n]*\n)*)
-[ShaderRegexEntry.Pattern.Replace]
+(?<inputs>(?:dcl_[^\n]*\n)*?dcl_temps\h+\d+\n{trailing})
+[ShaderRegexEntry{slot}.Pattern.Replace]
 {prefix}${{position:+${{position}}}}${{inputs}}
-resinfo_indexable(texture2d)(float,float,float,float) $dims.xyz, l(0), t61.xyzw\n
+resinfo_indexable(texture2d)(float,float,float,float) $dims.xyz, l(0), t{slot}.xyzw\n
 if_nz $dims.x\n
-sample_l_indexable(texture2d)(float,float,float,float) $value.w, ${{uv}}.xyxx, t61.xxxx, {sampler}, l(0.000000)\n
+sample_l_indexable(texture2d)(float,float,float,float) $value.w, ${{uv}}.xyxx, t{slot}.xxxx, {sampler}, l(0.000000)\n
 ld_indexable(texture1d)(float,float,float,float) $flag.x, l(181, 0), t120.x\n
 lt $flag.x, $value.w, $flag.x\n
 discard_nz $flag.x\nendif\n
-""")
+""" for slot in slots))
             if case in ("translated_clip", "translated_keep", "translated_mip"):
                 address = "xywz" if case == "translated_mip" else "xyzw"
                 text(mods / "translate.ini", fr"""[ShaderRegexClip]
@@ -2555,6 +2557,7 @@ material_color = MaterialColor""",
                 "translated_keep": "ps-t61 = ResourceRed",
                 **dict.fromkeys(("header_clip", "header_missing_sampler", "header_changed"), "ps-t61 = ResourceGreen\nx181 = 0.5"),
                 "header_keep": "ps-t61 = ResourceRed\nx181 = 0.5",
+                "header_chain": "ps-t61 = ResourceRed\nps-t62 = ResourceGreen\nx181 = 0.5",
                 "original": "",
                 "physical": f"ps-t{slot} = ref ResourceAlbedo",
                 "profile_pair": "material_textures = MaterialProfilePair",

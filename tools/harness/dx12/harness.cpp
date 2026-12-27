@@ -1142,6 +1142,8 @@ static bool red_only;
 static bool layers;
 static bool layer_stencil;
 static bool layer_render_pass;
+static bool layer_delay;
+static bool layer_late_wait;
 static DXGI_FORMAT layer_depth = DXGI_FORMAT_D32_FLOAT;
 
 // Two overlapping surfaces, a half-screen occluder and a strip drawn after the capture.
@@ -2024,6 +2026,11 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "postload=", 9)) { postload = argv[a] + 9; continue; }
 		if (!strcmp(argv[a], "early-device")) { early_device = true; continue; }
 		if (!strcmp(argv[a], "concurrent-init")) { concurrent_init = true; continue; }
+		if (!strcmp(argv[a], "layers-delay") || !strcmp(argv[a], "layers-late-wait")) {
+			layers = layer_delay = true;
+			layer_late_wait = !strcmp(argv[a], "layers-late-wait");
+			continue;
+		}
 		if (!strcmp(argv[a], "layers-pass")) {
 			layers = stream_pipelines = layer_render_pass = true;
 			continue;
@@ -2278,6 +2285,12 @@ int main(int argc, char **argv)
 	// The members of a ring take as many turns, so they need as many timed frames
 	if (lockstep.on() && (min_ms || appear_frames || frame_count <= warmup)) {
 		printf("lockstep needs more frames= than warmup= and cannot be combined with min-ms= or appear=\n");
+		return 1;
+	}
+	if (layer_delay && (threaded || scene_queue_mode || interleave || draw_from || bc5_fixture || bundle_state ||
+	    (layer_late_wait && (!side_test || passes != 2 || !warmup || warmup >= frame_count)) ||
+	    !((passes == 1 && mesh_count == 2) || (passes == 2 && mesh_count == 1)))) {
+		printf("layers-delay requires two consecutive draws on one or two lists\n");
 		return 1;
 	}
 	if (scene_queue_mode && side_test) {
@@ -3345,7 +3358,14 @@ int main(int argc, char **argv)
 					CHECK(bundle->Close());
 					list->ExecuteBundle(bundle);
 				}
-				if (layer_render_pass) {
+				if (layer_delay) {
+					const UINT phase = pass * draws_per_pass + m - draw_from + 1;
+					if (phase == 2)
+						list->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
+					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, phase);
+					if (phase == 2)
+						list->DrawIndexedInstanced(6, 1, 18, 0, 3);
+				} else if (layer_render_pass) {
 					ID3D12GraphicsCommandList4 *pass_list;
 					CHECK(list->QueryInterface(IID_PPV_ARGS(&pass_list)));
 					D3D12_RENDER_PASS_RENDER_TARGET_DESC color = { target };
@@ -3367,7 +3387,42 @@ int main(int argc, char **argv)
 			}
 		};
 
-		if (threaded && passes > first_list_passes) {
+		const bool sequential_layers = layer_delay && passes == 2;
+		auto submit_first = [&] {
+			if (side) {
+				if (!side_queue) {
+					D3D12_COMMAND_QUEUE_DESC desc = {};
+					desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+					CHECK(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&side_queue)));
+					CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_fence)));
+					CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_cpu_fence)));
+				}
+				if (layer_delay)
+					CHECK(side_queue->Wait(fence, fence_value));
+				CHECK(side_queue->Wait(side_cpu_fence, f));
+				CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f));
+				CHECK(queue->Wait(side_fence, 2 * (UINT64)f));
+				side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+				CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f + 1));
+				if (!sequential_layers || !layer_late_wait)
+					CHECK(queue->Wait(side_fence, 2 * (UINT64)f + 1));
+				if (!sequential_layers)
+					CHECK(side_cpu_fence->Signal(f));
+			} else {
+				queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+			}
+		};
+
+		if (sequential_layers) {
+			record_pass(0);
+			CHECK(lists[0]->Close());
+			submit_first();
+			record_pass(1);
+			if (side && layer_late_wait)
+				CHECK(queue->Wait(side_fence, 2 * (UINT64)f + 1));
+			if (side)
+				CHECK(side_cpu_fence->Signal(f));
+		} else if (threaded && passes > first_list_passes) {
 			// The passes of the first list here and the others on a thread of their own, each to its list
 			std::thread other([&] {
 				for (UINT later = first_list_passes; later < passes; later++)
@@ -3400,6 +3455,8 @@ int main(int argc, char **argv)
 			transition(lists[1], back_buffers[index], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		}
 		for (auto *list : lists) {
+			if (sequential_layers && list == lists[0])
+				continue;
 			if (split_fixture && (f + 1 < frame_count || list == lists[0])) {
 				split.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
 				list->ResourceBarrier(1, &split);
@@ -3425,30 +3482,15 @@ int main(int argc, char **argv)
 		const UINT generated_before = deferred_generated / 2;
 		start_generated(generated_before);
 		finish_generated();
-		const bool submit_together = alias_fixture || unrelated_alias || late_top;
-		if (side_test && f >= warmup) {
-			if (!side_queue) {
-				D3D12_COMMAND_QUEUE_DESC desc = {};
-				desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-				CHECK(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&side_queue)));
-				CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_fence)));
-				CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_cpu_fence)));
-			}
-			CHECK(side_queue->Wait(side_cpu_fence, f));
-			CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f));
-			CHECK(queue->Wait(side_fence, 2 * (UINT64)f));
-			side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
-			CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f + 1));
-			CHECK(queue->Wait(side_fence, 2 * (UINT64)f + 1));
-			CHECK(side_cpu_fence->Signal(f));
-		} else if (scene_queue_mode) {
+		const bool submit_together = !side && (alias_fixture || unrelated_alias || late_top);
+		if (scene_queue_mode) {
 			// After the copy of the frame before out of side_target
 			CHECK(scene_queue->Wait(scene_fence, 2 * (UINT64)f));
 			scene_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
 		} else if (submit_together) {
 			queue->ExecuteCommandLists(2, (ID3D12CommandList**)lists);
-		} else {
-			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+		} else if (!sequential_layers) {
+			submit_first();
 		}
 		start_generated(deferred_generated - generated_before);
 		finish_generated();

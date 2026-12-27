@@ -107,6 +107,7 @@ struct ForeignQueue {
 	// Not referenced, each is in retired with the same value: what its
 	// lists use of our resources until it is done with them, see game_uses
 	std::deque<Retired> uses;
+	UINT64 pin_order = 0;
 	// The value of our own fence it was last made to wait for
 	UINT64 waited = 0;
 	// Whether the queue is unordered, the frame until which
@@ -156,7 +157,8 @@ static void end_game_uses(const std::vector<IUnknown*> *pins, UINT GameUses::*ki
 		end_game_use(object, kind);
 }
 
-static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr)
+static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr,
+	ID3D12CommandQueue *reader = nullptr)
 {
 	auto found = game_uses.find(object);
 	if (found == game_uses.end())
@@ -169,15 +171,27 @@ static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list
 	for (ForeignQueue *foreign : foreign_queues) {
 		if (!foreign->uses.empty())
 			reclaim_foreign_pins(foreign);
+		if (!reader)
+			continue;
+		if (std::find(foreign->unsignalled.begin(), foreign->unsignalled.end(), object) != foreign->unsignalled.end())
+			return true;
+		// A queued wait orders the read but does not retire the pins or allow storage reuse.
+		if (!foreign->uses.empty() && (foreign->gone || foreign->unordered ||
+		    !Dx12QueueAfter(reader, foreign->queue, foreign->pin_order)) &&
+		    std::any_of(foreign->uses.begin(), foreign->uses.end(), [object](const Retired &use) { return use.object == object; }))
+			return true;
 	}
+	if (reader)
+		return false;
 	found = game_uses.find(object);
 	return found != game_uses.end() && found->second.foreign;
 }
 
-static bool pending_game_write(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr)
+static bool pending_game_write(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr,
+	ID3D12CommandQueue *reader = nullptr)
 {
 	auto found = game_uses.find(object);
-	return found != game_uses.end() && found->second.written && game_list_uses(object, list);
+	return found != game_uses.end() && found->second.written && game_list_uses(object, list, reader);
 }
 
 static CRITICAL_SECTION shim_lock;
@@ -1543,6 +1557,7 @@ static bool submit_foreign_signal(ForeignQueue *foreign)
 	if (FAILED(foreign->queue->Signal(foreign->fence, next)))
 		return false;
 	foreign->signalled = next;
+	foreign->pin_order = Dx12QueueExecutes(foreign->queue);
 	return true;
 }
 
@@ -1769,7 +1784,7 @@ static void pin_game_read(Dx12GraphicsCommandList *list, ID3D12Resource *resourc
 
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list)
 {
-	if (ShimNative() || !resource->resource || resource->foreign || pending_game_write(resource->resource, list)
+	if (ShimNative() || !resource->resource || resource->foreign || pending_game_write(resource->resource, list, shim.queue)
 	    || !prepare_transition(resource, false, false, nullptr, true))
 		return false;
 	Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);

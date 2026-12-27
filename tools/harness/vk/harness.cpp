@@ -237,7 +237,7 @@ int main(int argc, char **argv)
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
 	bool lowmip = false, bc5_fixture = false, bc_color_fixture = false, bc6h_fixture = false, material_array = false, material_pair = false;
-	bool material_secondary = false, extra_target = false;
+	bool material_secondary = false, extra_target = false, material_srgb = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
 	bool aux_queue = false, split_present = false, extra_signal = false, relay_signal = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
@@ -406,6 +406,8 @@ int main(int argc, char **argv)
 			lowmip = true;
 		else if (!strcmp(argv[i], "--material-pair"))
 			material_pair = true;
+		else if (!strcmp(argv[i], "--material-srgb"))
+			material_srgb = material_pair = true;
 		else if (!strcmp(argv[i], "--material-array"))
 			material_array = true;
 		else if (!strcmp(argv[i], "--material-secondary"))
@@ -1275,9 +1277,11 @@ int main(int argc, char **argv)
 		texture_info.extent = {8, 8, 1};
 		texture_info.mipLevels = 2;
 	}
-	texture_info.arrayLayers = 1;
+	texture_info.arrayLayers = material_srgb ? 2 : 1;
 	texture_info.samples = VK_SAMPLE_COUNT_1_BIT;
 	texture_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	if (material_srgb)
+		texture_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 	texture = make_image(texture_info, &texture_memory);
 	texture_view_info.image = texture;
 	texture_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -1423,15 +1427,18 @@ int main(int argc, char **argv)
 	texture_writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
 	texture_writes[1].pImageInfo = &texture_sampler;
 	VkDescriptorImageInfo array_image = texture_image;
-	if (material_array) {
+	if (material_array || material_srgb) {
 		auto array_view = texture_view_info;
-		array_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+		if (material_srgb)
+			array_view.format = VK_FORMAT_R8G8B8A8_SRGB;
+		else
+			array_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 		CHECK(vk.CreateImageView(device, &array_view, NULL, &array_image.imageView));
 	}
 	if (material_array || material_pair) {
 		texture_writes[2] = texture_writes[0];
 		texture_writes[2].dstBinding = 5;
-		if (material_array)
+		if (material_array || material_srgb)
 			texture_writes[2].pImageInfo = &array_image;
 	}
 	vk.UpdateDescriptorSets(device, texture_count, texture_writes, 0, NULL);
@@ -2334,7 +2341,7 @@ int main(int argc, char **argv)
 	vk.DestroyBuffer(device, pool_buffer, NULL);
 	vk.FreeMemory(device, pool_memory, NULL);
 	vk.DestroySampler(device, sampler, NULL);
-	if (material_array)
+	if (material_array || material_srgb)
 		vk.DestroyImageView(device, array_image.imageView, NULL);
 	vk.DestroyImageView(device, texture_view, NULL);
 	vk.DestroyImage(device, texture, NULL);

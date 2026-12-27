@@ -264,6 +264,7 @@ def main():
             comparisons["pair_red_blue"] = ("pair_blend_wrong_weight", "pair_blend_fixed", "pair_repeat_swap", "pair_sequence_wildcard")
             comparisons["pair_first"] = ("pair_sequence_unbound", "pair_sequence_off", "pair_unbound", "pair_update", "pair_dynamic_update", "pair_repeat_edit")
             comparisons["pair_first"] += ("pair_update_observed", "pair_swap_observed")
+            comparisons["pair_first"] += ("pair_original_format",)
             comparisons["pair_second"] = ("pair_update_right", "pair_update_order")
             comparisons["pair_original"] = ("pair_sequence_invalid", "pair_sequence_wrong_gate", "pair_invalid_second", "pair_update_ambiguous", "pair_dynamic_same",
                                             "pair_dynamic_wrong_row", "pair_dynamic_changed_bias", "pair_repeat_ambiguous",
@@ -320,6 +321,7 @@ def main():
             if api == "dxil":
                 comparisons["pair_green"] += ("outputs_out_of_range",)
             if api == "vk":
+                comparisons["pair_first"] += ("pair_srgb",)
                 comparisons["pair_original"] += ("unit_partial_output",)
                 comparisons["pair_gap_reference"] = ("pair_sequence_gap",)
                 comparisons["pair_gap_original"] = ("pair_sequence_reordered",)
@@ -1920,7 +1922,7 @@ dcl_resource_texture2d (float,float,float,float) t127
                     gap_shader = case in ("pair_gap_reference", "pair_gap_original", "pair_sequence_gap", "pair_sequence_reordered")
                     shader = "pair_gap" if gap_shader else pair_shader
                     shutil.copy2(harness / "vk/bin" / f"ps_{shader}.spv", directory / "ps.spv")
-                    options.append("--material-pair")
+                    options.append("--material-srgb" if case == "pair_srgb" else "--material-pair")
                 if read_secondary:
                     options.append("--material-secondary")
                 if bias:
@@ -2337,6 +2339,23 @@ base_color = ResourceGreen
                                  "pair_blend_fixed"), red + "ps-t1 = ref ResourceBlue"),
                 "pair_second": "ps-t0 = ref ResourceRed\nps-t1 = ref ResourceGreen",
                 "pair_first": "ps-t0 = ref ResourceGreen\nps-t1 = ref ResourceRed",
+                "pair_original_format": """PoolViews[0:1] = ref ps-t[0:1]
+ps-t1 = null
+if ps-t1->format < 0 && PoolViews[1]->format == 28 && ps->srv_original_format(1) == 28 && ps->srv_original_format(128) == -1
+    ps-t0 = ref ResourceGreen
+endif
+ps-t1 = ref ResourceRed""",
+                "pair_srgb": """if ps-t0->format == 28 && ps-t1->format == 29
+    PoolViews[0:1] = ref ps-t[0:1]
+    ps-t1 = null
+    if ps-t1->format < 0 && ps-t0->format == 28
+        ps-t1 = ref PoolViews[1]
+        if ps-t1->format == 29 && ps-t1->width == 2 && ps-t1->mips == 1 && ps-t1->array == 2
+            ps-t0 = ref ResourceGreen
+        endif
+    endif
+endif
+ps-t1 = ref ResourceRed""",
                 **dict.fromkeys(("pair_sequence", "pair_sequence_gap", "pair_sequence_invalid", "pair_sequence_wrong_gate",
                                  "pair_sequence_same", "pair_sequence_distinct", "pair_sequence_alias", "pair_sequence_hidden",
                                  "pair_sequence_removed", "pair_sequence_duplicate", "pair_sequence_bounded", "pair_sequence_reordered"),
@@ -2770,6 +2789,8 @@ diffuse = ResourceAlbedo
 layout = TextureLayout\Surface\Invalid
 diffuse = ResourceAlbedo
 """)
+            if case in ("pair_original_format", "pair_srgb"):
+                trigger = "[PoolViews]\npool_size = 2\n\n" + trigger
             text(mods / "case.ini", f"""namespace = Sample
 [Constants]
 global $gain = 3

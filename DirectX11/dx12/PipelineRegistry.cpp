@@ -656,6 +656,8 @@ static const Dx12ShaderInfo *analyze_shader(Dx12ShaderSource &source)
 				result->accessed = *source.bindings;
 				result->bindings = &result->accessed;
 				if (!source.dxil || dxil_accesses(assembly, result->accessed, source.target_ids)) {
+					if (source.dxil && source.stage == DX12_STAGE_PS)
+						result->accessed.index_texture_ranges();
 					result->text = shader_declarations(*result, code, source.sampler_modes);
 					if (!result->text.empty()) {
 						result->declarations = &result->text;
@@ -785,7 +787,7 @@ static const Dx12ShaderInfo *shader_info(Dx12PipelineInfo &pipeline, Dx12ShaderS
 			Dx12ShaderTimer timer(dx12_shader_stats.reflection);
 			Dx12ReflectShaderResources(container.data, container.size, info.get(), nullptr, &info->sampler_modes);
 			reflect_bindings(*info, container, info->sampler_modes);
-			if (stage == DX12_STAGE_PS)
+			if (!info->dxil && stage == DX12_STAGE_PS)
 				info->declared.index_texture_ranges();
 		}
 	}

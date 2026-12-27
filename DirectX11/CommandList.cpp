@@ -4821,10 +4821,12 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 	    shader_target.evaluation_mode != ShaderTargetEvaluationMode::DCL_SRV_ORIGINAL_FORMAT)
 		return evaluate_shader_bindings(state, *state->material_shader);
 	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::DCL_SRV_ORIGINAL_FORMAT) {
-		if (shader_target.shader_type != L'p' || !VkInDrawScope())
+		if (shader_target.shader_type != L'p' || !Dx12InDrawScope())
 			return -1.0f;
 		UINT slot = (UINT)shader_target.member_args[0].GetValue(state);
-		DXGI_FORMAT format = VkScopeOriginalPixelFormat(slot);
+		if (slot >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT)
+			return -1.0f;
+		DXGI_FORMAT format = VkInDrawScope() ? VkScopeOriginalPixelFormat(slot) : Dx12ScopePixelFormat(slot);
 		return format != DXGI_FORMAT_UNKNOWN ? (float)format : -1.0f;
 	}
 

@@ -15,6 +15,7 @@
 #include "Globals.h"
 #include "Override.h"
 #include "IndexedIniParam.h"
+#include "BindHazards.h"
 #include "Hunting.h"
 #include "ShaderRegex.h"
 #include "cursor.h"
@@ -2451,6 +2452,21 @@ size_t TimingPrefixLength(std::wstring_view key, bool *post)
 	return 0;
 }
 
+static void WarnBindConflict(BindHazardTracker &tracker, CommandList *command_list, size_t old_count,
+		const wchar_t *section, const wstring &ini_namespace)
+{
+	if (command_list->commands.size() <= old_count)
+		return;
+
+	std::optional<BindConflict> conflict = tracker.OnCommand(*command_list->commands.back());
+	if (!conflict)
+		return;
+
+	IniWarningW(L"%ls bound as input %ls and output %ls, the input bind will be dropped\n - [%ls] @ [%ls]\n",
+			conflict->resource.c_str(), conflict->input_slot.c_str(), conflict->output_slot.c_str(),
+			section, ini_namespace.c_str());
+}
+
 // This tries to parse each line in a section in order as part of a command
 // list. A list of keys that may be parsed elsewhere can be passed in so that
 // it can warn about unrecognised keys and detect duplicate keys that aren't
@@ -2466,6 +2482,7 @@ static void ParseCommandList(const wchar_t *id,
 	CommandList *command_list, *explicit_command_list;
 	IniSectionSet whitelisted_keys;
 	CommandListScope scope;
+	BindHazardTracker pre_hazards, post_hazards;
 	int i;
 
 	// Safety check to make sure we are keeping the command list section
@@ -2537,8 +2554,17 @@ static void ParseCommandList(const wchar_t *id,
 			}
 		}
 
+		size_t command_count = command_list->commands.size();
+
 		if (ParseCommandListLine(id, key_ptr, val, raw_line, command_list, explicit_command_list, pre_command_list, post_command_list, &entry->ini_namespace)) {
 			LogInfoW(L"  %ls\n", raw_line->c_str());
+
+			if (IsBindHazardBarrier(key_ptr, *raw_line)) {
+				pre_hazards.Reset();
+				post_hazards.Reset();
+			}
+
+			WarnBindConflict(command_list == pre_command_list ? pre_hazards : post_hazards, command_list, command_count, id, entry->ini_namespace);
 			continue;
 		}
 

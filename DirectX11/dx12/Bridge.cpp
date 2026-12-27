@@ -1893,9 +1893,21 @@ bool Dx12GameListResources::TransitionResource(ShimResource *backing, UINT subre
 {
 	auto *resource = backing->resource;
 	const bool promote = read_only(state) && !(backing->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
-	for (const auto &access : accesses) {
-		if (access.resource == resource && access.subresource == subresource)
-			return access.state == state || (promote && !access.restore_common);
+	for (auto &access : accesses) {
+		if (access.resource != resource || access.subresource != subresource)
+			continue;
+		if (access.state == state || (promote && !access.restore_common))
+			return true;
+		// A read-only DSV plane can also be sampled by the draw.
+		if (!(access.state & D3D12_RESOURCE_STATE_DEPTH_READ) || !read_only(state))
+			return false;
+		if ((access.state & state) != state) {
+			D3D12_RESOURCE_BARRIER barrier = {};
+			barrier.Transition = { resource, subresource, access.state, access.state | state };
+			list->mOrig->ResourceBarrier(1, &barrier);
+			access.state |= state;
+		}
+		return true;
 	}
 
 	if (!promote) {
@@ -1936,15 +1948,18 @@ bool Dx12GameListResources::TransitionView(const ShimView *view, D3D12_RESOURCE_
 	if (is_buffer(resource))
 		return Transition(resource, state);
 	const auto &range = view->range;
+	if (view->read_only_planes && !(range.planes & ~view->read_only_planes))
+		state = D3D12_RESOURCE_STATE_DEPTH_READ;
 	if (!range.planes || !range.slices || !range.mips || !Prepare(resource, state, false))
 		return false;
 	for (UINT plane = 0; plane < ShimPlaneCount(resource); plane++) {
 		if (!(range.planes & (1u << plane)))
 			continue;
+		const auto plane_state = view->read_only_planes & (1u << plane) ? D3D12_RESOURCE_STATE_DEPTH_READ : state;
 		for (UINT slice = range.slice; slice < range.slice + range.slices; slice++) {
 			UINT first = plane * texture_plane_size(resource) + slice * resource->desc.MipLevels + range.mip;
 			for (UINT mip = 0; mip < range.mips; mip++)
-				if (!TransitionResource(resource, first + mip, state))
+				if (!TransitionResource(resource, first + mip, plane_state))
 					return false;
 		}
 	}

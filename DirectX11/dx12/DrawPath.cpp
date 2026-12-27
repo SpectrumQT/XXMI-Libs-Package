@@ -5480,11 +5480,16 @@ Dx12GraphicsCommandList* Dx12ScopeShaderList(const ShimState &state, Dx12ShaderS
 	return nullptr;
 }
 
+static bool game_list_bindings_fixed()
+{
+	return scope->list->mInRenderPass || scope->list->mBundle;
+}
+
 bool Dx12ScopeGameListReady()
 {
 	if (scope->game_list == Dx12DrawScope::GameList::Failed)
 		return false;
-	if (scope->list->mInRenderPass || scope->list->mBundle) {
+	if (game_list_bindings_fixed()) {
 		Dx12ScopeUnsupported("to change targets, copy or dispatch inside a native render pass or bundle");
 		Dx12ScopeGameListFailed();
 		return false;
@@ -7754,7 +7759,7 @@ static void invalidate_draw_outputs(const ShimState &mod, bool inherit_pipeline)
 				used |= shader->reflected && !shader->unmasked ? shader->uav : UINT64_MAX;
 		}
 	}
-	Dx12ScopeFailedUavs(mod.om_uavs, used & mod.om_uav_mask, true);
+	Dx12ScopeFailedUavs(mod.om_uavs, used & mod.om_uav_mask, Dx12ScopeGameList() != nullptr);
 }
 
 static bool draw_apart(const ShimState &mod, bool indexed, const ModDraw &draw, bool inherit_pipeline)
@@ -7775,6 +7780,8 @@ static bool draw_apart(const ShimState &mod, bool indexed, const ModDraw &draw, 
 		// Only the game list carries dynamic depth bounds and separate front/back references.
 		const auto &game = scope->list->mState;
 		if ((stencil->mInheritRef && game.stencil_ref != game.back_stencil_ref) || scope->pipeline->DepthStencil().DepthBoundsTestEnable) {
+			if (game_list_bindings_fixed())
+				return false;
 			scope->game_list = Dx12DrawScope::GameList::Active;
 			recording = scope->list;
 		}

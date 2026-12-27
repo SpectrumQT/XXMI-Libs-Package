@@ -136,6 +136,31 @@ drawindexed = 6, 6, 0
             row = b"\x00\x00\x40\xff" * width + skipped[:4] * (640 - width)
             assert pixels == row * 360, (args, expected, width, "stencil write or test")
             print("depth/stencil merge", *args, hex(expected), width, "OK")
+    target.write_text(skip + """run = CustomShaderOffscreen
+drawindexed = 6, 6, 0
+
+[ResourceDepth]
+type = Texture2D
+format = D32_FLOAT
+bind_flags = depth_stencil
+width = 64
+height = 64
+mips = 1
+msaa = 1
+array = 1
+
+[CustomShaderOffscreen]
+vs = game-targets.hlsl
+ps = target.hlsl
+depth_stencil_state_merge = 1
+depth_enable = true
+topology = triangle_list
+run = BuiltInCommandListUnbindAllRenderTargets
+oD = set_viewport ResourceDepth
+draw = 3, 0
+""")
+    pixels = render(root, "layers-pass", meshes=1)
+    assert pixels == b"\x00\x00\x40\xff" * 640 * 360, "rejected offscreen draw suppressed the next draw in a render pass"
     target.unlink()
     for name in ("layers.ini", "layer-mask.hlsl", "layer-composite.hlsl"):
         shutil.copyfile(here / "case" / name, mods / name)

@@ -1140,6 +1140,7 @@ static bool stream_pipelines;
 static bool red_only;
 static bool layers;
 static bool layer_stencil;
+static bool layer_render_pass;
 static DXGI_FORMAT layer_depth = DXGI_FORMAT_D32_FLOAT;
 
 // Two overlapping surfaces, a half-screen occluder and a strip drawn after the capture.
@@ -1196,6 +1197,7 @@ static void create_game_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
 	stream.gs.value = desc.GS;
 	stream.blend.value = desc.BlendState;
 	memcpy(&stream.depth_stencil.value, &desc.DepthStencilState, sizeof(desc.DepthStencilState));
+	stream.depth_stencil.value.DepthBoundsTestEnable = layer_render_pass;
 	stream.depth_stencil_format.value = desc.DSVFormat;
 	stream.rasterizer.value = desc.RasterizerState;
 	stream.render_targets.value.NumRenderTargets = desc.NumRenderTargets;
@@ -2004,6 +2006,10 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "postload=", 9)) { postload = argv[a] + 9; continue; }
 		if (!strcmp(argv[a], "early-device")) { early_device = true; continue; }
 		if (!strcmp(argv[a], "concurrent-init")) { concurrent_init = true; continue; }
+		if (!strcmp(argv[a], "layers-pass")) {
+			layers = stream_pipelines = layer_render_pass = true;
+			continue;
+		}
 		if (!strcmp(argv[a], "layers") || !strcmp(argv[a], "layers-d24") || !strcmp(argv[a], "layers-stencil")) {
 			layers = true;
 			layer_stencil = !strcmp(argv[a], "layers-stencil");
@@ -3313,7 +3319,22 @@ int main(int argc, char **argv)
 					CHECK(bundle->Close());
 					list->ExecuteBundle(bundle);
 				}
-				if (!bundle_draws)
+				if (layer_render_pass) {
+					ID3D12GraphicsCommandList4 *pass_list;
+					CHECK(list->QueryInterface(IID_PPV_ARGS(&pass_list)));
+					D3D12_RENDER_PASS_RENDER_TARGET_DESC color = { target };
+					color.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+					color.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+					D3D12_RENDER_PASS_DEPTH_STENCIL_DESC depth = { depth_handle };
+					depth.DepthBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+					depth.DepthEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+					depth.StencilBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS;
+					depth.StencilEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS;
+					pass_list->BeginRenderPass(1, &color, &depth, D3D12_RENDER_PASS_FLAG_NONE);
+					pass_list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
+					pass_list->EndRenderPass();
+					pass_list->Release();
+				} else if (!bundle_draws)
 					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
 				if (between_draws_fixture && !pass && m == TEST_TEXTURE)
 					write_bc5_mip(list, 0);

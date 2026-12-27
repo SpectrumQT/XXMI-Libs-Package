@@ -997,7 +997,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed, Dx12GameListResou
 			           : Dx12ShimTransitionView(target, D3D12_RESOURCE_STATE_RENDER_TARGET)))
 				return false;
 		}
-		if (dsv && !(game ? !dsv->read_only_planes && game->TransitionView(dsv, D3D12_RESOURCE_STATE_DEPTH_WRITE)
+		if (dsv && !(game ? game->TransitionView(dsv, D3D12_RESOURCE_STATE_DEPTH_WRITE)
 		                 : Dx12ShimTransitionDepthStencil(dsv)))
 			return false;
 	}

@@ -253,6 +253,8 @@ Use a unique nonzero ID per operation and reuse it only for that operation on th
 
 Desktop keeps the frame returned by begin as the Present boundary that armed the capture. The frame on later status replies identifies the most recent phase change. Draw numbers in logs are capture-relative. Recorded command order cannot establish when the GPU displayed an image.
 
+For recognized D3D12 skinning dispatches, `log.txt` includes an indented `skinning` line with `vertex_count`, `vertex_stride` in bytes and available eight-digit hexadecimal hashes. `virtual_vlr_hash` describes the stream output, `virtual_blend_hash` identifies virtual vb2 and `virtual_position_hash` identifies virtual vb0. When vb0 uses an alias, `original_position_hash` gives the unaliased hash if known. These fields use existing upload and matching data without requesting a readback. The cs-t0 and cs-t1 lines retain the original SRV bindings.
+
 On D3D11, only the swap chain driving the channel advances the recording. The capture includes draws from its immediate context, including draws for other swap chains sharing that context. Releasing the driving swap chain or transferring control to another chain cancels a recording. A capture already in the saving phase continues.
 
 During a Desktop capture, D3D11 copies mapped data and D3D12 and Vulkan resolve readbacks on the capture path. The runtime retains CPU copies up to the configured byte and resource limits and submits resource file writes to a worker after the log closes. Saving includes outstanding GPU reports and worker completion. Cancellation skips remaining writes. Completed files are retained. The byte limit does not cover staging overhead, logs or text expansion on disk.

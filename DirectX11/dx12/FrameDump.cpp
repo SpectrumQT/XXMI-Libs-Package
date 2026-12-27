@@ -423,13 +423,26 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 	}
 }
 
-void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, DrawCallInfo &call)
+void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, DrawCallInfo &call,
+		const Dx12SkinCapture *skin)
 {
 	UINT64 hashes[DX12_STAGE_COUNT]{};
 	for (UINT stage = 0; stage < DX12_STAGE_COUNT; ++stage)
 		if (pipeline->shaders[stage])
 			hashes[stage] = pipeline->shaders[stage]->hash;
 	auto &session = FrameCapture::Begin("D3D12", list, call, hashes);
+	if (skin && session.log) {
+		fprintf(session.log, "       skinning vertex_count=%u vertex_stride=%u", skin->vertex_count, skin->vertex_stride);
+		if (skin->vlr)
+			fprintf(session.log, " virtual_vlr_hash=%08x", skin->vlr);
+		if (skin->blend)
+			fprintf(session.log, " virtual_blend_hash=%08x", skin->blend);
+		if (skin->position)
+			fprintf(session.log, " virtual_position_hash=%08x", skin->position);
+		if (skin->original_position && skin->original_position != skin->position)
+			fprintf(session.log, " original_position_hash=%08x", skin->original_position);
+		fputc('\n', session.log);
+	}
 	auto *batch = DesktopAnalysis::Bindings();
 	const auto &state = list->mState;
 	bool compute = pipeline->shaders[DX12_STAGE_CS] != nullptr;

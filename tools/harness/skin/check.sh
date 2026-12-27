@@ -211,4 +211,5 @@ for life in queuelife queuegone "queuegone rtss" devicelife; do
 		ok=0
 	fi
 done
+python check_analysis.py || ok=0
 [ $ok = 1 ] && echo "CHECK OK" || { echo "CHECK FAILED"; exit 1; }

@@ -1883,6 +1883,7 @@ struct Dx12DrawScope {
 	// Set for a dispatch that skins: compute as far as the list goes, a
 	// draw as far as the engine does
 	const SkinDispatch *skin;
+	Dx12SkinCapture skin_capture;
 	bool requested_texcoord;
 	const TextureOverride *texcoord_override;
 	std::optional<SkinMesh> skin_mesh;
@@ -2322,6 +2323,14 @@ ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride)
 		}
 		if (!entry)
 			*stride = 0;
+		else if (G->analyse_frame) {
+			if (slot == SKIN_BLEND_SLOT) {
+				scope->skin_capture.blend = entry->hash;
+			} else if (!scope->checking_native_skin_weights) {
+				scope->skin_capture.position = entry->hash;
+				scope->skin_capture.original_position = entry->unaliased_hash;
+			}
+		}
 		return entry ? static_cast<ShimBuffer*>(entry->resource) : NULL;
 	}
 	if (scope->compute || slot >= ARRAYSIZE(scope->list->mState.vertex_buffers))
@@ -4958,7 +4967,7 @@ static void refresh_skin_state()
 }
 
 // A complete upload identifies the stream without starting a GPU readback.
-static SkinTexcoord skin_texcoord_view(UINT64 va, UINT bytes, UINT stride)
+static SkinTexcoord skin_buffer_view(UINT64 va, UINT bytes, UINT stride)
 {
 	ID3D12Resource *resource;
 	UINT64 offset, serial;
@@ -4995,7 +5004,7 @@ const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override)
 	if (!uv)
 		return nullptr;
 
-	const auto current = skin_texcoord_view(uv->va, uv->bytes, uv->stride);
+	const auto current = skin_buffer_view(uv->va, uv->bytes, uv->stride);
 	if (current.serial != uv->serial || !current.SameView(*uv))
 		return nullptr;
 	scope->skin_texcoord = uv;
@@ -5027,7 +5036,7 @@ static std::optional<SkinObservation> check_skin_texcoord(bool indexed)
 
 	std::optional<SkinTexcoord> observed;
 	if (indexed && pipeline.reads_skin_texcoord && view.BufferLocation && view.StrideInBytes)
-		observed = skin_texcoord_view(view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
+		observed = skin_buffer_view(view.BufferLocation, view.SizeInBytes, view.StrideInBytes);
 
 	// A recorded mismatch affects only this draw until the list is submitted.
 	auto *output = find_skin_output(position.BufferLocation);
@@ -5215,6 +5224,8 @@ static void note_direct_skin_override(const SkinDispatch *skin)
 	}
 	scope->inferred_skin_variables.clear();
 	if (skin_learned.erase({ *override->desktop_hash, skin_output_hash(skin), skin->source_va, skin->weights_va })) {
+		if (G->analyse_frame)
+			scope->skin_capture.position = scope->skin_capture.original_position;
 		auto *vertices = publish_buffer(skin->source_va, (UINT64)skin->count * skin->stride,
 			PUBLISHED_SKIN_BUFFER, skin->stride, NULL);
 		if (vertices)
@@ -9410,6 +9421,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 
 		open_scope(&scope_storage, list, pipeline, true);
 		scope_storage.skin = &skin;
+		if (G->analyse_frame)
+			scope_storage.skin_capture = { skin.count, skin.stride, skin_output_hash(&skin) };
 		scope_storage.skin_inputs_read = 0;
 		scope_storage.requested_texcoord = false;
 		scope_storage.texcoord_override = nullptr;
@@ -9428,8 +9441,15 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 		if (G->analyse_frame && DesktopAnalysis::commands)
 			DesktopAnalysis::commands->Outcome(skip_dispatch ? "skipped" : "issued");
 		stats.skin_dispatches++;
-		if (G->analyse_frame)
-			Dx12FrameDumpDraw(list, pipeline, c.call_info);
+		if (G->analyse_frame) {
+			auto &capture = scope_storage.skin_capture;
+			// Unchecked slots must not trigger alias learning just to populate the log.
+			if (!capture.position)
+				capture.position = skin_buffer_view(skin.source_va, skin.count * skin.stride, skin.stride).hash;
+			if (!capture.blend)
+				capture.blend = skin_buffer_view(skin.weights_va, skin.count * skin.weight_stride, skin.weight_stride).hash;
+			Dx12FrameDumpDraw(list, pipeline, c.call_info, &capture);
+		}
 		// A mod's replacement vertices live in a separate buffer. The game's
 		// output is still needed unless hunting explicitly suppresses its CS.
 		restore_list();

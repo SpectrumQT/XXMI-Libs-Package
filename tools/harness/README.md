@@ -389,7 +389,10 @@ one per slot; the batch time remains inclusive of descriptor and image lookup.
 - `check.sh`: runs each mode of `make_mod.py` with its `skin.exe` arguments
   and compares which spots are drawn, and for mode 13 their colour, with a
   fixed list. A D3D12 debug layer error also fails the mode. It then runs
-  `queuelife`, `queuegone` and `devicelife`.
+  `queuelife`, `queuegone`, `devicelife` and `check_analysis.py`.
+- `check_analysis.py`: checks log-only D3D12 skinning captures with two meshes.
+  A direct Blend draw supersedes an inferred Position in mode 55 and retains
+  an explicitly grouped Position in mode 82.
 - `try.sh <mode> [frames] [args]`: runs one mode.
 - `skin.exe fault_at=N` in a run folder made with
   `Rendering.dx12_debug_layer=0 Rendering.dx12_dred=1`: a page fault at frame

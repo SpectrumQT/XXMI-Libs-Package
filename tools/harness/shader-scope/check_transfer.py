@@ -103,7 +103,7 @@ def main():
 shader_model = vs_4_0
 if index_count == {count} && vs-cb1->Float(0) == 1 && vs-cb1->Uint(4) == 0 && vs-cb1->Float(60) == 1 && vs-cb1->Uint(61) == -1
     if vs-cb1->SpatialHash(0, 1, 2, 0.125) == vs-cb1->SpatialHash(5, 6, 7, 0.125) && vs-cb1->SpatialHash(0, 1, 2, 0.125) != vs-cb1->SpatialHash(4, 5, 6, 0.125)
-        if vs-cb0->Float(60) == 1
+        if vs-cb1->SpatialHash(0, 1, 2, -0.125) == -1 && vs-cb0->Float(60) == 1
             vs-cb0 = null
             if vs-cb0->Float(60) == -1 && vs-cb0->Size < 0
                 handling = skip
@@ -114,6 +114,9 @@ endif
 """
                 if render(root, args.dll, api, mode, "constants", constants) != expected:
                     raise AssertionError(f"{api}: constant reads, spatial cells or explicit unbinding differed")
+                fixed = rule.replace(r"(?<a>r\d+)", "(?<a>r0)")
+                if render(root, args.dll, api, mode, "fixed", fixed) != original:
+                    raise AssertionError(f"{api}: selector depended on a synthetic temporary register")
             if actual != expected:
                 raise AssertionError(f"{api}: {mode} callback capture differs from its reference")
         print(f"{api}: vertex transfer and independent matrix, UV and output controls passed")

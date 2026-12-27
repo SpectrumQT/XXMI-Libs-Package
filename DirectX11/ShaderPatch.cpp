@@ -3428,7 +3428,7 @@ std::optional<VertexSite::MatrixProduct> VertexSite::MatrixProduct::match(const 
 	return MatrixProduct{rows[0]};
 }
 
-std::string VertexTransfer::assembly(std::string_view declarations) const
+std::string VertexTransfer::assembly(std::string_view declarations, unsigned base) const
 {
 	constexpr std::string_view delimiter = "dcl_temps 1\n";
 	if (!declarations.ends_with(delimiter) || !VertexSite::MatrixProduct::match(object) ||
@@ -3436,19 +3436,21 @@ std::string VertexTransfer::assembly(std::string_view declarations) const
 		return {};
 	declarations.remove_suffix(delimiter.size());
 	std::string text(declarations);
-	text += "dcl_temps 2\n";
+	text += std::format("dcl_temps {}\n", base + 2);
+	const auto world = std::format("r{}", base);
+	const auto projected = std::format("r{}", base + 1);
 	for (bool local : {true, false}) {
 		const auto &rows = local ? object : scene;
-		const auto source = local ? std::format("v{}", position) : "r0";
-		const auto temp = local ? "r0" : "r1";
+		const auto source = local ? std::format("v{}", position) : world;
+		const auto &temp = local ? world : projected;
 		auto row = [&](unsigned i) { return std::format("cb{}[{}].xyzw", rows[i].slot, rows[i].index); };
 		text += std::format("mul {}.xyzw, {}.yyyy, {}\n", temp, source, row(0));
 		text += std::format("mad {}.xyzw, {}, {}.xxxx, {}.xyzw\n", temp, row(1), source, temp);
 		text += std::format("mad {}.xyzw, {}, {}.zzzz, {}.xyzw\n", temp, row(2), source, temp);
 		if (local)
-			text += std::format("add r0.xyzw, r0.xyzw, {}\n", row(3));
+			text += std::format("add {}.xyzw, {}.xyzw, {}\n", world, world, row(3));
 		else
-			text += std::format("mad o{}.xyzw, {}, r0.wwww, r1.xyzw\n", clip, row(3));
+			text += std::format("mad o{}.xyzw, {}, {}.wwww, {}.xyzw\n", clip, row(3), world, projected);
 	}
 	text += std::format("mov o{}.xy, v{}.xyxx\nmov o{}.xyzw, l(0, 0, 0, 0)\nret\n", texcoord, uv, extra);
 	return text;

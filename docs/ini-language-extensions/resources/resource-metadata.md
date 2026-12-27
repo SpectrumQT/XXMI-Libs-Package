@@ -172,7 +172,7 @@ For custom resources, the hash additionally requires that the data was captured 
 Returns a **spatial hash** of a world position stored in the buffer: the position is quantized into a 4096×256×4096 grid of cells (X, Y, Z) and the cell coordinates are packed into a single value.
 
 * `$x`, `$y`, `$z` — offsets of the three position floats, in 32-bit elements, relative to the currently configured [buffer region](resource-regions.md) of the target.
-* `$cell_size` — size of a grid cell in world units.
+* `$cell_size` — size of a grid cell in world units. A nonpositive size or a cell coordinate outside the signed 32-bit range returns `-1`.
 
 ```ini
 $hash = vs-cb1->SpatialHash(12, 13, 14, 0.5) ; Position at floats 12-14 of the visible region, 0.5 unit cells.

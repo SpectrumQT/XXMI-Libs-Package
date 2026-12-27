@@ -2723,11 +2723,10 @@ int main(int argc, char **argv)
 		D3D12_RESOURCE_BARRIER split{};
 		split.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 		split.Transition = {textures[TEST_TEXTURE_B], 1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};
-		for (i = 0; i < 2; i++) {
-			ID3D12GraphicsCommandList *list = lists[i];
-
-			CHECK(list->Reset(frame->allocators[i], NULL));
-			if (split_fixture && (f || i)) {
+		auto reset_list = [&](UINT index) {
+			ID3D12GraphicsCommandList *list = lists[index];
+			CHECK(list->Reset(frame->allocators[index], NULL));
+			if (split_fixture && (f || index)) {
 				split.Flags = D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
 				list->ResourceBarrier(1, &split);
 				auto restore = split;
@@ -2751,7 +2750,9 @@ int main(int argc, char **argv)
 			list->RSSetViewports(1, &viewport);
 			list->RSSetScissorRects(1, &scissor);
 			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		}
+		};
+		reset_list(0);
+		reset_list(1);
 
 		// Buffers uploaded anew every frame, as for what an engine
 		// animates on the CPU
@@ -3214,7 +3215,7 @@ int main(int argc, char **argv)
 			for (UINT m = draw_from; m < mesh_count && m < scene_parts.size(); ++m)
 				draws_per_pass -= hidden(m);
 
-		auto record_pass = [&](UINT pass) {
+		auto record_pass = [&](UINT pass, bool unrelated = false) {
 			UINT which = pass < first_list_passes ? 0 : 1;
 			ID3D12GraphicsCommandList *list = lists[which];
 			ID3D12PipelineState *pipeline = NULL;
@@ -3359,7 +3360,7 @@ int main(int argc, char **argv)
 					list->ExecuteBundle(bundle);
 				}
 				if (layer_delay) {
-					const UINT phase = pass * draws_per_pass + m - draw_from + 1;
+					const UINT phase = unrelated ? 4 : pass * draws_per_pass + m - draw_from + 1;
 					if (phase == 2)
 						list->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
 					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, phase);
@@ -3388,6 +3389,7 @@ int main(int argc, char **argv)
 		};
 
 		const bool sequential_layers = layer_delay && passes == 2;
+		const UINT64 side_start = 3ull * f;
 		auto submit_first = [&] {
 			if (side) {
 				if (!side_queue) {
@@ -3400,12 +3402,12 @@ int main(int argc, char **argv)
 				if (layer_delay)
 					CHECK(side_queue->Wait(fence, fence_value));
 				CHECK(side_queue->Wait(side_cpu_fence, f));
-				CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f));
-				CHECK(queue->Wait(side_fence, 2 * (UINT64)f));
+				CHECK(side_queue->Signal(side_fence, side_start));
+				CHECK(queue->Wait(side_fence, side_start));
 				side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
-				CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f + 1));
+				CHECK(side_queue->Signal(side_fence, side_start + 1));
 				if (!sequential_layers || !layer_late_wait)
-					CHECK(queue->Wait(side_fence, 2 * (UINT64)f + 1));
+					CHECK(queue->Wait(side_fence, side_start + 1));
 				if (!sequential_layers)
 					CHECK(side_cpu_fence->Signal(f));
 			} else {
@@ -3417,11 +3419,19 @@ int main(int argc, char **argv)
 			record_pass(0);
 			CHECK(lists[0]->Close());
 			submit_first();
+			if (side && !layer_late_wait) {
+				// The wait covers the layer capture but not this independent copy.
+				reset_list(0);
+				record_pass(0, true);
+				CHECK(lists[0]->Close());
+				side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+				CHECK(side_queue->Signal(side_fence, side_start + 2));
+			}
 			record_pass(1);
-			if (side && layer_late_wait)
-				CHECK(queue->Wait(side_fence, 2 * (UINT64)f + 1));
-			if (side)
+			if (side) {
+				CHECK(queue->Wait(side_fence, side_start + (layer_late_wait ? 1 : 2)));
 				CHECK(side_cpu_fence->Signal(f));
+			}
 		} else if (threaded && passes > first_list_passes) {
 			// The passes of the first list here and the others on a thread of their own, each to its list
 			std::thread other([&] {

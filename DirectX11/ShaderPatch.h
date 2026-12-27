@@ -505,7 +505,9 @@ struct SpirvNormalTransform {
 struct VertexTransfer {
 	std::array<ConstantBufferRow, 4> object, scene;
 	unsigned position, uv, clip, texcoord, extra;
-	std::string assembly(std::string_view declarations) const;
+	static std::optional<VertexTransfer> from_dxil(const Dx12ShaderInfo &shader);
+	static std::optional<VertexTransfer> from_spirv(std::span<const uint32_t> code);
+	std::string assembly(std::string_view declarations, unsigned base) const;
 };
 
 struct VertexSite {

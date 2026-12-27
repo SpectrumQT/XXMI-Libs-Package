@@ -89,7 +89,7 @@ struct SpirvBufferAccess {
 	uint32_t array_remaining = 0;
 	bool scalar_in_vec4 = false;
 	bool row_major = false;
-	bool indexed = false;
+	uint32_t index_id = 0;
 };
 
 struct SpirvEntry {

@@ -566,6 +566,8 @@ to a second interpolator. Use `transfer-matrix`, `transfer-uv` and
 `transfer-output` to change a single relation with the same declarations.
 Compare each variant with its own unmodified and skipped captures. The
 matrix variant changes depth and can produce the same color as the original.
+A selector that requires the temporary register `r0` must leave the draw
+unchanged. Neither native representation identifies that register.
 
 ## Conditional discard
 
@@ -582,6 +584,9 @@ The Vulkan dot-product pass has no color output and uses an occlusion
 query. The DXIL version uses a color target and starts without resources.
 The conjunction uses eager evaluation. Short-circuit branches do not
 prove that the same operations run on every path.
+The indexed case also shifts the base row by one. The selector for row
+zero must leave the discard intact and the selector for row one must
+apply the guard.
 
 The combined case passes the vertex callback's phase to the pixel guard
 on the same draw. A matching transfer must expose the original geometry
@@ -599,7 +604,7 @@ matching shader, live bindings and a successful draw.
 | --- | --- |
 | `check_transfer.py` | Matrix, UV and output controls isolate vertex matching. A separate draw tests constant ranges, spatial cells and explicit unbinding. |
 | `check_material.py --api dx11 dxbc dxil vk` | Direct bindings and unmodified scenes provide references for material edits. Dependent rules see declarations from successful edits in order. |
-| `dx12/check.sh outputs game-targets side` | Split capture and composition preserve depth across a game clear and leave the next game draw intact. A queue wait recorded too late must leave the captured layers unused. |
+| `dx12/check.sh outputs game-targets side` | Split capture and composition preserve depth across a game clear and leave the next game draw intact. A wait covering capture remains valid after an unrelated copy. A wait recorded too late must leave the captured layers unused. |
 | `vk/bin/bindings.exe --batched --timed --srv-changes --original-formats` | A format lookup followed by handle reuse must resolve the original view for single and batched reads. A new draw must see the replacement. |
 | `dx12/check_dxil_cache.py run` and `vk/check_reload.py run` | Check cache invalidation and live reload separately. The Vulkan run folder needs `Desktop.channel=1` and the CPU harness client. |
 

@@ -82,6 +82,13 @@ def main():
                                selector(api, other, 1, False, False), shaders[1], depth)
             if unrelated != references[1]:
                 raise AssertionError(f"{api}: {test} selected an unrelated discard")
+            if test == "difference":
+                shifted = shaders[1].replace("uint(i.uv.x * 3) & 3", "1 + (uint(i.uv.x * 3) % 3)")
+                for base in (0, 1):
+                    rule = selector(api, test, 1, False, False).replace(r"\+ 0", rf"\+ {base}")
+                    result = render(root, args.dll, api, "transfer", f"offset-{base}", rule, shifted)
+                    if result != references[1 - base]:
+                        raise AssertionError(f"{api}: wrong discard for indexed row base {base}")
             for original, shader in enumerate(shaders):
                 for toggle in (0, 1):
                     for mask, bound in ([(False, False)] if test == "dot" else

@@ -1242,6 +1242,10 @@ struct DxilOutputs {
 		rhs.remove_prefix(op.size());
 		if (rhs.starts_with("fast "))
 			rhs.remove_prefix(5);
+		if (rhs.starts_with("nuw "))
+			rhs.remove_prefix(4);
+		if (rhs.starts_with("nsw "))
+			rhs.remove_prefix(4);
 		auto comma = rhs.find(", ");
 		if (!rhs.starts_with(type) || comma == View::npos)
 			return {};
@@ -1774,14 +1778,22 @@ std::optional<ConstantBufferRow> DxilOutputs::buffer(const Dx12ShaderInfo &shade
 	if (split == View::npos)
 		return {};
 	auto slot = dxil_handle_slot(expression(value.substr(0, split)), "call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 ");
+	if (!slot || *slot >= 64 || !(shader.cbv & (1ull << *slot)))
+		return {};
 	auto index = value.substr(split + 6);
 	auto row = DxbcAssembly::number<unsigned>(index);
 	if (indexed) {
 		if (!index.starts_with('%'))
 			return {};
 		row = 0;
+		if (expression(index).starts_with("add ")) {
+			auto [left, right] = binary(index, "add ", "i32 ");
+			row = DxbcAssembly::number<unsigned>(left.starts_with('%') ? right : left);
+			if (!row || *slot >= DX12_CB_SIZES || *row >= shader.cb_bytes[*slot] / 16)
+				return {};
+		}
 	}
-	if (!slot || !row || *slot >= 64 || !(shader.cbv & (1ull << *slot)))
+	if (!row)
 		return {};
 	return ConstantBufferRow{*slot, *row};
 }
@@ -1842,7 +1854,7 @@ static std::optional<std::array<std::string_view, N * 2>> dot_operands(std::stri
 	return float_operands<N * 2>(call, prefix);
 }
 
-std::string DxilVertexTransfer(const Dx12ShaderInfo &shader)
+std::optional<VertexTransfer> VertexTransfer::from_dxil(const Dx12ShaderInfo &shader)
 {
 	using View = std::string_view;
 	std::vector<Dx12SignatureElement> in, out;
@@ -1925,7 +1937,7 @@ std::string DxilVertexTransfer(const Dx12ShaderInfo &shader)
 			}
 		}
 	}
-	return transfer.assembly(*shader.declarations);
+	return transfer;
 }
 
 std::optional<VertexSite::MatrixProduct> DxilOutputs::matrix_product(const Dx12ShaderInfo &shader,

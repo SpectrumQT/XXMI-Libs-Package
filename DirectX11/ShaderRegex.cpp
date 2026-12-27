@@ -12,7 +12,6 @@
 #include "Overlay.h"
 #include "dx12/PipelineRegistry.h"
 #include "dx12/DxilPatch.h"
-#include "vk/SpirvPatch.h"
 #include "dx12/HashDump.h"
 #include "ByteCodeReader.h"
 #include <Shlwapi.h>
@@ -860,7 +859,7 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 	std::string_view stage(shader_type);
 	size_t length = stage.size();
 	ShaderRegexLinks result;
-	std::optional<std::string> transfer;
+	std::optional<std::array<std::string, 2>> transfer;
 	ShaderRegexScratch scratch;
 	std::unique_lock<std::mutex> report_guard(reported_mutex, std::defer_lock);
 	if (shader && shader->dxil && G->dx12_dump_hashes)
@@ -905,9 +904,17 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 					return true;
 				if (stage != "vs" || !rule.mentions_transform || !rule.matches(*text, scratch, true))
 					return false;
-				if (!transfer && (shader || !spirv.empty()))
-					transfer = shader ? DxilVertexTransfer(*shader) : SpirvVertexTransfer(spirv, *text);
-				return transfer && !transfer->empty() && rule.matches(*transfer, scratch);
+				if (!transfer && (shader || !spirv.empty())) {
+					auto &variants = transfer.emplace();
+					auto site = shader ? VertexTransfer::from_dxil(*shader) : VertexTransfer::from_spirv(spirv);
+					if (site) {
+						// Temporary registers have no native identity.
+						variants[0] = site->assembly(*text, 0);
+						variants[1] = site->assembly(*text, 6);
+					}
+				}
+				return transfer && !transfer->front().empty() && rule.matches(transfer->front(), scratch) &&
+					rule.matches(transfer->back(), scratch);
 			}))
 				continue;
 			result.classified = true;

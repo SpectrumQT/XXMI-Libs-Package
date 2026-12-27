@@ -8,8 +8,6 @@
 
 #include "../ShaderRegex.h"
 
-std::string SpirvVertexTransfer(std::span<const uint32_t> code, std::string_view declarations);
-
 // The ShaderRegex groups with SpirvPattern subsections, applied to the text
 // SPIRV-Tools makes of a SPIR-V shader. Ids are numbers there (%123), which
 // differ from shader to shader, so before any pattern sees it the text gets

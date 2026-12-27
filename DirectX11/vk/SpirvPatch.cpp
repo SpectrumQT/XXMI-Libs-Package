@@ -57,6 +57,7 @@ enum : uint32_t {
 	OP_COMPOSITE_INSERT = 82,
 	OP_CONVERT_F_TO_U = 109,
 	OP_BITCAST = 124,
+	OP_IADD = 128,
 	OP_FADD = 129,
 	OP_FSUB = 131,
 	OP_FMUL = 133,
@@ -880,7 +881,7 @@ SpirvOutputs::SpirvOutputs(const Module &source) : module(source)
 					choices.emplace(op[1], Choice{mask[2], op[3], op[4]});
 			}
 			break;
-		case OP_CONVERT_F_TO_U: case OP_SHIFT_LEFT_LOGICAL: case OP_BITWISE_OR: case OP_BITWISE_AND:
+		case OP_IADD: case OP_CONVERT_F_TO_U: case OP_SHIFT_LEFT_LOGICAL: case OP_BITWISE_OR: case OP_BITWISE_AND:
 		case OP_ACCESS_CHAIN: case OP_CONSTANT: case OP_CONSTANT_COMPOSITE: case OP_EXT_INST: case OP_VECTOR_SHUFFLE:
 		case OP_BITCAST: case OP_COMPOSITE_INSERT: case OP_FADD: case OP_FSUB: case OP_FORD_LESS_THAN: case OP_FORD_GREATER_THAN_EQUAL: case OP_LOGICAL_AND:
 		case OP_COMPOSITE_CONSTRUCT: case OP_COMPOSITE_EXTRACT: case OP_DOT: case OP_LOAD: case OP_FMUL: case OP_VECTOR_TIMES_SCALAR:
@@ -1382,9 +1383,21 @@ void SpirvOutputs::index_buffers(const SpirvInfo &info, std::span<const SpirvBuf
 	for (size_t i = 0; i < info.bindings.size(); ++i)
 		if (info.bindings[i].kind == SPIRV_UBO)
 			registers[i] = slot++;
-	for (const auto &access : accesses)
-		(access.indexed ? indexed_buffers : buffers).emplace(access.pointer,
-			Buffer{registers[access.binding], access.offset, access.scalar_in_vec4, access.array_remaining});
+	for (const auto &access : accesses) {
+		auto offset = access.offset;
+		if (access.index_id) {
+			if (auto add = operands(access.index_id, OP_IADD, 4)) {
+				auto base = operands(add[2], OP_CONSTANT, 3);
+				if (!base)
+					base = operands(add[3], OP_CONSTANT, 3);
+				if (!base || uint64_t(base[2]) * 16 + offset >= info.bindings[access.binding].bytes)
+					continue;
+				offset += base[2] * 16;
+			}
+		}
+		(access.index_id ? indexed_buffers : buffers).emplace(access.pointer,
+			Buffer{registers[access.binding], offset, access.scalar_in_vec4, access.array_remaining});
+	}
 }
 
 std::optional<ConstantBufferComponent> SpirvOutputs::component(uint32_t id) const
@@ -2448,7 +2461,7 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 
 }
 
-std::string SpirvVertexTransfer(std::span<const uint32_t> code, std::string_view declarations)
+std::optional<VertexTransfer> VertexTransfer::from_spirv(std::span<const uint32_t> code)
 {
 	SpirvInfo info;
 	std::vector<SpirvBufferAccess> accesses;
@@ -2535,7 +2548,9 @@ std::string SpirvVertexTransfer(std::span<const uint32_t> code, std::string_view
 		rows[0] = *row;
 		sum = source;
 	}
-	return input(sum, transfer.position) ? transfer.assembly(declarations) : std::string{};
+	if (!input(sum, transfer.position))
+		return {};
+	return transfer;
 }
 
 void SpirvCollectLoadAlphaSlots(const ShaderRegexGroup &group, TextureSlots &slots)

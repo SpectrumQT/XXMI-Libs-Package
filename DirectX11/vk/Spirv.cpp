@@ -440,7 +440,7 @@ static void note_access(const auto &ids, const uint32_t *chain, uint32_t count, 
 				    type->operands[0] < ids.size() && ids[type->operands[0]].op == OpTypeVector &&
 				    ids[type->operands[0]].count == 2 && ids[type->operands[0]].operands[1] == 4) {
 					SpirvBufferAccess access{pointer, variable->described, offset};
-					access.indexed = true;
+					access.index_id = chain[i];
 					if (i + 2 == count && chain[i + 1] < ids.size() && ids[chain[i + 1]].op == OpConstant &&
 					    ids[chain[i + 1]].value < 4) {
 						access.offset += ids[chain[i + 1]].value * 4;

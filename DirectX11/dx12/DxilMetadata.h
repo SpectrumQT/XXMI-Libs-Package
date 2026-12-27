@@ -127,7 +127,8 @@ struct Dx12DxilResources {
 };
 
 // Reads sizes and strides from the DXIL part of the container. PSV0 omits them.
-bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays = false);
+bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays = false,
+	DxilInputRows *output_rows = nullptr);
 
 // LLVM instruction records below 256, binary operators from 256, DX intrinsics from 512.
 bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations);

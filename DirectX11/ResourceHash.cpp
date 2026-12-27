@@ -3666,12 +3666,6 @@ constexpr uint32_t X_SHIFT = Y_BITS + Z_BITS;
 constexpr uint32_t Y_SHIFT = Z_BITS;
 constexpr uint32_t Z_SHIFT = 0;
 
-// Quantizes XYZ coords to grid cells.
-inline int32_t WorldToCell(float v, float cell_size)
-{
-	return (int32_t)std::floor(v / cell_size);
-}
-
 // Wraps coordinate into the representable range for a given axis, forcing it to stay within 4096x256x4096 cells grid. 
 // Coordinates are stored modulo the axis size, effectively treating the grid as a torus along each dimension.
 inline uint32_t WrapCellCoord(int32_t c, uint32_t mask)
@@ -3684,9 +3678,15 @@ inline uint32_t WrapCellCoord(int32_t c, uint32_t mask)
 // Layout: [ X:12 bits ][ Y:8 bits ][ Z:12 bits ]
 uint32_t PackCellCoords(float x, float y, float z, float cell_size)
 {
-    return (WrapCellCoord(WorldToCell(x, cell_size), X_MASK) << X_SHIFT) |
-           (WrapCellCoord(WorldToCell(y, cell_size), Y_MASK) << Y_SHIFT) |
-            WrapCellCoord(WorldToCell(z, cell_size), Z_MASK);
+	if (!(cell_size > 0))
+		return 0;
+	const float cells[] = { x / cell_size, y / cell_size, z / cell_size };
+	for (float cell : cells)
+		if (!(cell >= -2147483648.f && cell < 2147483648.f))
+			return 0;
+	return (WrapCellCoord(int32_t(std::floor(cells[0])), X_MASK) << X_SHIFT) |
+	       (WrapCellCoord(int32_t(std::floor(cells[1])), Y_MASK) << Y_SHIFT) |
+	        WrapCellCoord(int32_t(std::floor(cells[2])), Z_MASK);
 }
 
 // Unpacks packed grid coordinates back into their wrapped integer ranges:

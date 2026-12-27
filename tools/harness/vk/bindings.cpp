@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <Windows.h>
-#include <dxgiformat.h>
+#include <d3d11.h>
+#include <wrl/client.h>
 #include <intrin.h>
 #include <algorithm>
 #include <atomic>
@@ -17,33 +18,35 @@ using std::min;
 
 const UINT MAX_SETS = 8, SCOPE_SRVS = 32, SHIM_SRV_SLOTS = 128;
 enum Dx12ShaderStage { DX12_STAGE_VS, DX12_STAGE_PS, DX12_STAGE_GS, DX12_STAGE_HS, DX12_STAGE_DS, DX12_STAGE_CS, DX12_STAGE_COUNT };
+#define ID3D11ShaderResourceView FixtureView
 struct ID3D11ShaderResourceView {
 	unsigned refs = 1;
 	struct { DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN; } mDesc;
 	void AddRef() { refs++; }
-	void Release() { refs--; }
+	unsigned Release() { return --refs; }
 };
 using ShimShaderResourceView = ID3D11ShaderResourceView;
 using IUnknownFixture = ID3D11ShaderResourceView;
 namespace Profiling { namespace Spike {
 	enum Category { VK_SRV_LOOKUP, CL_VK_SRV };
-	struct GameImage;
-struct Scope { explicit Scope(Category) {} };
+	struct Scope { explicit Scope(Category) {} };
 	struct SelfTime { explicit SelfTime(Category) {} };
 } }
+struct GameImage;
 #include "bin/bindings_types.inc"
 
 struct ShaderLayout { std::vector<SpirvBinding> views; UINT texture_sets = 0, textures_by_set[MAX_SETS] = {}; };
 struct Pipeline { const ShaderLayout *layouts[DX12_STAGE_COUNT] = {}; };
 struct CmdState { const Pipeline *pipeline; VkDescriptorSet sets[MAX_SETS] = {}; };
-struct GameImage;
 struct Scope {
 	CmdState state;
 	UINT srvs_asked[DX12_STAGE_COUNT] = {};
 	ID3D11ShaderResourceView *srvs[DX12_STAGE_COUNT][SCOPE_SRVS] = {};
 	UINT original_formats_asked = 0;
 	DXGI_FORMAT original_formats[SCOPE_SRVS];
-#ifdef SCOPED_GAME_IMAGES
+#ifdef SCOPED_GAME_VIEWS
+	GameView *original_views[SCOPE_SRVS];
+#elif defined(SCOPED_GAME_IMAGES)
 	GameImage *original_images[SCOPE_SRVS];
 #else
 	VkImageView original_images[SCOPE_SRVS];
@@ -60,12 +63,17 @@ static SRWLOCK descriptor_lock = SRWLOCK_INIT;
 static SRWLOCK image_lock = SRWLOCK_INIT;
 static volatile LONG image_epoch;
 struct GameFormat { DXGI_FORMAT dxgi; VkFormat vk{}; };
-static const GameFormat game_formats[] = {{DXGI_FORMAT_UNKNOWN, VK_FORMAT_UNDEFINED}};
+static const GameFormat game_formats[] = {
+	{ DXGI_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM },
+	{ DXGI_FORMAT_BC5_UNORM, VK_FORMAT_BC5_UNORM_BLOCK },
+	{ DXGI_FORMAT_BC7_UNORM, VK_FORMAT_BC7_UNORM_BLOCK },
+};
 static void VkDHashViewCreated(VkImageView, const VkImageViewCreateInfo&, DXGI_FORMAT) {}
 static void VkDHashPublishViews(UINT, VkImageView*, ID3D11ShaderResourceView**) {}
 static ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot);
 static void VkScopePrefetchShaderResources(int stage, UINT slots, bool formats_only = false);
 struct GameImage {
+	UINT mips = 1, layers = 1;
 	const GameFormat *format;
 	ID3D11ShaderResourceView *srv = nullptr;
 	ID3D11ShaderResourceView *object = nullptr;
@@ -161,6 +169,13 @@ static void publish_game_texture(GameImage *image)
 	image->shown_epoch = image_epoch;
 #endif
 }
+#ifdef SCOPED_GAME_VIEWS
+static ID3D11ShaderResourceView* shown_texture(GameImage *image);
+static ID3D11ShaderResourceView* shown_texture(GameView *view)
+{
+	return view ? shown_texture(view->source) : nullptr;
+}
+#endif
 #endif
 struct ShimStageState {
 	ID3D11ShaderResourceView *srvs[SHIM_SRV_SLOTS] = {};
@@ -211,6 +226,9 @@ static void track_fixture_image(VkImage handle, VkImageView view, const GameForm
 #endif
 	VkImageViewCreateInfo info = {};
 	info.image = handle;
+	info.format = format->vk;
+	info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	info.subresourceRange.levelCount = info.subresourceRange.layerCount = 1;
 	VkModsImageView(view, &info);
 	images[view] = fixture_view;
 }
@@ -370,7 +388,7 @@ int main(int argc, char **argv)
 		edge[0]->Release();
 		check_srv_writes(&a, srv_changes);
 		if (original_formats) {
-			const GameFormat rgba { DXGI_FORMAT_R8G8B8A8_UNORM }, bc5 { DXGI_FORMAT_BC5_UNORM }, bc7 { DXGI_FORMAT_BC7_UNORM };
+			const auto &[rgba, bc5, bc7] = game_formats;
 			auto handle = (VkImage)(uintptr_t)21;
 			auto replacement_handle = (VkImage)(uintptr_t)22;
 			ID3D11ShaderResourceView recycled;
@@ -412,11 +430,16 @@ int main(int argc, char **argv)
 
 			VkModsForgetImageView((VkImageView)(uintptr_t)99);
 			auto before = image_locks;
-			require(original_texture(image_a) == opened.original_images[0] && image_locks == before,
+#ifdef SCOPED_GAME_VIEWS
+			auto original = opened.original_views[0];
+#else
+			auto original = opened.original_images[0];
+#endif
+			require(original_texture(image_a) == original && image_locks == before,
 				"untracked views must not force another lookup");
 			VkModsForgetImageView(image_b);
 			before = image_locks;
-			require(original_texture(image_a) == opened.original_images[0] && image_locks == before,
+			require(original_texture(image_a) == original && image_locks == before,
 				"unrelated views must not force another lookup");
 			VkDescriptorImageInfo data = {VK_NULL_HANDLE, image_a, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 			write.pBufferInfo = nullptr;
@@ -434,6 +457,7 @@ int main(int argc, char **argv)
 			revision = sets[first].generation;
 			VkImageViewCreateInfo recreated{};
 			recreated.image = replacement_handle;
+			recreated.format = bc5.vk;
 			VkModsImageView(image_b, &recreated);
 			VkModsForgetImageView(image_a);
 			VkModsForgetImage(handle);

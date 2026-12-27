@@ -10,8 +10,8 @@ here = Path(__file__).resolve().parent
 run = Path(sys.argv[1]).resolve()
 
 
-def render(root, *args, meshes=4):
-    subprocess.run([root / "harness.exe", "frames=8", f"meshes={meshes}", "passes=1", "gpu-debug",
+def render(root, *args, meshes=4, passes=1):
+    subprocess.run([root / "harness.exe", "frames=8", f"meshes={meshes}", f"passes={passes}", "gpu-debug",
                     "dump=result.bmp", *args], cwd=root, check=True, timeout=60)
     data = (root / "result.bmp").read_bytes()
     pixels = data[struct.unpack_from("<I", data, 10)[0]:]
@@ -175,3 +175,14 @@ draw = 3, 0
             for actual in colors:
                 assert all(abs(a-b) <= 1 for a, b in zip(actual, rgb)), (args, left, tuple(actual), rgb)
         print(*args, "OK")
+        if args == ("layers",):
+            reference = pixels
+    for passes, args in ((1, ()), (2, ("dxil",)), (2, ("dxil", "stream", "side", "warmup=2"))):
+        pixels = render(root, "layers-delay", *args, meshes=2 // passes, passes=passes)
+        assert pixels == reference, (args, passes, "delayed composite or following game draw changed")
+        print("delayed layers", *args, passes, "lists OK")
+    pixels = render(root, "layers-late-wait", "dxil", "stream", "side", "warmup=2", meshes=1, passes=2)
+    for x, rgb in ((160, (127, 0, 255)), (440, (25, 25, 38)), (600, (255, 0, 0))):
+        offset = (640 * 180 + x) * 4
+        assert all(abs(a-b) <= 1 for a, b in zip(pixels[offset:offset+3][::-1], rgb)), (x, "unproven wait")
+    print("delayed layers without a wait at record time OK")

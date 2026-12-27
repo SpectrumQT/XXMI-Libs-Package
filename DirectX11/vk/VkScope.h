@@ -30,7 +30,7 @@ ID3D11Buffer* VkScopeIndexBuffer(DXGI_FORMAT *format);
 // The constant buffer a D3D11 shader of the stage would have at the register,
 // with what the draw has there for its contents. Not referenced.
 ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot);
-bool VkScopeReadPixelConstant(UINT slot, UINT offset, void *data, UINT bytes);
+bool VkScopeReadConstant(int stage, UINT slot, UINT offset, void *data, UINT bytes, bool require_read_only);
 // The same for a buffer the shader reads as a whole, which is what it has at
 // a t register. NULL for a texture. Not referenced.
 ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot);

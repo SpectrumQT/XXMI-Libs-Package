@@ -168,6 +168,20 @@ struct GuardSite {
 		std::variant<std::monostate, NextDiscard, float, Mask> next;
 	};
 	std::optional<Predicate> predicate;
+	struct DiscardTest {
+		struct Dot2 {};
+		struct Difference {
+			ConstantBufferComponent indexed;
+		};
+		struct Maximum {
+			ConstantBufferComponent input, left, right;
+			float reference;
+		};
+		std::variant<Dot2, Difference, Maximum> source;
+		float threshold;
+		bool terminal;
+	};
+	std::optional<DiscardTest> discard_test;
 	bool single_discard = true;
 	struct Clip {
 		Kind inner, outer;
@@ -271,12 +285,13 @@ class ShaderPatchInference {
 	std::string declarations;
 	TextureSlots occupied;
 	std::map<SampleKey, SampleReplacement> active;
-	std::optional<std::vector<SampleReplacement>> infer(const std::string &original, const ShaderRegexGroup &provider,
+	void commit_texture(const std::string &original, unsigned slot);
+	std::optional<std::vector<SampleReplacement>> infer(const std::string &header, const ShaderRegexGroup &provider,
 		std::span<const SampleContext> samples, ShaderRegexScratch &scratch) const;
 	void project(const std::string &original, std::span<const SampleContext> samples, std::span<const MaterialAlias> aliases);
 public:
 	static constexpr uint32_t observation_version = 31;
-	static constexpr uint32_t cache_version = 32;
+	static constexpr uint32_t cache_version = 33;
 	static std::optional<VertexSource> observe_vertex(const std::string &assembly, const ShaderRegexGroup &group,
 		const void *data, size_t size);
 	static uint64_t observe_guard(const std::string &assembly, const ShaderRegexGroup &group);
@@ -396,6 +411,7 @@ struct ShaderPatch {
 			bool operator==(const Literal &) const = default;
 		};
 		std::variant<std::monostate, std::string, Assignment, Literal> operand;
+		unsigned additional_discard = 0;
 
 		Guard(const GuardSite::DiscardOffset &site, unsigned condition, Literal update) :
 			instruction(site.instruction), result(site.literal), condition(condition), operand(update) {}
@@ -484,6 +500,14 @@ struct SpirvNormalTransform {
 	uint32_t matrix_type = 0;
 	bool row_major = false;
 	std::optional<unsigned> array_index;
+};
+
+struct VertexTransfer {
+	std::array<ConstantBufferRow, 4> object, scene;
+	unsigned position, uv, clip, texcoord, extra;
+	static std::optional<VertexTransfer> from_dxil(const Dx12ShaderInfo &shader);
+	static std::optional<VertexTransfer> from_spirv(std::span<const uint32_t> code);
+	std::string assembly(std::string_view declarations, unsigned base) const;
 };
 
 struct VertexSite {

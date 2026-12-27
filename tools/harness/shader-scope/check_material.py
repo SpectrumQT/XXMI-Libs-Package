@@ -258,18 +258,22 @@ def main():
             comparisons["decode_green"] = ("decode_auto", "decode_blue")
             comparisons["decode_red"] = ("decode_unbound",)
             comparisons["pair_both"] = ("pair_sequence", "pair_auto", "pair_blend_swap", "pair_dynamic_auto", "pair_repeat_both",
-                                        "pair_repeat_ordered", "pair_scaled_ordered", "pair_sequence_same", "pair_sequence_distinct")
+                                        "pair_repeat_ordered", "pair_scaled_ordered", "pair_sequence_same", "pair_sequence_distinct",
+                                        "pair_repeat_requires")
             comparisons["skip"] += ("pair_sequence_mask",)
             comparisons["pair_green"] = ("pair_sequence_color", "pair_blend_sources", "pair_scaled_edit")
             comparisons["pair_red_blue"] = ("pair_blend_wrong_weight", "pair_blend_fixed", "pair_repeat_swap", "pair_sequence_wildcard")
+            comparisons["pair_red_blue"] += ("pair_repeat_excludes",)
             comparisons["pair_first"] = ("pair_sequence_unbound", "pair_sequence_off", "pair_unbound", "pair_update", "pair_dynamic_update", "pair_repeat_edit")
             comparisons["pair_first"] += ("pair_update_observed", "pair_swap_observed")
+            comparisons["pair_first"] += ("pair_original_format",)
             comparisons["pair_second"] = ("pair_update_right", "pair_update_order")
             comparisons["pair_original"] = ("pair_sequence_invalid", "pair_sequence_wrong_gate", "pair_invalid_second", "pair_update_ambiguous", "pair_dynamic_same",
                                             "pair_dynamic_wrong_row", "pair_dynamic_changed_bias", "pair_repeat_ambiguous",
                                             "pair_scaled_wrong_lane", "pair_sequence_alias", "pair_sequence_hidden",
                                             "pair_sequence_removed", "pair_sequence_duplicate", "pair_sequence_bounded")
             comparisons["pair_original"] += ("pair_update_conflict", "pair_update_evicted", "pair_swap_mismatch")
+            comparisons["pair_original"] += ("pair_repeat_missing",)
             comparisons["modulated_blue"] = ("modulated_chain_both", "modulated_chain_only", "modulated_chain_mapped",
                                              "modulated_chain_callback", "modulated_chain_reverse",
                                              "modulated_alias", "modulated_alias_direct", "modulated_alias_callback",
@@ -296,7 +300,7 @@ def main():
                 comparisons["emission"] += ("projected",)
                 comparisons["original"] += ("projected_missing", "translated_multi")
             comparisons["skip"] += ("translated_clip", "translated_kill", "translated_offset_rg", "ir_chain_kill")
-            comparisons["skip"] += ("header_clip",)
+            comparisons["skip"] += ("header_clip", "header_chain")
             comparisons["pair_original"] += ("guard_limit", "guard_both", "guard_threshold")
             comparisons["pair_green"] += ("guard_limit_off", "guard_discard", "guard_unproven", "guard_wrong_threshold")
             comparisons["skip"] += ("guard_discard_off", "limits_partial", "dither_off", "dither_mask", "dither_invalid")
@@ -320,6 +324,7 @@ def main():
             if api == "dxil":
                 comparisons["pair_green"] += ("outputs_out_of_range",)
             if api == "vk":
+                comparisons["pair_first"] += ("pair_srgb",)
                 comparisons["pair_original"] += ("unit_partial_output",)
                 comparisons["pair_gap_reference"] = ("pair_sequence_gap",)
                 comparisons["pair_gap_original"] = ("pair_sequence_reordered",)
@@ -832,15 +837,20 @@ if_nz ${size}.x\n${head}t61${tail}\nelse\n${original}endif\n${decode}
             if repeated_pair and case != "pair_repeat_ordered":
                 if case != "pair_repeat_swap":
                     uv = r"\w+" if case == "pair_repeat_ambiguous" else "zyzz"
+                    requires = ""
+                    if case in ("pair_repeat_requires", "pair_repeat_missing", "pair_repeat_excludes"):
+                        assertion = "!" if case == "pair_repeat_excludes" else "="
+                        requires = fr"\A(?{assertion}[\s\S]*^dcl_resource_texture2d[^\n]*\bt62$)[\s\S]*?\K"
                     text(mods / "edit.ini", fr"""[ShaderRegexEdit]
 shader_model = ps_5_0
 [ShaderRegexEdit.Pattern]
-(?<lookup>^sample_b_indexable\(texture2d\)\(float,float,float,float\) (?<dst>r\d+)\.xyzw, v\d+\.{uv}, t0\.xyzw, s\d+, r\d+\.x\n)
+{requires}(?<lookup>^sample_b_indexable\(texture2d\)\(float,float,float,float\) (?<dst>r\d+)\.xyzw, v\d+\.{uv}, t0\.xyzw, s\d+, r\d+\.x\n)
 [ShaderRegexEdit.Pattern.Replace]
 ${{lookup}}mov ${{dst}}.xy, ${{dst}}.yxzw\n
 """)
-                if case in ("pair_repeat_swap", "pair_repeat_both"):
-                    text(mods / "swap.ini", r"""[ShaderRegexSwap]
+                if case in ("pair_repeat_swap", "pair_repeat_both", "pair_repeat_requires", "pair_repeat_excludes"):
+                    name = "bind.ini" if case in ("pair_repeat_requires", "pair_repeat_excludes") else "swap.ini"
+                    text(mods / name, r"""[ShaderRegexSwap]
 shader_model = ps_5_0
 temps = size
 [ShaderRegexSwap.InsertDeclarations]
@@ -1639,28 +1649,30 @@ ${ret}
             if case.startswith("header_"):
                 prefix = "" if case == "header_changed" else r"${prefix}"
                 sampler = "s15" if case == "header_missing_sampler" else r"${sampler}"
-                text(mods / "translate.ini", fr"""[ShaderRegexEntry]
+                slots = (61, 62) if case == "header_chain" else (61,)
+                trailing = "" if case == "header_chain" else r"(?:dcl_[^\n]*\n)*"
+                text(mods / "translate.ini", "\n".join(fr"""[ShaderRegexEntry{slot}]
 shader_model = ps_5_0
 temps = dims value flag
-[ShaderRegexEntry.InsertDeclarations]
+[ShaderRegexEntry{slot}.InsertDeclarations]
 dcl_resource_texture1d (float,float,float,float) t120
-dcl_resource_texture2d (float,float,float,float) t61
-[ShaderRegexEntry.Pattern]
-\A(?![\s\S]*^dcl_resource_\w+[^\n]*\bt61\b)
+dcl_resource_texture2d (float,float,float,float) t{slot}
+[ShaderRegexEntry{slot}.Pattern]
+\A(?![\s\S]*^dcl_resource_\w+[^\n]*\bt{slot}\b)
 (?=[\s\S]*?^dcl_sampler\h+(?<sampler>s\d+),\h*mode_default)
 (?=[\s\S]*?^dcl_input_ps\h+linear\h+(?<uv>v\d+)\.xy[zw]*\n)
 (?<prefix>[\s\S]*?)(?=^dcl_input_)
 (?<position>dcl_input_ps_siv[^\n]+\n)?
-(?<inputs>(?:dcl_[^\n]*\n)*?dcl_temps\h+\d+\n(?:dcl_[^\n]*\n)*)
-[ShaderRegexEntry.Pattern.Replace]
+(?<inputs>(?:dcl_[^\n]*\n)*?dcl_temps\h+\d+\n{trailing})
+[ShaderRegexEntry{slot}.Pattern.Replace]
 {prefix}${{position:+${{position}}}}${{inputs}}
-resinfo_indexable(texture2d)(float,float,float,float) $dims.xyz, l(0), t61.xyzw\n
+resinfo_indexable(texture2d)(float,float,float,float) $dims.xyz, l(0), t{slot}.xyzw\n
 if_nz $dims.x\n
-sample_l_indexable(texture2d)(float,float,float,float) $value.w, ${{uv}}.xyxx, t61.xxxx, {sampler}, l(0.000000)\n
+sample_l_indexable(texture2d)(float,float,float,float) $value.w, ${{uv}}.xyxx, t{slot}.xxxx, {sampler}, l(0.000000)\n
 ld_indexable(texture1d)(float,float,float,float) $flag.x, l(181, 0), t120.x\n
 lt $flag.x, $value.w, $flag.x\n
 discard_nz $flag.x\nendif\n
-""")
+""" for slot in slots))
             if case in ("translated_clip", "translated_keep", "translated_mip"):
                 address = "xywz" if case == "translated_mip" else "xyzw"
                 text(mods / "translate.ini", fr"""[ShaderRegexClip]
@@ -1920,7 +1932,7 @@ dcl_resource_texture2d (float,float,float,float) t127
                     gap_shader = case in ("pair_gap_reference", "pair_gap_original", "pair_sequence_gap", "pair_sequence_reordered")
                     shader = "pair_gap" if gap_shader else pair_shader
                     shutil.copy2(harness / "vk/bin" / f"ps_{shader}.spv", directory / "ps.spv")
-                    options.append("--material-pair")
+                    options.append("--material-srgb" if case == "pair_srgb" else "--material-pair")
                 if read_secondary:
                     options.append("--material-secondary")
                 if bias:
@@ -2322,7 +2334,8 @@ base_color = ResourceGreen
                 **dict.fromkeys(("combined_apply", "combined_wrong_limit", "combined_missing_middle"), red + "x181 = 1"),
                 **dict.fromkeys(("predicate_off", "combined_off"), red + "x181 = 0"),
                 "predicate_second": "ps-t0 = ref ResourceMagenta\nx181 = 1",
-                **dict.fromkeys(("pair_repeat_edit", "pair_repeat_swap", "pair_repeat_both", "pair_repeat_ambiguous"),
+                **dict.fromkeys(("pair_repeat_edit", "pair_repeat_swap", "pair_repeat_both", "pair_repeat_ambiguous",
+                                 "pair_repeat_requires", "pair_repeat_missing", "pair_repeat_excludes"),
                                 red + "ps-t62 = ResourceBlue"),
                 **dict.fromkeys(("pair_dynamic_auto", "pair_dynamic_update", "pair_dynamic_same", "pair_dynamic_wrong_row",
                                  "pair_dynamic_changed_bias", "pair_repeat_ordered", "pair_scaled_ordered", "pair_scaled_wrong_lane"),
@@ -2337,6 +2350,23 @@ base_color = ResourceGreen
                                  "pair_blend_fixed"), red + "ps-t1 = ref ResourceBlue"),
                 "pair_second": "ps-t0 = ref ResourceRed\nps-t1 = ref ResourceGreen",
                 "pair_first": "ps-t0 = ref ResourceGreen\nps-t1 = ref ResourceRed",
+                "pair_original_format": """PoolViews[0:1] = ref ps-t[0:1]
+ps-t1 = null
+if ps-t1->format < 0 && PoolViews[1]->format == 28 && ps->srv_original_format(1) == 28 && ps->srv_original_format(128) == -1
+    ps-t0 = ref ResourceGreen
+endif
+ps-t1 = ref ResourceRed""",
+                "pair_srgb": """if ps-t0->format == 28 && ps-t1->format == 29
+    PoolViews[0:1] = ref ps-t[0:1]
+    ps-t1 = null
+    if ps-t1->format < 0 && ps-t0->format == 28
+        ps-t1 = ref PoolViews[1]
+        if ps-t1->format == 29 && ps-t1->width == 2 && ps-t1->mips == 1 && ps-t1->array == 2
+            ps-t0 = ref ResourceGreen
+        endif
+    endif
+endif
+ps-t1 = ref ResourceRed""",
                 **dict.fromkeys(("pair_sequence", "pair_sequence_gap", "pair_sequence_invalid", "pair_sequence_wrong_gate",
                                  "pair_sequence_same", "pair_sequence_distinct", "pair_sequence_alias", "pair_sequence_hidden",
                                  "pair_sequence_removed", "pair_sequence_duplicate", "pair_sequence_bounded", "pair_sequence_reordered"),
@@ -2527,6 +2557,7 @@ material_color = MaterialColor""",
                 "translated_keep": "ps-t61 = ResourceRed",
                 **dict.fromkeys(("header_clip", "header_missing_sampler", "header_changed"), "ps-t61 = ResourceGreen\nx181 = 0.5"),
                 "header_keep": "ps-t61 = ResourceRed\nx181 = 0.5",
+                "header_chain": "ps-t61 = ResourceRed\nps-t62 = ResourceGreen\nx181 = 0.5",
                 "original": "",
                 "physical": f"ps-t{slot} = ref ResourceAlbedo",
                 "profile_pair": "material_textures = MaterialProfilePair",
@@ -2770,6 +2801,8 @@ diffuse = ResourceAlbedo
 layout = TextureLayout\Surface\Invalid
 diffuse = ResourceAlbedo
 """)
+            if case in ("pair_original_format", "pair_srgb"):
+                trigger = "[PoolViews]\npool_size = 2\n\n" + trigger
             text(mods / "case.ini", f"""namespace = Sample
 [Constants]
 global $gain = 3

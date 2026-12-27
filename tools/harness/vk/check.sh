@@ -765,10 +765,12 @@ run_native_fg() {
 		Logging.log_level=debug System.config_initialization_delay=-1 || return 1
 	cp "$here/case/tests/native_present.ini" "$dir/Mods/test.ini" || return 1
 	cp "$here"/case/tests/native_present_*.hlsl "$dir/Mods/" || return 1
-	want=$(cd "$dir" && timeout 115 ./harness.exe --pool --frames 40 --min-seconds 0 2>&1 | sed -n 's/^corner: //p')
+	# FIFO stalls can exceed the idle interval used to classify repeated presents.
+	local args=(--pool --immediate --frames 40 --min-seconds 0)
+	want=$(cd "$dir" && timeout 115 ./harness.exe "${args[@]}" 2>&1 | sed -n 's/^corner: //p')
 	[ -n "$want" ] || { echo "native-fg: no picture without generated presents"; return 1; }
 	for variant in "1" "3" "3 --overlay --overlay-draws 3 --submits 6" "1 --markers" "3 --overlay --overlay-draws 3 --submits 6 --markers"; do
-		(cd "$dir" && timeout 115 ./harness.exe --pool --frames 40 --min-seconds 0 --generated $variant > fg.out 2>&1) || {
+		(cd "$dir" && timeout 115 ./harness.exe "${args[@]}" --generated $variant > fg.out 2>&1) || {
 			echo "native-fg (--generated $variant): harness failed"; tail -3 "$dir/fg.out"; return 1; }
 		got=$(sed -n 's/^corner: //p' "$dir/fg.out")
 		python - "$dir/d3d11_log.txt" "$dir/fg.out" "$variant" <<'PY' || return 1

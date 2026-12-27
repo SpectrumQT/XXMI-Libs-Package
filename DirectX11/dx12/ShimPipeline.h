@@ -18,6 +18,7 @@ struct ShimStageState {
 	// A bit per slot of cbs and srvs that has something bound, for going
 	// through the few that do
 	UINT cb_mask;
+	UINT cb_unbound;
 	UINT srv_mask[(SHIM_SRV_SLOTS + 31) / 32];
 	// A bit per slot of srvs a mod set none at, as with a resource whose
 	// file is missing, which D3D11 reads as zeros: not the same as nothing

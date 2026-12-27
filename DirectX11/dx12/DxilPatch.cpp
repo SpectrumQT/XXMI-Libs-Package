@@ -100,6 +100,37 @@ static std::vector<unsigned> metadata_i32(const std::string &line)
 	return values;
 }
 
+static unsigned next_metadata_id(const std::string &text)
+{
+	unsigned next = 0;
+	for (size_t at = 0; (at = text.find('!', at)) != text.npos; ++at)
+		if (at + 1 < text.size() && isdigit((unsigned char)text[at + 1]))
+			next = (std::max)(next, (unsigned)strtoul(text.c_str() + at + 1, nullptr, 10) + 1);
+	return next;
+}
+
+static bool initialize_resources(std::string &text)
+{
+	auto root = text.find("!dx.entryPoints = !{");
+	auto function = text.find("define ");
+	if (root == text.npos || function >= root || text.contains("!dx.resources") || text.contains("@dx.op.createHandle"))
+		return false;
+	auto entries = metadata_refs(text.substr(root, text.find('\n', root) - root));
+	if (entries.size() != 1)
+		return false;
+	auto entry = metadata_line(text, entries.front());
+	auto properties = entry.rfind(", ");
+	if (properties == entry.npos || !std::string_view(entry).substr(0, properties).ends_with(", null"))
+		return false;
+	auto id = "!" + std::to_string(next_metadata_id(text));
+	text.replace(text.find(entry) + properties - 4, 4, id);
+	text += "\n!dx.resources = !{" + id + "}\n" + id + " = !{null, null, null, null}\n";
+	if (!text.contains("%dx.types.Handle = type"))
+		text.insert(function, "%dx.types.Handle = type { i8* }\n");
+	text.insert(text.find("define "), "declare %dx.types.Handle @dx.op.createHandle(i32, i8, i32, i32, i1)\n\n");
+	return true;
+}
+
 static bool add_srv(std::string *text, const DxilDeclaration &declaration, unsigned *range_id, std::string *why)
 {
 	size_t root_start, root_end, first_srv, pos, end;
@@ -121,6 +152,8 @@ static bool add_srv(std::string *text, const DxilDeclaration &declaration, unsig
 	bool has_srv_table = false;
 
 	root_start = text->find("!dx.resources = !{");
+	if (root_start == text->npos && initialize_resources(*text))
+		root_start = text->find("!dx.resources = !{");
 	if (root_start == std::string::npos || (root_end = text->find('\n', root_start)) == std::string::npos) {
 		*why = "the DXIL resource metadata was not found";
 		return false;
@@ -170,13 +203,7 @@ static bool add_srv(std::string *text, const DxilDeclaration &declaration, unsig
 		return true;
 	}
 
-	unsigned new_id = 0;
-	for (pos = 0; (pos = text->find('!', pos)) != std::string::npos; pos++) {
-		if (pos + 1 < text->size() && isdigit((unsigned char)(*text)[pos + 1])) {
-			unsigned id = (unsigned)strtoul(text->c_str() + pos + 1, NULL, 10);
-			new_id = (std::max)(new_id, id + 1);
-		}
-	}
+	unsigned new_id = next_metadata_id(*text);
 	*range_id = srv_refs.empty() ? 0 : highest_id + 1;
 	unsigned resource_id = new_id++, component_id = new_id++;
 	if (!has_srv_table)
@@ -262,9 +289,7 @@ static bool add_shader_flags(std::string *text, UINT64 flags, std::string *why)
 	if (token == std::string::npos)
 		goto malformed;
 	if (entry.compare(token, 4, "null") == 0) {
-		for (size_t scan = 0; (scan = text->find('!', scan)) != std::string::npos; scan++)
-			if (scan + 1 < text->size() && isdigit((unsigned char)(*text)[scan + 1]))
-				properties_id = (std::max)(properties_id, (unsigned)strtoul(text->c_str() + scan + 1, NULL, 10) + 1);
+		properties_id = next_metadata_id(*text);
 		entry.replace(token, 4, "!" + std::to_string(properties_id));
 		at = text->find("!" + std::to_string(entry_id) + " = ");
 		end = text->find('\n', at);
@@ -350,9 +375,7 @@ static bool add_aux_resource(std::string *text, unsigned reg, bool sampler, unsi
 	}
 	if (existing_only)
 		return false;
-	for (size_t scan = 0; (scan = text->find('!', scan)) != std::string::npos; scan++)
-		if (scan + 1 < text->size() && isdigit((unsigned char)(*text)[scan + 1]))
-			next_id = (std::max)(next_id, (unsigned)strtoul(text->c_str() + scan + 1, NULL, 10) + 1);
+	next_id = next_metadata_id(*text);
 	*range_id = entries.empty() ? 0 : highest + 1;
 	{
 		unsigned resource_id = next_id++;
@@ -1164,7 +1187,7 @@ struct DxilOutputs {
 	View unbias(View id, View op) const;
 	bool available_at_return(const std::string &text, const std::array<View, 3> &ids) const;
 	ShaderCandidates<VectorNormalization, std::array<View, 3>> unit_vectors() const;
-	bool read(const std::string &text, const Dx12ShaderInfo &shader);
+	bool read(const std::string &text, const Dx12ShaderInfo &shader, const DxilTargetIds *vertex_targets = nullptr);
 	View squared_length(View scale) const;
 	View unclamp_length(View squared, std::optional<float> &minimum) const;
 	std::optional<std::array<View, 3>> squared_terms(View id) const;
@@ -1198,7 +1221,7 @@ struct DxilOutputs {
 	std::unordered_map<View, NormalDecode> normal_decodes() const;
 	std::vector<SampleContext> contexts(const Dx12ShaderInfo &shader, std::vector<SampleContext> *sequence = nullptr);
 	static constexpr View buffer_value = "extractvalue %dx.types.CBufRet.f32 ";
-	std::optional<ConstantBufferRow> buffer(const Dx12ShaderInfo &shader, View source, bool integer = false) const;
+	std::optional<ConstantBufferRow> buffer(const Dx12ShaderInfo &shader, View source, bool integer = false, bool indexed = false) const;
 	std::optional<ConstantBufferComponent> vertex_weight(const Dx12ShaderInfo &shader, View id) const;
 	static View buffer_source(View value)
 	{
@@ -1219,6 +1242,10 @@ struct DxilOutputs {
 		rhs.remove_prefix(op.size());
 		if (rhs.starts_with("fast "))
 			rhs.remove_prefix(5);
+		if (rhs.starts_with("nuw "))
+			rhs.remove_prefix(4);
+		if (rhs.starts_with("nsw "))
+			rhs.remove_prefix(4);
 		auto comma = rhs.find(", ");
 		if (!rhs.starts_with(type) || comma == View::npos)
 			return {};
@@ -1500,6 +1527,38 @@ std::vector<GuardSite> DxilOutputs::guard_sites(const std::string &text, const D
 		}
 		return {};
 	};
+	auto discard_test = [&](View condition, bool terminal) -> std::optional<GuardSite::DiscardTest> {
+		using Test = GuardSite::DiscardTest;
+		auto [a, b] = binary(condition, "and ", "i1 ");
+		if (!a.empty()) {
+			if (!comparison(b, "oge float ").first.empty())
+				std::swap(a, b);
+			auto [input, reference] = comparison(a, "oge float ");
+			auto [source, threshold] = comparison(b, "olt float ");
+			auto bound = limit(expression(source));
+			if (!bound || bound->kind != GuardSite::Maximum || expression(a).data() >= expression(source).data())
+				return {};
+			auto first = component(shader, input), left = component(shader, bound->left), right = component(shader, bound->right);
+			auto ref = literal(reference), value = literal(threshold);
+			if (first && left && right && ref && value)
+				return Test{Test::Maximum{*first, *left, *right, *ref}, *value, terminal};
+			return {};
+		}
+		auto [input, threshold] = comparison(condition, "olt float ");
+		auto value = literal(threshold);
+		if (!value)
+			return {};
+		if (expression(input).starts_with("call float @dx.op.dot2.f32(i32 54, "))
+			return Test{Test::Dot2{}, *value, terminal};
+		auto [indexed, subtrahend] = binary(input, "fsub ");
+		auto extract = expression(indexed);
+		if (!subtrahend.starts_with('%') || !extract.starts_with(buffer_value) || extract.size() <= buffer_value.size() + 3 ||
+		    extract.back() < '0' || extract.back() > '3')
+			return {};
+		if (auto row = buffer(shader, buffer_source(extract), false, true))
+			return Test{Test::Difference{{*row, unsigned(extract.back() - '0')}}, *value, terminal};
+		return {};
+	};
 	auto predicate = [&](size_t i, GuardSite &site) {
 		auto [condition, inverted] = discard_branch(i);
 		bool immediate = site.result != "true";
@@ -1509,8 +1568,16 @@ std::vector<GuardSite> DxilOutputs::guard_sites(const std::string &text, const D
 			return;
 		if (!immediate)
 			site.instruction += "\n" + std::string(lines[i + 1]);
-		if (!inverted)
+		const auto next = i + (immediate ? 1 : 3);
+		if (!inverted) {
+			site.discard_test = discard_test(condition, next < lines.size() && instruction(next) == "ret void");
+			// An additional rejection must also run when the original kill arm is not taken.
+			if (site.discard_test && !immediate) {
+				site.instruction = lines[i - 2];
+				site.result = condition;
+			}
 			site.discard_offset = discard_offset(i, condition, immediate);
+		}
 		auto [input, threshold] = comparison(condition, inverted ? "ult float " : "oge float ");
 		if (input.empty()) {
 			if (!inverted)
@@ -1596,8 +1663,9 @@ std::vector<GuardSite> DxilOutputs::guard_sites(const std::string &text, const D
 	return sites;
 }
 
-bool DxilOutputs::read(const std::string &text, const Dx12ShaderInfo &shader)
+bool DxilOutputs::read(const std::string &text, const Dx12ShaderInfo &shader, const DxilTargetIds *vertex_targets)
 {
+	const auto &targets = vertex_targets ? *vertex_targets : shader.target_ids;
 	const auto entry = shader_entry(text);
 	const auto end = text.find("\n}", entry);
 	if (end == text.npos)
@@ -1631,10 +1699,10 @@ bool DxilOutputs::read(const std::string &text, const Dx12ShaderInfo &shader)
 			auto lane = DxbcAssembly::number<unsigned>(fields[3].substr(3));
 			if (!id || !lane || *lane >= 4)
 				continue;
-			auto target = std::ranges::find_if(shader.target_ids, [&](auto slot) { return slot && *slot == *id; });
-			if (target == shader.target_ids.end())
+			auto target = std::ranges::find(targets, *id);
+			if (target == targets.end())
 				continue;
-			auto &value = colors[target - shader.target_ids.begin()][*lane];
+			auto &value = colors[target - targets.begin()][*lane];
 			ambiguous_outputs = !value.empty();
 			value = fields[4].substr(6);
 		} else if (line.starts_with("br ") || line.starts_with("switch ")) {
@@ -1697,7 +1765,7 @@ static std::optional<unsigned> dxil_handle_slot(std::string_view definition, std
 	return DxbcAssembly::number<unsigned>(definition.substr(definition.rfind(' ') + 1));
 }
 
-std::optional<ConstantBufferRow> DxilOutputs::buffer(const Dx12ShaderInfo &shader, View source, bool integer) const
+std::optional<ConstantBufferRow> DxilOutputs::buffer(const Dx12ShaderInfo &shader, View source, bool integer, bool indexed) const
 {
 	const View load = integer ? "call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle " :
 		"call %dx.types.CBufRet.f32 @dx.op.cbufferLoadLegacy.f32(i32 59, %dx.types.Handle ";
@@ -1710,8 +1778,22 @@ std::optional<ConstantBufferRow> DxilOutputs::buffer(const Dx12ShaderInfo &shade
 	if (split == View::npos)
 		return {};
 	auto slot = dxil_handle_slot(expression(value.substr(0, split)), "call %dx.types.Handle @dx.op.createHandle(i32 57, i8 2, i32 ");
-	auto row = DxbcAssembly::number<unsigned>(value.substr(split + 6));
-	if (!slot || !row || *slot >= 64 || !(shader.cbv & (1ull << *slot)))
+	if (!slot || *slot >= 64 || !(shader.cbv & (1ull << *slot)))
+		return {};
+	auto index = value.substr(split + 6);
+	auto row = DxbcAssembly::number<unsigned>(index);
+	if (indexed) {
+		if (!index.starts_with('%'))
+			return {};
+		row = 0;
+		if (expression(index).starts_with("add ")) {
+			auto [left, right] = binary(index, "add ", "i32 ");
+			row = DxbcAssembly::number<unsigned>(left.starts_with('%') ? right : left);
+			if (!row || *slot >= DX12_CB_SIZES || *row >= shader.cb_bytes[*slot] / 16)
+				return {};
+		}
+	}
+	if (!row)
 		return {};
 	return ConstantBufferRow{*slot, *row};
 }
@@ -1770,6 +1852,92 @@ static std::optional<std::array<std::string_view, N * 2>> dot_operands(std::stri
 	using View = std::string_view;
 	constexpr View prefix = N == 4 ? "call float @dx.op.dot4.f32(i32 56, float " : "call float @dx.op.dot3.f32(i32 55, float ";
 	return float_operands<N * 2>(call, prefix);
+}
+
+std::optional<VertexTransfer> VertexTransfer::from_dxil(const Dx12ShaderInfo &shader)
+{
+	using View = std::string_view;
+	std::vector<Dx12SignatureElement> in, out;
+	if (!shader.dxil || shader.has_uav || shader.srv[0] || shader.srv[1] || std::popcount(shader.cbv) != 2 ||
+	    !Dx12ReadSignature(shader.bytecode, shader.size, false, &in) || in.size() != 2 ||
+	    !Dx12ReadSignature(shader.bytecode, shader.size, true, &out) || out.size() != 3)
+		return {};
+	std::ranges::sort(in, {}, &Dx12SignatureElement::reg);
+	std::ranges::sort(out, {}, &Dx12SignatureElement::reg);
+	if (in[0].mask != 7 || in[1].mask != 3 || out[0].system_value != D3D_NAME_POSITION ||
+	    out[0].mask != 15 || out[1].mask != 3 || out[2].mask != 15 ||
+	    in[1].reg >= shader.input_rows.size())
+		return {};
+	ShaderContainer::Blob part;
+	Dx12DxilResources resources;
+	DxilInputRows rows{};
+	if (!ShaderContainer::find_part({shader.bytecode, shader.size}, "DXIL", &part) ||
+	    !Dx12ReadDxilResources({part.data, part.size}, &resources, nullptr, false, &rows))
+		return {};
+	DxilTargetIds targets{};
+	for (unsigned i = 0; i < out.size(); ++i) {
+		const auto reg = out[i].reg;
+		if (reg >= rows.size() || rows[reg].id == UINT8_MAX || rows[reg].row || std::ranges::contains(targets, rows[reg].id))
+			return {};
+		targets[i] = rows[reg].id;
+	}
+	std::string text, errors;
+	DxilOutputs ops;
+	if (!Dx12DxcDisassemble(shader.bytecode, shader.size, &text, &errors) ||
+	    !ops.read(text, shader, &targets) || std::ranges::contains(ops.vertex_ops, View{}))
+		return {};
+	auto input = [&](View value, unsigned reg, unsigned lane) {
+		const auto row = shader.input_rows[reg];
+		return row.id != UINT8_MAX && ops.expression(value).starts_with(std::format(
+			"call float @dx.op.loadInput.f32(i32 4, i32 {}, i32 {}, i8 {}, i32 undef)", row.id, row.row, lane));
+	};
+	for (unsigned lane = 0; lane < 2; ++lane)
+		if (!input(ops.colors[1][lane], in[1].reg, lane))
+			return {};
+	for (auto value : ops.colors[2])
+		if (ops.literal(value) != 0.0f)
+			return {};
+
+	VertexTransfer transfer{{}, {}, in[0].reg, in[1].reg, out[0].reg, out[1].reg, out[2].reg};
+	std::array<View, 4> local{};
+	for (bool object : {false, true}) {
+		auto &weights = object ? transfer.object : transfer.scene;
+		for (unsigned lane = 0; lane < 4; ++lane) {
+			auto result = object ? local[lane] : ops.colors[0][lane];
+			for (unsigned step : {3u, 2u, 1u, 0u}) {
+				View value, coefficient;
+				const bool offset = object && step == 3;
+				if (!step || offset) {
+					std::tie(value, coefficient) = ops.binary(result, offset ? "fadd " : "fmul ");
+					coefficient = coefficient.substr(0, coefficient.find(", !"));
+				} else {
+					auto mad = float_operands<3>(ops.expression(result), "call float @dx.op.tertiary.f32(i32 46, float ");
+					if (!mad)
+						return {};
+					std::tie(coefficient, value, result) = std::tie((*mad)[0], (*mad)[1], (*mad)[2]);
+				}
+				auto weight = ops.component(shader, coefficient);
+				if (!weight) {
+					std::swap(value, coefficient);
+					weight = ops.component(shader, coefficient);
+				}
+				if (!weight || weight->lane != lane || (lane && weights[step] != weight->row))
+					return {};
+				weights[step] = weight->row;
+				const unsigned axis = step < 2 ? 1 - step : step;
+				if (offset)
+					result = value;
+				else if (object) {
+					if (!input(value, transfer.position, axis))
+						return {};
+				} else if (lane && local[axis] != value)
+					return {};
+				else
+					local[axis] = value;
+			}
+		}
+	}
+	return transfer;
 }
 
 std::optional<VertexSite::MatrixProduct> DxilOutputs::matrix_product(const Dx12ShaderInfo &shader,

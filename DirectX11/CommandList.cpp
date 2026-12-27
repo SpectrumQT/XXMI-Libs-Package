@@ -4821,10 +4821,13 @@ float CommandListOperand::process_shader_filter(CommandListState *state)
 	    shader_target.evaluation_mode != ShaderTargetEvaluationMode::DCL_SRV_ORIGINAL_FORMAT)
 		return evaluate_shader_bindings(state, *state->material_shader);
 	if (shader_target.evaluation_mode == ShaderTargetEvaluationMode::DCL_SRV_ORIGINAL_FORMAT) {
-		if (shader_target.shader_type != L'p' || !VkInDrawScope())
+		if (shader_target.shader_type != L'p' || !Dx12InDrawScope())
 			return -1.0f;
-		UINT slot = (UINT)shader_target.member_args[0].GetValue(state);
-		DXGI_FORMAT format = VkScopeOriginalPixelFormat(slot);
+		const float index = shader_target.member_args[0].GetValue(state);
+		if (!(index >= 0 && index < D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT))
+			return -1.0f;
+		const UINT slot = UINT(index);
+		DXGI_FORMAT format = VkInDrawScope() ? VkScopeOriginalPixelFormat(slot) : Dx12ScopePixelFormat(slot);
 		return format != DXGI_FORMAT_UNKNOWN ? (float)format : -1.0f;
 	}
 
@@ -14785,6 +14788,35 @@ float ResourceCopyTarget::GetResourceConstant(CommandListState* state, bool as_f
 
 float ResourceCopyTarget::GetResourceSpatialHash(CommandListState* state)
 {
+	if (type == ResourceCopyTargetType::CONSTANT_BUFFER && dx12_shim && state->mOrigContext1 == dx12_shim->shim_context &&
+	    Dx12InDrawScope() && !VkInDrawScope()) {
+		Dx12ShaderStage stage;
+		const UINT slot = ResolveSlot(state);
+		if (!Dx12ShaderStageFromType(shader_type, &stage) || slot >= SHIM_CBV_SLOTS)
+			return ResourcePropertyResult::UNKNOWN;
+		auto *context = dx12_shim->shim_context;
+		auto *buffer = context->mState->stages[stage].cbs[slot];
+		if (!buffer || ShimResourceOf(buffer)->foreign) {
+			UINT offsets[3];
+			float position[3];
+			for (UINT i = 0; i < 3; i++) {
+				const float index = member_args[i].GetValue(state);
+				if (!(index >= 0 && index < 1073741824.f))
+					return ResourcePropertyResult::UNKNOWN;
+				offsets[i] = UINT(index);
+			}
+			if (offsets[1] == offsets[0] + 1 && offsets[2] == offsets[0] + 2) {
+				if (!context->ReadGameConstant(stage, slot, offsets[0] * 4, position, sizeof(position)))
+					return ResourcePropertyResult::UNKNOWN;
+			} else {
+				for (UINT i = 0; i < 3; i++)
+					if (!context->ReadGameConstant(stage, slot, offsets[i] * 4, &position[i], sizeof(float)))
+						return ResourcePropertyResult::UNKNOWN;
+			}
+			const auto hash = PackCellCoords(position[0], position[1], position[2], member_args[3].GetValue(state));
+			return hash ? BitCastToFloat(hash) : ResourcePropertyResult::UNKNOWN;
+		}
+	}
 	CustomResource *custom_resource;
 	if (!TryResolvePropertyMetadata(state, &custom_resource))
 		return ResourcePropertyResult::RESOURCE_NOT_FOUND;

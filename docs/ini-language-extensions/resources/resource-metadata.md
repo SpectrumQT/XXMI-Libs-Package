@@ -172,7 +172,7 @@ For custom resources, the hash additionally requires that the data was captured 
 Returns a **spatial hash** of a world position stored in the buffer: the position is quantized into a 4096×256×4096 grid of cells (X, Y, Z) and the cell coordinates are packed into a single value.
 
 * `$x`, `$y`, `$z` — offsets of the three position floats, in 32-bit elements, relative to the currently configured [buffer region](resource-regions.md) of the target.
-* `$cell_size` — size of a grid cell in world units.
+* `$cell_size` — size of a grid cell in world units. A nonpositive size or a cell coordinate outside the signed 32-bit range returns `-1`.
 
 ```ini
 $hash = vs-cb1->SpatialHash(12, 13, 14, 0.5) ; Position at floats 12-14 of the visible region, 0.5 unit cells.
@@ -180,7 +180,7 @@ $hash = vs-cb1->SpatialHash(12, 13, 14, 0.5) ; Position at floats 12-14 of the v
 
 Positions within the same cell produce the same hash, and positions in neighboring cells produce hashes that a [spatial pool](../pools/indexing.md/#spatial-indexing) can resolve to the same element. The grid wraps around along each axis, so positions `4096` cells apart on X or Z (`256` on Y) collide.
 
-The same data caching rules as for [`HashRegion`](#hashregionbyte_offset-byte_size) apply.
+Direct3D 12 game constant buffers use the live CPU reads described below. Other resources follow the caching rules for [`HashRegion`](#hashregionbyte_offset-byte_size).
 
 > **Experimental:** `->SpatialHash(...)` is experimental and its behavior may change. **Only CB regions** are really tested.
 
@@ -193,12 +193,16 @@ $vertex_offset = cs-cb0->Uint(65 * 16 + 4) ; cb0[65].y
 $scale = vs-cb1->Float(12)                 ; cb1[0].w
 ```
 
-* Direct3D 12 only. The value is read on the CPU from the game's upload memory while the call is recorded, so there is no GPU wait. Data the game writes to that memory after recording the call is not seen.
+* Direct3D 12 reads upload memory and initialized root constants. Each 32-bit word touched by the read must have been set for the current root signature. A skinning dispatch exposed as a vertex draw also exposes its compute constants through the corresponding vertex slots.
+* Vulkan reads a mapped uniform buffer at the bound offset, including the dynamic offset. Buffers created with GPU write capabilities such as storage or transfer destination usage are excluded from these queries.
+* Both backends read on the CPU while recording the call. Writes made later are invisible to the query. There is no GPU wait.
 * Only constant buffer slots (`<stage>-cb0` to `<stage>-cb13`) of the current draw or dispatch are supported, and only while the slot still holds the game's buffer.
 * `$byte_offset` is relative to the start of the buffer view and must lie within the buffer size the shader declares.
 * `Uint` values above `16777216` are rounded to the nearest float.
 
-Both return `-1` when the value cannot be read: under Direct3D 11 or Vulkan, when the buffer is not in upload memory, or when the slot holds a buffer of the ini. A `Float` read can also return `-1` as data, so check readability with `Uint` when that matters. A DLL without these attributes drops the whole line when loading the ini, so assign them to a variable declared with a default of `-1` rather than naming them in an `if`.
+Assigning `null` to a constant buffer override removes it and exposes the game's binding again. Assigning `null` directly to a game slot leaves it unbound.
+
+Both queries return `-1` on Direct3D 11, for an unbound slot or a mod buffer, or when the requested bytes are unavailable. A `Float` read can also return `-1` as data, so check readability with `Uint` when that matters. For compatibility with DLLs that skip lines containing unknown attributes, assign the result to a variable initialized to `-1` before testing it.
 
 ### `HammingDistance(FilterReferenceTexture)`
 

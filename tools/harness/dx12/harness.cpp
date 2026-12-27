@@ -568,6 +568,7 @@ static bool early_depth;
 static bool material_uv, material_dynamic, material_repeat, material_scaled, material_guard, material_predicate, material_combined, material_prior, material_matrix, material_unnormalized, material_unit, material_limits, material_dither, material_offset;
 static unsigned material_translation;
 static unsigned material_product;
+static unsigned material_transfer;
 static int material_dot;
 static int material_view;
 static int material_outputs;
@@ -1141,6 +1142,8 @@ static bool red_only;
 static bool layers;
 static bool layer_stencil;
 static bool layer_render_pass;
+static bool layer_delay;
+static bool layer_late_wait;
 static DXGI_FORMAT layer_depth = DXGI_FORMAT_D32_FLOAT;
 
 // Two overlapping surfaces, a half-screen occluder and a strip drawn after the capture.
@@ -1242,9 +1245,9 @@ static void create_pipelines()
 	sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameters[2].Constants.ShaderRegister = 1;
-	parameters[2].Constants.Num32BitValues = root_constants;
-	parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-	signature.NumParameters = root_constants ? 3 : 2;
+	parameters[2].Constants.Num32BitValues = material_transfer ? 16 : root_constants;
+	parameters[2].ShaderVisibility = material_transfer ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+	signature.NumParameters = root_constants || material_transfer ? 3 : 2;
 	signature.pParameters = parameters;
 	signature.NumStaticSamplers = 1;
 	signature.pStaticSamplers = &sampler;
@@ -1313,7 +1316,15 @@ static void create_pipelines()
 		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
 
+	std::string transfer_shader;
+	if (material_transfer) {
+		ID3DBlob *blob;
+		CHECK(D3DReadFileToBlob(L"transfer.hlsl", &blob));
+		transfer_shader.assign(static_cast<const char *>(blob->GetBufferPointer()), blob->GetBufferSize());
+		blob->Release();
+	}
 	const std::string source = layers ? layer_shader :
+		material_transfer ? "#define TRANSFER " + std::to_string(material_transfer) + "\n" + transfer_shader :
 		material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :
 		material_ambiguous ? std::string("#define MATERIAL_AMBIGUOUS\n") + shader_source :
 		material_normal ? std::string("#define MATERIAL_NORMAL\n") + shader_source :
@@ -2002,10 +2013,24 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strncmp(argv[a], "transfer", 8)) {
+			const char *mode = argv[a] + 8;
+			if (!*mode) material_transfer = 1;
+			else if (!strcmp(mode, "-matrix")) material_transfer = 2;
+			else if (!strcmp(mode, "-uv")) material_transfer = 3;
+			else if (!strcmp(mode, "-output")) material_transfer = 4;
+			else return 1;
+			continue;
+		}
 		if (!strncmp(argv[a], "preload=", 8)) { preload = argv[a] + 8; continue; }
 		if (!strncmp(argv[a], "postload=", 9)) { postload = argv[a] + 9; continue; }
 		if (!strcmp(argv[a], "early-device")) { early_device = true; continue; }
 		if (!strcmp(argv[a], "concurrent-init")) { concurrent_init = true; continue; }
+		if (!strcmp(argv[a], "layers-delay") || !strcmp(argv[a], "layers-late-wait")) {
+			layers = layer_delay = true;
+			layer_late_wait = !strcmp(argv[a], "layers-late-wait");
+			continue;
+		}
 		if (!strcmp(argv[a], "layers-pass")) {
 			layers = stream_pipelines = layer_render_pass = true;
 			continue;
@@ -2260,6 +2285,12 @@ int main(int argc, char **argv)
 	// The members of a ring take as many turns, so they need as many timed frames
 	if (lockstep.on() && (min_ms || appear_frames || frame_count <= warmup)) {
 		printf("lockstep needs more frames= than warmup= and cannot be combined with min-ms= or appear=\n");
+		return 1;
+	}
+	if (layer_delay && (threaded || scene_queue_mode || interleave || draw_from || bc5_fixture || bundle_state ||
+	    (layer_late_wait && (!side_test || passes != 2 || !warmup || warmup >= frame_count)) ||
+	    !((passes == 1 && mesh_count == 2) || (passes == 2 && mesh_count == 1)))) {
+		printf("layers-delay requires two consecutive draws on one or two lists\n");
 		return 1;
 	}
 	if (scene_queue_mode && side_test) {
@@ -2692,11 +2723,10 @@ int main(int argc, char **argv)
 		D3D12_RESOURCE_BARRIER split{};
 		split.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 		split.Transition = {textures[TEST_TEXTURE_B], 1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};
-		for (i = 0; i < 2; i++) {
-			ID3D12GraphicsCommandList *list = lists[i];
-
-			CHECK(list->Reset(frame->allocators[i], NULL));
-			if (split_fixture && (f || i)) {
+		auto reset_list = [&](UINT index) {
+			ID3D12GraphicsCommandList *list = lists[index];
+			CHECK(list->Reset(frame->allocators[index], NULL));
+			if (split_fixture && (f || index)) {
 				split.Flags = D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
 				list->ResourceBarrier(1, &split);
 				auto restore = split;
@@ -2706,7 +2736,10 @@ int main(int argc, char **argv)
 			}
 			list->SetDescriptorHeaps(1, &gpu_heap);
 			list->SetGraphicsRootSignature(root_signature);
-			if (root_constants) {
+			if (material_transfer) {
+				const float identity[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+				list->SetGraphicsRoot32BitConstants(2, 16, identity, 0);
+			} else if (root_constants) {
 				const float initial[4] = { 1, 0, 0, 0 };
 				const float tail[2] = { 1, 1 };
 				list->SetGraphicsRoot32BitConstants(2, 4, initial, 0);
@@ -2717,7 +2750,9 @@ int main(int argc, char **argv)
 			list->RSSetViewports(1, &viewport);
 			list->RSSetScissorRects(1, &scissor);
 			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		}
+		};
+		reset_list(0);
+		reset_list(1);
 
 		// Buffers uploaded anew every frame, as for what an engine
 		// animates on the CPU
@@ -3180,7 +3215,7 @@ int main(int argc, char **argv)
 			for (UINT m = draw_from; m < mesh_count && m < scene_parts.size(); ++m)
 				draws_per_pass -= hidden(m);
 
-		auto record_pass = [&](UINT pass) {
+		auto record_pass = [&](UINT pass, bool unrelated = false) {
 			UINT which = pass < first_list_passes ? 0 : 1;
 			ID3D12GraphicsCommandList *list = lists[which];
 			ID3D12PipelineState *pipeline = NULL;
@@ -3262,7 +3297,12 @@ int main(int argc, char **argv)
 				constants[2] = 0.035f;
 				constants[3] = 0.05f;
 				constants[4] = constants[5] = constants[6] = constants[7] = 1.0f;
-				if (material_dot || material_product) {
+				if (material_transfer) {
+					const float scene[16] = {
+						constants[2],0,0,0, 0,constants[3],0,0, 0,0,0.25f,0, constants[0],constants[1],0.5f,1
+					};
+					memcpy(constants, scene, sizeof(scene));
+				} else if (material_dot || material_product) {
 					std::fill_n(constants + 8, 32, 0.0f);
 					constants[8] = constants[13] = constants[18] = constants[35] = 1;
 					if (material_product > 1) {
@@ -3319,7 +3359,14 @@ int main(int argc, char **argv)
 					CHECK(bundle->Close());
 					list->ExecuteBundle(bundle);
 				}
-				if (layer_render_pass) {
+				if (layer_delay) {
+					const UINT phase = unrelated ? 4 : pass * draws_per_pass + m - draw_from + 1;
+					if (phase == 2)
+						list->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
+					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, phase);
+					if (phase == 2)
+						list->DrawIndexedInstanced(6, 1, 18, 0, 3);
+				} else if (layer_render_pass) {
 					ID3D12GraphicsCommandList4 *pass_list;
 					CHECK(list->QueryInterface(IID_PPV_ARGS(&pass_list)));
 					D3D12_RENDER_PASS_RENDER_TARGET_DESC color = { target };
@@ -3341,7 +3388,51 @@ int main(int argc, char **argv)
 			}
 		};
 
-		if (threaded && passes > first_list_passes) {
+		const bool sequential_layers = layer_delay && passes == 2;
+		const UINT64 side_start = 3ull * f;
+		auto submit_first = [&] {
+			if (side) {
+				if (!side_queue) {
+					D3D12_COMMAND_QUEUE_DESC desc = {};
+					desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+					CHECK(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&side_queue)));
+					CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_fence)));
+					CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_cpu_fence)));
+				}
+				if (layer_delay)
+					CHECK(side_queue->Wait(fence, fence_value));
+				CHECK(side_queue->Wait(side_cpu_fence, f));
+				CHECK(side_queue->Signal(side_fence, side_start));
+				CHECK(queue->Wait(side_fence, side_start));
+				side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+				CHECK(side_queue->Signal(side_fence, side_start + 1));
+				if (!sequential_layers || !layer_late_wait)
+					CHECK(queue->Wait(side_fence, side_start + 1));
+				if (!sequential_layers)
+					CHECK(side_cpu_fence->Signal(f));
+			} else {
+				queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+			}
+		};
+
+		if (sequential_layers) {
+			record_pass(0);
+			CHECK(lists[0]->Close());
+			submit_first();
+			if (side && !layer_late_wait) {
+				// The wait covers the layer capture but not this independent copy.
+				reset_list(0);
+				record_pass(0, true);
+				CHECK(lists[0]->Close());
+				side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+				CHECK(side_queue->Signal(side_fence, side_start + 2));
+			}
+			record_pass(1);
+			if (side) {
+				CHECK(queue->Wait(side_fence, side_start + (layer_late_wait ? 1 : 2)));
+				CHECK(side_cpu_fence->Signal(f));
+			}
+		} else if (threaded && passes > first_list_passes) {
 			// The passes of the first list here and the others on a thread of their own, each to its list
 			std::thread other([&] {
 				for (UINT later = first_list_passes; later < passes; later++)
@@ -3374,6 +3465,8 @@ int main(int argc, char **argv)
 			transition(lists[1], back_buffers[index], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		}
 		for (auto *list : lists) {
+			if (sequential_layers && list == lists[0])
+				continue;
 			if (split_fixture && (f + 1 < frame_count || list == lists[0])) {
 				split.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
 				list->ResourceBarrier(1, &split);
@@ -3399,30 +3492,15 @@ int main(int argc, char **argv)
 		const UINT generated_before = deferred_generated / 2;
 		start_generated(generated_before);
 		finish_generated();
-		const bool submit_together = alias_fixture || unrelated_alias || late_top;
-		if (side_test && f >= warmup) {
-			if (!side_queue) {
-				D3D12_COMMAND_QUEUE_DESC desc = {};
-				desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-				CHECK(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&side_queue)));
-				CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_fence)));
-				CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_cpu_fence)));
-			}
-			CHECK(side_queue->Wait(side_cpu_fence, f));
-			CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f));
-			CHECK(queue->Wait(side_fence, 2 * (UINT64)f));
-			side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
-			CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f + 1));
-			CHECK(queue->Wait(side_fence, 2 * (UINT64)f + 1));
-			CHECK(side_cpu_fence->Signal(f));
-		} else if (scene_queue_mode) {
+		const bool submit_together = !side && (alias_fixture || unrelated_alias || late_top);
+		if (scene_queue_mode) {
 			// After the copy of the frame before out of side_target
 			CHECK(scene_queue->Wait(scene_fence, 2 * (UINT64)f));
 			scene_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
 		} else if (submit_together) {
 			queue->ExecuteCommandLists(2, (ID3D12CommandList**)lists);
-		} else {
-			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+		} else if (!sequential_layers) {
+			submit_first();
 		}
 		start_generated(deferred_generated - generated_before);
 		finish_generated();

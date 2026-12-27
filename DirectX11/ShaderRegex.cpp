@@ -725,12 +725,17 @@ ShaderRegexGroup::Inference ShaderRegexGroup::infer_patch() const
 	}
 	if (!shader_models.contains("ps_5_0"))
 		return NoInference;
-	if (patterns.size() == 1 && patterns.begin()->second.do_replace && patterns.begin()->second.mentions_dither &&
-	    std::ranges::contains(spirv_declarations, SpirvDeclarationKind::INI_PARAMS, &SpirvDeclaration::kind) &&
-	    std::ranges::all_of(spirv_declarations, [](auto resource) {
-		    return resource.kind == SpirvDeclarationKind::TEXTURE2D || resource.kind == SpirvDeclarationKind::INI_PARAMS;
-	    }))
-		return GuardInstruction;
+	if (patterns.size() == 1) {
+		const auto &pattern = patterns.begin()->second;
+		const bool conditional = pattern.mentions_discard && !pattern.mentions_sample &&
+			pattern.replace.contains(R"(\nif_)") && !pattern.replace.contains(R"(else\n)");
+		if (pattern.do_replace && (conditional || pattern.mentions_dither) &&
+		    std::ranges::contains(spirv_declarations, SpirvDeclarationKind::INI_PARAMS, &SpirvDeclaration::kind) &&
+		    std::ranges::all_of(spirv_declarations, [](auto resource) {
+			    return resource.kind == SpirvDeclarationKind::TEXTURE2D || resource.kind == SpirvDeclarationKind::INI_PARAMS;
+		    }))
+			return GuardInstruction;
+	}
 	if (patterns.size() == 1 && patterns.begin()->second.do_replace && patterns.begin()->second.mentions_sample &&
 	    std::ranges::count(spirv_declarations, SpirvDeclarationKind::TEXTURE2D, &SpirvDeclaration::kind) >= 2 &&
 	    spirv_declarations.size() > 2 && patterns.begin()->second.replace.contains("resinfo_indexable(texture2d)") &&
@@ -828,6 +833,7 @@ bool ShaderRegexGroup::inference_matches(const std::string &header, ShaderRegexS
 			return false;
 		if (!prior && !pattern.replace.contains(R"(else\n)"))
 			return pattern.matches(header + "discard_nz r0.x\n", scratch) ||
+			       (pattern.mentions_discard && pattern.matches(header, scratch, true)) ||
 			       pattern.matches(header + "ge r0.x, cb", scratch, true);
 		// A lookahead may need the dependent arithmetic from the native instructions.
 		return pattern.matches(header + "min r0.x, r1.x, r2.x\n", scratch, true) ||
@@ -844,7 +850,8 @@ bool ShaderRegexGroup::declaration_only() const
 }
 
 ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, const std::string *declarations,
-	const Dx12ShaderInfo *shader, std::span<const std::wstring> matches, const std::string *entry_declarations)
+	const Dx12ShaderInfo *shader, std::span<const std::wstring> matches, const std::string *entry_declarations,
+	std::span<const uint32_t> spirv)
 {
 	static uint32_t reported_hash;
 	static std::unordered_set<std::wstring> reported_legacy;
@@ -852,6 +859,7 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 	std::string_view stage(shader_type);
 	size_t length = stage.size();
 	ShaderRegexLinks result;
+	std::optional<std::array<std::string, 2>> transfer;
 	ShaderRegexScratch scratch;
 	std::unique_lock<std::mutex> report_guard(reported_mutex, std::defer_lock);
 	if (shader && shader->dxil && G->dx12_dump_hashes)
@@ -891,7 +899,22 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 			if (!text || text->empty() || !group.declaration_only())
 				continue;
 			if (!std::all_of(group.patterns.begin(), group.patterns.end(), [&](const auto &pattern) {
-				return pattern.second.matches(*text, scratch);
+				const auto &rule = pattern.second;
+				if (rule.matches(*text, scratch))
+					return true;
+				if (stage != "vs" || !rule.mentions_transform || !rule.matches(*text, scratch, true))
+					return false;
+				if (!transfer && (shader || !spirv.empty())) {
+					auto &variants = transfer.emplace();
+					auto site = shader ? VertexTransfer::from_dxil(*shader) : VertexTransfer::from_spirv(spirv);
+					if (site) {
+						// Temporary registers have no native identity.
+						variants[0] = site->assembly(*text, 0);
+						variants[1] = site->assembly(*text, 6);
+					}
+				}
+				return transfer && !transfer->front().empty() && rule.matches(transfer->front(), scratch) &&
+					rule.matches(transfer->back(), scratch);
 			}))
 				continue;
 			result.classified = true;

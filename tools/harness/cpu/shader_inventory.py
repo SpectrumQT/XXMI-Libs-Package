@@ -1,9 +1,10 @@
-"""Inventory D3D11 ShaderRegex replacements without loading any mod code."""
+"""Inventory D3D11 ShaderRegex selectors and replacements without loading any mod code."""
 import argparse
 from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,8 @@ import ini
 
 
 REJECTIONS = {"ShaderPatchReject": "ir_rejection", "ShaderProjectionReject": "projection_rejection"}
+INSTRUCTION_HINTS = re.compile(
+    r"(?:\\[nht]|\b)(add|mul|mad|movc?|dp[234]|discard_n?z|if_n?z|ret|sample(?:_\w+)?|ld(?:_\w+)?)\b")
 
 
 def instructions(replacement):
@@ -96,7 +99,7 @@ def inspect_file(path, probes, first_index):
     text = ini.read_text(path)
     if text is None:
         raise OSError(f"Cannot read {path}")
-    if ".replace" not in text.lower() and ".spirvpattern" not in text.lower():
+    if "shaderregex" not in text.lower():
         return
     own_vulkan = False
     namespace = None
@@ -120,10 +123,21 @@ def inspect_file(path, probes, first_index):
                                  "[ShaderRegexNative.SpirvPattern]", "^NO_MATCH$"))
     for name, parts in sections.items():
         replacements = [k for k in parts if k.startswith("pattern") and k.endswith(".replace")]
-        if not replacements:
-            continue
         models = [m.lower() for line in parts[""] if line.key and line.key.lower() == "shader_model"
                   for m in line.value.split()]
+        callbacks = sorted({line.key.lower() for line in parts[""] if line.key and
+                            line.key.lower() in ("run", "pre run", "post run", "filter_index",
+                                                 "checktextureoverride", "pre checktextureoverride", "post checktextureoverride")})
+        record = dict(group=name, namespace=namespace, models=models, callbacks=callbacks)
+        native = [api for api, prefix in (("dxil", "dxilpattern"), ("vulkan", "spirvpattern"))
+                  if any(k.startswith(prefix) for k in parts)]
+        if not replacements:
+            if not models or native or "insertdeclarations" in parts:
+                continue
+            patterns = [key for key in parts if key.startswith("pattern") and "." not in key]
+            hints = {op for key in patterns for line in parts[key] for op in INSTRUCTION_HINTS.findall(line.text)}
+            yield dict(record, patterns=patterns, instruction_hints=sorted(hints))
+            continue
         counts = Counter()
         for key in replacements:
             counts.update(instructions("".join(line.text for line in parts[key])))
@@ -134,8 +148,6 @@ def inspect_file(path, probes, first_index):
             restrictions.append("shader_model")
         if sum(k.startswith("pattern") and "." not in k for k in parts) != 1:
             restrictions.append("pattern_count")
-        native = [api for api, prefix in (("dxil", "dxilpattern"), ("vulkan", "spirvpattern"))
-                  if any(k.startswith(prefix) for k in parts)]
         if native:
             restrictions.append("native_pattern")
         supported = {"dcl_resource_texture1d", "dcl_resource_buffer"}
@@ -147,9 +159,7 @@ def inspect_file(path, probes, first_index):
             restrictions.append("resource_kind")
         if any(line.key and line.key.lower().startswith("dx12_match_") for line in parts[""]):
             restrictions.append("dx12_match")
-        callbacks = sorted({line.key.lower() for line in parts[""] if line.key and
-                            line.key.lower() in ("run", "pre run", "post run", "filter_index")})
-        record = dict(group=name, namespace=namespace, models=models, callbacks=callbacks, resources=resources, restrictions=restrictions,
+        record.update(resources=resources, restrictions=restrictions,
                       instructions=dict(sorted(counts.items())))
         if probes is not None:
             if native:
@@ -231,6 +241,7 @@ def runtime_evidence(directory, root, records):
 def inventory(roots, include_disabled, dll=None, runtime=None):
     probes = defaultdict(list) if dll else None
     records = []
+    selectors = []
     files = 0
     counts = Counter()
     for root in roots:
@@ -244,9 +255,14 @@ def inventory(roots, include_disabled, dll=None, runtime=None):
                 path = Path(folder) / name
                 files += 1
                 for entry in inspect_file(path, probes, len(records)):
+                    entry.update(root=str(root), file=str(path.relative_to(root)))
+                    if "patterns" in entry:
+                        selectors.append(entry)
+                        continue
                     counts.update(entry["instructions"].keys())
-                    records.append(dict(root=str(root), file=str(path.relative_to(root)), **entry))
-    report = dict(files=files, groups=len(records), groups_by_opcode=dict(counts.most_common()), replacements=records)
+                    records.append(entry)
+    report = dict(files=files, groups=len(records), groups_by_opcode=dict(counts.most_common()),
+                  replacements=records, match_only=selectors)
     if runtime:
         if len(roots) != 1:
             raise ValueError("Use one Mods root per runtime report directory")
@@ -277,7 +293,7 @@ if __name__ == "__main__":
     report = inventory(args.roots, args.include_disabled, args.dll, args.runtime)
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(report, output, indent=2)
-    print(f"{report['files']} INIs, {report['groups']} replacement groups")
+    print(f"{report['files']} INIs, {report['groups']} replacement groups, {len(report['match_only'])} match-only groups")
     for api, routes in report.get("routes", {}).items():
         print(api, ", ".join(f"{name}={count}" for name, count in routes.items()))
     for stage, reasons in report.get("rejections", {}).items():

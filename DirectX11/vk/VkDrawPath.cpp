@@ -388,7 +388,7 @@ static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 		declarations.signature(false, true, 0, 15, true);
 	for (const SpirvVarying &varying : in)
 		declarations.signature(false, stage == DX12_STAGE_PS, varying.location + (stage == DX12_STAGE_PS),
-			(1u << varying.components) - 1, false);
+			(1u << varying.components) - 1, false, varying.flat);
 	if (stage == DX12_STAGE_VS)
 		declarations.signature(true, false, 0, 15, true);
 	for (const SpirvVarying &varying : out)
@@ -1352,12 +1352,13 @@ static void forget_dead_buffers()
 }
 
 // With memory_lock held. NULL if the game does not have the bytes mapped.
-static const BYTE* mapped_bytes(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes)
+static const BYTE* mapped_bytes(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, bool require_read_only = false)
 {
 	VkDeviceSize start;
 
 	auto info = buffers.find(buffer);
-	if (info == buffers.end() || !info->second.memory || offset + bytes > info->second.size)
+	if (info == buffers.end() || !info->second.memory || offset > info->second.size || bytes > info->second.size - offset ||
+	    (require_read_only && (info->second.usage & ~GPU_READ_ONLY_USAGE)))
 		return NULL;
 
 	auto mapping = mappings.find(info->second.memory);
@@ -5054,9 +5055,14 @@ static SRWLOCK image_lock = SRWLOCK_INIT;
 static std::unordered_map<VkImage, std::unique_ptr<GameImage>> game_images;
 struct GameView {
 	VkImage image;
+	GameImage *source;
+	bool used;
 	UINT mip;
+	D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+	Microsoft::WRL::ComPtr<ShimShaderResourceView> srv;
 };
-static std::unordered_map<VkImageView, GameView> game_views;
+static std::unordered_map<VkImageView, std::unique_ptr<GameView>> game_views;
+static std::vector<std::unique_ptr<GameView>> retired_views;
 // Draw scopes borrow these records under the bridge lock, even when the SRV
 // has yet to be created. Release retired records between draws.
 static std::vector<std::unique_ptr<GameImage>> retired_images;
@@ -5145,11 +5151,40 @@ void VkModsImageView(VkImageView view, const VkImageViewCreateInfo *info)
 {
 	AcquireSRWLockExclusive(&image_lock);
 	++resource_stamp((uintptr_t)view);
-	if (game_images.count(info->image)) {
+	auto found = game_images.find(info->image);
+	if (found != game_images.end()) {
 		images_changing();
-		game_views[view] = {info->image, info->subresourceRange.baseMipLevel};
+		auto &image = *found->second;
+		const auto &range = info->subresourceRange;
+		auto &record = game_views[view];
+		if (record && record->used)
+			retired_views.push_back(std::move(record));
+		record = std::make_unique<GameView>();
+		auto &entry = *record;
+		entry.source = &image;
+		entry.image = info->image;
+		entry.mip = range.baseMipLevel;
+		auto &desc = entry.desc;
+		const UINT levels = range.levelCount == VK_REMAINING_MIP_LEVELS ? image.mips - entry.mip : range.levelCount;
+		const UINT layers = range.layerCount == VK_REMAINING_ARRAY_LAYERS ? image.layers - range.baseArrayLayer : range.layerCount;
+		if (info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY || (info->viewType == VK_IMAGE_VIEW_TYPE_2D && image.layers > 1)) {
+			desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+			desc.Texture2DArray = {entry.mip, levels, range.baseArrayLayer, layers};
+		} else if (info->viewType == VK_IMAGE_VIEW_TYPE_CUBE || info->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+			if (info->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY || range.baseArrayLayer) {
+				desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+				desc.TextureCubeArray = {entry.mip, levels, range.baseArrayLayer, layers / 6};
+			} else {
+				desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+				desc.TextureCube = {entry.mip, levels};
+			}
+		} else {
+			desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+			desc.Texture2D = {entry.mip, levels};
+		}
 		for (const auto &format : game_formats)
 			if (format.vk == info->format) {
+				desc.Format = format.dxgi;
 				VkDHashViewCreated(view, *info, format.dxgi);
 				break;
 			}
@@ -5165,6 +5200,8 @@ void VkModsForgetImageView(VkImageView view)
 	if (found != game_views.end()) {
 		images_changing();
 		++resource_stamp((uintptr_t)view);
+		if (found->second->used)
+			retired_views.push_back(std::move(found->second));
 		game_views.erase(found);
 		images_changed();
 	}
@@ -5175,9 +5212,11 @@ void VkModsForgetImageView(VkImageView view)
 static void release_retired_images()
 {
 	std::vector<std::unique_ptr<GameImage>> gone;
+	decltype(retired_views) views;
 
 	AcquireSRWLockExclusive(&image_lock);
 	gone.swap(retired_images);
+	views.swap(retired_views);
 	ReleaseSRWLockExclusive(&image_lock);
 	for (const auto &image : gone) {
 		if (image->rtv)
@@ -7138,7 +7177,7 @@ struct Scope {
 	MaterialMaps material_maps;
 	UINT original_formats_asked;
 	DXGI_FORMAT original_formats[SCOPE_SRVS];
-	GameImage *original_images[SCOPE_SRVS];
+	GameView *original_views[SCOPE_SRVS];
 	// One of those could not be shown. What a mod makes of nothing is not
 	// worth drawing.
 	bool srv_missing;
@@ -7484,9 +7523,9 @@ ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot)
 	return scope->cbs[stage][slot];
 }
 
-bool VkScopeReadPixelConstant(UINT slot, UINT offset, void *data, UINT bytes)
+bool VkScopeReadConstant(int stage, UINT slot, UINT offset, void *data, UINT bytes, bool require_read_only)
 {
-	const auto *shader = scope ? scope->state.pipeline->layouts[DX12_STAGE_PS] : nullptr;
+	const auto *shader = scope ? scope->state.pipeline->layouts[stage] : nullptr;
 	if (!shader || slot >= shader->cbs.size())
 		return false;
 	const auto &block = shader->cbs[slot];
@@ -7495,7 +7534,7 @@ bool VkScopeReadPixelConstant(UINT slot, UINT offset, void *data, UINT bytes)
 	    bound.range < offset + bytes || bound.offset > UINT64_MAX - (offset + bytes))
 		return false;
 	AcquireSRWLockShared(&memory_lock);
-	const BYTE *mapped = mapped_bytes(bound.buffer, bound.offset + offset, bytes);
+	const BYTE *mapped = mapped_bytes(bound.buffer, bound.offset + offset, bytes, require_read_only);
 	if (mapped)
 		memcpy(data, mapped, bytes);
 	ReleaseSRWLockShared(&memory_lock);
@@ -7528,7 +7567,7 @@ struct ShownTexture {
 	VkImageView view;
 	unsigned view_stamp, image_stamp;
 	const std::atomic_uint *image_generation;
-	GameImage *image;
+	GameView *record;
 };
 static ShownTexture shown_textures[1024];
 
@@ -7543,18 +7582,30 @@ static bool shown_texture_current(const ShownTexture &memo, VkImageView view)
 		&& (!memo.image_generation || memo.image_stamp == memo.image_generation->load(std::memory_order_acquire));
 }
 
-static GameImage* find_game_image(ShownTexture *memo, VkImageView bound)
+static GameView* original_texture(VkImageView bound)
 {
+	if (!bound)
+		return nullptr;
+	auto *memo = shown_texture_slot(bound);
+	if (shown_texture_current(*memo, bound))
+		return memo->record;
+
+	AcquireSRWLockExclusive(&image_lock);
 	*memo = { bound, resource_stamp((uintptr_t)bound).load(std::memory_order_relaxed) };
 	auto view = game_views.find(bound);
-	if (view == game_views.end())
-		return nullptr;
-	memo->image_generation = &resource_stamp((uintptr_t)view->second.image);
-	memo->image_stamp = memo->image_generation->load(std::memory_order_relaxed);
-	auto image = game_images.find(view->second.image);
-	if (image != game_images.end())
-		memo->image = image->second.get();
-	return memo->image;
+	if (view != game_views.end()) {
+		auto &record = *view->second;
+		memo->image_generation = &resource_stamp((uintptr_t)record.image);
+		memo->image_stamp = memo->image_generation->load(std::memory_order_relaxed);
+		auto image = game_images.find(record.image);
+		if (image != game_images.end() && image->second.get() == record.source) {
+			record.source->used_by_format = true;
+			record.used = true;
+			memo->record = &record;
+		}
+	}
+	ReleaseSRWLockExclusive(&image_lock);
+	return memo->record;
 }
 
 // With the bridge and image locks held, publish metadata for texture matching.
@@ -7586,8 +7637,8 @@ static void publish_game_texture(GameImage *image)
 			image->srv->v.format = desc.Format;
 			image->srv->mDesc = {};
 			image->srv->mDesc.Format = desc.Format;
-			image->srv->mDesc.ViewDimension = image->cube ? D3D11_SRV_DIMENSION_TEXTURECUBE
-				: image->layers > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DARRAY : D3D11_SRV_DIMENSION_TEXTURE2D;
+			image->srv->mDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+			image->srv->mDesc.Texture2D.MipLevels = image->mips;
 		}
 		image->object->mDesc = desc;
 		image->object->r.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -7628,23 +7679,35 @@ static ID3D11ShaderResourceView* shown_texture(GameImage *image)
 
 static GameImage *game_image(VkImageView bound)
 {
-	if (!bound)
-		return NULL;
-	ShownTexture *remembered = shown_texture_slot(bound);
-	if (shown_texture_current(*remembered, bound))
-		return remembered->image;
+	auto *view = original_texture(bound);
+	return view ? view->source : nullptr;
+}
 
-	AcquireSRWLockExclusive(&image_lock);
-	GameImage *image = find_game_image(remembered, bound);
-	if (image)
-		publish_game_texture(image);
-	ReleaseSRWLockExclusive(&image_lock);
-	return image;
+static ID3D11ShaderResourceView *shown_texture(GameView *view)
+{
+	if (!view)
+		return nullptr;
+	auto *image = view->source;
+	auto *original = shown_texture(image);
+	const auto &desc = view->desc;
+	if (!original || (desc.Format == image->format->dxgi && desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
+	    !desc.Texture2D.MostDetailedMip && desc.Texture2D.MipLevels == image->mips))
+		return original;
+	if (!view->srv) {
+		view->srv.Attach(new ShimShaderResourceView());
+		view->srv->v.heap_type = image->srv->v.heap_type;
+		view->srv->v.resource11 = image->object;
+		image->object->AddRef();
+		view->srv->v.resource = &image->object->r;
+		view->srv->v.format = desc.Format;
+		view->srv->mDesc = desc;
+	}
+	return view->srv.Get();
 }
 
 static ID3D11ShaderResourceView *shown_texture(VkImageView bound)
 {
-	return shown_texture(game_image(bound));
+	return shown_texture(original_texture(bound));
 }
 
 static GameImage *scope_attachment(UINT slot, bool depth)
@@ -7743,21 +7806,6 @@ bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, TextureH
 	return VkDHashQuery(binding, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, preferred, rehash, query);
 }
 
-static GameImage* original_texture(VkImageView bound)
-{
-	if (!bound)
-		return NULL;
-	ShownTexture *remembered = shown_texture_slot(bound);
-	if (!shown_texture_current(*remembered, bound)) {
-		AcquireSRWLockExclusive(&image_lock);
-		GameImage *image = find_game_image(remembered, bound);
-		if (image)
-			image->used_by_format = true;
-		ReleaseSRWLockExclusive(&image_lock);
-	}
-	return remembered->image;
-}
-
 MaterialMaps *VkScopeMaterialMaps(const ShaderBindings &bindings)
 {
 	if (!scope || G->track_texture_subresources || scope->state.pipeline->layouts[DX12_STAGE_PS] == nullptr ||
@@ -7779,7 +7827,7 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 		return scope->original_formats[slot];
 
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	GameImage *image = NULL;
+	GameView *original = nullptr;
 	if (scope->srvs_asked[DX12_STAGE_PS] & bit) {
 		auto view = static_cast<ShimShaderResourceView*>(scope->srvs[DX12_STAGE_PS][slot]);
 		if (view)
@@ -7792,13 +7840,13 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 		if (shader && slot < shader->views.size()) {
 			const SpirvBinding &view = shader->views[slot];
 			if (view.kind == SPIRV_TEXTURE || view.kind == SPIRV_TEXTURE_SAMPLER) {
-				image = original_texture(game_texture_view(&view));
-				if (image)
-					format = image->format->dxgi;
+				original = original_texture(game_texture_view(&view));
+				if (original)
+					format = original->desc.Format;
 			}
 		}
 	}
-	scope->original_images[slot] = image;
+	scope->original_views[slot] = original;
 	scope->original_formats[slot] = format;
 	scope->original_formats_asked |= bit;
 	return format;
@@ -7849,9 +7897,9 @@ void VkScopePrefetchShaderResources(int stage, UINT slots, bool formats_only)
 
 	if (formats_only) {
 		for (UINT pending = textures; _BitScanForward(&slot, pending); pending &= pending - 1) {
-			auto *image = original_texture(images[slot]);
-			scope->original_images[slot] = image;
-			scope->original_formats[slot] = image ? image->format->dxgi : DXGI_FORMAT_UNKNOWN;
+			auto *view = original_texture(images[slot]);
+			scope->original_views[slot] = view;
+			scope->original_formats[slot] = view ? view->desc.Format : DXGI_FORMAT_UNKNOWN;
 		}
 		scope->original_formats_asked |= textures;
 		return;
@@ -7859,7 +7907,7 @@ void VkScopePrefetchShaderResources(int stage, UINT slots, bool formats_only)
 	UINT published = 0;
 	for (UINT pending = textures; _BitScanForward(&slot, pending); pending &= pending - 1) {
 		scope->srvs[stage][slot] = (known & (1u << slot))
-			? shown_texture(scope->original_images[slot]) : shown_texture(images[slot]);
+			? shown_texture(scope->original_views[slot]) : shown_texture(images[slot]);
 		if (scope->srvs[stage][slot])
 			published |= 1u << slot;
 	}
@@ -7906,7 +7954,7 @@ ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot)
 				return scope->srvs[stage][slot];
 			}
 			scope->srvs[stage][slot] = (scope->original_formats_asked & (1u << slot))
-				? shown_texture(scope->original_images[slot]) : shown_texture(game_texture_view(view));
+				? shown_texture(scope->original_views[slot]) : shown_texture(game_texture_view(view));
 			stats.textures_shown += !!scope->srvs[stage][slot];
 		}
 		return scope->srvs[stage][slot];
@@ -8512,7 +8560,7 @@ static void describe_game_view(const SpirvBinding *slot, VkImageView bound, char
 		return;
 	AcquireSRWLockShared(&image_lock);
 	auto image_view = game_views.find(bound);
-	auto found = image_view != game_views.end() ? game_images.find(image_view->second.image) : game_images.end();
+	auto found = image_view != game_views.end() ? game_images.find(image_view->second->image) : game_images.end();
 	// An image without a hash by its handle, which the notes of its uploads
 	// name, and a hash not of the top level by the level it is of
 	if (found != game_images.end() && !found->second->hashed) {
@@ -10570,7 +10618,7 @@ static void capture_image(FrameCapture &session, VkCommandBuffer cmd, GameImage 
 	if (view) {
 		AcquireSRWLockShared(&image_lock);
 		auto it = game_views.find(view);
-		mip = it != game_views.end() && it->second.image == image->handle ? it->second.mip : UINT_MAX;
+		mip = it != game_views.end() && it->second->image == image->handle ? it->second->mip : UINT_MAX;
 		ReleaseSRWLockShared(&image_lock);
 		if (mip >= image->mips)
 			return session.Missing(name, "image view unavailable");
@@ -11051,7 +11099,8 @@ static void link_shader_regex()
 				selected = entry_declarations(*layout, shader.stage, record->features);
 		}
 		if (link_shader_regex_groups(stage, shader.hash, layout ? &layout->declarations : nullptr,
-			    nullptr, matches, multi ? &selected : nullptr).classified)
+			    nullptr, matches, multi ? &selected : nullptr,
+			    !multi && layout && layout->code ? std::span(*layout->code) : std::span<const uint32_t>{}).classified)
 			matched_shaders++;
 	};
 	// The worker publishes names with the validated module. Only the shim
@@ -11295,7 +11344,7 @@ VkResult VkModsSignalOverlay(VkQueue queue, VkFramebuffer framebuffer, const VkP
 	if (queue_families.contains(queue) && fb != framebuffers.end() && fb->second.size() == 1) {
 		AcquireSRWLockShared(&image_lock);
 		auto view = game_views.find(fb->second[0]);
-		VkImage image = view != game_views.end() ? view->second.image : VK_NULL_HANDLE;
+		VkImage image = view != game_views.end() ? view->second->image : VK_NULL_HANDLE;
 		ReleaseSRWLockShared(&image_lock);
 		if (image)
 			result = VkShimSignalOverlay(api, mods_device, queue, present, image, signal);

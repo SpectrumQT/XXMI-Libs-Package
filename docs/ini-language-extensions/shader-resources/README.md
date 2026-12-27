@@ -36,10 +36,10 @@ module hash from `vk_shaders.csv`. It takes precedence on Vulkan. Without it,
 the existing `hash_dx12` and `hash` selection still applies. A matching texture
 layout alone does not establish that two shaders implement the same effect.
 
-## Original Vulkan texture formats
+## Original DX12 and Vulkan texture formats
 
 `ps->srv_original_format(slot)` returns the DXGI format of the original texture
-bound by the Vulkan game at the pixel shader's SRV slot. The slot uses the same
+view bound by the game at the pixel shader's SRV slot. The slot uses the same
 numbering as `ps-tN` and `ps->srv_sampled(index)` and can be an INI expression.
 
 ```ini
@@ -58,7 +58,7 @@ game's BC5 normal map with a BC7 DDS leaves the original-format result at `83`
 (`DXGI_FORMAT_BC7_UNORM`) for the replacement. Material-slot detection can use
 the original format without depending on which texture overrides ran first.
 
-It returns `-1` outside a Vulkan game draw, for stages other than `ps`, and when
+It returns `-1` outside a DX12 or Vulkan game draw, for stages other than `ps`, and when
 the original slot is missing, out of range, or has no known texture format.
 It does not change bindings. Existing `->format` queries continue to describe
 the resource currently bound by the game or a mod.

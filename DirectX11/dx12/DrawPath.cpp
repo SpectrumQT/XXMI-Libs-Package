@@ -2452,6 +2452,8 @@ ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot)
 
 	if (!scope)
 		return VkScopeConstantBuffer(stage, slot);
+	if (scope->skin && stage == DX12_STAGE_VS)
+		stage = DX12_STAGE_CS;
 	if (scope->compute != (stage == DX12_STAGE_CS))
 		return NULL;
 	// The shader is what says how much of what is at the address is the
@@ -2483,7 +2485,12 @@ bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, I
 	ID3D12Resource *resource;
 	UINT64 offset;
 
-	if (!scope || scope->compute != (stage == DX12_STAGE_CS))
+	if (!scope)
+		return VkInDrawScope() && (!bound || bound == VkScopeConstantBuffer(stage, slot)) &&
+			VkScopeReadConstant(stage, slot, byte_offset, data, bytes, true);
+	if (scope->skin && stage == DX12_STAGE_VS)
+		stage = DX12_STAGE_CS;
+	if (scope->compute != (stage == DX12_STAGE_CS))
 		return false;
 	shader = scope->pipeline->shaders[stage];
 	if (!shader || slot >= DX12_CB_SIZES || shader->cb_bytes[slot] < bytes
@@ -2495,9 +2502,11 @@ bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, I
 			return false;
 	}
 	const UINT end = byte_offset + bytes;
-	if (!scope->signature
-	    || !Dx12ResolveRegister(&scope->list->mState, scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view)
-	    || view.kind != DX12_VIEW_CBV || !view.offset || (view.size && view.size < end)
+	if (!scope->signature)
+		return false;
+	if (!Dx12ResolveRegister(&scope->list->mState, scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view))
+		return !bound && Dx12ReadRootConstants(scope->list->mState, *scope->signature, stage, slot, byte_offset, data, bytes);
+	if (view.kind != DX12_VIEW_CBV || !view.offset || (view.size && view.size < end)
 	    || !Dx12FindBuffer(view.offset, &resource, &offset) || !Dx12GetResourceInfo(resource, &info)
 	    || info.heap_type != D3D12_HEAP_TYPE_UPLOAD || !info.cpu_accessible
 	    || !info.va || info.va > view.offset || view.offset - info.va != offset

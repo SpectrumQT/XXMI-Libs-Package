@@ -550,7 +550,71 @@ rows separate. The different formats of a source share its split. The
 stripped copy is a metadata stability check, not a new game version.
 Use separately identified game captures to measure update coverage.
 
-## Shader replacement inventory
+## Vertex transfer controls
+
+Build the D3D12 and Vulkan harnesses and run the following command with
+a fresh output path. The Vulkan variants use the Vulkan SDK's `dxc` on PATH.
+
+```bat
+python -B tools\harness\shader-scope\check_transfer.py --dll x64\Release\d3d11.dll --output C:\temp\transfer-results
+```
+
+Both backends use `transfer.hlsl`. The D3D12 harness reads this file from
+its working directory. The `transfer` option draws an affine object transform followed
+by a scene transform. The vertex shader forwards UV and writes a zero vector
+to a second interpolator. Use `transfer-matrix`, `transfer-uv` and
+`transfer-output` to change a single relation with the same declarations.
+Compare each variant with its own unmodified and skipped captures. The
+matrix variant changes depth and can produce the same color as the original.
+A selector that requires the temporary register `r0` must leave the draw
+unchanged. Neither native representation identifies that register.
+
+## Conditional discard
+
+Use the same harnesses and DXC installation as the vertex transfer check.
+
+```bat
+python -B tools\harness\shader-scope\check_discard.py --dll x64\Release\d3d11.dll --output C:\temp\discard-results
+```
+
+The check compares a dot product, an indexed constant-buffer difference
+and a maximum gated by a comparison. It varies the original condition,
+the IniParams switch, and the presence and activation of an optional mask.
+The Vulkan dot-product pass has no color output and uses an occlusion
+query. The DXIL version uses a color target and starts without resources.
+The conjunction uses eager evaluation. Short-circuit branches do not
+prove that the same operations run on every path.
+The indexed case also shifts the base row by one. The selector for row
+zero must leave the discard intact and the selector for row one must
+apply the guard.
+
+The combined case passes the vertex callback's phase to the pixel guard
+on the same draw. A matching transfer must expose the original geometry
+even when the original pixel test would discard it. Swapping the UV
+components must leave the discard active. The endpoints are the two
+unmodified reference shaders.
+
+## Related integration checks
+
+Use the following controls to distinguish shader selection, resource
+identity and command submission. A classified provider still needs a
+matching shader, live bindings and a successful draw.
+
+| Check | Observable result |
+| --- | --- |
+| `check_transfer.py` | Matrix, UV and output controls isolate vertex matching. A separate draw tests constant ranges, spatial cells and explicit unbinding. |
+| `check_material.py --api dx11 dxbc dxil vk` | Direct bindings and unmodified scenes provide references for material edits. Dependent rules see declarations from successful edits in order. |
+| `dx12/check.sh outputs game-targets side` | Split capture and composition preserve depth across a game clear and leave the next game draw intact. A wait covering capture remains valid after an unrelated copy. A wait recorded too late must leave the captured layers unused. |
+| `vk/bin/bindings.exe --batched --timed --srv-changes --original-formats` | A format lookup followed by handle reuse must resolve the original view for single and batched reads. A new draw must see the replacement. |
+| `dx12/check_dxil_cache.py run` and `vk/check_reload.py run` | Check cache invalidation and live reload separately. The Vulkan run folder needs `Desktop.channel=1` and the CPU harness client. |
+
+Run each backend check from its own harness directory after building and
+running its setup script. The shader-scope scripts take the paths shown
+above. These fixtures cannot establish that a game's current shaders
+match a provider, that a hash-only hook ran, or that the game supplied
+the required depth buffer.
+
+## Shader rule inventory
 
 Run the inventory against one or more Mods folders. Use a new path for the report.
 
@@ -564,7 +628,15 @@ replacement groups, shader models, declared resource kinds and instruction
 counts. `groups_by_opcode` counts a group once per opcode, including separate
 copies in different files. The report contains local paths.
 
-The default scan records the presence of `run`, `pre run`, `post run` and
+The separate `match_only` array lists legacy selectors with a shader model
+and no replacement, inserted declarations or native pattern. An empty
+pattern list means that no legacy expression was found. The instruction
+hints flag common literal opcodes in expressions for manual inspection.
+They do not evaluate the regex or predict a match. Only replacements
+contribute to the group counts and compiler probes.
+
+The default scan records the presence of `run`, `checktextureoverride`,
+their pre/post variants and
 `filter_index`. The `restrictions` field describes the shape of the source.
 
 For compiler decisions, build the Vulkan harness and supply a local DLL.

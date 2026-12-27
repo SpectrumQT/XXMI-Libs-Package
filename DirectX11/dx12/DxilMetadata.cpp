@@ -1405,7 +1405,8 @@ std::optional<DxilRayLibrary> Dx12ReadRayLibrary(std::span<const BYTE> program, 
 	return std::move(library.output);
 }
 
-bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays)
+bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays,
+	DxilInputRows *output_rows)
 {
 	Dx12DxilResources found;
 	const MetadataEntry *resources, *list, *buffer;
@@ -1439,6 +1440,8 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 			}
 		}
 		found.target_ids = reader.target_ids(reader.node(signature->operands[1]));
+		if (output_rows)
+			*output_rows = reader.input_rows(reader.node(signature->operands[1]));
 	}
 	auto named = reader.named.find("dx.resources");
 	if (named == reader.named.end()) {

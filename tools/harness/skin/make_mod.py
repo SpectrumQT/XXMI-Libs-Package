@@ -75,10 +75,18 @@ if candidate_fanout:
 elif decoration_with_pending_skin or nonindexed_caller or retry_pending_skin_draw:
     mode = 23
 os.makedirs(out, exist_ok=True)
-if mode in (83, 84, 85, 86):
+if mode in (83, 84, 85, 86, 87):
     position = '5e00b291' if mode == 83 else 'b96ad156'
     with open(os.path.join(out, 'hide.ini'), 'w') as f:
         f.write(f'[TextureOverridePosition]\nhash = {position}\nhandling = skip\n')
+        if mode == 87:
+            f.write('''
+[ShaderRegexSkinCount]
+shader_model = vs_5_0
+if DRAW_TYPE == 1 && vs-cb0->Uint(0) == 300 && cs-cb0->Uint(0) == 300 && vs-cb0->Uint(4) == -1
+    checktextureoverride = vb0
+endif
+''')
         if mode == 86:
             f.write('match_vertex_count = 300\n')
     if mode != 85:

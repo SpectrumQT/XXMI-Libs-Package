@@ -57,6 +57,7 @@ enum : uint32_t {
 	OP_COMPOSITE_INSERT = 82,
 	OP_CONVERT_F_TO_U = 109,
 	OP_BITCAST = 124,
+	OP_IADD = 128,
 	OP_FADD = 129,
 	OP_FSUB = 131,
 	OP_FMUL = 133,
@@ -76,6 +77,7 @@ enum : uint32_t {
 	OP_BRANCH_CONDITIONAL = 250,
 	OP_SWITCH = 251,
 	OP_KILL = 252,
+	OP_RETURN = 253,
 	OP_SAMPLED_IMAGE = 86,
 	OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87,
 	OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88,
@@ -445,8 +447,10 @@ struct SpirvOutputs {
 		ConstantBufferRow row() const { return {slot, offset / 16}; }
 	};
 	std::unordered_map<uint32_t, Buffer> buffers;
+	std::unordered_map<uint32_t, Buffer> indexed_buffers;
 	void index_buffers(const SpirvInfo &info, std::span<const SpirvBufferAccess> accesses);
 	std::optional<ConstantBufferComponent> component(uint32_t id) const;
+	std::optional<ConstantBufferRow> row(uint32_t id) const;
 	std::vector<VertexSite> vertex_sites(const std::vector<std::string> &lines) const;
 	std::vector<SampleContext> contexts(const SpirvInfo &info, bool sequence);
 	bool replace_samples(std::string &text, const SpirvInfo &info, const std::vector<std::string> &lines,
@@ -697,7 +701,48 @@ std::vector<GuardSite> SpirvOutputs::guard_sites(const std::vector<std::string> 
 			return {};
 		return GuardSite::DiscardOffset{lines[mad], arg, *offset, *reference};
 	};
+	auto discard_test = [&](uint32_t condition, bool terminal) -> std::optional<GuardSite::DiscardTest> {
+		using Test = GuardSite::DiscardTest;
+		auto both = operands(condition, OP_LOGICAL_AND, 4);
+		auto less = operands(both ? both[3] : condition, OP_FORD_LESS_THAN, 4);
+		if (!less)
+			return {};
+		auto threshold = literal(less[3]);
+		if (!threshold)
+			return {};
+		if (both) {
+			auto compare = operands(both[2], OP_FORD_GREATER_THAN_EQUAL, 4);
+			auto bound = operands(less[2], OP_EXT_INST, 6);
+			if (!compare || !bound || limit(bound) != GuardSite::Maximum || compare >= bound)
+				return {};
+			auto input = component(compare[2]), left = component(bound[4]), right = component(bound[5]);
+			auto reference = literal(compare[3]);
+			if (input && left && right && reference)
+				return Test{Test::Maximum{*input, *left, *right, *reference}, *threshold, terminal};
+			return {};
+		}
+		if (auto dot = operands(less[2], OP_DOT, 4)) {
+			auto source = definition(dot[2]);
+			if (source && named(module.operands(*source)[0], "zz_v2float"))
+				return Test{Test::Dot2{}, *threshold, terminal};
+		}
+		auto sub = operands(less[2], OP_FSUB, 4);
+		if (!sub || literal(sub[3]))
+			return {};
+		auto extract = operands(sub[2], OP_COMPOSITE_EXTRACT, 4);
+		auto load = operands(extract ? extract[2] : sub[2], OP_LOAD, 3);
+		if (!load || !named(load[0], extract ? "zz_v4float" : "zz_float"))
+			return {};
+		auto it = indexed_buffers.find(load[2]);
+		if (it == indexed_buffers.end() || (extract && extract[3] >= 4))
+			return {};
+		return Test{Test::Difference{{it->second.row(), extract ? extract[3] : it->second.offset % 16 / 4}},
+			*threshold, terminal};
+	};
 	auto predicate = [&](size_t i, const uint32_t *branch, GuardSite &site) {
+		site.discard_test = discard_test(branch[0], i + 2 < instructions.size() &&
+			instructions[i + 1].opcode == OP_LABEL && instructions[i + 1].words == 2 &&
+			module.operands(instructions[i + 1])[0] == branch[2] && instructions[i + 2].opcode == OP_RETURN);
 		auto compare = operands(branch[0], OP_FORD_GREATER_THAN_EQUAL, 4);
 		if (!compare) {
 			clip(i, branch[0]);
@@ -836,7 +881,7 @@ SpirvOutputs::SpirvOutputs(const Module &source) : module(source)
 					choices.emplace(op[1], Choice{mask[2], op[3], op[4]});
 			}
 			break;
-		case OP_CONVERT_F_TO_U: case OP_SHIFT_LEFT_LOGICAL: case OP_BITWISE_OR: case OP_BITWISE_AND:
+		case OP_IADD: case OP_CONVERT_F_TO_U: case OP_SHIFT_LEFT_LOGICAL: case OP_BITWISE_OR: case OP_BITWISE_AND:
 		case OP_ACCESS_CHAIN: case OP_CONSTANT: case OP_CONSTANT_COMPOSITE: case OP_EXT_INST: case OP_VECTOR_SHUFFLE:
 		case OP_BITCAST: case OP_COMPOSITE_INSERT: case OP_FADD: case OP_FSUB: case OP_FORD_LESS_THAN: case OP_FORD_GREATER_THAN_EQUAL: case OP_LOGICAL_AND:
 		case OP_COMPOSITE_CONSTRUCT: case OP_COMPOSITE_EXTRACT: case OP_DOT: case OP_LOAD: case OP_FMUL: case OP_VECTOR_TIMES_SCALAR:
@@ -1338,8 +1383,21 @@ void SpirvOutputs::index_buffers(const SpirvInfo &info, std::span<const SpirvBuf
 	for (size_t i = 0; i < info.bindings.size(); ++i)
 		if (info.bindings[i].kind == SPIRV_UBO)
 			registers[i] = slot++;
-	for (const auto &access : accesses)
-		buffers.emplace(access.pointer, Buffer{registers[access.binding], access.offset, access.scalar_in_vec4, access.array_remaining});
+	for (const auto &access : accesses) {
+		auto offset = access.offset;
+		if (access.index_id) {
+			if (auto add = operands(access.index_id, OP_IADD, 4)) {
+				auto base = operands(add[2], OP_CONSTANT, 3);
+				if (!base)
+					base = operands(add[3], OP_CONSTANT, 3);
+				if (!base || uint64_t(base[2]) * 16 + offset >= info.bindings[access.binding].bytes)
+					continue;
+				offset += base[2] * 16;
+			}
+		}
+		(access.index_id ? indexed_buffers : buffers).emplace(access.pointer,
+			Buffer{registers[access.binding], offset, access.scalar_in_vec4, access.array_remaining});
+	}
 }
 
 std::optional<ConstantBufferComponent> SpirvOutputs::component(uint32_t id) const
@@ -1356,17 +1414,19 @@ std::optional<ConstantBufferComponent> SpirvOutputs::component(uint32_t id) cons
 	return ConstantBufferComponent{buffer->second.row(), extract ? extract[3] : buffer->second.offset % 16 / 4};
 }
 
+std::optional<ConstantBufferRow> SpirvOutputs::row(uint32_t id) const
+{
+	auto load = operands(id, OP_LOAD, 3);
+	if (!load || !named(load[0], "zz_v4float"))
+		return {};
+	auto buffer = buffers.find(load[2]);
+	if (buffer == buffers.end() || buffer->second.offset % 16)
+		return {};
+	return buffer->second.row();
+}
+
 std::vector<VertexSite> SpirvOutputs::vertex_sites(const std::vector<std::string> &lines) const
 {
-	auto row = [&](uint32_t id) -> std::optional<ConstantBufferRow> {
-		auto load = operands(id, OP_LOAD, 3);
-		if (!load || !named(load[0], "zz_v4float"))
-			return {};
-		auto buffer = buffers.find(load[2]);
-		if (buffer == buffers.end() || buffer->second.offset % 16)
-			return {};
-		return buffer->second.row();
-	};
 	auto product = [&](const Instruction &start, const std::array<uint32_t, 4> &dots) -> std::optional<VertexSite::MatrixProduct> {
 		std::array<ConstantBufferRow, 4> rows{};
 		unsigned index = 0;
@@ -2399,6 +2459,98 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 	return SpirvPatchOutcome::PATCHED;
 }
 
+}
+
+std::optional<VertexTransfer> VertexTransfer::from_spirv(std::span<const uint32_t> code)
+{
+	SpirvInfo info;
+	std::vector<SpirvBufferAccess> accesses;
+	SpirvReflect(code.data(), code.size(), &info, &accesses);
+	if (!info.valid || info.entry_count != 1 || info.in.size() != 2 || info.out.size() != 2 ||
+	    info.bindings.size() != 2 || !std::ranges::all_of(info.bindings, [](auto &b) { return b.kind == SPIRV_UBO; }))
+		return {};
+	std::ranges::sort(info.in, {}, &SpirvVarying::location);
+	std::ranges::sort(info.out, {}, &SpirvVarying::location);
+	if (info.in[0].components != 3 || info.in[1].components != 2 ||
+	    info.out[0].components != 2 || info.out[1].components != 4)
+		return {};
+	auto module = parse(code, info.entry.c_str(), EXECUTION_MODEL_VERTEX);
+	if (!module)
+		return {};
+	name_ids(&*module);
+	if (!module->entry || std::ranges::count(module->instructions, OP_LABEL, &Instruction::opcode) != 1)
+		return {};
+	SpirvOutputs ops(*module);
+	ops.index_buffers(info, accesses);
+	VertexTransfer transfer{{}, {}, info.in[0].location, info.in[1].location, 0,
+		info.out[0].location + 1, info.out[1].location + 1};
+	uint32_t clip = 0, uv = 0, extra = 0;
+	const auto coord_name = std::format("zz_out_loc{}", info.out[0].location);
+	const auto extra_name = std::format("zz_out_loc{}", info.out[1].location);
+	for (const auto &inst : module->instructions) {
+		if (inst.opcode != OP_STORE)
+			continue;
+		const auto op = module->operands(inst);
+		if (inst.words != 3)
+			return {};
+		if (!clip && ops.named(op[0], "zz_out_Position"))
+			clip = op[1];
+		else if (!uv && ops.named(op[0], coord_name))
+			uv = op[1];
+		else if (!extra && ops.named(op[0], extra_name))
+			extra = op[1];
+		else
+			return {};
+	}
+	auto input = [&](uint32_t id, unsigned location) {
+		auto load = ops.operands(id, OP_LOAD, 3);
+		return load && ops.named(load[2], std::format("zz_in_loc{}", location));
+	};
+	auto zero = ops.operands(extra, OP_CONSTANT_COMPOSITE, 6);
+	if (!input(uv, transfer.uv) || !zero || !ops.named(zero[0], "zz_v4float") ||
+	    !std::ranges::all_of(std::span(zero + 2, 4), [&](auto v) { return ops.literal(v) == 0.0f; }))
+		return {};
+	uint32_t sum = clip;
+	for (bool object : {false, true}) {
+		auto &rows = object ? transfer.object : transfer.scene;
+		uint32_t source = 0;
+		if (object) {
+			auto add = ops.operands(sum, OP_FADD, 4);
+			if (!add)
+				return {};
+			auto offset = ops.row(add[3]);
+			if (!offset)
+				return {};
+			rows[3] = *offset;
+			sum = add[2];
+		}
+		for (unsigned step = object ? 2 : 3; step; --step) {
+			auto mad = ops.operands(sum, OP_EXT_INST, 7);
+			if (!mad || !ops.named(mad[2], "zz_glsl") || mad[3] != GLSL_FMA)
+				return {};
+			auto row = ops.row(mad[4]);
+			auto splat = ops.operands(mad[5], OP_VECTOR_SHUFFLE, 8);
+			const unsigned axis = step == 1 ? 0 : step;
+			if (!row || !splat || splat[2] != splat[3] || (source && source != splat[2]) ||
+			    !std::ranges::all_of(std::span(splat + 4, 4), [&](auto v) { return v == axis; }))
+				return {};
+			source = splat[2];
+			rows[step] = *row;
+			sum = mad[6];
+		}
+		auto mul = ops.operands(sum, OP_VECTOR_TIMES_SCALAR, 4);
+		auto factor = mul ? ops.operands(mul[3], OP_COMPOSITE_EXTRACT, 4) : nullptr;
+		if (!factor || factor[2] != source || factor[3] != 1)
+			return {};
+		auto row = ops.row(mul[2]);
+		if (!row)
+			return {};
+		rows[0] = *row;
+		sum = source;
+	}
+	if (!input(sum, transfer.position))
+		return {};
+	return transfer;
 }
 
 void SpirvCollectLoadAlphaSlots(const ShaderRegexGroup &group, TextureSlots &slots)

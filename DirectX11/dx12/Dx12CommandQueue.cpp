@@ -198,6 +198,40 @@ static void hash_on_cpu(std::vector<Upload> *uploads, bool before_lists, volatil
 	uploads->resize(kept);
 }
 
+void Dx12GraphicsCommandList::SkinCheck::Resolve(SkinObservation &write, ID3D12CommandQueue *queue) const
+{
+	using Cache = Dx12RayRecording::CacheDispatch;
+	if (cache) {
+		if (!cache->ViewsUnchanged()) {
+			write = {write.generation, 0, 0, UINT64_MAX, 0, std::nullopt};
+			return;
+		}
+		write = {write.generation, cache->output.address, cache->output.resource,
+			UINT64(cache->views[Cache::Output].elements) * 4, 12, std::nullopt};
+	}
+
+	// A preceding list can replace the rest positions without touching their SRV.
+	ID3D12Resource *buffer;
+	UINT64 offset, serial;
+	Dx12BufferHash current;
+	write.skip = Dx12FindBuffer(source.address, &buffer, &offset, &serial) && serial == source.resource &&
+		Dx12FindBufferHash(buffer, offset, &current, queue) && current.bytes == write.bytes &&
+		(Dx12BufferDescHash(&current, D3D11_BIND_VERTEX_BUFFER) == hash ||
+		 Dx12BufferDescHash(&current, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE) == hash);
+	if (!cache || !write.skip)
+		return;
+	write.skip = false;
+	const auto window = cache->Resolve();
+	if (!window)
+		return;
+	const auto start = (*window)[Cache::Output].offset - cache->views[Cache::Output].first * 4;
+	if ((*window)[Cache::Positions].offset - cache->views[Cache::Positions].first * 4 != start)
+		return;
+	write.binding = SkinCacheSection{source.address, source.resource, write.output_va, write.bytes, hash};
+	write.output_va += start;
+	write.bytes = (*window)[Cache::Output].bytes;
+}
+
 void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists)
 {
 	// Uploads, poses, scene, optional masks and a timestamp on each side.
@@ -340,14 +374,18 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		Dx12QueueLock(mOrig);
 	if (buffer_writes || trace || skin_observations)
 		order = Dx12QueueExecutes(mOrig);
-	if (buffer_writes) {
+	if (buffer_writes || skin_observations) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_WRITES);
-		for (i = 0; i < NumCommandLists; i++) {
+		for (i = 0; i < NumCommandLists; ++i) {
 			if (lists[i] == ppCommandLists[i])
 				continue;
-			Dx12GraphicsCommandList *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
+			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
 			if (!proxy->mBufferWrites.empty())
 				Dx12BufferWritesExecuted(&proxy->mBufferWrites, mOrig, order, &buffer_uploads, &hash_ticks);
+			for (const auto &check : proxy->mSkinChecks)
+				check.Resolve(proxy->mSkinObservations[check.observation], mOrig);
+			if (!proxy->mSkinObservations.empty())
+				dx12_skin_meshes.Submit(proxy->mSkinObservations, mOrig, order, G->frame_no);
 		}
 	}
 	if (start.QuadPart)
@@ -412,13 +450,11 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		for (auto &capture : captures)
 			Dx12CaptureSubmitted(mOrig, *capture);
 	}
-	if (trace || skin_observations) {
+	if (trace) {
 		for (i = 0; i < NumCommandLists; i++) {
 			if (lists[i] == ppCommandLists[i])
 				continue;
 			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
-			if (!proxy->mSkinObservations.empty())
-				dx12_skin_meshes.Submit(proxy->mSkinObservations, mOrig, order, G->frame_no);
 			if (proxy->mRays.id || !proxy->mRays.geometry_changes.empty())
 				proxy->mRays.Submit(proxy, mOrig, order, i, submitted.QuadPart);
 		}

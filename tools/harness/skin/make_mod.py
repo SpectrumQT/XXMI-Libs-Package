@@ -51,6 +51,9 @@
 # or reject a shader whose input is larger than the game view.
 # Mode 80 matches a stream output to the draw and skins with the D3D11 bone rows.
 # Mode 82 uses mode 22's explicit Position but issues the draw from Blend.
+# Modes 83 and 84 hide one mesh by its original position buffer.
+# Mode 85 combines a position skip with a replacement identified by its UV stream.
+# Mode 86 restricts the skip to the original vertex count at dispatch.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 bone_mode = mode if 76 <= mode <= 79 else None
@@ -72,6 +75,15 @@ if candidate_fanout:
 elif decoration_with_pending_skin or nonindexed_caller or retry_pending_skin_draw:
     mode = 23
 os.makedirs(out, exist_ok=True)
+if mode in (83, 84, 85, 86):
+    position = '5e00b291' if mode == 83 else 'b96ad156'
+    with open(os.path.join(out, 'hide.ini'), 'w') as f:
+        f.write(f'[TextureOverridePosition]\nhash = {position}\nhandling = skip\n')
+        if mode == 86:
+            f.write('match_vertex_count = 300\n')
+    if mode != 85:
+        sys.exit(0)
+    mode = 81
 GX, GY = 30, 30
 pos, blend, ib = bytearray(), bytearray(), bytearray()
 for y in range(GY):

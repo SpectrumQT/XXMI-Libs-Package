@@ -670,6 +670,19 @@ def check_skipped_blas():
         assert b"debug layer error" not in (run / "d3d11_log.txt").read_bytes()
 
 
+def check_skin_cache_skip():
+    subprocess.run([sys.executable, here / "make_mod.py", mod, "67"], check=True)
+    for source in ("68bc41f3", "e1596ed4"):
+        (mod / "skin.ini").write_text(f"[TextureOverrideRest]\nhash = {source}\nhandling = skip\n", encoding="ascii")
+        picture = subprocess.check_output([run / "skin.exe", "frames=322", "raster_pose", "raster_guards"], cwd=run, text=True)
+        triangles = [int(line.split()[2]) for line in picture.splitlines() if line.startswith("cache triangles:")]
+        # The cache VS survives Present at frame 308, allowing ShaderRegex to link.
+        # A preceding list overwrites the pose at 315 and its source at 321. A UAV clear at 317
+        # and misaligned sections at 318 and 319 (after Close) must also draw.
+        assert triangles[9] == 0 and triangles[11:] == [0, 0, 0, 0, 2, 0, 2, 2, 2, 0, 2], (source, triangles)
+        assert b"debug layer error" not in (run / "d3d11_log.txt").read_bytes()
+
+
 def check_mixed_masks():
     capture(70, "DRAWN", probe=("visibility_rays", "visibility_table", "split_visibility", "joined_parts",
                                 "multiple_rows", "split_blas", "trace_parts"))
@@ -679,6 +692,7 @@ if "--runtime" in sys.argv:
     outputs = (trace, run / "dx12_raster.jsonl", run / "dx12_diagnostics")
     before = [p.stat().st_mtime_ns if p.exists() else None for p in outputs]
     check_skipped_blas()
+    check_skin_cache_skip()
     check_mixed_masks()
     capture(77, "empty", probe=("visibility_rays", "multiple_rows"), frames=5)
     capture(73, "empty", "palette_rays", probe=("palette_rays", "visibility_rays", "visibility_table",
@@ -693,6 +707,7 @@ if "--runtime" in sys.argv:
 
 
 check_skipped_blas()
+check_skin_cache_skip()
 check_mixed_masks()
 for options in [(), ("partial_blas",), ("visibility_table", "rs11"), ("visibility_table",),
                 ("visibility_table", "late_scene"), ("visibility_table", "indirect_visibility"),

@@ -28,21 +28,38 @@ struct SkinTexcoord {
 	}
 };
 
+struct SkinCacheSection {
+	UINT64 source_va, source_serial, output_va, bytes;
+	UINT hash;
+
+	bool operator==(const SkinCacheSection &) const = default;
+};
+
+struct SkinDraw {
+	UINT64 *hidden;
+	bool position, checked;
+};
+
 struct SkinObservation {
 	UINT64 generation, output_va, output_serial;
 	UINT64 bytes;
 	UINT stride;
-	// A write without a mesh invalidates overlapping producers.
-	std::variant<std::optional<SkinMesh>, SkinTexcoord> binding;
+	// A write without a mesh or skip invalidates overlapping producers.
+	std::variant<std::optional<SkinMesh>, SkinTexcoord, SkinCacheSection, SkinDraw> binding;
+	bool skip = false;
 };
 
 class SkinMeshTracker {
 	struct Producer {
-		SkinMesh mesh;
-		UINT64 serial;
+		SkinObservation write;
 		ID3D12CommandQueue *queue;
 		UINT64 order;
 		UINT frame;
+
+		bool Expired(UINT current) const
+		{
+			return current - frame > (std::holds_alternative<SkinCacheSection>(write.binding) ? idle_frames : 1);
+		}
 	};
 	struct Association {
 		enum class State { Available, Unavailable, Conflict };
@@ -61,6 +78,7 @@ class SkinMeshTracker {
 	std::map<UINT64, Producer> producers;
 	std::unordered_map<SkinMesh, Association, Hash> associations;
 	UINT64 generation = 0;
+	bool Hidden(const SkinObservation &fetch, const SkinDraw &draw, ID3D12CommandQueue *queue, UINT frame) const;
 public:
 	static constexpr size_t limit = 4096;
 	static constexpr UINT idle_frames = 60;

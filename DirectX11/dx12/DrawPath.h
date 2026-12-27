@@ -106,10 +106,10 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z);
 void Dx12FlushFastDraws(Dx12GraphicsCommandList *list);
 
 extern volatile UINT dx12_standins_live;
-extern volatile LONG dx12_skin_texcoords_live;
+extern volatile LONG dx12_tracked_skins_live;
 inline bool Dx12TrackGameWrites()
 {
-	return dx12_standins_live || dx12_skin_texcoords_live;
+	return dx12_standins_live || dx12_tracked_skins_live;
 }
 void Dx12GameBufferWritten(Dx12GraphicsCommandList *list, ID3D12Resource *resource, UINT64 offset = 0, UINT64 bytes = 0);
 void Dx12GameBufferCleared(Dx12GraphicsCommandList *list, ID3D12Resource *resource, const Dx12DescriptorSlot &view);
@@ -208,6 +208,8 @@ class ResourceCopyOperation;
 void Dx12NoteSkinBinding(bool index, const TextureOverride *override, const ResourceCopyOperation *binding);
 const TextureOverride *Dx12SetSkinDrawOverride(const TextureOverride *override);
 bool Dx12InSkinDispatch();
+void Dx12SkipSkinPosition(const TextureOverride *override);
+void Dx12CheckSkinPosition();
 const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override);
 bool Dx12SkinCheckNeedsNativeWeights(UINT slot);
 void Dx12NoteSkinVertexWrite(UINT slot, bool was_unbound);

@@ -111,7 +111,9 @@ struct Dx12RayRecording {
 		};
 		using Window = std::array<Slice, ViewCount>;
 		std::optional<Window> Resolve() const;
+		bool ViewsUnchanged() const;
 	};
+	static std::optional<CacheDispatch> SkinCacheSource(Dx12GraphicsCommandList *list, UINT groups);
 	struct Projection {
 		const TextureOverride *source;
 		std::shared_ptr<const ProjectedDraws> selection;

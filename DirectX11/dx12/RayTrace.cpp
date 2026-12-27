@@ -276,7 +276,8 @@ static bool bindings(json *event, Dx12GraphicsCommandList *list, bool compute, b
 				continue;
 			const bool resolve = event && event->contains("inline_candidates") && range.type == D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
 				(range.flags & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
-			auto *first = heap && heap->mRayVersions && (tables & (1ull << index)) ? Dx12SlotFromGpuHandle(heap, value, range.offset) : nullptr;
+			const bool readable = heap && (heap->mRayVersions || (skin && !writes && !event));
+			auto *first = readable && (tables & (1ull << index)) ? Dx12SlotFromGpuHandle(heap, value, range.offset) : nullptr;
 			if (!first || !range.count || range.count > budget || range.count > heap->mCount - (first - heap->mSlots) ||
 					range.base > UINT_MAX - (range.count - 1) || (value - heap->mGpuStart) % heap->mIncrement) {
 				if (skin)
@@ -1152,7 +1153,8 @@ void Dx12RayRecording::Graphics(Dx12GraphicsCommandList *list)
 	record_event(list, std::move(event));
 }
 
-static void sample_constants(Dx12GraphicsCommandList *list, SkinBindings &inputs, UINT groups, json *event);
+static std::optional<Dx12RayRecording::CacheDispatch> sample_constants(Dx12GraphicsCommandList *list, SkinBindings &inputs, UINT groups, json *event);
+static void capture_deformation(Dx12GraphicsCommandList *list, Dx12RayRecording::CacheDispatch &dispatch);
 
 static void record_visibility(json &event, Dx12RayRecording::Visibility decision)
 {
@@ -1212,10 +1214,14 @@ void Dx12RayRecording::Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, U
 		meshes.commands.push_back({ordinal + 1, Dx12Ray::Invalidate{}});
 	else if (x && y && z) {
 		if (skin && !writes.empty()) {
-			sample_constants(list, inputs, x, capture ? &event : nullptr);
-			if (!cache_dispatches.empty() && cache_dispatches.back().ordinal == ordinal + 1) {
-				auto &dispatch = cache_dispatches.back();
-				dispatch.unique_output = uavs && *uavs != UINT64_MAX && std::ranges::count(writes, dispatch.output.resource) == 1;
+			auto dispatch = sample_constants(list, inputs, x, capture ? &event : nullptr);
+			if (dispatch && cache_dispatches.size() < 4096) {
+				if (dispatch->layout->extra && !written_deltas.empty())
+					capture_deformation(list, *dispatch);
+				dispatch->unique_output = uavs && *uavs != UINT64_MAX && std::ranges::count(writes, dispatch->output.resource) == 1;
+				if (dx12_track_ray_meshes)
+					cache_outputs[dispatch->output].push_back(UINT(cache_dispatches.size()));
+				cache_dispatches.push_back(std::move(*dispatch));
 			}
 		}
 		for (auto resource : writes)
@@ -2231,14 +2237,14 @@ static void capture_deformation(Dx12GraphicsCommandList *list, Dx12RayRecording:
 	dispatch.deformation->stream = write.stream;
 }
 
-static void cache_dispatch(Dx12GraphicsCommandList *list, const SkinBindings &inputs, UINT groups, json *event,
+static std::optional<Dx12RayRecording::CacheDispatch> cache_dispatch(Dx12GraphicsCommandList *list, const SkinBindings &inputs, UINT groups, json *event,
 		std::shared_ptr<const DxilSkinCache> shader,
 		Dx12RayRecording::CacheDispatch::Constants constants)
 {
 	auto &record = list->mRays;
 	auto *heap = list->mState.view_heap;
-	if (!heap || !heap->mRayVersions || record.cache_dispatches.size() >= 4096 || inputs.partial)
-		return;
+	if (!heap || inputs.partial)
+		return {};
 	const auto &layout = *shader;
 	Dx12RayRecording::CacheDispatch dispatch{heap, record.ordinal + 1, {}, std::move(shader),
 		constants, groups};
@@ -2269,10 +2275,10 @@ static void cache_dispatch(Dx12GraphicsCommandList *list, const SkinBindings &in
 		} else
 			continue;
 		if (dispatch.views[role].slot)
-			return;
+			return {};
 		const UINT64 capacity = buffer.bytes / (role == Palette ? 16 : role == VectorOutput ? 8 : 4);
 		if (!view.elements || view.first > capacity || view.elements > capacity - view.first)
-			return;
+			return {};
 		dispatch.views[role] = view;
 		if (role == Palette)
 			dispatch.palette_address = buffer.address + view.first * 16;
@@ -2290,9 +2296,7 @@ static void cache_dispatch(Dx12GraphicsCommandList *list, const SkinBindings &in
 	if (!views[Palette].slot || !views[Blends].slot || !views[Positions].slot || !views[Output].slot ||
 			(layout.extra && !views[Extra].slot) || (layout.vectors && (!views[VectorInput].slot || !views[VectorOutput].slot)) ||
 			views[Palette].elements % 3 || views[Output].elements % 3 || views[Output].elements != views[Positions].elements)
-		return;
-	if (layout.extra && !record.written_deltas.empty() && !record.predicated)
-		capture_deformation(list, dispatch);
+		return {};
 	if (event) {
 		(*event)["skin_cache"] = {{"threads", layout.threads}, {"input_first", layout.input_first},
 			{"output_first", layout.output_first}, {"count", layout.count}, {"blend_first", layout.blend_first},
@@ -2307,29 +2311,27 @@ static void cache_dispatch(Dx12GraphicsCommandList *list, const SkinBindings &in
 			(*event)["skin_cache"]["vector_output"] = layout.vectors->output;
 		}
 	}
-	if (dx12_track_ray_meshes)
-		record.cache_outputs[dispatch.output].push_back(UINT(record.cache_dispatches.size()));
-	record.cache_dispatches.push_back(std::move(dispatch));
+	return dispatch;
 }
 
-static void sample_constants(Dx12GraphicsCommandList *list, SkinBindings &inputs, UINT groups, json *event)
+static std::optional<Dx12RayRecording::CacheDispatch> sample_constants(Dx12GraphicsCommandList *list, SkinBindings &inputs, UINT groups, json *event)
 {
 	auto *pipeline = Dx12ListPipeline(list);
 	auto *shader = pipeline ? pipeline->shaders[DX12_STAGE_CS] : nullptr;
 	if (!shader || !shader->reflected || inputs.constants.empty())
-		return;
+		return {};
 	UINT64 elements = 0;
 	for (const auto &buffer : inputs.buffers) {
 		const auto &view = buffer.view;
 		if (view.kind == DX12_VIEW_UAV && buffer.reg < 64 && (shader->uav & (1ull << buffer.reg)) &&
 				view.format == DXGI_FORMAT_R32_FLOAT) {
 			if (elements)
-				return;
+				return {};
 			elements = view.elements;
 		}
 	}
 	if (!elements)
-		return;
+		return {};
 	for (auto &buffer : inputs.buffers) {
 		const auto &view = buffer.view;
 		UINT reg = buffer.reg;
@@ -2370,9 +2372,31 @@ static void sample_constants(Dx12GraphicsCommandList *list, SkinBindings &inputs
 			(*event)["cb_sample"] = status;
 		}
 		if (shader->skin_cache && shader->skin_cache->constants == reg && !list->mRays.predicated)
-			cache_dispatch(list, inputs, groups, event, shader->skin_cache, constants);
+			return cache_dispatch(list, inputs, groups, event, shader->skin_cache, constants);
 		break;
 	}
+	return {};
+}
+
+std::optional<Dx12RayRecording::CacheDispatch> Dx12RayRecording::SkinCacheSource(Dx12GraphicsCommandList *list, UINT groups)
+{
+	// A trace already sampled this dispatch. Never enqueue a second constants readback.
+	if (dx12_sample_rays)
+		return {};
+	const auto &shader = *Dx12ListPipeline(list)->shaders[DX12_STAGE_CS];
+	auto mask = compute_uavs(list, shader);
+	if (!mask || *mask == UINT64_MAX)
+		return {};
+	SkinBindings inputs;
+	bindings(nullptr, list, true, true, nullptr, *mask, &inputs);
+	auto dispatch = sample_constants(list, inputs, groups, nullptr);
+	if (!dispatch)
+		return {};
+	for (const auto &buffer : inputs.buffers)
+		if (buffer.view.kind == DX12_VIEW_UAV && buffer.view.resource == dispatch->output.resource &&
+				buffer.reg != shader.skin_cache->output && buffer.reg < 64 && (*mask & (1ull << buffer.reg)))
+			return {};
+	return dispatch;
 }
 
 static bool readable_triangles(Dx12Device *device, std::span<const Dx12Ray::Triangle> triangles,
@@ -5022,6 +5046,19 @@ static void moved_selectors(json &sample, Dx12DescriptorHeap *heap, std::span<co
 	}
 }
 
+bool Dx12RayRecording::CacheDispatch::ViewsUnchanged() const
+{
+	auto *descriptors = static_cast<Dx12DescriptorHeap*>(heap.Get());
+	return std::ranges::all_of(views, [descriptors](const View &view) {
+		if (!view.slot)
+			return true;
+		const auto slot = descriptors->ReadSlot(view.slot);
+		return slot.kind == view.kind && slot.dimension == D3D12_SRV_DIMENSION_BUFFER &&
+			slot.format == view.format && slot.size == view.elements && slot.offset == view.first &&
+			Dx12ResourceSerial(slot.resource) == view.resource;
+	});
+}
+
 std::optional<Dx12RayRecording::CacheDispatch::Window> Dx12RayRecording::CacheDispatch::Resolve() const
 {
 	std::array<UINT, 64> words;
@@ -5541,18 +5578,7 @@ void Dx12RayRecording::ResolveSkinCache(Dx12Ray::Location submission, Dx12SkinBa
 		submitted.resize(cache_dispatches.size());
 	UINT writer = 0;
 	for (const auto &dispatch : cache_dispatches) {
-		bool unchanged;
-		{
-			auto *heap = static_cast<Dx12DescriptorHeap*>(dispatch.heap.Get());
-			unchanged = std::ranges::all_of(dispatch.views, [heap](const CacheDispatch::View &view) {
-				if (!view.slot)
-					return true;
-				const auto slot = heap->ReadSlot(view.slot);
-				return slot.kind == view.kind && slot.dimension == D3D12_SRV_DIMENSION_BUFFER &&
-					slot.format == view.format && slot.size == view.elements && slot.offset == view.first &&
-					Dx12ResourceSerial(slot.resource) == view.resource;
-			});
-		}
+		const bool unchanged = dispatch.ViewsUnchanged();
 		json sample;
 		if (capture)
 			sample = {{"type", "sample"}, {"record", id}, {"ordinal", dispatch.ordinal}, {"order", order},

@@ -80,6 +80,7 @@ struct Dx12ShaderInfo {
 	bool unbounded_srv;
 	// Whether this vertex shader actually reads POSITION0.
 	bool reads_position;
+	bool reads_attribute0;
 	// A view register the masks below have no bit for: of another space
 	// than 0, or past what they reach
 	bool unmasked;

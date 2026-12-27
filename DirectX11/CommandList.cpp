@@ -2173,6 +2173,9 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	TextureOverrideMatches matches;
 	std::optional<ResourceCopyTarget> resolved;
 	auto *checked = &target;
+	if (state->shim && state->call_info && !state->post && target.type == ResourceCopyTargetType::VERTEX_BUFFER &&
+	    !target.slot_expression && !target.slot)
+		Dx12CheckSkinPosition();
 	const bool skin_vertex = target.type == ResourceCopyTargetType::VERTEX_BUFFER
 		&& dx12_shim && state->mOrigContext1 == dx12_shim->shim_context && Dx12InSkinDispatch();
 	if (skin_vertex && target.slot_expression && target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE) {
@@ -3111,9 +3114,13 @@ void SkipCommand::run(CommandListState *state)
 		DesktopAnalysis::commands->Result(state->call_info ? "skip" : "no_draw");
 	COMMAND_LIST_LOG(state, "[%S] handling = skip\n", ini_section.c_str());
 
-	if (state->call_info)
+	if (state->call_info) {
 		state->call_info->skip = true;
-	else
+		if (state->shim && state->texture_override && !state->post && Dx12InSkinDispatch() &&
+		    state->this_target && state->this_target->type == ResourceCopyTargetType::VERTEX_BUFFER &&
+		    !state->this_target->slot_expression && !state->this_target->slot)
+			Dx12SkipSkinPosition(state->texture_override);
+	} else
 		COMMAND_LIST_LOG(state, "  No active draw call to skip\n");
 }
 
@@ -19506,6 +19513,8 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		const Fetch &fetch = fetches[check.fetch];
 		const unsigned base = fetch.type == ResourceCopyTargetType::SHADER_RESOURCE
 			? state->resolve_srv_range(fetch.shader_type, fetch.first_slot, fetch.count) : fetch.first_slot;
+		if (shim && state->call_info && !state->post && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && !command->target.slot)
+			Dx12CheckSkinPosition();
 		if (base == UINT_MAX || (shim && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && Dx12SkinCheckNeedsNativeWeights(command->target.slot))) {
 			bindings.Release(bindings.fetched);
 			command->run(state);

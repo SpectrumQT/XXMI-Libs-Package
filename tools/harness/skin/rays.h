@@ -999,6 +999,8 @@ static void check_rays(ID3D12Resource *vertices, ID3D12Resource *indices, ID3D12
 	memcpy(data + 392, normal_delta, sizeof(normal_delta));
 	memset(data + 448, 0, 32);
 	memcpy(data + 512, windows[1], sizeof(windows[1]));
+	if (frame && frame->guards && frame->index == 18)
+		memset(data + 512 + 3 * sizeof(UINT), 0, sizeof(UINT));
 	const UINT streamFlags[] = {0x200, 0x300};
 	memcpy(data + 256 + 28, streamFlags, sizeof(UINT));
 	for (UINT base : {512u, 1024u})
@@ -1368,7 +1370,7 @@ static void check_rays(ID3D12Resource *vertices, ID3D12Resource *indices, ID3D12
 	graphics.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
 	graphics.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 	ComPtr<ID3D12DescriptorHeap> clear_heap;
-	if (frame && frame->guards && frame->index == 3) {
+	if (frame && frame->guards && (frame->index == 3 || frame->index == 17)) {
 		D3D12_DESCRIPTOR_HEAP_DESC desc = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1};
 		CHECK(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&clear_heap)));
 		auto cpu = clear_heap->GetCPUDescriptorHandleForHeapStart();
@@ -1555,9 +1557,22 @@ static void check_rays(ID3D12Resource *vertices, ID3D12Resource *indices, ID3D12
 			device->CreateShaderResourceView(texture.original.Get(), &texture.view, cpu);
 		}
 		ComPtr<ID3D12GraphicsCommandList> prefix;
-		if (frame->guards && frame->index == 5) {
+		if (frame->guards && frame->index == 19) {
+			CHECK(inputs->Map(0, nullptr, (void**)&data));
+			memcpy(data + 256 + 3 * sizeof(UINT), &windows[1][3], sizeof(UINT));
+			inputs->Unmap(0, nullptr);
+		}
+		if (frame->guards && (frame->index == 5 || frame->index == 15 || frame->index == 21)) {
 			CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&prefix)));
-			transition(prefix.Get(), cache_indices, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+			if (frame->index == 5)
+				transition(prefix.Get(), cache_indices, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+			else {
+				const bool source = frame->index == 21;
+				auto *target = source ? rest.Get() : draw_positions;
+				transition(prefix.Get(), target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+				prefix->CopyBufferRegion(target, source ? 16 : 12, inputs.Get(), source ? 64 : 1024, vertex_bytes);
+				transition(prefix.Get(), target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+			}
 			CHECK(prefix->Close());
 		}
 		ID3D12CommandList *draws[] = {prefix.Get(), list.Get()};

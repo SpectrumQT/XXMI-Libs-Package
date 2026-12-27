@@ -176,6 +176,10 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mBundleWritesUnknown = false;
 	mResets++;
 	mSkinObservations.clear();
+	mSkinChecks.clear();
+	mSkinPredicates = nullptr;
+	mSkinPredicateData = nullptr;
+	mSkinPredicateCount = 0;
 	auto commands = std::move(mRays.meshes.commands);
 	auto triangles = std::move(mRays.meshes.triangles);
 	commands.clear();
@@ -841,6 +845,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DiscardResource(ID3D12Resource *
 		RecordTextureOutput(resource, region && region->NumSubresources == 1 ? region->FirstSubresource :
 			D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, false);
 	mOrig->DiscardResource(resource, region);
+	if (dx12_tracked_skins_live)
+		Dx12GameBufferWritten(this, resource);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE handle,

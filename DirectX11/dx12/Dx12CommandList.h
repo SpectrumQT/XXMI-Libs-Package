@@ -63,6 +63,18 @@ public:
 	Dx12CmdState mState;
 	Dx12RayRecording mRays;
 	std::vector<SkinObservation> mSkinObservations;
+	struct SkinCheck {
+		size_t observation;
+		Dx12Ray::Range source;
+		UINT hash;
+		std::optional<Dx12RayRecording::CacheDispatch> cache;
+
+		void Resolve(SkinObservation &write, ID3D12CommandQueue *queue) const;
+	};
+	std::vector<SkinCheck> mSkinChecks;
+	ID3D12Resource *mSkinPredicates = nullptr;
+	UINT64 *mSkinPredicateData = nullptr;
+	UINT mSkinPredicateCount = 0;
 
 	// What mods had this list use, see Dx12ShimPin. Kept until the list is
 	// reset: a closed list may be executed more than once.

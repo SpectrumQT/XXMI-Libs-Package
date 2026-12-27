@@ -16,38 +16,44 @@ void SkinMeshTracker::Reset(UINT64 config)
 void SkinMeshTracker::Submit(std::span<const SkinObservation> observations, ID3D12CommandQueue *queue, UINT64 order, UINT frame)
 {
 	std::lock_guard lock(mutex);
+	const bool truncated = observations.size() > limit;
 	for (const auto &event : observations) {
+		if (const auto *draw = std::get_if<SkinDraw>(&event.binding)) {
+			*draw->hidden = !truncated && event.generation == generation && Hidden(event, *draw, queue, frame);
+			continue;
+		}
 		if (event.generation != generation)
 			continue;
 		// A truncated recording can hide an overwrite or a conflicting UV stream.
-		if (observations.size() > limit) {
+		if (truncated) {
 			producers.clear();
 			associations.clear();
-			return;
+			continue;
 		}
-		if (const auto *write = std::get_if<std::optional<SkinMesh>>(&event.binding)) {
+		if (!std::holds_alternative<SkinTexcoord>(event.binding)) {
 			// Producers are disjoint. Only the preceding range can straddle the start.
 			auto it = producers.lower_bound(event.output_va);
 			if (it != producers.begin()) {
 				auto prev = std::prev(it);
-				const auto &mesh = prev->second.mesh;
-				if (event.output_va - prev->first < UINT64(mesh.count) * mesh.stride)
+				if (event.output_va - prev->first < prev->second.write.bytes)
 					producers.erase(prev);
 			}
 			while (it != producers.end() && it->first - event.output_va < event.bytes)
 				it = producers.erase(it);
-			if (*write && event.output_serial && producers.size() < limit)
-				producers.emplace_hint(it, event.output_va, Producer{**write, event.output_serial, queue, order, frame});
+			const auto *mesh = std::get_if<std::optional<SkinMesh>>(&event.binding);
+			if ((!mesh || *mesh || event.skip) && event.output_serial && producers.size() < limit)
+				producers.emplace_hint(it, event.output_va, Producer{event, queue, order, frame});
 			continue;
 		}
 		auto producer = producers.find(event.output_va);
 		if (producer == producers.end())
 			continue;
 		const auto &source = producer->second;
-		const auto &mesh = source.mesh;
-		if (source.serial != event.output_serial || event.stride != mesh.stride || event.bytes != UINT64(mesh.count) * mesh.stride
+		const auto *binding = std::get_if<std::optional<SkinMesh>>(&source.write.binding);
+		if (!binding || !*binding || source.write.output_serial != event.output_serial || event.stride != source.write.stride || event.bytes != source.write.bytes
 		    || frame - source.frame > 1 || !Dx12QueueAfter(queue, source.queue, source.order))
 			continue;
+		const auto &mesh = **binding;
 		using State = Association::State;
 		const auto &uv = std::get<SkinTexcoord>(event.binding);
 		auto known = associations.find(mesh);
@@ -68,6 +74,33 @@ void SkinMeshTracker::Submit(std::span<const SkinObservation> observations, ID3D
 	}
 }
 
+bool SkinMeshTracker::Hidden(const SkinObservation &fetch, const SkinDraw &draw, ID3D12CommandQueue *queue, UINT frame) const
+{
+	auto it = producers.find(fetch.output_va);
+	const SkinCacheSection *source = nullptr;
+	UINT64 covered = 0;
+	// Sections may arrive out of order. A draw can index the entire view.
+	while (it != producers.end() && it->first == fetch.output_va + covered) {
+		const auto &producer = it->second;
+		const auto &write = producer.write;
+		if (write.output_serial != fetch.output_serial || write.stride != fetch.stride ||
+				producer.Expired(frame) || !Dx12QueueAfter(queue, producer.queue, producer.order))
+			return false;
+		const auto *section = std::get_if<SkinCacheSection>(&write.binding);
+		if (!section)
+			return !covered && write.skip && draw.position && write.bytes == fetch.bytes;
+		if (!draw.checked || section->output_va != fetch.output_va || section->bytes != fetch.bytes ||
+				(source && *source != *section))
+			return false;
+		source = section;
+		covered += write.bytes;
+		if (covered == fetch.bytes)
+			return true;
+		++it;
+	}
+	return false;
+}
+
 std::optional<SkinTexcoord> SkinMeshTracker::Lookup(const SkinMesh &mesh, UINT frame)
 {
 	std::lock_guard lock(mutex);
@@ -81,6 +114,6 @@ std::optional<SkinTexcoord> SkinMeshTracker::Lookup(const SkinMesh &mesh, UINT f
 void SkinMeshTracker::Expire(UINT frame)
 {
 	std::lock_guard lock(mutex);
-	std::erase_if(producers, [frame](const auto &item) { return frame - item.second.frame > 1; });
+	std::erase_if(producers, [frame](const auto &item) { return item.second.Expired(frame); });
 	std::erase_if(associations, [frame](const auto &item) { return frame - item.second.frame > idle_frames; });
 }

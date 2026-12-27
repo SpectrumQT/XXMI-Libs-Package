@@ -342,7 +342,8 @@ bool Dx12ReflectShaderResources(const void *bytecode, size_t size, Dx12ShaderInf
 	if (find_part(container, "PSV0", &part)) {
 		info->reflected = reflect_psv0(part, info);
 		Dx12DxilResources resources;
-		if (find_part(container, "DXIL", &part) && Dx12ReadDxilResources({ part.data, part.size }, &resources, no_heap_handles, dx12_track_rays)) {
+		const bool inspect_access = dx12_track_rays || (info->stage == DX12_STAGE_CS && info->has_uav);
+		if (find_part(container, "DXIL", &part) && Dx12ReadDxilResources({ part.data, part.size }, &resources, no_heap_handles, inspect_access)) {
 			info->queries = std::move(resources.queries);
 			info->skin_cache = std::move(resources.skin_cache);
 			info->vertex_fetch = std::move(resources.vertex_fetch);
@@ -772,6 +773,8 @@ static const Dx12ShaderInfo *shader_info(Dx12PipelineInfo &pipeline, Dx12ShaderS
 				for (const auto &input : inputs) {
 					if (!_stricmp(input.name, "POSITION") && input.index == 0 && input.read_write_mask)
 						info->reads_position = true;
+					if (!_stricmp(input.name, "ATTRIBUTE") && !input.index && (input.read_write_mask & 7) == 7)
+						info->reads_attribute0 = true;
 				}
 			}
 		}

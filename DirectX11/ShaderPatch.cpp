@@ -1361,13 +1361,20 @@ std::string SampleReplacement::prefix(std::string_view id, unsigned layer)
 	return layer > 1 ? std::format("%zz_override{}_{}_", id, layer - 1) : std::format("%zz_override{}_", id);
 }
 
-void ShaderPatchInference::commit(const std::string &original, std::span<const SampleReplacement> replacements)
+void ShaderPatchInference::commit_texture(const std::string &original, unsigned slot)
 {
+	if (occupied.contains(slot))
+		return;
 	if (declarations.empty())
 		declarations = original;
+	occupied.include(slot);
+	declarations += std::format("dcl_resource_texture2d (float,float,float,float) t{}\n", slot);
+}
+
+void ShaderPatchInference::commit(const std::string &original, std::span<const SampleReplacement> replacements)
+{
 	for (const auto &request : replacements) {
-		occupied.include(request.replacement);
-		declarations += std::format("dcl_resource_texture2d (float,float,float,float) t{}\n", request.replacement);
+		commit_texture(original, request.replacement);
 		active.insert_or_assign(request.source, request);
 	}
 }
@@ -1596,13 +1603,12 @@ void ShaderPatchInference::project(const std::string &original, std::span<const 
 
 // An empty match may depend on a branch that another provider has not
 // produced yet. An ambiguous or invalid match must never be retried.
-std::optional<std::vector<SampleReplacement>> ShaderPatchInference::infer(const std::string &original, const ShaderRegexGroup &provider,
+std::optional<std::vector<SampleReplacement>> ShaderPatchInference::infer(const std::string &header, const ShaderRegexGroup &provider,
 	std::span<const SampleContext> samples, ShaderRegexScratch &scratch) const
 {
 	ShaderStats::Timer evaluation(ShaderStats::inference);
 	if (std::ranges::any_of(provider.spirv_declarations, [&](const auto &d) { return occupied.contains(d.reg); }))
 		return {};
-	const auto &header = declarations.empty() ? original : declarations;
 	std::vector<SampleReplacement> found, best;
 	CandidateRanking ranking;
 	const auto count = provider.spirv_declarations.size();
@@ -3050,10 +3056,20 @@ void ShaderPatchInference::compose(const std::string &original, std::span<const 
 {
 	project(original, samples, aliases);
 	auto submit = [&](std::span<const ShaderPatch> programs) {
-		if (emit(programs))
-			return true;
-		ShaderStats::emission_failures.add();
-		return false;
+		if (!emit(programs)) {
+			ShaderStats::emission_failures.add();
+			return false;
+		}
+		for (const auto &program : programs) {
+			if (!program.sample_overrides.empty()) {
+				commit(original, program.sample_overrides);
+				continue;
+			}
+			for (const auto &resource : program.resources)
+				if (resource.kind == SpirvDeclarationKind::TEXTURE2D)
+					commit_texture(original, resource.reg);
+		}
+		return true;
 	};
 	auto apply = [&](const ShaderPatch &program) { return submit({&program, 1}); };
 	enum class State { Pending, Rejected, Applied };
@@ -3095,10 +3111,11 @@ void ShaderPatchInference::compose(const std::string &original, std::span<const 
 			states[i] = State::Rejected;
 			if (provider->inference == ShaderRegexGroup::InitializeNormal || std::ranges::contains(applied, provider))
 				continue;
+			const auto &header = declarations.empty() ? original : declarations;
 			if (provider->inference == ShaderRegexGroup::TransformNormal || provider->inference == ShaderRegexGroup::NormalizeVector) {
 				auto program = provider->inference == ShaderRegexGroup::NormalizeVector ?
-					infer_normal_transform(original, *provider, normalizations, samples, scratch) :
-					infer_normal_transform(original, *provider, transforms, samples, scratch);
+					infer_normal_transform(header, *provider, normalizations, samples, scratch) :
+					infer_normal_transform(header, *provider, transforms, samples, scratch);
 				if (program && apply(*program))
 					states[i] = State::Applied;
 				continue;
@@ -3107,18 +3124,18 @@ void ShaderPatchInference::compose(const std::string &original, std::span<const 
 				const auto &pattern = provider->patterns.begin()->second;
 				if (pattern.mentions_dither || pattern.guards_buffer_limits()) {
 					auto infer = pattern.mentions_dither ? infer_dither : infer_buffer_limits;
-					auto programs = infer(original, *provider, guards, scratch);
+					auto programs = infer(header, *provider, guards, scratch);
 					if (!programs.empty() && submit(programs))
 						states[i] = State::Applied;
 					continue;
 				}
-				auto program = infer_guard(original, *provider, guards, scratch);
+				auto program = infer_guard(header, *provider, guards, scratch);
 				if (program && apply(*program))
 					states[i] = State::Applied;
 				continue;
 			}
 			if (provider->inference == ShaderRegexGroup::SelectSamples) {
-				auto programs = infer_sample_sequence(original, *provider, sequence, scratch);
+				auto programs = infer_sample_sequence(header, *provider, sequence, scratch);
 				if (programs.empty() || std::ranges::any_of(programs, [&](const ShaderPatch &program) {
 						if (!program.sample_update)
 							return false;
@@ -3133,13 +3150,13 @@ void ShaderPatchInference::compose(const std::string &original, std::span<const 
 				continue;
 			}
 			if (provider->inference == ShaderRegexGroup::InsertAfterDeclarations) {
-				auto program = infer_header_insertion(original, *provider, scratch);
+				auto program = infer_header_insertion(header, *provider, scratch);
 				if (program && apply(*program))
 					states[i] = State::Applied;
 				continue;
 			}
 			if (provider->inference == ShaderRegexGroup::UpdateSample) {
-				auto edit = infer_sample_update(original, *provider, samples, scratch, pending);
+				auto edit = infer_sample_update(header, *provider, samples, scratch, pending);
 				if (!edit)
 					continue;
 				const auto &update = *edit->program.sample_update;
@@ -3160,7 +3177,7 @@ void ShaderPatchInference::compose(const std::string &original, std::span<const 
 				}
 				continue;
 			}
-			auto replacements = infer(original, *provider, samples, scratch);
+			auto replacements = infer(header, *provider, samples, scratch);
 			if (!replacements)
 				continue;
 			if (replacements->empty()) {
@@ -3177,7 +3194,6 @@ void ShaderPatchInference::compose(const std::string &original, std::span<const 
 			program.sample_overrides = std::move(*replacements);
 			if (!apply(program))
 				continue;
-			commit(original, program.sample_overrides);
 			states[i] = State::Applied;
 			retry = waiting;
 		}

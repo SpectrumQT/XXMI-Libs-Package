@@ -285,12 +285,13 @@ class ShaderPatchInference {
 	std::string declarations;
 	TextureSlots occupied;
 	std::map<SampleKey, SampleReplacement> active;
-	std::optional<std::vector<SampleReplacement>> infer(const std::string &original, const ShaderRegexGroup &provider,
+	void commit_texture(const std::string &original, unsigned slot);
+	std::optional<std::vector<SampleReplacement>> infer(const std::string &header, const ShaderRegexGroup &provider,
 		std::span<const SampleContext> samples, ShaderRegexScratch &scratch) const;
 	void project(const std::string &original, std::span<const SampleContext> samples, std::span<const MaterialAlias> aliases);
 public:
 	static constexpr uint32_t observation_version = 31;
-	static constexpr uint32_t cache_version = 32;
+	static constexpr uint32_t cache_version = 33;
 	static std::optional<VertexSource> observe_vertex(const std::string &assembly, const ShaderRegexGroup &group,
 		const void *data, size_t size);
 	static uint64_t observe_guard(const std::string &assembly, const ShaderRegexGroup &group);

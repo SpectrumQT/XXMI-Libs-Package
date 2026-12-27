@@ -258,10 +258,12 @@ def main():
             comparisons["decode_green"] = ("decode_auto", "decode_blue")
             comparisons["decode_red"] = ("decode_unbound",)
             comparisons["pair_both"] = ("pair_sequence", "pair_auto", "pair_blend_swap", "pair_dynamic_auto", "pair_repeat_both",
-                                        "pair_repeat_ordered", "pair_scaled_ordered", "pair_sequence_same", "pair_sequence_distinct")
+                                        "pair_repeat_ordered", "pair_scaled_ordered", "pair_sequence_same", "pair_sequence_distinct",
+                                        "pair_repeat_requires")
             comparisons["skip"] += ("pair_sequence_mask",)
             comparisons["pair_green"] = ("pair_sequence_color", "pair_blend_sources", "pair_scaled_edit")
             comparisons["pair_red_blue"] = ("pair_blend_wrong_weight", "pair_blend_fixed", "pair_repeat_swap", "pair_sequence_wildcard")
+            comparisons["pair_red_blue"] += ("pair_repeat_excludes",)
             comparisons["pair_first"] = ("pair_sequence_unbound", "pair_sequence_off", "pair_unbound", "pair_update", "pair_dynamic_update", "pair_repeat_edit")
             comparisons["pair_first"] += ("pair_update_observed", "pair_swap_observed")
             comparisons["pair_first"] += ("pair_original_format",)
@@ -271,6 +273,7 @@ def main():
                                             "pair_scaled_wrong_lane", "pair_sequence_alias", "pair_sequence_hidden",
                                             "pair_sequence_removed", "pair_sequence_duplicate", "pair_sequence_bounded")
             comparisons["pair_original"] += ("pair_update_conflict", "pair_update_evicted", "pair_swap_mismatch")
+            comparisons["pair_original"] += ("pair_repeat_missing",)
             comparisons["modulated_blue"] = ("modulated_chain_both", "modulated_chain_only", "modulated_chain_mapped",
                                              "modulated_chain_callback", "modulated_chain_reverse",
                                              "modulated_alias", "modulated_alias_direct", "modulated_alias_callback",
@@ -834,15 +837,20 @@ if_nz ${size}.x\n${head}t61${tail}\nelse\n${original}endif\n${decode}
             if repeated_pair and case != "pair_repeat_ordered":
                 if case != "pair_repeat_swap":
                     uv = r"\w+" if case == "pair_repeat_ambiguous" else "zyzz"
+                    requires = ""
+                    if case in ("pair_repeat_requires", "pair_repeat_missing", "pair_repeat_excludes"):
+                        assertion = "!" if case == "pair_repeat_excludes" else "="
+                        requires = fr"\A(?{assertion}[\s\S]*^dcl_resource_texture2d[^\n]*\bt62$)[\s\S]*?\K"
                     text(mods / "edit.ini", fr"""[ShaderRegexEdit]
 shader_model = ps_5_0
 [ShaderRegexEdit.Pattern]
-(?<lookup>^sample_b_indexable\(texture2d\)\(float,float,float,float\) (?<dst>r\d+)\.xyzw, v\d+\.{uv}, t0\.xyzw, s\d+, r\d+\.x\n)
+{requires}(?<lookup>^sample_b_indexable\(texture2d\)\(float,float,float,float\) (?<dst>r\d+)\.xyzw, v\d+\.{uv}, t0\.xyzw, s\d+, r\d+\.x\n)
 [ShaderRegexEdit.Pattern.Replace]
 ${{lookup}}mov ${{dst}}.xy, ${{dst}}.yxzw\n
 """)
-                if case in ("pair_repeat_swap", "pair_repeat_both"):
-                    text(mods / "swap.ini", r"""[ShaderRegexSwap]
+                if case in ("pair_repeat_swap", "pair_repeat_both", "pair_repeat_requires", "pair_repeat_excludes"):
+                    name = "bind.ini" if case in ("pair_repeat_requires", "pair_repeat_excludes") else "swap.ini"
+                    text(mods / name, r"""[ShaderRegexSwap]
 shader_model = ps_5_0
 temps = size
 [ShaderRegexSwap.InsertDeclarations]
@@ -2324,7 +2332,8 @@ base_color = ResourceGreen
                 **dict.fromkeys(("combined_apply", "combined_wrong_limit", "combined_missing_middle"), red + "x181 = 1"),
                 **dict.fromkeys(("predicate_off", "combined_off"), red + "x181 = 0"),
                 "predicate_second": "ps-t0 = ref ResourceMagenta\nx181 = 1",
-                **dict.fromkeys(("pair_repeat_edit", "pair_repeat_swap", "pair_repeat_both", "pair_repeat_ambiguous"),
+                **dict.fromkeys(("pair_repeat_edit", "pair_repeat_swap", "pair_repeat_both", "pair_repeat_ambiguous",
+                                 "pair_repeat_requires", "pair_repeat_missing", "pair_repeat_excludes"),
                                 red + "ps-t62 = ResourceBlue"),
                 **dict.fromkeys(("pair_dynamic_auto", "pair_dynamic_update", "pair_dynamic_same", "pair_dynamic_wrong_row",
                                  "pair_dynamic_changed_bias", "pair_repeat_ordered", "pair_scaled_ordered", "pair_scaled_wrong_lane"),

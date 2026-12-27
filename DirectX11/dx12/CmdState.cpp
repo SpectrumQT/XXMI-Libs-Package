@@ -16,6 +16,30 @@ static const D3D12_SHADER_VISIBILITY stage_visibility[DX12_STAGE_COUNT] = {
 	D3D12_SHADER_VISIBILITY_ALL,
 };
 
+bool Dx12ReadRootConstants(const Dx12CmdState &state, const Dx12RootSignatureInfo &signature, Dx12ShaderStage stage,
+		UINT reg, UINT offset, void *data, UINT bytes)
+{
+	const auto &arguments = stage == DX12_STAGE_CS ? state.compute : state.graphics;
+	if (!arguments.constants_set || !bytes)
+		return false;
+	for (const auto &parameter : signature.parameters) {
+		if (parameter.type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS || parameter.space || parameter.reg != reg ||
+		    (parameter.visibility != D3D12_SHADER_VISIBILITY_ALL && parameter.visibility != stage_visibility[stage]))
+			continue;
+		const UINT size = parameter.constant_count * sizeof(UINT);
+		if (bytes > size || offset > size - bytes)
+			return false;
+		const UINT first = offset / sizeof(UINT);
+		const UINT last = (offset + bytes - 1) / sizeof(UINT);
+		const auto mask = parameter.constant_mask(first, last - first + 1);
+		if ((arguments.constants_set & mask) != mask)
+			return false;
+		memcpy(data, reinterpret_cast<const BYTE*>(arguments.constants + parameter.constant_offset) + offset, bytes);
+		return true;
+	}
+	return false;
+}
+
 bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type,
 		UINT space, UINT reg, Dx12RegisterLocation *location)
 {

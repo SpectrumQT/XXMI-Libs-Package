@@ -546,9 +546,9 @@ bool EmissionSource::read(CommandListState *state, HackerContext::EmissionState 
 	if (auto *shim = shim_context(device)) {
 		if (!VkInDrawScope())
 			return shim->ReadGameConstant(DX12_STAGE_PS, slot, offset, &rgb, sizeof(rgb));
-		auto *bound = shim->mState->stages[DX12_STAGE_PS].cbs[slot];
-		return (!bound || bound == VkScopeConstantBuffer(DX12_STAGE_PS, slot)) &&
-			VkScopeReadPixelConstant(slot, offset, &rgb, sizeof(rgb));
+		const auto &stage = shim->mState->stages[DX12_STAGE_PS];
+		return !(stage.cb_unbound & (1u << slot)) && (!stage.cbs[slot] || stage.cbs[slot] == VkScopeConstantBuffer(DX12_STAGE_PS, slot)) &&
+			VkScopeReadConstant(DX12_STAGE_PS, slot, offset, &rgb, sizeof(rgb), false);
 	}
 
 	// Queue one read per frame on D3D11. Only consume a completed copy from a previous frame.

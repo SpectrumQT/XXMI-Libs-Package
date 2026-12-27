@@ -1214,7 +1214,7 @@ int main(int argc, char **argv)
 	// Zero handle types require no external memory.
 	VkExternalMemoryBufferCreateInfo local_memory = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
 	VkBuffer pool_buffer = make_buffer(16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | (transfer ? 0 : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
 		| (pool_transfer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory, pool_no_transfer ? &local_memory : nullptr);
 	VkDeviceSize pool_ib = 256, pool_vb = 272;

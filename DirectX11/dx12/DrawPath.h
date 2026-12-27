@@ -166,9 +166,8 @@ Dx12GraphicsCommandList *Dx12ScopeCommandList();
 bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage);
 
 // A range of the game's constant buffer at the register, read on the CPU
-// while the call is recorded. False unless the buffer is in upload memory, the
-// bytes lie within the size the shader declares for it, and `bound` (what the
-// shim context has at the slot) is null or the buffer published for it.
+// while the call is recorded. Only initialized root constants or CPU-visible
+// ranges within the shader's declaration and the current binding are readable.
 bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, void *data, UINT bytes);
 // Whether the game's pipeline has a shader for the stage
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);

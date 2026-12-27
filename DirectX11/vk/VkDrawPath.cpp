@@ -1352,12 +1352,13 @@ static void forget_dead_buffers()
 }
 
 // With memory_lock held. NULL if the game does not have the bytes mapped.
-static const BYTE* mapped_bytes(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes)
+static const BYTE* mapped_bytes(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, bool require_read_only = false)
 {
 	VkDeviceSize start;
 
 	auto info = buffers.find(buffer);
-	if (info == buffers.end() || !info->second.memory || offset + bytes > info->second.size)
+	if (info == buffers.end() || !info->second.memory || offset > info->second.size || bytes > info->second.size - offset ||
+	    (require_read_only && (info->second.usage & ~GPU_READ_ONLY_USAGE)))
 		return NULL;
 
 	auto mapping = mappings.find(info->second.memory);
@@ -7515,9 +7516,9 @@ ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot)
 	return scope->cbs[stage][slot];
 }
 
-bool VkScopeReadPixelConstant(UINT slot, UINT offset, void *data, UINT bytes)
+bool VkScopeReadConstant(int stage, UINT slot, UINT offset, void *data, UINT bytes, bool require_read_only)
 {
-	const auto *shader = scope ? scope->state.pipeline->layouts[DX12_STAGE_PS] : nullptr;
+	const auto *shader = scope ? scope->state.pipeline->layouts[stage] : nullptr;
 	if (!shader || slot >= shader->cbs.size())
 		return false;
 	const auto &block = shader->cbs[slot];
@@ -7526,7 +7527,7 @@ bool VkScopeReadPixelConstant(UINT slot, UINT offset, void *data, UINT bytes)
 	    bound.range < offset + bytes || bound.offset > UINT64_MAX - (offset + bytes))
 		return false;
 	AcquireSRWLockShared(&memory_lock);
-	const BYTE *mapped = mapped_bytes(bound.buffer, bound.offset + offset, bytes);
+	const BYTE *mapped = mapped_bytes(bound.buffer, bound.offset + offset, bytes, require_read_only);
 	if (mapped)
 		memcpy(data, mapped, bytes);
 	ReleaseSRWLockShared(&memory_lock);

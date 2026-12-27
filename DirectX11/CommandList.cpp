@@ -10302,6 +10302,12 @@ CommandListCommand* parse_pool_variable_operation(
 	if (compound) {
 		if (!command->expression.parse_compound(&compound->target, &compound->op, val, ini_namespace, command_list->scope))
 			goto bail;
+
+		// The left operand would evaluate the index a second time, so run() reads the target itself:
+		if (dst.pool_dynamic_index_expression) {
+			command->compound_operator = dynamic_pointer_cast<CommandListOperator>(command->expression.evaluatable);
+			command->expression.evaluatable = command->compound_operator->rhs;
+		}
 	} else if (!command->expression.parse(val, ini_namespace, command_list->scope))
 		goto bail;
 
@@ -10340,6 +10346,16 @@ void PoolVariableOperation::SetAllPoolVariables(CommandListState* state, float v
 
 void PoolVariableOperation::run(CommandListState* state)
 {
+	if (compound_operator) {
+		float index = dst.pool_dynamic_index_expression->evaluate(state);
+		float rhs = expression.evaluate(state);
+		float old_value = dst.custom_resource_pool->GetVariable(index, false, false, false)->fval;
+
+		CommandListVariable* dst_var = dst.custom_resource_pool->GetVariable(index, false, false, true);
+		SetVariableValue(state, dst_var, compound_operator->evaluate(old_value, rhs));
+		return;
+	}
+
 	float new_value = expression.evaluate(state);
 
 	switch (dst.type)

@@ -2105,6 +2105,8 @@ public:
 class PoolVariableOperation : public AssignmentCommand {
 public:
 	ResourceCopyTarget dst;
+	// Set for a compound assignment to a dynamic index, where expression is only the right hand side:
+	std::shared_ptr<CommandListOperator> compound_operator;
 
 	void SetVariableValue(CommandListState* state, CommandListVariable* dst, float value);
 	void SetAllPoolVariables(CommandListState* state, float value);

@@ -34,6 +34,7 @@ struct DxilPatchState {
 };
 
 void DxilCompilePatchRules();
+std::string DxilVertexTransfer(const Dx12ShaderInfo &shader);
 bool DxilMayPatchBase(const Dx12ShaderInfo *shader);
 
 enum class DxilPatchUse { Draw, Link, Prepare };

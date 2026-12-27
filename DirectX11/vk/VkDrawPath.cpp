@@ -11051,7 +11051,8 @@ static void link_shader_regex()
 				selected = entry_declarations(*layout, shader.stage, record->features);
 		}
 		if (link_shader_regex_groups(stage, shader.hash, layout ? &layout->declarations : nullptr,
-			    nullptr, matches, multi ? &selected : nullptr).classified)
+			    nullptr, matches, multi ? &selected : nullptr,
+			    !multi && layout && layout->code ? std::span(*layout->code) : std::span<const uint32_t>{}).classified)
 			matched_shaders++;
 	};
 	// The worker publishes names with the validated module. Only the shim

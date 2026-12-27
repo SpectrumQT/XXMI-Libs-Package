@@ -227,7 +227,7 @@ int main(int argc, char **argv)
 	bool bind2 = false, vb2 = false;
 	// --tail: after the draws of the mesh, its first 3 indices are drawn
 	// with the vertex and index buffers still bound
-	bool tail = false, occlusion = false, dynamic_blend = false;
+	bool transfer = false, tail = false, occlusion = false, dynamic_blend = false;
 	bool unused_blend = false, compatible_pass = false, red_only = false;
 	bool round_up_last = false;
 	// --gpufilled: the GPU fills that buffer with vkCmdCopyBuffer just before
@@ -348,6 +348,8 @@ int main(int argc, char **argv)
 			vb2 = true;
 		else if (!strcmp(argv[i], "--occlusion"))
 			occlusion = true;
+		else if (!strcmp(argv[i], "--transfer"))
+			transfer = true;
 		else if (!strcmp(argv[i], "--tail"))
 			tail = true;
 		else if (!strcmp(argv[i], "--dynamic-blend"))
@@ -977,7 +979,7 @@ int main(int argc, char **argv)
 	set_bindings[0].descriptorCount = 1;
 	set_bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	set_bindings[1].binding = 2;
-	set_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	set_bindings[1].descriptorType = transfer ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	set_bindings[1].descriptorCount = 1;
 	set_bindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 	set_layout_info.bindingCount = 2;
@@ -1005,7 +1007,7 @@ int main(int argc, char **argv)
 
 	const uint32_t extra_sets = reset_sets > 0 ? (uint32_t)reset_sets : 0;
 	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 + extra_sets },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count - 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+		{ set_bindings[1].descriptorType, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count - 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
 	VkDescriptorPoolCreateInfo descriptor_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorPool descriptor_pool;
 	descriptor_pool_info.maxSets = 2 + extra_sets;
@@ -1455,6 +1457,8 @@ int main(int argc, char **argv)
 	constants[22] = 9;
 	// tint[2], which the colour of a vertex is multiplied by
 	constants[24] = constants[25] = constants[26] = constants[27] = 1;
+	if (transfer)
+		constants[12] = constants[13] = constants[14] = 0;
 	memcpy((char*)pool_mapped + 2048 + 4096, constants, sizeof(constants));
 
 	// Four bones at 16384. The shader adds the second to the colour, which
@@ -1471,7 +1475,9 @@ int main(int argc, char **argv)
 	bones_write.dstSet = descriptor_set;
 	bones_write.dstBinding = 2;
 	bones_write.descriptorCount = 1;
-	bones_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bones_write.descriptorType = set_bindings[1].descriptorType;
+	if (transfer)
+		bones_info = { pool_buffer, constants_info.offset + constants_offset, 64 };
 	bones_write.pBufferInfo = &bones_info;
 	vk.UpdateDescriptorSets(device, 1, &bones_write, 0, NULL);
 

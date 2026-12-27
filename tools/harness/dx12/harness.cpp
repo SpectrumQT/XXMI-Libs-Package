@@ -670,27 +670,6 @@ static void dump_sampler_dxil()
 	code->Release();
 }
 
-static const char transfer_shader[] = R"(
-cbuffer Scene : register(b0) { float4 scene[4]; }
-cbuffer Object : register(b1) { float4 model[4]; }
-struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 extra : TEXCOORD1; };
-VSOut vs(float3 pos : POSITION, float2 uv : TEXCOORD0) {
-    precise float4 local = pos.y * model[1];
-    local = mad(model[0], pos.xxxx, local);
-    local = mad(model[2], pos.zzzz, local);
-    local = local + model[3];
-    precise float4 clip = local.y * scene[1];
-    clip = mad(scene[0], local.xxxx, clip);
-    clip = mad(scene[2], TRANSFER == 2 ? local.xxxx : local.zzzz, clip);
-    VSOut o;
-    o.pos = mad(scene[3], local.wwww, clip);
-    o.uv = TRANSFER == 3 ? uv.yx : uv;
-    o.extra = TRANSFER == 4 ? 1 : 0;
-    return o;
-}
-float4 ps(VSOut i) : SV_Target { return float4(i.uv, 1, 1) + i.extra; }
-)";
-
 static const char shader_source[] =
 	"cbuffer Draw : register(b0) { float4 placement; float4 tint;\n"
 	"#if defined(MATERIAL_DOT) || defined(MATERIAL_PRODUCT) || defined(PAIR_DISTINCT)\n"
@@ -1335,6 +1314,13 @@ static void create_pipelines()
 		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
 
+	std::string transfer_shader;
+	if (material_transfer) {
+		ID3DBlob *blob;
+		CHECK(D3DReadFileToBlob(L"transfer.hlsl", &blob));
+		transfer_shader.assign(static_cast<const char *>(blob->GetBufferPointer()), blob->GetBufferSize());
+		blob->Release();
+	}
 	const std::string source = layers ? layer_shader :
 		material_transfer ? "#define TRANSFER " + std::to_string(material_transfer) + "\n" + transfer_shader :
 		material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :

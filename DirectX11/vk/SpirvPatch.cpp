@@ -447,6 +447,7 @@ struct SpirvOutputs {
 	std::unordered_map<uint32_t, Buffer> buffers;
 	void index_buffers(const SpirvInfo &info, std::span<const SpirvBufferAccess> accesses);
 	std::optional<ConstantBufferComponent> component(uint32_t id) const;
+	std::optional<ConstantBufferRow> row(uint32_t id) const;
 	std::vector<VertexSite> vertex_sites(const std::vector<std::string> &lines) const;
 	std::vector<SampleContext> contexts(const SpirvInfo &info, bool sequence);
 	bool replace_samples(std::string &text, const SpirvInfo &info, const std::vector<std::string> &lines,
@@ -1356,17 +1357,19 @@ std::optional<ConstantBufferComponent> SpirvOutputs::component(uint32_t id) cons
 	return ConstantBufferComponent{buffer->second.row(), extract ? extract[3] : buffer->second.offset % 16 / 4};
 }
 
+std::optional<ConstantBufferRow> SpirvOutputs::row(uint32_t id) const
+{
+	auto load = operands(id, OP_LOAD, 3);
+	if (!load || !named(load[0], "zz_v4float"))
+		return {};
+	auto buffer = buffers.find(load[2]);
+	if (buffer == buffers.end() || buffer->second.offset % 16)
+		return {};
+	return buffer->second.row();
+}
+
 std::vector<VertexSite> SpirvOutputs::vertex_sites(const std::vector<std::string> &lines) const
 {
-	auto row = [&](uint32_t id) -> std::optional<ConstantBufferRow> {
-		auto load = operands(id, OP_LOAD, 3);
-		if (!load || !named(load[0], "zz_v4float"))
-			return {};
-		auto buffer = buffers.find(load[2]);
-		if (buffer == buffers.end() || buffer->second.offset % 16)
-			return {};
-		return buffer->second.row();
-	};
 	auto product = [&](const Instruction &start, const std::array<uint32_t, 4> &dots) -> std::optional<VertexSite::MatrixProduct> {
 		std::array<ConstantBufferRow, 4> rows{};
 		unsigned index = 0;
@@ -2399,6 +2402,96 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 	return SpirvPatchOutcome::PATCHED;
 }
 
+}
+
+std::string SpirvVertexTransfer(std::span<const uint32_t> code, std::string_view declarations)
+{
+	SpirvInfo info;
+	std::vector<SpirvBufferAccess> accesses;
+	SpirvReflect(code.data(), code.size(), &info, &accesses);
+	if (!info.valid || info.entry_count != 1 || info.in.size() != 2 || info.out.size() != 2 ||
+	    info.bindings.size() != 2 || !std::ranges::all_of(info.bindings, [](auto &b) { return b.kind == SPIRV_UBO; }))
+		return {};
+	std::ranges::sort(info.in, {}, &SpirvVarying::location);
+	std::ranges::sort(info.out, {}, &SpirvVarying::location);
+	if (info.in[0].components != 3 || info.in[1].components != 2 ||
+	    info.out[0].components != 2 || info.out[1].components != 4)
+		return {};
+	auto module = parse(code, info.entry.c_str(), EXECUTION_MODEL_VERTEX);
+	if (!module)
+		return {};
+	name_ids(&*module);
+	if (!module->entry || std::ranges::count(module->instructions, OP_LABEL, &Instruction::opcode) != 1)
+		return {};
+	SpirvOutputs ops(*module);
+	ops.index_buffers(info, accesses);
+	VertexTransfer transfer{{}, {}, info.in[0].location, info.in[1].location, 0,
+		info.out[0].location + 1, info.out[1].location + 1};
+	uint32_t clip = 0, uv = 0, extra = 0;
+	const auto coord_name = std::format("zz_out_loc{}", info.out[0].location);
+	const auto extra_name = std::format("zz_out_loc{}", info.out[1].location);
+	for (const auto &inst : module->instructions) {
+		if (inst.opcode != OP_STORE)
+			continue;
+		const auto op = module->operands(inst);
+		if (inst.words != 3)
+			return {};
+		if (!clip && ops.named(op[0], "zz_out_Position"))
+			clip = op[1];
+		else if (!uv && ops.named(op[0], coord_name))
+			uv = op[1];
+		else if (!extra && ops.named(op[0], extra_name))
+			extra = op[1];
+		else
+			return {};
+	}
+	auto input = [&](uint32_t id, unsigned location) {
+		auto load = ops.operands(id, OP_LOAD, 3);
+		return load && ops.named(load[2], std::format("zz_in_loc{}", location));
+	};
+	auto zero = ops.operands(extra, OP_CONSTANT_COMPOSITE, 6);
+	if (!input(uv, transfer.uv) || !zero || !ops.named(zero[0], "zz_v4float") ||
+	    !std::ranges::all_of(std::span(zero + 2, 4), [&](auto v) { return ops.literal(v) == 0.0f; }))
+		return {};
+	uint32_t sum = clip;
+	for (bool object : {false, true}) {
+		auto &rows = object ? transfer.object : transfer.scene;
+		uint32_t source = 0;
+		if (object) {
+			auto add = ops.operands(sum, OP_FADD, 4);
+			if (!add)
+				return {};
+			auto offset = ops.row(add[3]);
+			if (!offset)
+				return {};
+			rows[3] = *offset;
+			sum = add[2];
+		}
+		for (unsigned step = object ? 2 : 3; step; --step) {
+			auto mad = ops.operands(sum, OP_EXT_INST, 7);
+			if (!mad || !ops.named(mad[2], "zz_glsl") || mad[3] != GLSL_FMA)
+				return {};
+			auto row = ops.row(mad[4]);
+			auto splat = ops.operands(mad[5], OP_VECTOR_SHUFFLE, 8);
+			const unsigned axis = step == 1 ? 0 : step;
+			if (!row || !splat || splat[2] != splat[3] || (source && source != splat[2]) ||
+			    !std::ranges::all_of(std::span(splat + 4, 4), [&](auto v) { return v == axis; }))
+				return {};
+			source = splat[2];
+			rows[step] = *row;
+			sum = mad[6];
+		}
+		auto mul = ops.operands(sum, OP_VECTOR_TIMES_SCALAR, 4);
+		auto factor = mul ? ops.operands(mul[3], OP_COMPOSITE_EXTRACT, 4) : nullptr;
+		if (!factor || factor[2] != source || factor[3] != 1)
+			return {};
+		auto row = ops.row(mul[2]);
+		if (!row)
+			return {};
+		rows[0] = *row;
+		sum = source;
+	}
+	return input(sum, transfer.position) ? transfer.assembly(declarations) : std::string{};
 }
 
 void SpirvCollectLoadAlphaSlots(const ShaderRegexGroup &group, TextureSlots &slots)

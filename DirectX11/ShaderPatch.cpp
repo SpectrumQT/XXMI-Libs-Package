@@ -3364,6 +3364,32 @@ std::optional<VertexSite::MatrixProduct> VertexSite::MatrixProduct::match(const 
 	return MatrixProduct{rows[0]};
 }
 
+std::string VertexTransfer::assembly(std::string_view declarations) const
+{
+	constexpr std::string_view delimiter = "dcl_temps 1\n";
+	if (!declarations.ends_with(delimiter) || !VertexSite::MatrixProduct::match(object) ||
+	    !VertexSite::MatrixProduct::match(scene) || object[0].slot == scene[0].slot)
+		return {};
+	declarations.remove_suffix(delimiter.size());
+	std::string text(declarations);
+	text += "dcl_temps 2\n";
+	for (bool local : {true, false}) {
+		const auto &rows = local ? object : scene;
+		const auto source = local ? std::format("v{}", position) : "r0";
+		const auto temp = local ? "r0" : "r1";
+		auto row = [&](unsigned i) { return std::format("cb{}[{}].xyzw", rows[i].slot, rows[i].index); };
+		text += std::format("mul {}.xyzw, {}.yyyy, {}\n", temp, source, row(0));
+		text += std::format("mad {}.xyzw, {}, {}.xxxx, {}.xyzw\n", temp, row(1), source, temp);
+		text += std::format("mad {}.xyzw, {}, {}.zzzz, {}.xyzw\n", temp, row(2), source, temp);
+		if (local)
+			text += std::format("add r0.xyzw, r0.xyzw, {}\n", row(3));
+		else
+			text += std::format("mad o{}.xyzw, {}, r0.wwww, r1.xyzw\n", clip, row(3));
+	}
+	text += std::format("mov o{}.xy, v{}.xyxx\nmov o{}.xyzw, l(0, 0, 0, 0)\nret\n", texcoord, uv, extra);
+	return text;
+}
+
 static VertexSource::Lanes matrix_result_lanes(std::array<View, 4> dots, const std::vector<View> &multiply,
 	ConstantBufferRow scale, View following, View selection, View position, unsigned &index_slot)
 {

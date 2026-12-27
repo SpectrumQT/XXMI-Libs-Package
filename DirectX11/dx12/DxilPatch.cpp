@@ -1164,7 +1164,7 @@ struct DxilOutputs {
 	View unbias(View id, View op) const;
 	bool available_at_return(const std::string &text, const std::array<View, 3> &ids) const;
 	ShaderCandidates<VectorNormalization, std::array<View, 3>> unit_vectors() const;
-	bool read(const std::string &text, const Dx12ShaderInfo &shader);
+	bool read(const std::string &text, const Dx12ShaderInfo &shader, const DxilTargetIds *vertex_targets = nullptr);
 	View squared_length(View scale) const;
 	View unclamp_length(View squared, std::optional<float> &minimum) const;
 	std::optional<std::array<View, 3>> squared_terms(View id) const;
@@ -1596,8 +1596,9 @@ std::vector<GuardSite> DxilOutputs::guard_sites(const std::string &text, const D
 	return sites;
 }
 
-bool DxilOutputs::read(const std::string &text, const Dx12ShaderInfo &shader)
+bool DxilOutputs::read(const std::string &text, const Dx12ShaderInfo &shader, const DxilTargetIds *vertex_targets)
 {
+	const auto &targets = vertex_targets ? *vertex_targets : shader.target_ids;
 	const auto entry = shader_entry(text);
 	const auto end = text.find("\n}", entry);
 	if (end == text.npos)
@@ -1631,10 +1632,10 @@ bool DxilOutputs::read(const std::string &text, const Dx12ShaderInfo &shader)
 			auto lane = DxbcAssembly::number<unsigned>(fields[3].substr(3));
 			if (!id || !lane || *lane >= 4)
 				continue;
-			auto target = std::ranges::find_if(shader.target_ids, [&](auto slot) { return slot && *slot == *id; });
-			if (target == shader.target_ids.end())
+			auto target = std::ranges::find(targets, *id);
+			if (target == targets.end())
 				continue;
-			auto &value = colors[target - shader.target_ids.begin()][*lane];
+			auto &value = colors[target - targets.begin()][*lane];
 			ambiguous_outputs = !value.empty();
 			value = fields[4].substr(6);
 		} else if (line.starts_with("br ") || line.starts_with("switch ")) {
@@ -1770,6 +1771,92 @@ static std::optional<std::array<std::string_view, N * 2>> dot_operands(std::stri
 	using View = std::string_view;
 	constexpr View prefix = N == 4 ? "call float @dx.op.dot4.f32(i32 56, float " : "call float @dx.op.dot3.f32(i32 55, float ";
 	return float_operands<N * 2>(call, prefix);
+}
+
+std::string DxilVertexTransfer(const Dx12ShaderInfo &shader)
+{
+	using View = std::string_view;
+	std::vector<Dx12SignatureElement> in, out;
+	if (!shader.dxil || shader.has_uav || shader.srv[0] || shader.srv[1] || std::popcount(shader.cbv) != 2 ||
+	    !Dx12ReadSignature(shader.bytecode, shader.size, false, &in) || in.size() != 2 ||
+	    !Dx12ReadSignature(shader.bytecode, shader.size, true, &out) || out.size() != 3)
+		return {};
+	std::ranges::sort(in, {}, &Dx12SignatureElement::reg);
+	std::ranges::sort(out, {}, &Dx12SignatureElement::reg);
+	if (in[0].mask != 7 || in[1].mask != 3 || out[0].system_value != D3D_NAME_POSITION ||
+	    out[0].mask != 15 || out[1].mask != 3 || out[2].mask != 15 ||
+	    in[1].reg >= shader.input_rows.size())
+		return {};
+	ShaderContainer::Blob part;
+	Dx12DxilResources resources;
+	DxilInputRows rows{};
+	if (!ShaderContainer::find_part({shader.bytecode, shader.size}, "DXIL", &part) ||
+	    !Dx12ReadDxilResources({part.data, part.size}, &resources, nullptr, false, &rows))
+		return {};
+	DxilTargetIds targets{};
+	for (unsigned i = 0; i < out.size(); ++i) {
+		const auto reg = out[i].reg;
+		if (reg >= rows.size() || rows[reg].id == UINT8_MAX || rows[reg].row || std::ranges::contains(targets, rows[reg].id))
+			return {};
+		targets[i] = rows[reg].id;
+	}
+	std::string text, errors;
+	DxilOutputs ops;
+	if (!Dx12DxcDisassemble(shader.bytecode, shader.size, &text, &errors) ||
+	    !ops.read(text, shader, &targets) || std::ranges::contains(ops.vertex_ops, View{}))
+		return {};
+	auto input = [&](View value, unsigned reg, unsigned lane) {
+		const auto row = shader.input_rows[reg];
+		return row.id != UINT8_MAX && ops.expression(value).starts_with(std::format(
+			"call float @dx.op.loadInput.f32(i32 4, i32 {}, i32 {}, i8 {}, i32 undef)", row.id, row.row, lane));
+	};
+	for (unsigned lane = 0; lane < 2; ++lane)
+		if (!input(ops.colors[1][lane], in[1].reg, lane))
+			return {};
+	for (auto value : ops.colors[2])
+		if (ops.literal(value) != 0.0f)
+			return {};
+
+	VertexTransfer transfer{{}, {}, in[0].reg, in[1].reg, out[0].reg, out[1].reg, out[2].reg};
+	std::array<View, 4> local{};
+	for (bool object : {false, true}) {
+		auto &weights = object ? transfer.object : transfer.scene;
+		for (unsigned lane = 0; lane < 4; ++lane) {
+			auto result = object ? local[lane] : ops.colors[0][lane];
+			for (unsigned step : {3u, 2u, 1u, 0u}) {
+				View value, coefficient;
+				const bool offset = object && step == 3;
+				if (!step || offset) {
+					std::tie(value, coefficient) = ops.binary(result, offset ? "fadd " : "fmul ");
+					coefficient = coefficient.substr(0, coefficient.find(", !"));
+				} else {
+					auto mad = float_operands<3>(ops.expression(result), "call float @dx.op.tertiary.f32(i32 46, float ");
+					if (!mad)
+						return {};
+					std::tie(coefficient, value, result) = std::tie((*mad)[0], (*mad)[1], (*mad)[2]);
+				}
+				auto weight = ops.component(shader, coefficient);
+				if (!weight) {
+					std::swap(value, coefficient);
+					weight = ops.component(shader, coefficient);
+				}
+				if (!weight || weight->lane != lane || (lane && weights[step] != weight->row))
+					return {};
+				weights[step] = weight->row;
+				const unsigned axis = step < 2 ? 1 - step : step;
+				if (offset)
+					result = value;
+				else if (object) {
+					if (!input(value, transfer.position, axis))
+						return {};
+				} else if (lane && local[axis] != value)
+					return {};
+				else
+					local[axis] = value;
+			}
+		}
+	}
+	return transfer.assembly(*shader.declarations);
 }
 
 std::optional<VertexSite::MatrixProduct> DxilOutputs::matrix_product(const Dx12ShaderInfo &shader,

@@ -552,7 +552,15 @@ Use separately identified game captures to measure update coverage.
 
 ## Vertex transfer controls
 
-The D3D12 harness option `transfer` draws an affine object transform followed
+Build the D3D12 and Vulkan harnesses and run the following command with
+a fresh output path. The Vulkan variants use the Vulkan SDK's `dxc` on PATH.
+
+```bat
+python -B tools\harness\shader-scope\check_transfer.py --dll x64\Release\d3d11.dll --output C:\temp\transfer-results
+```
+
+Both backends use `transfer.hlsl`. The D3D12 harness reads this file from
+its working directory. The `transfer` option draws an affine object transform followed
 by a scene transform. The vertex shader forwards UV and writes a zero vector
 to a second interpolator. Use `transfer-matrix`, `transfer-uv` and
 `transfer-output` to change a single relation with the same declarations.

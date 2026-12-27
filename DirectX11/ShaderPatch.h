@@ -486,6 +486,12 @@ struct SpirvNormalTransform {
 	std::optional<unsigned> array_index;
 };
 
+struct VertexTransfer {
+	std::array<ConstantBufferRow, 4> object, scene;
+	unsigned position, uv, clip, texcoord, extra;
+	std::string assembly(std::string_view declarations) const;
+};
+
 struct VertexSite {
 	struct Translation {
 		ConstantBufferRow offset, scale;

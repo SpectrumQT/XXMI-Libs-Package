@@ -12,6 +12,7 @@
 #include "Overlay.h"
 #include "dx12/PipelineRegistry.h"
 #include "dx12/DxilPatch.h"
+#include "vk/SpirvPatch.h"
 #include "dx12/HashDump.h"
 #include "ByteCodeReader.h"
 #include <Shlwapi.h>
@@ -844,7 +845,8 @@ bool ShaderRegexGroup::declaration_only() const
 }
 
 ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, const std::string *declarations,
-	const Dx12ShaderInfo *shader, std::span<const std::wstring> matches, const std::string *entry_declarations)
+	const Dx12ShaderInfo *shader, std::span<const std::wstring> matches, const std::string *entry_declarations,
+	std::span<const uint32_t> spirv)
 {
 	static uint32_t reported_hash;
 	static std::unordered_set<std::wstring> reported_legacy;
@@ -852,6 +854,7 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 	std::string_view stage(shader_type);
 	size_t length = stage.size();
 	ShaderRegexLinks result;
+	std::optional<std::string> transfer;
 	ShaderRegexScratch scratch;
 	std::unique_lock<std::mutex> report_guard(reported_mutex, std::defer_lock);
 	if (shader && shader->dxil && G->dx12_dump_hashes)
@@ -891,7 +894,14 @@ ShaderRegexLinks link_shader_regex_groups(const char *shader_type, UINT64 hash, 
 			if (!text || text->empty() || !group.declaration_only())
 				continue;
 			if (!std::all_of(group.patterns.begin(), group.patterns.end(), [&](const auto &pattern) {
-				return pattern.second.matches(*text, scratch);
+				const auto &rule = pattern.second;
+				if (rule.matches(*text, scratch))
+					return true;
+				if (stage != "vs" || !rule.mentions_transform || !rule.matches(*text, scratch, true))
+					return false;
+				if (!transfer && (shader || !spirv.empty()))
+					transfer = shader ? DxilVertexTransfer(*shader) : SpirvVertexTransfer(spirv, *text);
+				return transfer && !transfer->empty() && rule.matches(*transfer, scratch);
 			}))
 				continue;
 			result.classified = true;

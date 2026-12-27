@@ -583,6 +583,32 @@ query. The DXIL version uses a color target and starts without resources.
 The conjunction uses eager evaluation. Short-circuit branches do not
 prove that the same operations run on every path.
 
+The combined case passes the vertex callback's phase to the pixel guard
+on the same draw. A matching transfer must expose the original geometry
+even when the original pixel test would discard it. Swapping the UV
+components must leave the discard active. The endpoints are the two
+unmodified reference shaders.
+
+## Related integration checks
+
+Use the following controls to distinguish shader selection, resource
+identity and command submission. A classified provider still needs a
+matching shader, live bindings and a successful draw.
+
+| Check | Observable result |
+| --- | --- |
+| `check_transfer.py` | Matrix, UV and output controls isolate vertex matching. A separate draw tests constant ranges, spatial cells and explicit unbinding. |
+| `check_material.py --api dx11 dxbc dxil vk` | Direct bindings and unmodified scenes provide references for material edits. Dependent rules see declarations from successful edits in order. |
+| `dx12/check.sh outputs game-targets side` | Split capture and composition preserve depth across a game clear and leave the next game draw intact. A queue wait recorded too late must leave the captured layers unused. |
+| `vk/bin/bindings.exe --batched --timed --srv-changes --original-formats` | A format lookup followed by handle reuse must resolve the original view for single and batched reads. A new draw must see the replacement. |
+| `dx12/check_dxil_cache.py run` and `vk/check_reload.py run` | Check cache invalidation and live reload separately. The Vulkan run folder needs `Desktop.channel=1` and the CPU harness client. |
+
+Run each backend check from its own harness directory after building and
+running its setup script. The shader-scope scripts take the paths shown
+above. These fixtures cannot establish that a game's current shaders
+match a provider, that a hash-only hook ran, or that the game supplied
+the required depth buffer.
+
 ## Shader rule inventory
 
 Run the inventory against one or more Mods folders. Use a new path for the report.

@@ -9,7 +9,12 @@ view_start = draw.find("struct GameView {")
 if view_start < 0:
     view_start = draw.index("static std::unordered_map<VkImageView, VkImage> game_views;")
 types += draw[view_start:draw.index(" game_views;", view_start) + len(" game_views;")] + "\n"
-scoped_images = "GameImage *original_images[SCOPE_SRVS];" in draw
+scoped_views = "GameView *original_views[SCOPE_SRVS];" in draw
+if scoped_views:
+    types = "#define SCOPED_GAME_VIEWS 1\n" + types
+    retired = draw.index(" retired_views;", view_start)
+    types += draw[draw.rindex("\n", view_start, retired) + 1:draw.index("\n", retired) + 1]
+scoped_images = scoped_views or "GameImage *original_images[SCOPE_SRVS];" in draw
 if scoped_images:
     types = "#define SCOPED_GAME_IMAGES 1\n" + types
 prefetch_start = draw.find("void VkScopePrefetchShaderResources(")
@@ -29,7 +34,8 @@ if start >= 0:
         shown = draw.index("static ID3D11ShaderResourceView* shown_texture(GameImage *")
         memo += draw[shown:draw.index("\n}", shown) + 2] + "\n"
     formats = "#define ORIGINAL_FORMATS 1\n" + memo + draw[start:draw.index("bool VkDHashBindingMatches(")]
-    formats += draw[draw.index("static GameImage* original_texture("):draw.index("MaterialMaps *VkScopeMaterialMaps(")]
+    if not scoped_views:
+        formats += draw[draw.index("static GameImage* original_texture("):draw.index("MaterialMaps *VkScopeMaterialMaps(")]
     formats += draw[draw.index("DXGI_FORMAT VkScopeOriginalPixelFormat("):prefetch_start]
 else:
     start = draw.index("static ID3D11ShaderResourceView* game_texture(")

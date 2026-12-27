@@ -200,7 +200,9 @@ $scale = vs-cb1->Float(12)                 ; cb1[0].w
 * `$byte_offset` is relative to the start of the buffer view and must lie within the buffer size the shader declares.
 * `Uint` values above `16777216` are rounded to the nearest float.
 
-Both return `-1` on Direct3D 11, after explicit unbinding, for a mod buffer or when the requested bytes are unavailable. A `Float` read can also return `-1` as data, so check readability with `Uint` when that matters. For compatibility with DLLs that skip lines containing unknown attributes, assign the result to a variable initialized to `-1` before testing it.
+Assigning `null` to a constant buffer override removes it and exposes the game's binding again. Assigning `null` directly to a game slot leaves it unbound.
+
+Both queries return `-1` on Direct3D 11, for an unbound slot or a mod buffer, or when the requested bytes are unavailable. A `Float` read can also return `-1` as data, so check readability with `Uint` when that matters. For compatibility with DLLs that skip lines containing unknown attributes, assign the result to a variable initialized to `-1` before testing it.
 
 ### `HammingDistance(FilterReferenceTexture)`
 

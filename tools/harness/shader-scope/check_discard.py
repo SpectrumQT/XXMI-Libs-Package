@@ -2,7 +2,7 @@
 import argparse
 from pathlib import Path
 
-from check_transfer import render
+from check_transfer import RULE, render
 
 
 TESTS = {
@@ -33,7 +33,7 @@ endif\n"""
 filename = tex_rgba.dds
 [ShaderRegexMaterial]
 shader_model = ps_5_0
-w172 = {int(toggle)}
+w172 = {toggle}
 x172 = {int(mask)}
 ps-t61 = {"ref ResourceMask" if bound else "null"}
 handling = skip
@@ -79,18 +79,23 @@ def main():
                 raise AssertionError(f"{api}: {test} controls are indistinguishable")
             other = "maximum" if test == "difference" else "difference"
             unrelated = render(root, args.dll, api, "transfer", test + "-unrelated",
-                               selector(api, other, True, False, False), shaders[1], depth)
+                               selector(api, other, 1, False, False), shaders[1], depth)
             if unrelated != references[1]:
                 raise AssertionError(f"{api}: {test} selected an unrelated discard")
             for original, shader in enumerate(shaders):
-                for toggle in (False, True):
+                for toggle in (0, 1):
                     for mask, bound in ([(False, False)] if test == "dot" else
                                         [(False, False), (False, True), (True, False), (True, True)]):
-                        case = f"{test}-{original}-{int(toggle)}-{int(mask)}-{int(bound)}"
+                        case = f"{test}-{original}-{toggle}-{int(mask)}-{int(bound)}"
                         result = render(root, args.dll, api, "transfer", case, selector(api, test, toggle, mask, bound),
                                         shader, depth)
                         if result != references[(original and not toggle) or (mask and bound)]:
                             raise AssertionError(f"{api}: wrong visibility for {case}")
+            if test == "dot":
+                combined = RULE.replace("COUNT", "1") + "\n" + selector(api, test, "$phase", False, False)
+                for mode, expected in (("transfer", references[0]), ("transfer-uv", references[1])):
+                    if render(root, args.dll, api, mode, "callback", combined, shaders[1], depth) != expected:
+                        raise AssertionError(f"{api}: {mode} callback and pixel guard disagreed")
             print(f"{api}: {test} discard passed", flush=True)
 
 

@@ -226,8 +226,10 @@ void ShimContext::SetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT cou
 		if (buffer) {
 			state->cb_mask |= bit;
 			state->cb_unbound &= ~bit;
-		} else {
+		} else if (state->cb_mask & bit) {
+			// Removing an override reveals the game's binding to subsequent command lists.
 			state->cb_mask &= ~bit;
+		} else {
 			state->cb_unbound |= bit;
 		}
 	}

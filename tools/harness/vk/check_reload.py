@@ -29,7 +29,7 @@ def picture_lines(output):
 
 def run_with_reloads(initial_ini, steps, frames, min_seconds, *, d3d11_first=False):
     shutil.copyfile(here / "case/tests" / initial_ini, mod)
-    args = [folder / "harness.exe", "--pool", "--frames", str(frames), "--min-seconds", str(min_seconds)]
+    args = [folder / "harness.exe", "--pool", "--immediate", "--frames", str(frames), "--min-seconds", str(min_seconds)]
     if d3d11_first:
         args.append("--d3d11-first")
     with subprocess.Popen(args, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as game:
@@ -108,7 +108,7 @@ $observed = $choice
     print("PASS: new compute override on the existing Vulkan pipeline")
 
     shutil.copyfile(here / "case/tests/test_bc7.ini", mod)
-    expected = subprocess.run([folder / "harness.exe", "--pool", "--frames", "60", "--min-seconds", "0.5"],
+    expected = subprocess.run([folder / "harness.exe", "--pool", "--immediate", "--frames", "60", "--min-seconds", "0.5"],
                               cwd=folder, capture_output=True, text=True, check=True)
     want_bc7 = picture_lines(expected.stdout)
     if len(want_bc7) != 3:
@@ -159,7 +159,7 @@ $observed = $choice
             case.write_text(template.replace("match_dhash = 1042084108210420", f"match_fingerprint = v1:{cell*16}")
                             .replace("ps-t0 = ResourceTex", "ps-t[FilterTest] = ref ResourceTex"))
             shutil.copyfile(here / f"case/tests/{baseline}.ini", mod)
-            run = subprocess.run([folder / "harness.exe", "--pool", "--frames", "60", "--min-seconds", "0.5"],
+            run = subprocess.run([folder / "harness.exe", "--pool", "--immediate", "--frames", "60", "--min-seconds", "0.5"],
                                  cwd=folder, capture_output=True, text=True, check=True)
             cases.append((case, picture_lines(run.stdout)))
         if cases[0][1] == cases[1][1] or any(len(lines) != 3 for _, lines in cases):

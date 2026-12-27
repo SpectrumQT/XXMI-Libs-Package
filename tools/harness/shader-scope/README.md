@@ -550,7 +550,16 @@ rows separate. The different formats of a source share its split. The
 stripped copy is a metadata stability check, not a new game version.
 Use separately identified game captures to measure update coverage.
 
-## Shader replacement inventory
+## Vertex transfer controls
+
+The D3D12 harness option `transfer` draws an affine object transform followed
+by a scene transform. The vertex shader forwards UV and writes a zero vector
+to a second interpolator. Use `transfer-matrix`, `transfer-uv` and
+`transfer-output` to change a single relation with the same declarations.
+Compare each variant with its own unmodified and skipped captures. The
+matrix variant changes depth and can produce the same color as the original.
+
+## Shader rule inventory
 
 Run the inventory against one or more Mods folders. Use a new path for the report.
 
@@ -564,7 +573,15 @@ replacement groups, shader models, declared resource kinds and instruction
 counts. `groups_by_opcode` counts a group once per opcode, including separate
 copies in different files. The report contains local paths.
 
-The default scan records the presence of `run`, `pre run`, `post run` and
+The separate `match_only` array lists legacy selectors with a shader model
+and no replacement, inserted declarations or native pattern. An empty
+pattern list means that no legacy expression was found. The instruction
+hints flag common literal opcodes in expressions for manual inspection.
+They do not evaluate the regex or predict a match. Only replacements
+contribute to the group counts and compiler probes.
+
+The default scan records the presence of `run`, `checktextureoverride`,
+their pre/post variants and
 `filter_index`. The `restrictions` field describes the shape of the source.
 
 For compiler decisions, build the Vulkan harness and supply a local DLL.

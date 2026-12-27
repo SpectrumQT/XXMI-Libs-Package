@@ -6,6 +6,38 @@ from shader_inventory import inventory
 
 
 class ProviderSourceTests(unittest.TestCase):
+    def test_match_only_rules_do_not_enter_replacement_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "passes.ini").write_text(r"""namespace = Passes
+[ShaderRegexAll]
+shader_model = vs_5_0
+checktextureoverride = ib
+[ShaderRegexLayout]
+shader_model = vs_5_0
+filter_index = 201
+[ShaderRegexLayout.PatternCB]
+dcl_constantbuffer CB2\[4096\], dynamicIndexed\n
+[ShaderRegexTransfer]
+shader_model = vs_4_0
+run = CommandListBefore
+post run = CommandListAfter
+[ShaderRegexTransfer.Pattern]
+dcl_temps\h+\d+\n
+mul\h+r\d+.*\nret
+""", encoding="utf-8")
+            report = inventory([root], False)
+            self.assertEqual(report["groups"], 0)
+            rules = {entry["group"]: entry for entry in report["match_only"]}
+            self.assertEqual(set(rules), {"shaderregexall", "shaderregexlayout", "shaderregextransfer"})
+            self.assertEqual(rules["shaderregexall"]["patterns"], [])
+            self.assertEqual(rules["shaderregexall"]["callbacks"], ["checktextureoverride"])
+            self.assertEqual(rules["shaderregexlayout"]["patterns"], ["patterncb"])
+            self.assertEqual(rules["shaderregexlayout"]["callbacks"], ["filter_index"])
+            transfer = rules["shaderregextransfer"]
+            self.assertEqual(transfer["callbacks"], ["post run", "run"])
+            self.assertEqual(transfer["instruction_hints"], ["mul", "ret"])
+
     def test_vulkan_group_with_brackets_in_mod_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "Mods"

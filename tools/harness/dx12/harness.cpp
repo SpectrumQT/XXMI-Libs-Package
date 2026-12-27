@@ -568,6 +568,7 @@ static bool early_depth;
 static bool material_uv, material_dynamic, material_repeat, material_scaled, material_guard, material_predicate, material_combined, material_prior, material_matrix, material_unnormalized, material_unit, material_limits, material_dither, material_offset;
 static unsigned material_translation;
 static unsigned material_product;
+static unsigned material_transfer;
 static int material_dot;
 static int material_view;
 static int material_outputs;
@@ -668,6 +669,27 @@ static void dump_sampler_dxil()
 	compiler->Release();
 	code->Release();
 }
+
+static const char transfer_shader[] = R"(
+cbuffer Scene : register(b0) { float4 scene[4]; }
+cbuffer Object : register(b1) { float4 model[4]; }
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 extra : TEXCOORD1; };
+VSOut vs(float3 pos : POSITION, float2 uv : TEXCOORD0) {
+    precise float4 local = pos.y * model[1];
+    local = mad(model[0], pos.xxxx, local);
+    local = mad(model[2], pos.zzzz, local);
+    local = local + model[3];
+    precise float4 clip = local.y * scene[1];
+    clip = mad(scene[0], local.xxxx, clip);
+    clip = mad(scene[2], TRANSFER == 2 ? local.xxxx : local.zzzz, clip);
+    VSOut o;
+    o.pos = mad(scene[3], local.wwww, clip);
+    o.uv = TRANSFER == 3 ? uv.yx : uv;
+    o.extra = TRANSFER == 4 ? 1 : 0;
+    return o;
+}
+float4 ps(VSOut i) : SV_Target { return float4(i.uv, 1, 1) + i.extra; }
+)";
 
 static const char shader_source[] =
 	"cbuffer Draw : register(b0) { float4 placement; float4 tint;\n"
@@ -1242,9 +1264,9 @@ static void create_pipelines()
 	sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameters[2].Constants.ShaderRegister = 1;
-	parameters[2].Constants.Num32BitValues = root_constants;
-	parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-	signature.NumParameters = root_constants ? 3 : 2;
+	parameters[2].Constants.Num32BitValues = material_transfer ? 16 : root_constants;
+	parameters[2].ShaderVisibility = material_transfer ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+	signature.NumParameters = root_constants || material_transfer ? 3 : 2;
 	signature.pParameters = parameters;
 	signature.NumStaticSamplers = 1;
 	signature.pStaticSamplers = &sampler;
@@ -1314,6 +1336,7 @@ static void create_pipelines()
 	};
 
 	const std::string source = layers ? layer_shader :
+		material_transfer ? "#define TRANSFER " + std::to_string(material_transfer) + "\n" + transfer_shader :
 		material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :
 		material_ambiguous ? std::string("#define MATERIAL_AMBIGUOUS\n") + shader_source :
 		material_normal ? std::string("#define MATERIAL_NORMAL\n") + shader_source :
@@ -2002,6 +2025,15 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strncmp(argv[a], "transfer", 8)) {
+			const char *mode = argv[a] + 8;
+			if (!*mode) material_transfer = 1;
+			else if (!strcmp(mode, "-matrix")) material_transfer = 2;
+			else if (!strcmp(mode, "-uv")) material_transfer = 3;
+			else if (!strcmp(mode, "-output")) material_transfer = 4;
+			else return 1;
+			continue;
+		}
 		if (!strncmp(argv[a], "preload=", 8)) { preload = argv[a] + 8; continue; }
 		if (!strncmp(argv[a], "postload=", 9)) { postload = argv[a] + 9; continue; }
 		if (!strcmp(argv[a], "early-device")) { early_device = true; continue; }
@@ -2706,7 +2738,10 @@ int main(int argc, char **argv)
 			}
 			list->SetDescriptorHeaps(1, &gpu_heap);
 			list->SetGraphicsRootSignature(root_signature);
-			if (root_constants) {
+			if (material_transfer) {
+				const float identity[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+				list->SetGraphicsRoot32BitConstants(2, 16, identity, 0);
+			} else if (root_constants) {
 				const float initial[4] = { 1, 0, 0, 0 };
 				const float tail[2] = { 1, 1 };
 				list->SetGraphicsRoot32BitConstants(2, 4, initial, 0);
@@ -3262,7 +3297,12 @@ int main(int argc, char **argv)
 				constants[2] = 0.035f;
 				constants[3] = 0.05f;
 				constants[4] = constants[5] = constants[6] = constants[7] = 1.0f;
-				if (material_dot || material_product) {
+				if (material_transfer) {
+					const float scene[16] = {
+						constants[2],0,0,0, 0,constants[3],0,0, 0,0,0.25f,0, constants[0],constants[1],0.5f,1
+					};
+					memcpy(constants, scene, sizeof(scene));
+				} else if (material_dot || material_product) {
 					std::fill_n(constants + 8, 32, 0.0f);
 					constants[8] = constants[13] = constants[18] = constants[35] = 1;
 					if (material_product > 1) {

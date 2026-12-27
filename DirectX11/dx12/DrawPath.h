@@ -10,6 +10,7 @@
 
 struct ShimResource;
 struct ShimState;
+class ShimDepthStencilState;
 
 // What HackerContext does around every Draw and Dispatch of a D3D11 game, for
 // the draws and dispatches a D3D12 game records: run the [ShaderOverride]
@@ -171,8 +172,9 @@ bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage);
 bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, void *data, UINT bytes);
 // Whether the game's pipeline has a shader for the stage
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);
+D3D12_DEPTH_STENCIL_DESC2 Dx12DrawDepthStencilState(const ShimDepthStencilState *state, bool inherit_pipeline);
 UINT Dx12DrawColorWrites(const ShimState &mod, bool inherit_pipeline);
-struct Dx12DepthStencilAccess Dx12DrawDepthStencilAccess(const ShimState &mod, bool inherit_pipeline);
+bool Dx12DrawHasSamples(const ShimState &mod, bool inherit_pipeline);
 bool Dx12ScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT bytes, uint32_t *hash);
 uint32_t ScopeMeshHash(ID3D11Buffer *buffer, DrawCallInfo &call, DXGI_FORMAT index_format, UINT stride);
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);

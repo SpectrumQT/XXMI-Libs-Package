@@ -1951,9 +1951,8 @@ struct Dx12DrawScope {
 	bool topology_changed;
 	bool blend_factor_changed;
 	bool stencil_ref_changed;
-	// Whether the pipeline set has the mod's blend or depth-stencil state
 	bool blend_overridden;
-	bool depth_stencil_overridden;
+	bool stencil_ref_overridden;
 	// The game's pipeline made again with the input layout or the shaders
 	// of a mod, if that is what the list has set, see apply_pipeline
 	ID3D12PipelineState *variant;
@@ -3564,22 +3563,39 @@ static D3D12_BLEND_DESC draw_blend_state(const ShimBlendState &state)
 	return dst;
 }
 
-static void copy_depth_stencil_state(D3D12_DEPTH_STENCIL_DESC *dst, const D3D11_DEPTH_STENCIL_DESC *src)
+D3D12_DEPTH_STENCIL_DESC2 Dx12DrawDepthStencilState(const ShimDepthStencilState *state, bool inherit_pipeline)
 {
-	dst->DepthEnable = src->DepthEnable;
-	dst->DepthWriteMask = (D3D12_DEPTH_WRITE_MASK)src->DepthWriteMask;
-	dst->DepthFunc = (D3D12_COMPARISON_FUNC)src->DepthFunc;
-	dst->StencilEnable = src->StencilEnable;
-	dst->StencilReadMask = src->StencilReadMask;
-	dst->StencilWriteMask = src->StencilWriteMask;
-	dst->FrontFace.StencilFailOp = (D3D12_STENCIL_OP)src->FrontFace.StencilFailOp;
-	dst->FrontFace.StencilDepthFailOp = (D3D12_STENCIL_OP)src->FrontFace.StencilDepthFailOp;
-	dst->FrontFace.StencilPassOp = (D3D12_STENCIL_OP)src->FrontFace.StencilPassOp;
-	dst->FrontFace.StencilFunc = (D3D12_COMPARISON_FUNC)src->FrontFace.StencilFunc;
-	dst->BackFace.StencilFailOp = (D3D12_STENCIL_OP)src->BackFace.StencilFailOp;
-	dst->BackFace.StencilDepthFailOp = (D3D12_STENCIL_OP)src->BackFace.StencilDepthFailOp;
-	dst->BackFace.StencilPassOp = (D3D12_STENCIL_OP)src->BackFace.StencilPassOp;
-	dst->BackFace.StencilFunc = (D3D12_COMPARISON_FUNC)src->BackFace.StencilFunc;
+	const bool merge = scope && !scope->compute && state && state->mInherit;
+	auto depth = inherit_pipeline || merge ? scope->pipeline->DepthStencil() : Dx12DefaultDepthStencil(true);
+	if (!state)
+		return depth;
+	const auto &src = state->mDesc;
+	static constexpr D3D11_DEPTH_STENCIL_DESC no_inheritance{};
+	const auto &inherit = merge ? *state->mInherit : no_inheritance;
+	if (!inherit.DepthEnable)
+		depth.DepthEnable = src.DepthEnable;
+	if (!inherit.DepthWriteMask)
+		depth.DepthWriteMask = (D3D12_DEPTH_WRITE_MASK)src.DepthWriteMask;
+	if (!inherit.DepthFunc)
+		depth.DepthFunc = (D3D12_COMPARISON_FUNC)src.DepthFunc;
+	if (!inherit.StencilEnable)
+		depth.StencilEnable = src.StencilEnable;
+	auto apply_face = [&](D3D12_DEPTH_STENCILOP_DESC1 &face, const D3D11_DEPTH_STENCILOP_DESC &from,
+	                      const D3D11_DEPTH_STENCILOP_DESC &mask) {
+		if (!inherit.StencilReadMask)
+			face.StencilReadMask = src.StencilReadMask;
+		if (!inherit.StencilWriteMask)
+			face.StencilWriteMask = src.StencilWriteMask;
+		if (!mask.StencilFunc) {
+			face.StencilFailOp = (D3D12_STENCIL_OP)from.StencilFailOp;
+			face.StencilDepthFailOp = (D3D12_STENCIL_OP)from.StencilDepthFailOp;
+			face.StencilPassOp = (D3D12_STENCIL_OP)from.StencilPassOp;
+			face.StencilFunc = (D3D12_COMPARISON_FUNC)from.StencilFunc;
+		}
+	};
+	apply_face(depth.FrontFace, src.FrontFace, inherit.FrontFace);
+	apply_face(depth.BackFace, src.BackFace, inherit.BackFace);
+	return depth;
 }
 
 // The highest register of a range that any of the shaders declares, as a
@@ -6861,8 +6877,9 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 		wanted.sample_mask = mod->sample_mask;
 		wanted.sample_mask_override = !blend.mInheritSamples;
 	}
-	if (!scope->compute && mod->depth_stencil) {
-		copy_depth_stencil_state(&wanted.depth_stencil, &static_cast<const ShimDepthStencilState*>(mod->depth_stencil)->mDesc);
+	const auto *depth = static_cast<const ShimDepthStencilState*>(mod->depth_stencil);
+	if (!scope->compute && depth) {
+		wanted.depth_stencil = Dx12DrawDepthStencilState(depth, true);
 		wanted.depth_stencil_override = true;
 	}
 	wanted.targets = targets;
@@ -7007,7 +7024,7 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 	if (!variant && why)
 		scope->fallback = why;
 	scope->blend_overridden = variant && wanted.blend_override;
-	scope->depth_stencil_overridden = variant && wanted.depth_stencil_override;
+	scope->stencil_ref_overridden = variant && wanted.depth_stencil_override && depth && !depth->mInheritRef;
 	if (variant && extension)
 		scope->extension = *extension;
 	else
@@ -7173,7 +7190,7 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 		list->OMSetBlendFactor(factors);
 		scope->blend_factor_changed = true;
 	}
-	if (scope->depth_stencil_overridden) {
+	if (scope->stencil_ref_overridden) {
 		list->OMSetStencilRef(mod->stencil_ref);
 		scope->stencil_ref_changed = true;
 	}
@@ -7559,7 +7576,7 @@ static void trace_shader_draw()
 
 static bool record_mod_draw(bool indexed, const ModDraw &draw);
 
-static bool draw_has_samples(const ShimState &mod, bool inherit_pipeline)
+bool Dx12DrawHasSamples(const ShimState &mod, bool inherit_pipeline)
 {
 	const UINT mask = inherit_pipeline && (!mod.blend || static_cast<ShimBlendState*>(mod.blend)->mInheritSamples)
 		? scope->pipeline->sample_mask : mod.sample_mask;
@@ -7576,20 +7593,19 @@ static bool draw_has_samples(const ShimState &mod, bool inherit_pipeline)
 	return !view || UINT(std::countr_zero(mask)) < view->resource->desc.SampleDesc.Count;
 }
 
-Dx12DepthStencilAccess Dx12DrawDepthStencilAccess(const ShimState &mod, bool inherit_pipeline)
+static Dx12DepthStencilAccess draw_depth_stencil_access(const ShimState &mod, bool inherit_pipeline)
 {
-	if (!draw_has_samples(mod, inherit_pipeline))
+	if (!Dx12DrawHasSamples(mod, inherit_pipeline))
 		return {0, 0, true};
 	if (!mod.dsv)
 		return {0, 0};
-	if (mod.depth_stencil)
-		return Dx12DepthStencilAccess::From(static_cast<ShimDepthStencilState*>(mod.depth_stencil)->mDesc);
-	return inherit_pipeline ? scope->pipeline->depth_stencil : Dx12DepthStencilAccess{};
+	const auto *depth = static_cast<const ShimDepthStencilState*>(mod.depth_stencil);
+	return Dx12DepthStencilAccess::From(Dx12DrawDepthStencilState(depth, inherit_pipeline));
 }
 
 UINT Dx12DrawColorWrites(const ShimState &mod, bool inherit_pipeline)
 {
-	if (Dx12DrawDepthStencilAccess(mod, inherit_pipeline).blocks_color)
+	if (draw_depth_stencil_access(mod, inherit_pipeline).blocks_color)
 		return 0;
 	const auto &ps = mod.stages[DX12_STAGE_PS];
 	UINT colors;
@@ -7647,7 +7663,7 @@ static bool draw_with_game_pipeline(const ShimState &mod, bool indexed, const Mo
 		targets.colors.RTFormats[targets.colors.NumRenderTargets++] = view->format;
 	}
 	if (depth) {
-		if (depth->incomplete(Dx12DrawDepthStencilAccess(mod, true).tests) || !compatible(depth))
+		if (depth->incomplete(draw_depth_stencil_access(mod, true).tests) || !compatible(depth))
 			return false;
 		targets.depth = depth->format;
 	}
@@ -7719,7 +7735,7 @@ static void invalidate_draw_outputs(const ShimState &mod, bool inherit_pipeline)
 		if (auto *view = ShimViewOf(mod.rtvs[std::countr_zero(colors)]))
 			view->set_incomplete(true);
 	if (auto *depth = ShimViewOf(mod.dsv))
-		depth->set_incomplete(true, Dx12DrawDepthStencilAccess(mod, inherit_pipeline).writes);
+		depth->set_incomplete(true, draw_depth_stencil_access(mod, inherit_pipeline).writes);
 
 	if (!mod.om_uav_mask)
 		return;
@@ -7754,6 +7770,15 @@ static bool draw_apart(const ShimState &mod, bool indexed, const ModDraw &draw, 
 		return true;
 	};
 	auto *recording = draw_game_list(mod, indexed);
+	const auto *stencil = static_cast<const ShimDepthStencilState*>(mod.depth_stencil);
+	if (!recording && mod.dsv && stencil && stencil->mInherit) {
+		// Only the game list carries dynamic depth bounds and separate front/back references.
+		const auto &game = scope->list->mState;
+		if ((stencil->mInheritRef && game.stencil_ref != game.back_stencil_ref) || scope->pipeline->DepthStencil().DepthBoundsTestEnable) {
+			scope->game_list = Dx12DrawScope::GameList::Active;
+			recording = scope->list;
+		}
+	}
 	if (!recording)
 		return draw_custom(nullptr);
 	if (!Dx12ScopeBeginPipelineChange())
@@ -8021,7 +8046,7 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 	opened->blend_factor_changed = false;
 	opened->stencil_ref_changed = false;
 	opened->blend_overridden = false;
-	opened->depth_stencil_overridden = false;
+	opened->stencil_ref_overridden = false;
 	opened->variant = NULL;
 	opened->game_layout = NULL;
 	opened->parameters.clear();

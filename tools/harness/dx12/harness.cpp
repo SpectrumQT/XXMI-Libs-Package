@@ -1139,6 +1139,7 @@ static void draw_probe_shader(ID3D12GraphicsCommandList *list)
 static bool stream_pipelines;
 static bool red_only;
 static bool layers;
+static bool layer_stencil;
 static DXGI_FORMAT layer_depth = DXGI_FORMAT_D32_FLOAT;
 
 // Two overlapping surfaces, a half-screen occluder and a strip drawn after the capture.
@@ -1398,6 +1399,14 @@ static void create_pipelines()
 			desc.DepthStencilState.DepthEnable = TRUE;
 			desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
 			desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+			if (layer_stencil) {
+				auto &depth = desc.DepthStencilState;
+				depth.StencilEnable = TRUE;
+				depth.StencilReadMask = 0xc0;
+				depth.StencilWriteMask = 0x0f;
+				depth.FrontFace = depth.BackFace = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+					D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_EQUAL };
+			}
 		}
 		ID3DBlob *gs = nullptr;
 		if (geometry) {
@@ -1526,6 +1535,8 @@ static void create_scene(UINT mesh_count)
 			for (v = 0; v < 6; v++)
 				indices[j * 6 + v] = (UINT16)(j * 4 + quad[v]);
 		}
+		if (layer_stencil)
+			std::swap(indices[12], indices[13]); // Exercise both stencil faces on the half-screen quad.
 		if (ib_views)
 			std::fill_n(indices + INDICES, VIEW_COUNT - 1, UINT16(0));
 
@@ -1993,9 +2004,10 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "postload=", 9)) { postload = argv[a] + 9; continue; }
 		if (!strcmp(argv[a], "early-device")) { early_device = true; continue; }
 		if (!strcmp(argv[a], "concurrent-init")) { concurrent_init = true; continue; }
-		if (!strcmp(argv[a], "layers") || !strcmp(argv[a], "layers-d24")) {
+		if (!strcmp(argv[a], "layers") || !strcmp(argv[a], "layers-d24") || !strcmp(argv[a], "layers-stencil")) {
 			layers = true;
-			if (!strcmp(argv[a], "layers-d24"))
+			layer_stencil = !strcmp(argv[a], "layers-stencil");
+			if (layer_stencil || !strcmp(argv[a], "layers-d24"))
 				layer_depth = DXGI_FORMAT_D24_UNORM_S8_UINT;
 			continue;
 		}
@@ -3149,7 +3161,9 @@ int main(int argc, char **argv)
 		else
 			transition(lists[0], back_buffers[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		lists[0]->ClearRenderTargetView(target, clear, 0, NULL);
-		if (layers)
+		if (layer_stencil)
+			lists[0]->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0, 0x50, 0, nullptr);
+		else if (layers)
 			lists[0]->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
 
 		auto hidden = [&](UINT m) {
@@ -3168,6 +3182,8 @@ int main(int argc, char **argv)
 			UINT m;
 
 			list->OMSetRenderTargets(1, &target, FALSE, layers ? &depth_handle : nullptr);
+			if (layer_stencil)
+				list->OMSetStencilRef(0x42);
 			for (m = draw_from; m < mesh_count; m++) {
 				Mesh *mesh = &meshes[m];
 				if (hidden(m))

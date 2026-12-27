@@ -86,6 +86,56 @@ draw = 3, 0
     assert render(root, "layers", "rootconst", meshes=1) != skipped, "custom PS did not draw"
     assert render(root, "layers", "full-root", meshes=1) == skipped, "game PS wrote to the custom target"
     print("rejected target extension: OK")
+    # The game compares the high bits of 0x42 with 0x50 and replaces only the low nibble.
+    # The indexed writer is closer than the reader, so it must leave depth intact.
+    indexed = """mask = 0
+drawindexed = 6, 12, 0"""
+    nested = f"""stencil_ref = 70
+stencil_write_mask = 0x1f
+run = CustomShaderQuad
+
+[CustomShaderQuad]
+depth_stencil_state_merge = 1
+{indexed}"""
+    independent = """vs = game-targets.hlsl
+ps = target.hlsl
+cull = none
+topology = triangle_list
+mask = 0
+run = BuiltInCommandListUnbindAllRenderTargets
+o0 = set_viewport ResourceTarget
+oD = ref ResourceDepth
+draw = 3, 0"""
+    for writer, expected, width in ((indexed, 0x52, 320), (nested, 0x46, 320), (independent, 0x52, 640)):
+        target.write_text(skip + f"""ResourceTarget = ref o0
+ResourceDepth = ref oD
+run = CustomShaderWrite
+run = CustomShaderRead
+
+[ResourceTarget]
+[ResourceDepth]
+
+[CustomShaderWrite]
+depth_stencil_state_merge = 1
+depth_enable = true
+depth_func = greater_equal
+depth_write_mask = zero
+{writer}
+
+[CustomShaderRead]
+depth_stencil_state_merge = 1
+stencil_enable = true
+stencil_read_mask = 0xff
+stencil_ref = {expected}
+stencil_front = equal keep keep keep
+stencil_back = equal keep keep keep
+drawindexed = 6, 6, 0
+""")
+        for args in ((), ("stream",)):
+            pixels = render(root, "layers-stencil", *args, meshes=1)
+            row = b"\x00\x00\x40\xff" * width + skipped[:4] * (640 - width)
+            assert pixels == row * 360, (args, expected, width, "stencil write or test")
+            print("depth/stencil merge", *args, hex(expected), width, "OK")
     target.unlink()
     for name in ("layers.ini", "layer-mask.hlsl", "layer-composite.hlsl"):
         shutil.copyfile(here / "case" / name, mods / name)

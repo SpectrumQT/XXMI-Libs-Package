@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -598,6 +599,8 @@ class ShimDepthStencilState final : public ShimChild<ID3D11DepthStencilState>
 {
 public:
 	D3D11_DEPTH_STENCIL_DESC mDesc;
+	std::optional<D3D11_DEPTH_STENCIL_DESC> mInherit;
+	bool mInheritRef = false;
 
 	SHIM_QUERY_INTERFACE(&__uuidof(ID3D11DepthStencilState))
 	void STDMETHODCALLTYPE GetDesc(D3D11_DEPTH_STENCIL_DESC *pDesc) override

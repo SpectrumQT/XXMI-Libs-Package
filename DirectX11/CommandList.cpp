@@ -4388,6 +4388,16 @@ void RunCustomShaderCommand::run(CommandListState *state)
 	if (custom_shader->depth_stencil_override) {
 		mOrigContext1->OMGetDepthStencilState(&saved_depth_stencil, &saved_stencil_ref);
 		custom_shader->merge_depth_stencil_states(saved_depth_stencil, saved_stencil_ref, mOrigDevice1);
+		if (custom_shader->depth_stencil_override == 2 && custom_shader->depth_stencil_state && is_shim_device(mOrigDevice1)) {
+			auto *merged = static_cast<ShimDepthStencilState*>(custom_shader->depth_stencil_state);
+			auto *outer = static_cast<ShimDepthStencilState*>(saved_depth_stencil);
+			if (!outer)
+				merged->mInherit = custom_shader->depth_stencil_mask;
+			else if (outer->mInherit)
+				memcpy_masked_merge(&merged->mInherit.emplace(), &*outer->mInherit,
+					&custom_shader->depth_stencil_mask, sizeof(custom_shader->depth_stencil_mask));
+			merged->mInheritRef = custom_shader->stencil_ref_mask && (!outer || outer->mInheritRef);
+		}
 		mOrigContext1->OMSetDepthStencilState(custom_shader->depth_stencil_state, custom_shader->stencil_ref);
 	}
 	if (custom_shader->rs_override) {

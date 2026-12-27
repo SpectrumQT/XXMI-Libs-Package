@@ -49,7 +49,7 @@ struct PipelineKey {
 	UINT64 ids[DX12_STAGE_COUNT + 1];
 	D3D11_BLEND_DESC blend;
 	D3D11_RASTERIZER_DESC rasterizer;
-	D3D11_DEPTH_STENCIL_DESC depth_stencil;
+	D3D12_DEPTH_STENCIL_DESC2 depth_stencil;
 	UINT sample_mask;
 	DXGI_FORMAT rtv_formats[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
 	UINT rtv_count;
@@ -707,17 +707,8 @@ static const D3D11_RENDER_TARGET_BLEND_DESC default_target_blend = {
 static const D3D11_RASTERIZER_DESC default_rasterizer = {
 	D3D11_FILL_SOLID, D3D11_CULL_BACK, FALSE, 0, 0.0f, 0.0f, TRUE, FALSE, FALSE, FALSE,
 };
-static const D3D11_DEPTH_STENCILOP_DESC default_stencil_op = {
-	D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_COMPARISON_ALWAYS,
-};
-static const D3D11_DEPTH_STENCIL_DESC default_depth_stencil = {
-	TRUE, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS, FALSE,
-	D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK, default_stencil_op, default_stencil_op,
-};
 
-// Pipeline keys are compared as bytes, and the padding of a description that
-// came from the engine is not ours to rely on, so these copy member by member
-// into a key that was zeroed.
+// Pipeline keys are compared as bytes. Leave the zeroed padding in the key intact.
 static void copy_blend(D3D11_BLEND_DESC *dst, const D3D11_BLEND_DESC *src)
 {
 	UINT i;
@@ -737,18 +728,6 @@ static void copy_blend(D3D11_BLEND_DESC *dst, const D3D11_BLEND_DESC *src)
 		to.BlendOpAlpha = from.BlendOpAlpha;
 		to.RenderTargetWriteMask = from.RenderTargetWriteMask;
 	}
-}
-
-static void copy_depth_stencil(D3D11_DEPTH_STENCIL_DESC *dst, const D3D11_DEPTH_STENCIL_DESC *src)
-{
-	dst->DepthEnable = src->DepthEnable;
-	dst->DepthWriteMask = src->DepthWriteMask;
-	dst->DepthFunc = src->DepthFunc;
-	dst->StencilEnable = src->StencilEnable;
-	dst->StencilReadMask = src->StencilReadMask;
-	dst->StencilWriteMask = src->StencilWriteMask;
-	dst->FrontFace = src->FrontFace;
-	dst->BackFace = src->BackFace;
 }
 
 D3D12_PRIMITIVE_TOPOLOGY_TYPE Dx12ShimTopologyType(D3D11_PRIMITIVE_TOPOLOGY topology)
@@ -825,16 +804,6 @@ static ID3D12PipelineState* get_pipeline(const ShimState *state, const PipelineK
 
 	desc.RasterizerState = Dx12ShimRasterizer(key->rasterizer);
 
-	desc.DepthStencilState.DepthEnable = key->depth_stencil.DepthEnable;
-	desc.DepthStencilState.DepthWriteMask = (D3D12_DEPTH_WRITE_MASK)key->depth_stencil.DepthWriteMask;
-	desc.DepthStencilState.DepthFunc = (D3D12_COMPARISON_FUNC)key->depth_stencil.DepthFunc;
-	desc.DepthStencilState.StencilEnable = key->depth_stencil.StencilEnable;
-	desc.DepthStencilState.StencilReadMask = key->depth_stencil.StencilReadMask;
-	desc.DepthStencilState.StencilWriteMask = key->depth_stencil.StencilWriteMask;
-	// D3D12_DEPTH_STENCILOP_DESC is the same struct as the D3D11 one
-	memcpy(&desc.DepthStencilState.FrontFace, &key->depth_stencil.FrontFace, sizeof(D3D12_DEPTH_STENCILOP_DESC));
-	memcpy(&desc.DepthStencilState.BackFace, &key->depth_stencil.BackFace, sizeof(D3D12_DEPTH_STENCILOP_DESC));
-
 	if (layout) {
 		desc.InputLayout.pInputElementDescs = layout->mElements.data();
 		desc.InputLayout.NumElements = (UINT)layout->mElements.size();
@@ -849,7 +818,7 @@ static ID3D12PipelineState* get_pipeline(const ShimState *state, const PipelineK
 	{
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_MOD_PIPELINE, L"for a draw of a mod, vs", key->ids[DX12_STAGE_VS]);
 		Dx12ShaderTimer timer(dx12_shader_stats.pipeline);
-		hr = dx12_shim->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline));
+		hr = Dx12CreateShimPipeline(dx12_shim->device, desc, key->depth_stencil, &pipeline);
 	}
 	if (FAILED(hr)) {
 		Dx12LogInfo("*** Failed to create a pipeline state for a mod = 0x%x: shaders vs=%llu ps=%llu gs=%llu hs=%llu ds=%llu, "
@@ -957,19 +926,17 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed, Dx12GameListResou
 	copy_blend(&key.blend, state->blend ? &static_cast<ShimBlendState*>(state->blend)->mDesc : NULL);
 	key.sample_mask = state->sample_mask;
 	key.rasterizer = state->rasterizer ? static_cast<ShimRasterizerState*>(state->rasterizer)->mDesc : default_rasterizer;
-	copy_depth_stencil(&key.depth_stencil, state->depth_stencil
-		? &static_cast<ShimDepthStencilState*>(state->depth_stencil)->mDesc : &default_depth_stencil);
-	if (!dsv) {
-		// D3D11 does no depth or stencil test without a depth buffer
-		key.depth_stencil.DepthEnable = FALSE;
-		key.depth_stencil.StencilEnable = FALSE;
-	} else {
-		if (dsv->incomplete(Dx12DrawDepthStencilAccess(*state, false).tests))
+	const auto *depth = static_cast<const ShimDepthStencilState*>(state->depth_stencil);
+	if (dsv) {
+		key.depth_stencil = Dx12DrawDepthStencilState(depth, false);
+		for (auto *face : {&key.depth_stencil.FrontFace, &key.depth_stencil.BackFace})
+			std::fill(&face->StencilWriteMask + 1, reinterpret_cast<BYTE*>(face + 1), BYTE{});
+		if (dsv->incomplete(Dx12DepthStencilAccess::From(key.depth_stencil).tests) && Dx12DrawHasSamples(*state, false))
 			return false;
 		if (dsv->read_only_planes & D3D11_DSV_READ_ONLY_DEPTH)
-			key.depth_stencil.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+			key.depth_stencil.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
 		if (dsv->read_only_planes & D3D11_DSV_READ_ONLY_STENCIL)
-			key.depth_stencil.StencilWriteMask = 0;
+			key.depth_stencil.FrontFace.StencilWriteMask = key.depth_stencil.BackFace.StencilWriteMask = 0;
 	}
 	// The members D3D12 does not have in its pipeline description
 	key.rasterizer.ScissorEnable = FALSE;
@@ -1030,7 +997,7 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed, Dx12GameListResou
 			           : Dx12ShimTransitionView(target, D3D12_RESOURCE_STATE_RENDER_TARGET)))
 				return false;
 		}
-		if (dsv && !(game ? !dsv->read_only_planes && game->TransitionView(dsv, D3D12_RESOURCE_STATE_DEPTH_WRITE)
+		if (dsv && !(game ? game->TransitionView(dsv, D3D12_RESOURCE_STATE_DEPTH_WRITE)
 		                 : Dx12ShimTransitionDepthStencil(dsv)))
 			return false;
 	}
@@ -1052,7 +1019,11 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed, Dx12GameListResou
 
 	list->OMSetRenderTargets(key.rtv_count, rtvs, FALSE, dsv ? &dsv->handle : NULL);
 	list->OMSetBlendFactor(state->blend_factor);
-	list->OMSetStencilRef(state->stencil_ref);
+	const auto *source = depth && depth->mInheritRef ? Dx12ScopeCommandList() : nullptr;
+	if (!source)
+		list->OMSetStencilRef(state->stencil_ref);
+	else if (!game)
+		list->OMSetStencilRef(source->mState.stencil_ref);
 	Dx12ShimSetViewports(list, *state, game ? &game->list->mState : nullptr);
 
 	// The values of D3D11_PRIMITIVE_TOPOLOGY are those of D3D12's

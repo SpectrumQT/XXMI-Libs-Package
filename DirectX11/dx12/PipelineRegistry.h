@@ -265,15 +265,26 @@ struct Dx12DrawFilter {
 	} conditions[8];
 };
 
+inline D3D12_DEPTH_STENCIL_DESC2 Dx12DefaultDepthStencil(bool enabled)
+{
+	D3D12_DEPTH_STENCIL_DESC2 desc{};
+	desc.DepthEnable = enabled;
+	desc.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+	desc.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+	desc.FrontFace = desc.BackFace = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+		D3D12_COMPARISON_FUNC_ALWAYS, D3D12_DEFAULT_STENCIL_READ_MASK, D3D12_DEFAULT_STENCIL_WRITE_MASK };
+	return desc;
+}
+
 struct Dx12DepthStencilAccess {
 	UINT tests = D3D12_CLEAR_FLAG_DEPTH;
 	UINT writes = D3D12_CLEAR_FLAG_DEPTH;
 	bool blocks_color = false;
 
-	static Dx12DepthStencilAccess From(const auto &desc)
+	static Dx12DepthStencilAccess From(const D3D12_DEPTH_STENCIL_DESC2 &desc)
 	{
 		Dx12DepthStencilAccess access = {0, 0};
-		access.blocks_color = desc.DepthEnable && (D3D12_COMPARISON_FUNC)desc.DepthFunc == D3D12_COMPARISON_FUNC_NEVER;
+		access.blocks_color = desc.DepthEnable && desc.DepthFunc == D3D12_COMPARISON_FUNC_NEVER;
 		if (desc.DepthEnable && !access.blocks_color) {
 			access.tests |= D3D12_CLEAR_FLAG_DEPTH;
 			if (desc.DepthWriteMask)
@@ -281,20 +292,16 @@ struct Dx12DepthStencilAccess {
 		}
 		if (desc.StencilEnable) {
 			access.tests |= D3D12_CLEAR_FLAG_STENCIL;
-			auto writes_stencil = [&](const decltype(desc.FrontFace) &face) {
-				if constexpr (requires { desc.StencilWriteMask; }) {
-					if (!desc.StencilWriteMask)
-						return false;
-				} else if (!face.StencilWriteMask)
+			auto writes_stencil = [&](const D3D12_DEPTH_STENCILOP_DESC1 &face) {
+				if (!face.StencilWriteMask)
 					return false;
-				const auto func = (D3D12_COMPARISON_FUNC)face.StencilFunc;
-				if (func != D3D12_COMPARISON_FUNC_ALWAYS && (D3D12_STENCIL_OP)face.StencilFailOp != D3D12_STENCIL_OP_KEEP)
+				if (face.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS && face.StencilFailOp != D3D12_STENCIL_OP_KEEP)
 					return true;
-				if (func == D3D12_COMPARISON_FUNC_NEVER)
+				if (face.StencilFunc == D3D12_COMPARISON_FUNC_NEVER)
 					return false;
-				const bool depth_can_fail = desc.DepthEnable && (D3D12_COMPARISON_FUNC)desc.DepthFunc != D3D12_COMPARISON_FUNC_ALWAYS;
-				return (depth_can_fail && (D3D12_STENCIL_OP)face.StencilDepthFailOp != D3D12_STENCIL_OP_KEEP)
-					|| (!access.blocks_color && (D3D12_STENCIL_OP)face.StencilPassOp != D3D12_STENCIL_OP_KEEP);
+				const bool depth_can_fail = desc.DepthEnable && desc.DepthFunc != D3D12_COMPARISON_FUNC_ALWAYS;
+				return (depth_can_fail && face.StencilDepthFailOp != D3D12_STENCIL_OP_KEEP)
+					|| (!access.blocks_color && face.StencilPassOp != D3D12_STENCIL_OP_KEEP);
 			};
 			if (writes_stencil(desc.FrontFace) || writes_stencil(desc.BackFace))
 				access.writes |= D3D12_CLEAR_FLAG_STENCIL;
@@ -316,7 +323,9 @@ struct Dx12PipelineInfo {
 	std::shared_ptr<const Dx12ShaderInfo> sources[DX12_STAGE_COUNT];
 	std::shared_ptr<ShaderRecovery::Queue> recovery;
 	const Dx12ShaderInfo *shaders[DX12_STAGE_COUNT];
-	Dx12DepthStencilAccess depth_stencil;
+	D3D12_DEPTH_STENCIL_DESC2 DepthStencil() const;
+	size_t depth_stencil_offset = SIZE_MAX;
+	bool default_depth_enabled = false;
 	UINT color_writes = 0xff;
 	UINT sample_mask = UINT_MAX;
 	size_t blend_offset = 0;
@@ -373,6 +382,8 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 	const std::shared_ptr<ShaderRecovery::Queue> &recovery);
 
 const Dx12PipelineInfo* Dx12FindPipeline(ID3D12PipelineState *pipeline);
+HRESULT Dx12CreateShimPipeline(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
+	const D3D12_DEPTH_STENCIL_DESC2 &depth, ID3D12PipelineState **pipeline);
 // What a pipeline of the game is made again with. Where nothing is given the
 // game's is kept.
 struct Dx12VariantTargets {
@@ -404,7 +415,7 @@ struct Dx12PipelineVariantDesc {
 	bool sample_mask_override;
 	UINT sample_mask;
 	bool depth_stencil_override;
-	D3D12_DEPTH_STENCIL_DESC depth_stencil;
+	D3D12_DEPTH_STENCIL_DESC2 depth_stencil;
 	// No note in dx12_report.txt if it cannot be made
 	bool quiet;
 };

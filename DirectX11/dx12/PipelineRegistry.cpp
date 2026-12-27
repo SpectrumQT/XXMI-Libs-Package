@@ -1543,7 +1543,6 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_
 	info->shaders[DX12_STAGE_GS] = shader_info(*info, DX12_STAGE_GS, &desc->GS);
 	info->shaders[DX12_STAGE_HS] = shader_info(*info, DX12_STAGE_HS, &desc->HS);
 	info->shaders[DX12_STAGE_DS] = shader_info(*info, DX12_STAGE_DS, &desc->DS);
-	info->depth_stencil = Dx12DepthStencilAccess::From(desc->DepthStencilState);
 	info->color_writes = Dx12ColorWriteMask(desc->BlendState);
 	info->blend_offset = offsetof(D3D12_GRAPHICS_PIPELINE_STATE_DESC, BlendState);
 	info->sample_mask = desc->SampleMask;
@@ -1594,8 +1593,7 @@ static void append_stream_subobject(std::vector<BYTE> *stream, D3D12_PIPELINE_ST
 	stream->insert(stream->end(), bytes, bytes + sizeof(subobject));
 }
 
-template <class T>
-static void patch_depth_stencil_core(T *dst, const D3D12_DEPTH_STENCIL_DESC &src)
+static void copy_depth_stencil(auto *dst, const auto &src)
 {
 	dst->DepthEnable = src.DepthEnable;
 	dst->DepthWriteMask = src.DepthWriteMask;
@@ -1609,22 +1607,60 @@ static void patch_depth_stencil_core(T *dst, const D3D12_DEPTH_STENCIL_DESC &src
 	dst->BackFace.StencilDepthFailOp = src.BackFace.StencilDepthFailOp;
 	dst->BackFace.StencilPassOp = src.BackFace.StencilPassOp;
 	dst->BackFace.StencilFunc = src.BackFace.StencilFunc;
+	if constexpr (requires { src.StencilReadMask; }) {
+		dst->FrontFace.StencilReadMask = dst->BackFace.StencilReadMask = src.StencilReadMask;
+		dst->FrontFace.StencilWriteMask = dst->BackFace.StencilWriteMask = src.StencilWriteMask;
+	} else {
+		dst->StencilReadMask = src.FrontFace.StencilReadMask;
+		dst->StencilWriteMask = src.FrontFace.StencilWriteMask;
+	}
+	if constexpr (requires { dst->DepthBoundsTestEnable = src.DepthBoundsTestEnable; })
+		dst->DepthBoundsTestEnable = src.DepthBoundsTestEnable;
 }
 
-static void patch_depth_stencil_state(D3D12_DEPTH_STENCIL_DESC1 *dst, const D3D12_DEPTH_STENCIL_DESC &src)
+HRESULT Dx12CreateShimPipeline(ID3D12Device *device, D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
+	const D3D12_DEPTH_STENCIL_DESC2 &depth, ID3D12PipelineState **pipeline)
 {
-	patch_depth_stencil_core(dst, src);
-	dst->StencilReadMask = src.StencilReadMask;
-	dst->StencilWriteMask = src.StencilWriteMask;
-}
+	const bool separate_masks = depth.FrontFace.StencilReadMask != depth.BackFace.StencilReadMask
+		|| depth.FrontFace.StencilWriteMask != depth.BackFace.StencilWriteMask;
+	if (!separate_masks && !depth.DepthBoundsTestEnable) {
+		copy_depth_stencil(&desc.DepthStencilState, depth);
+		return device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(pipeline));
+	}
 
-static void patch_depth_stencil_state(D3D12_DEPTH_STENCIL_DESC2 *dst, const D3D12_DEPTH_STENCIL_DESC &src)
-{
-	patch_depth_stencil_core(dst, src);
-	dst->FrontFace.StencilReadMask = src.StencilReadMask;
-	dst->FrontFace.StencilWriteMask = src.StencilWriteMask;
-	dst->BackFace.StencilReadMask = src.StencilReadMask;
-	dst->BackFace.StencilWriteMask = src.StencilWriteMask;
+	Microsoft::WRL::ComPtr<ID3D12Device2> device2;
+	HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&device2));
+	if (FAILED(hr))
+		return hr;
+	std::vector<BYTE> stream;
+	stream.reserve(sizeof(desc) + sizeof(depth));
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, desc.pRootSignature);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, desc.VS);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, desc.PS);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, desc.GS);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, desc.HS);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, desc.DS);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, desc.BlendState);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, desc.SampleMask);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, desc.RasterizerState);
+	if (separate_masks) {
+		append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2, depth);
+	} else {
+		D3D12_DEPTH_STENCIL_DESC1 depth1{};
+		copy_depth_stencil(&depth1, depth);
+		append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depth1);
+	}
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, desc.InputLayout);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, desc.IBStripCutValue);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, desc.PrimitiveTopologyType);
+	D3D12_RT_FORMAT_ARRAY colors{};
+	colors.NumRenderTargets = desc.NumRenderTargets;
+	memcpy(colors.RTFormats, desc.RTVFormats, sizeof(colors.RTFormats));
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, colors);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, desc.DSVFormat);
+	append_stream_subobject(&stream, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, desc.SampleDesc);
+	D3D12_PIPELINE_STATE_STREAM_DESC data{stream.size(), stream.data()};
+	return device2->CreatePipelineState(&data, IID_PPV_ARGS(pipeline));
 }
 
 // Where the value is in the subobjects that have a pointer in them. Values
@@ -1641,6 +1677,25 @@ template <class T>
 static const T* stream_value(const BYTE *subobject)
 {
 	return &reinterpret_cast<const StreamSubobject<T>*>(subobject)->value;
+}
+
+D3D12_DEPTH_STENCIL_DESC2 Dx12PipelineInfo::DepthStencil() const
+{
+	D3D12_DEPTH_STENCIL_DESC2 desc{};
+	if (!creation_stream && !creation.empty()) {
+		copy_depth_stencil(&desc, reinterpret_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(creation.data())->DepthStencilState);
+	} else if (depth_stencil_offset < creation.size()) {
+		const auto *part = creation.data() + depth_stencil_offset;
+		const auto type = *reinterpret_cast<const D3D12_PIPELINE_STATE_SUBOBJECT_TYPE*>(part);
+		if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
+			return *stream_value<D3D12_DEPTH_STENCIL_DESC2>(part);
+		if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
+			copy_depth_stencil(&desc, *stream_value<D3D12_DEPTH_STENCIL_DESC1>(part));
+		else
+			copy_depth_stencil(&desc, *stream_value<D3D12_DEPTH_STENCIL_DESC>(part));
+	} else
+		return Dx12DefaultDepthStencil(default_depth_enabled);
+	return desc;
 }
 
 // 0 for a subobject this code does not know
@@ -1766,12 +1821,12 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 			info->color_writes = Dx12ColorWriteMask(*stream_value<D3D12_BLEND_DESC>(stream + pos));
 		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK)
 			info->sample_mask = *stream_value<UINT>(stream + pos);
-		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL)
-			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC>(stream + pos));
-		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
-			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC1>(stream + pos));
-		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
-			info->depth_stencil = Dx12DepthStencilAccess::From(*stream_value<D3D12_DEPTH_STENCIL_DESC2>(stream + pos));
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT)
+			info->default_depth_enabled = *stream_value<DXGI_FORMAT>(stream + pos) != DXGI_FORMAT_UNKNOWN;
+		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL
+		        || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1
+		        || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
+			info->depth_stencil_offset = pos;
 		pos += size;
 	}
 	info->stream_bytes = (UINT)desc->SizeInBytes;
@@ -1873,9 +1928,11 @@ static UINT64 variant_key(const Dx12PipelineVariantDesc *variant)
 	key = key * 0x9e3779b97f4a7c15ull ^ (UINT64)variant->depth_stencil_override;
 	if (variant->depth_stencil_override) {
 		const auto &depth = variant->depth_stencil;
-		key = fnv_64_buf(&depth, offsetof(D3D12_DEPTH_STENCIL_DESC, StencilWriteMask) + sizeof(UINT8), key);
-		key = fnv_64_buf(&depth.FrontFace, sizeof(depth.FrontFace), key);
-		key = fnv_64_buf(&depth.BackFace, sizeof(depth.BackFace), key);
+		key = fnv_64_buf(&depth, offsetof(D3D12_DEPTH_STENCIL_DESC2, FrontFace), key);
+		constexpr auto face_size = offsetof(D3D12_DEPTH_STENCILOP_DESC1, StencilWriteMask) + sizeof(UINT8);
+		key = fnv_64_buf(&depth.FrontFace, face_size, key);
+		key = fnv_64_buf(&depth.BackFace, face_size, key);
+		key = fnv_64_buf(&depth.DepthBoundsTestEnable, sizeof(BOOL), key);
 	}
 	return key;
 }
@@ -2104,7 +2161,7 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 		if (variant->sample_mask_override)
 			desc->SampleMask = variant->sample_mask;
 		if (variant->depth_stencil_override)
-			desc->DepthStencilState = variant->depth_stencil;
+			copy_depth_stencil(&desc->DepthStencilState, variant->depth_stencil);
 		if (variant->topology) {
 			desc->PrimitiveTopologyType = variant->topology;
 			desc->IBStripCutValue = variant->strip_cut;
@@ -2184,17 +2241,15 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK && variant->sample_mask_override) {
 				*stream_value<UINT>(subobject) = variant->sample_mask;
 				sample_mask_patched = true;
-			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL && variant->depth_stencil_override) {
-				*stream_value<D3D12_DEPTH_STENCIL_DESC>(subobject) = variant->depth_stencil;
-				depth_stencil_patched = true;
-			} else if ((type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1
+			} else if ((type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL
+			        || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1
 			        || type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2) && variant->depth_stencil_override) {
-				// These versions add fields D3D11 has no equivalent for. Keep those
-				// game-specific fields and replace only the state D3D11 exposes.
-				if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
-					patch_depth_stencil_state(stream_value<D3D12_DEPTH_STENCIL_DESC1>(subobject), variant->depth_stencil);
+				if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2)
+					*stream_value<D3D12_DEPTH_STENCIL_DESC2>(subobject) = variant->depth_stencil;
+				else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1)
+					copy_depth_stencil(stream_value<D3D12_DEPTH_STENCIL_DESC1>(subobject), variant->depth_stencil);
 				else
-					patch_depth_stencil_state(stream_value<D3D12_DEPTH_STENCIL_DESC2>(subobject), variant->depth_stencil);
+					copy_depth_stencil(stream_value<D3D12_DEPTH_STENCIL_DESC>(subobject), variant->depth_stencil);
 				depth_stencil_patched = true;
 			} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) {
 				*(D3D12_CACHED_PIPELINE_STATE*)value = {};
@@ -2214,8 +2269,11 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, variant->blend);
 		if (!failed && variant->sample_mask_override && !sample_mask_patched)
 			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, variant->sample_mask);
-		if (!failed && variant->depth_stencil_override && !depth_stencil_patched)
-			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, variant->depth_stencil);
+		if (!failed && variant->depth_stencil_override && !depth_stencil_patched) {
+			D3D12_DEPTH_STENCIL_DESC depth{};
+			copy_depth_stencil(&depth, variant->depth_stencil);
+			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, depth);
+		}
 		if (!failed && variant->topology && !topology_patched)
 			append_stream_subobject(&creation, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, variant->topology);
 		if (!failed && variant->strip_cut && !strip_cut_patched)

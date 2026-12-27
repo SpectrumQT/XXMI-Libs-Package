@@ -27,11 +27,23 @@
 // include Hacker*.h, which includes Globals.h, which includes us):
 class HackerDevice;
 class HackerContext;
+class IndexedIniParam;
 enum class FrameAnalysisOptions;
 class ResourceCopyTarget;
 class ResourceFilterTarget;
 struct ResolvedResource;
 class SlotCache;
+
+// Adds consistent "3DMigoto" prefix to frame analysis log with appropriate
+// level of indentation for the current recursion level. Using a
+// macro instead of a function for this to concatenate static strings:
+#define COMMAND_LIST_LOG(state, fmt, ...) \
+	do { \
+		(state)->mHackerContext->FrameAnalysisLog("3DMigoto%*s " fmt, state->recursion + state->extra_indent, "", __VA_ARGS__); \
+	} while (0)
+
+std::string log_float(float value);
+bool is_operator_char(wchar_t c);
 
 struct InputLayoutElementOverride {
 	struct Match {
@@ -66,6 +78,9 @@ public:
 	DrawCallInfo *call_info;
 	bool post;
 	bool aborted;
+
+	// IniParam assignments use this to detect failed reads in nested expressions.
+	unsigned invalid_ini_param_reads;
 
 	bool scissor_valid;
 	D3D11_RECT scissor_rects[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
@@ -1259,8 +1274,9 @@ public:
 	// expression is out of range:
 	unsigned ResolveSlot(CommandListState *state);
 	// Range bounds for this draw; false (with a warning) if invalid. Pool
-	// bounds may be negative or past the end, they wrap like PoolFoo[-1]:
-	bool ResolveRange(CommandListState *state, int *first, unsigned *count);
+	// bounds may be negative or past the end, they wrap like PoolFoo[-1].
+	// exact_bounds also rejects infinity and magnitudes of 2^24 or more:
+	bool ResolveRange(CommandListState *state, int *first, unsigned *count, bool exact_bounds = false);
 	// Pool size or slot count, whichever bounds this target's range:
 	unsigned RangeLimit();
 
@@ -1986,6 +2002,7 @@ public:
 	// For INI_PARAM type:
 	float DirectX::XMFLOAT4::*param_component;
 	int param_idx;
+	std::shared_ptr<IndexedIniParam> indexed_ini_param;
 
 	// For VARIABLE type:
 	float *var_ftarget;
@@ -2010,6 +2027,7 @@ public:
 
 	bool parse_float(std::wstring_view operand, const wstring* ini_namespace, CommandListScope* scope, size_t& out_length);
 	bool parse_ini_param(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	size_t parse_indexed_ini_param(std::wstring_view operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_variable(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_slot(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_target(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
@@ -2045,6 +2063,9 @@ public:
 	std::shared_ptr<CommandListEvaluatable> evaluatable;
 
 	bool parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope);
+	// Compound assignment: the expression "target op (rhs)",
+	// e.g. "$x + (1)" for "$x += 1", built from the tokens of both sides.
+	bool parse_compound(const wstring *target, const wstring *op, const wstring *rhs, const wstring *ini_namespace, CommandListScope *scope);
 	float evaluate(CommandListState *state, HackerDevice *device=NULL);
 	bool static_evaluate(float *ret, HackerDevice *device=NULL, bool evaluate_variables=false);
 	bool optimise(HackerDevice *device);
@@ -2084,6 +2105,8 @@ public:
 class PoolVariableOperation : public AssignmentCommand {
 public:
 	ResourceCopyTarget dst;
+	// Set for a compound assignment to a dynamic index, where expression is only the right hand side:
+	std::shared_ptr<CommandListOperator> compound_operator;
 
 	void SetVariableValue(CommandListState* state, CommandListVariable* dst, float value);
 	void SetAllPoolVariables(CommandListState* state, float value);
@@ -2333,10 +2356,24 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 		CommandList *explicit_command_list,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);
+// "$x += 1" as handed to the assignment parser of its target:
+// the target "$x", the operator "+" and the line as written.
+struct CompoundAssignment {
+	wstring target;
+	wstring op;
+	wstring line;
+};
+// INVALID lines are already reported and must not reach the plain parsers.
+enum class CompoundAssignmentResult { NOT_COMPOUND, PARSED, INVALID };
+
 bool ParseCommandListIniParamOverride(const wchar_t *section,
 		const wchar_t *key, wstring *val, CommandList *command_list,
-		const wstring *ini_namespace);
+		const wstring *ini_namespace, const CompoundAssignment *compound = NULL);
 bool ParseCommandListVariableAssignment(const wchar_t *section,
+		const wchar_t *key, wstring *val, const wstring *raw_line,
+		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
+		const wstring *ini_namespace, const CompoundAssignment *compound = NULL);
+CompoundAssignmentResult ParseCommandListCompoundAssignment(const wchar_t *section,
 		const wchar_t *key, wstring *val, const wstring *raw_line,
 		CommandList *command_list, CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace);

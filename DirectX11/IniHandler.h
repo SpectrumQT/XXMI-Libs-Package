@@ -2,6 +2,9 @@
 
 #include <string_view>
 
+// Length of a leading "post " or "pre " command list keyword, or 0 if there is none.
+size_t TimingPrefixLength(std::wstring_view key, bool *post = nullptr);
+
 void FlagConfigReload(HackerDevice *device, void *private_data);
 void ToggleInput(HackerDevice *device, void *private_data);
 void LoadConfigFile();

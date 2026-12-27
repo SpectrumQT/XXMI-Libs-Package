@@ -3,6 +3,7 @@
 #include "lock.h"
 #include "ShaderStats.h"
 #include "ShaderRegex.h"
+#include "ShaderRecords.h"
 
 #include "CommandList.h"
 #include "CommandSimd.h"
@@ -2530,7 +2531,7 @@ bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandLis
 			    || !CommandListOnlyChecksTextureOverrides(&run->command_list_section->post_command_list, slots, depth + 1))
 				return false;
 		} else if (RunLinkedCommandList *linked = dynamic_cast<RunLinkedCommandList*>(cmd)) {
-			if (!linked->link || !CommandListOnlyChecksTextureOverrides(linked->link, slots, depth + 1))
+			if (linked->companion || !linked->link || !CommandListOnlyChecksTextureOverrides(linked->link, slots, depth + 1))
 				return false;
 		} else if (CheckTextureOverrideCommand *check = dynamic_cast<CheckTextureOverrideCommand*>(cmd)) {
 			if (!note_checked_slot(check, slots))
@@ -4583,7 +4584,8 @@ void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 		commands.insert(position, entry);
 	} else
 		commands.push_back(entry);
-	if (commands.size() == 1 && !entry->link->runtime_populated && !entry->link->material_scope() && entry->link->post == post)
+	if (commands.size() == 1 && !entry->companion && !entry->link->runtime_populated &&
+			!entry->link->material_scope() && entry->link->post == post)
 		program = entry->link->program;
 	else if (program || entry->link->program)
 		Compile();
@@ -4591,6 +4593,13 @@ void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 
 void RunLinkedCommandList::run(CommandListState *state)
 {
+	if (companion) {
+		UINT64 hashes[5];
+		state->mHackerContext->GetShaderHashes(hashes);
+		auto hash = hashes[companion->stage];
+		if (!hash || !ShaderRecords::Matches(hash, companion->selector))
+			return;
+	}
 	_RunCommandList(link, state, false);
 }
 
@@ -17048,7 +17057,7 @@ void CommandProgram::compile(CommandList &list, unsigned depth, unsigned nested)
 				compile_call(section.post_command_list, list.post, depth, nested);
 			continue;
 		}
-		if (auto *link = dynamic_cast<RunLinkedCommandList*>(cmd)) {
+		if (auto *link = dynamic_cast<RunLinkedCommandList*>(cmd); link && !link->companion) {
 			code.push_back({cmd, Op::Link, (uint32_t)calls.size()});
 			calls.push_back(link->link);
 			continue;
@@ -18361,7 +18370,7 @@ static bool is_frame_state_list(CommandList *list, unsigned depth, std::unordere
 			    || !is_frame_state_list(&section->post_command_list, depth + 1, checked, first_other))
 				return false;
 		} else if (auto linked = dynamic_cast<RunLinkedCommandList *>(command.get())) {
-			if (!is_frame_state_list(linked->link, depth + 1, checked, first_other))
+			if (linked->companion || !is_frame_state_list(linked->link, depth + 1, checked, first_other))
 				return false;
 		}
 	}
@@ -18654,7 +18663,10 @@ void PaletteBindings::Project(CommandListCommand *command, PaletteDeclaration::F
 		else
 			visit(&run->command_list_section->command_list, current);
 	} else if (auto *link = dynamic_cast<RunLinkedCommandList*>(command)) {
-		visit(link->link, current);
+		if (link->companion)
+			current = {};
+		else
+			visit(link->link, current);
 	} else if (auto *branch = dynamic_cast<IfCommand*>(command)) {
 		auto other = current;
 		const auto &test = branch->expression.evaluatable;

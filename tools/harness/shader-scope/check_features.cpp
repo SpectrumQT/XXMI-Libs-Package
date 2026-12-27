@@ -104,6 +104,20 @@ int wmain(int argc, wchar_t **argv) try
 		if (comparison.resources == original.resources)
 			incompatible += " comparison sampler" + suffix;
 		if (suffix != ".spirv") {
+			analyze(root / ("triangle" + suffix), Stage::Vertex, "triangleVS");
+			const auto red = fingerprint(analyze(root / ("channel-r" + suffix), Stage::Pixel, "channelPS"));
+			const auto green = fingerprint(analyze(root / ("channel-g" + suffix), Stage::Pixel, "channelPS"));
+			if (Compare(green, {&red, 1}, Mode::Family).accepted())
+				incompatible += " sampled channel" + suffix;
+			if (suffix == ".dxil") {
+				const auto xy = fingerprint(analyze(root / "blur-xy.dxil", Stage::Pixel, "blurPS"));
+				const auto yx = fingerprint(analyze(root / "blur-yx.dxil", Stage::Pixel, "blurPS"));
+				if (Compare(xy, {&yx, 1}, Mode::Strict).accepted())
+					incompatible += " sample coordinates";
+				const auto raw = analyze(root / "raw.dxil", Stage::Vertex, "fetchVS");
+				if (std::ranges::count(raw.resources, Kind::Raw, &Resource::kind) != 1)
+					throw std::runtime_error("missing raw vertex stream");
+			}
 			check_resource("msaa2", "msaa4", "msaaPS");
 			if (suffix == ".dxil")
 				for (auto name : {"counter", "ordered", "coherent"})

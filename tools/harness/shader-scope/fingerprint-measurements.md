@@ -22,8 +22,8 @@ Using 128 or 256 SimHash bits in place of the triple multiset and accepting
 up to one quarter of the bits differing gave 4 true and 2 false positives
 each before channel checks. The direct comparison retains multiplicity.
 The active mask distinguishes a declared but unused instance ID from one
-read by the shader. More general data flow analysis was deferred. Equal
-operation neighborhoods can hide different constants or operand choices.
+read by the shader. These measurements predate resource access checks.
+Equal operation neighborhoods can hide different constants or operand choices.
 
 | Format | Median analysis and summary per binary, microseconds | Token characters |
 | --- | ---: | ---: |
@@ -35,13 +35,38 @@ Local x64 Release, 100 warm in-memory iterations per binary, including
 feature extraction and sorting. Times exclude I/O, compilation and graphics
 device creation. These measurements do not predict load time in a game.
 
+## ZZMI D3D12 capture replay
+
+Four captures contained 305 distinct records and 6,186 draws with both
+VS and PS references, including mod draws. The replay used 17 original
+DXIL binaries to refresh selected records and retained the captured
+features for the rest. Each refreshed record had the original operation
+stream and input and output signatures.
+
+| Check | Before | After |
+| --- | ---: | ---: |
+| Eligible vertex shaders | 109/114 | 114/114 |
+| Eligible pixel shaders | 161/167 | 161/167 |
+| Draws with two eligible stages | 4,677 | 5,305 |
+| Draws per capture selected by a shared VS, then constrained by a PS | 27 | 2 |
+
+The five recovered vertex shaders each read a raw SRV. Four excluded
+pixel shaders had only two operations each. The other two exceeded
+the 4,096-operation limit with 4,374 and 5,108 operations.
+
+Five selected pixel shader pairs previously matched in Family mode, including two
+Strict matches. Re-extraction separated all five pairs in both directions.
+The paired rule retained both intended draws in each capture. These
+results measure selection on a single game build. They do not estimate
+precision or recall across updates.
+
 ## Version 1 policy
 
 - Accept VS and PS with known resources, typed interface masks and 5 to
   4096 normalized operations. Five covers the shortest reference and
   supplies three neighborhoods. The upper bound limits a reference to
   about 48 KiB of sorted counts and triple keys. The largest fixture has
-  60 operations. Larger real programs still need evaluation.
+  60 operations in the original synthetic set.
 - For same-format candidates require matching layout, semantics, active
   channels and buffer ranges, independent of binding numbers. Compare
   sorted multisets of operations and of FNV-1 keys for consecutive triples.
@@ -56,11 +81,19 @@ device creation. These measurements do not predict load time in a game.
   operation. Match the shared interface, sampling and resource shape.
   Strict also requires equal clamp presence. Cross-format equivalence
   of precise transforms and shader replacement compatibility are unproven.
+- For native matches, require equal DXIL constant buffer read counts and
+  equal resource access keys when the reference supplies one. DXBC records
+  texture swizzles and SPIR-V records direct component extractions. DXIL
+  tracks selected load components, constant buffer offsets and the first
+  two sample coordinates through input columns, floating-point constants
+  and binary operations. Untracked producers contribute zero. This is
+  partial data flow information and cannot establish semantic equivalence.
 - An individual token starts with `sfp1-` and uses lowercase hex for
   little-endian 32-bit words. The first word contains the stage byte,
   format byte and portable and clamp bits at positions 16 and 17.
-  The operation count, two 64-bit layout keys, operation words and low
-  32 bits of the FNV-1 checksum follow. The maximum length is 32829
+  Bit 18 indicates an optional 64-bit resource access key. The operation
+  count, two 64-bit layout keys, optional access key, operation words and
+  low 32 bits of the FNV-1 checksum follow. The maximum length is 32845
   characters. Parsing rejects truncation and unknown versions.
 - Extraction and summary cost O(n log n) including sorting, with O(n)
   temporary storage. Comparing two summaries takes O(n + m) time and

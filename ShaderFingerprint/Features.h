@@ -67,6 +67,7 @@ struct Features {
 	uint32_t discards = 0;
 	bool resources_known = true;
 	bool specialized = false;
+	uint64_t access = 0;
 	bool operator==(const Features &) const = default;
 };
 

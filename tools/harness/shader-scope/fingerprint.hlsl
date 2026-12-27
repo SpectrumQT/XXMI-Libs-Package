@@ -2,6 +2,16 @@ cbuffer Transform : register(b0) {
     float4 rows[32];
 }
 Texture2D image : register(t1);
+#ifdef RAW_VS
+ByteAddressBuffer stream : register(t0);
+float4 fetchVS(uint id : SV_VertexID) : SV_Position {
+    return asfloat(stream.Load4(id * 16)) * rows[0] + rows[1];
+}
+#endif
+
+float4 triangleVS(uint id : SV_VertexID) : SV_Position {
+    return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1);
+}
 #ifdef COMPARISON
 SamplerComparisonState linearSampler : register(s2);
 #else
@@ -77,6 +87,19 @@ float4 musicPS(float2 uv : TEXCOORD0) : SV_Target0 {
 }
 
 #ifndef COMPARISON
+#ifdef AXIS
+float4 blurPS(float2 uv : TEXCOORD0) : SV_Target {
+    float2 offset = rows[0].xy * float2(0.4, 1.25).AXIS;
+    return image.Sample(linearSampler, uv + offset) + image.Sample(linearSampler, uv - offset);
+}
+#endif
+#ifdef CHANNEL
+float4 channelPS(float2 uv : TEXCOORD0) : SV_Target {
+    float mask = image.Sample(linearSampler, uv).CHANNEL;
+    float v = saturate(mask * rows[0].x + rows[0].y);
+    return float4(v * rows[0].z, v * rows[0].w, v, 1);
+}
+#endif
 float4 effectPS(float2 uv : TEXCOORD0) : SV_Target0 {
     float4 glow = image.Sample(linearSampler, uv * 3.5);
     return lerp(glow, rows[1], step(0.998, glow.a));

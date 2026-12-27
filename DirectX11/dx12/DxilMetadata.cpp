@@ -1,4 +1,5 @@
 #include "DxilMetadata.h"
+#include "../../ShaderFingerprint/Fnv.h"
 
 #include <algorithm>
 #include <map>
@@ -32,11 +33,11 @@ const unsigned TYPE_COUNT = 1, TYPE_VOID = 2, TYPE_NAME = 19, TYPE_FUNCTION = 21
 const unsigned VST_CODE_ENTRY = 1;
 const unsigned BLOCKINFO_SETBID = 1;
 const unsigned MODULE_VERSION = 1, MODULE_GLOBALVAR = 7, MODULE_FUNCTION = 8, MODULE_ALIAS = 9;
-const unsigned CST_SETTYPE = 1, CST_NULL = 2, CST_INTEGER = 4, CST_AGGREGATE = 7, CST_CAST = 11, CAST_BITCAST = 11;
+const unsigned CST_SETTYPE = 1, CST_NULL = 2, CST_INTEGER = 4, CST_FLOAT = 6, CST_AGGREGATE = 7, CST_CAST = 11, CAST_BITCAST = 11;
 const unsigned CST_GEP = 12, CST_INBOUNDS_GEP = 20;
 const unsigned METADATA_STRING = 1, METADATA_VALUE = 2, METADATA_NODE = 3, METADATA_NAME = 4, METADATA_DISTINCT_NODE = 5,
 	METADATA_KIND = 6, METADATA_NAMED_NODE = 10;
-const UINT DXIL_STRUCTURED_BUFFER = 12, DXIL_ACCELERATION_STRUCTURE = 16;
+const UINT DXIL_RAW_BUFFER = 11, DXIL_STRUCTURED_BUFFER = 12, DXIL_ACCELERATION_STRUCTURE = 16;
 const UINT DXIL_ELEMENT_TYPE_TAG = 0, DXIL_ELEMENT_STRIDE_TAG = 1;
 const UINT DXIL_SEMANTIC_VERTEX_ID = 1, DXIL_SEMANTIC_TARGET = 16;
 const UINT DXIL_CREATE_HANDLE = 57, DXIL_TRACE_RAY = 157, DXIL_ALLOCATE_RAY_QUERY = 178, DXIL_TRACE_RAY_INLINE = 179,
@@ -461,8 +462,32 @@ struct PrimitiveAccess {
 	}
 };
 
+struct FingerprintOperations {
+	std::vector<uint32_t> &instructions;
+	// SSA IDs are local to the bitcode. Only mix the expressions feeding resource reads.
+	std::vector<uint64_t> sources;
+	uint64_t access = 0;
+
+	uint64_t source(UINT64 result, UINT64 delta) const
+	{
+		return delta && delta <= result && result - delta < sources.size() ? sources[result - delta] : 0;
+	}
+
+	void define(UINT64 id, UINT64 op, UINT64 a, UINT64 b = 0)
+	{
+		const UINT64 expression[] = {op, a, b};
+		sources.resize(id + 1);
+		sources[id] = fnv_64_buf(expression, sizeof(expression));
+	}
+
+	void read(UINT64 result)
+	{
+		access = fnv_64_buf(&sources[result], sizeof(uint64_t), access);
+	}
+};
+
 struct RayCalls {
-	std::vector<uint32_t> *operations = nullptr;
+	FingerprintOperations *operations = nullptr;
 	SkinAccess *skin = nullptr;
 	struct Section {
 		UINT64 pos, end;
@@ -730,6 +755,8 @@ struct Reader {
 	{
 		if (ops[0] == CST_SETTYPE)
 			return;
+		if (rays && rays->operations && ops[0] == CST_FLOAT && ops.size() == 2)
+			rays->operations->define(values.size(), CST_FLOAT, ops[1]);
 		if (rays && ops[0] == CST_AGGREGATE && ops.size() == 5)
 			rays->aggregates[values.size()] = {ops[1], ops[2], ops[3], ops[4]};
 		if (rays && rays->library && rays->library->mesh) {
@@ -773,14 +800,23 @@ struct Reader {
 	{
 		auto &scan = *rays;
 		const UINT64 result = values.size() + scan.results;
-		if (scan.operations && ops[0] != 34 && ops[0] != 33 && ops[0] != 35) {
+		if (auto *fp = scan.operations; fp && ops[0] != 34 && ops[0] != 33 && ops[0] != 35) {
+			// LLVM EXTRACTVAL uses a relative aggregate ID followed by literal indices.
+			if (ops[0] == 26 && ops.size() == 3 && ops[2] < 4) {
+				if (auto producer = fp->source(result, ops[1])) {
+					fp->define(result, 26, producer, ops[2]);
+					fp->read(result);
+				}
+			}
 			if (ops[0] == 2) {
 				if (ops.size() < 4 || ops.size() > 5 || ops[3] > 255 || (ops.size() == 5 && ops[4] > 0xffff))
 					return false;
 				const auto flags = ops.size() == 5 ? UINT(ops[4]) : 0;
-				scan.operations->push_back(UINT(256 + ops[3]) | (flags << 16));
+				const UINT op = UINT(256 + ops[3]) | (flags << 16);
+				fp->instructions.push_back(op);
+				fp->define(result, op, fp->source(result, ops[1]), fp->source(result, ops[2]));
 			} else
-				scan.operations->push_back(UINT(ops[0]));
+				fp->instructions.push_back(UINT(ops[0]));
 		}
 		if (scan.library && scan.library->access) {
 			const size_t operand = ops[0] == 43 ? 4 : 2;
@@ -816,13 +852,27 @@ struct Reader {
 			return false;
 		if (sig->second.result != scan.void_type)
 			++scan.results;
-		if (scan.operations) {
+		if (auto *fp = scan.operations) {
 			if (!scan.intrinsics.contains(fn->first) || args.empty() || !args.front() || args.front() > result)
 				return false;
 			auto op = constant(result - args.front());
 			if (!op || *op > 0xffff)
 				return false;
-			scan.operations->push_back(512 + *op);
+			const UINT code = 512 + *op;
+			fp->instructions.push_back(code);
+			auto literal = [&](size_t i) {
+				return args[i] <= result ? constant(result - args[i]).value_or(UINT_MAX) : UINT_MAX;
+			};
+			if (*op == 4 && args.size() >= 4)
+				fp->define(result, code, literal(1), literal(3));
+			else if ((*op == 58 || *op == 59) && args.size() >= 3) {
+				fp->define(result, code, literal(2));
+				fp->read(result);
+			} else if (*op >= 60 && *op <= 65 && args.size() >= 5) {
+				fp->define(result, code, fp->source(result, args[3]), fp->source(result, args[4]));
+				fp->read(result);
+			} else if (*op == 66 || *op == 68 || *op == 139)
+				fp->define(result, code, 0);
 			return true;
 		}
 		if (!scan.intrinsics.contains(fn->first)) {
@@ -1315,13 +1365,17 @@ static bool read_module(std::span<const BYTE> data, Reader &reader)
 	return reader.block(~0u, 2, 0);
 }
 
-bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations)
+bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access)
 {
 	RayCalls calls;
-	calls.operations = &operations;
+	FingerprintOperations fingerprint{operations};
+	calls.operations = &fingerprint;
 	Reader reader = {};
 	reader.rays = &calls;
-	return read_module(program, reader) && reader.read_entry();
+	if (!read_module(program, reader) || !reader.read_entry())
+		return false;
+	access = fingerprint.access;
+	return true;
 }
 
 std::optional<DxilRayLibrary> Dx12ReadRayLibrary(std::span<const BYTE> program, bool mesh)
@@ -1506,6 +1560,10 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 				continue;
 			}
 			const MetadataEntry *tags = buffer->operands.size() > tag_list ? reader.node(buffer->operands[tag_list]) : nullptr;
+			if (!i && kind == DXIL_RAW_BUFFER && binding.count == 1) {
+				found.raw_srvs.push_back({binding.space, binding.reg});
+				continue;
+			}
 			if (kind != DXIL_STRUCTURED_BUFFER) {
 				if (reader.inline_query && !i && kind == DXIL_ACCELERATION_STRUCTURE && binding.count && binding.count != UINT_MAX &&
 						binding.reg <= UINT_MAX - (binding.count - 1)) {

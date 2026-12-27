@@ -1,4 +1,5 @@
 #include "Features.h"
+#include "Fnv.h"
 #include "Container.h"
 #include "../DirectX11/ByteCodeReader.h"
 #include "../DirectX11/dx12/DxilMetadata.h"
@@ -66,6 +67,7 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 		operations.early_depth_stencil || !read_interpolation(features, [&](auto reg) { return operations.interpolation[reg]; }))
 		return false;
 	features.operations = std::move(operations.instructions);
+	features.access = operations.access;
 	add_coverage_inputs(features, operations.coverage, operations.inner_coverage);
 	features.resources_known = operations.resources_known;
 	features.discards = bindings.discard_count;
@@ -103,9 +105,11 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	bool fixed;
 	if (!Dx12ReadDxilResources(program, &bindings, &fixed) || bindings.early_depth_stencil ||
 		!read_interpolation(features, [&](auto reg) { return bindings.input_rows[reg].interpolation; }) ||
-		!Dx12ReadDxilOperations(program, features.operations))
+		!Dx12ReadDxilOperations(program, features.operations, features.access))
 		return false;
 	features.resources_known = fixed && bindings.complete;
+	for (auto raw : bindings.raw_srvs)
+		features.resources.push_back({Kind::Raw, Dimension::Buffer, raw.space, raw.reg});
 	for (auto &cb : bindings.cbuffers) {
 		features.resources_known &= cb.count == 1;
 		features.resources.push_back({Kind::Constants, Dimension::None, cb.space, cb.reg, cb.bytes});
@@ -277,6 +281,7 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	if (!root || function)
 		return {};
 	std::vector<uint32_t> pending{root};
+	std::unordered_set<uint32_t> sampled;
 	for (size_t i = 0; i < pending.size(); ++i) {
 		if (!selected.functions.insert(pending[i]).second)
 			continue;
@@ -293,6 +298,12 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			}
 			if (op == 8 || op == 317) // OpLine, OpNoLine
 				continue;
+			if (op >= 87 && op <= 98 && instruction.size() >= 3)
+				sampled.insert(instruction[2]);
+			if (op == 81 && instruction.size() == 5 && sampled.contains(instruction[3])) {
+				const uint32_t read[] = {op, instruction[4]};
+				features.access = fnv_64_buf(read, sizeof(read), features.access);
+			}
 			if (op == 12) { // OpExtInst
 				if (!glsl || instruction.size() < 5 || instruction[3] != glsl || instruction[4] > 0xffff)
 					return {};

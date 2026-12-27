@@ -73,6 +73,7 @@ run = CommandListMap
 | Key | Meaning |
 | --- | --- |
 | `match_fingerprint` | Required. Up to 64 individual references of one stage, or one generated Family token. Duplicate individual tokens count once. |
+| `match_vs_fingerprint`, `match_ps_fingerprint` | Optional in `FingerprintOverride`. Require one token for the other stage on the same draw. Both stages use the same `match_mode`. |
 | `match_mode` | `strict` by default. `family` allows more instruction changes. Both apply automatically. |
 | `hash`, `hash_dx12`, `hash_vulkan` | Optional exact alternative for the active API. A valid fingerprint selector and supported original are still required. |
 | `match_outputs` | Require the listed pixel outputs `o0` through `o7` with exact channel masks. Additional outputs are allowed by this constraint. |
@@ -85,6 +86,26 @@ A section matching both paths runs once. Separate matching sections can
 all contribute commands. Existing hash and pattern callbacks retain their
 order. Fingerprint overrides append Strict before Family. Moving a command
 into a hybrid section avoids duplicating it in a separate hash section.
+
+### Match a vertex and pixel shader together
+
+If a vertex shader is shared by several passes, select the pixel shader
+that identifies the intended pass on the same draw in `shader-draws.tsv`.
+
+```ini
+[FingerprintOverrideBlur]
+match_fingerprint = <vertex-token>
+match_ps_fingerprint = <horizontal-blur-pixel-token>
+handling = skip
+```
+
+For a pixel shader reference, use `match_vs_fingerprint` instead. The
+additional condition applies to pre and post commands, including when
+the primary shader matches by hash. A missing or ambiguous partner
+prevents execution. The other layout constraints apply to the primary
+shader. Use one individual token or, in Family mode, one Family token
+for the partner. Paired conditions cannot set `filter_index` or be used
+in `FingerprintFix` or `FingerprintRegex` sections.
 
 ## Gate a pattern
 
@@ -209,6 +230,17 @@ before using older SPIR-V references for native matching.
 SPIR-V vertex references include position, point size, clip distances and
 cull distances, whether declared separately or in a built-in block. Recapture
 older SPIR-V references that omitted built-in outputs before using these rules.
+
+DXIL supports single read-only raw buffer bindings (`ByteAddressBuffer`).
+Raw buffer arrays and writable raw buffers prevent automatic selection.
+
+Native matches check texture swizzles in DXBC, direct sample component
+extractions in SPIR-V and selected resource reads in DXIL when the
+reference contains that information. DXIL also requires equal constant
+buffer read counts. Changing offsets or sample coordinate calculations
+can require another reference even in Family mode. Older tokens remain
+readable. Recapture both shaders and regenerate Family tokens to use the
+additional checks. Older runtimes reject tokens carrying the extra data.
 
 Native references take precedence for their format. Strict requires equal
 instruction counts by operation and at least 90% overlap of consecutive

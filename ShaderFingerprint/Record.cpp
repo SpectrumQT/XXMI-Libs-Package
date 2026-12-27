@@ -96,6 +96,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Record, id, hash, entry, features)
 std::string Encode(const Record &record)
 {
 	nlohmann::json document = record;
+	if (record.features.access)
+		document["features"]["access"] = record.features.access;
 	document["version"] = 1;
 	return document.dump();
 }
@@ -110,6 +112,7 @@ std::optional<Record> Decode(std::string_view text)
 			return {};
 		auto record = document.get<Record>();
 		auto &f = record.features;
+		f.access = document.at("features").value("access", uint64_t{});
 		if (!record.id || f.format > Format::SPIRV || f.stage > Stage::Compute ||
 			(f.format == Format::SPIRV) != !record.entry.empty() || record.entry.contains('\0') ||
 			f.operations.empty() || f.discards > f.operations.size() || f.samples > f.operations.size())

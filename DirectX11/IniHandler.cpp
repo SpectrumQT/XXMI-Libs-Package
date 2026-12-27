@@ -2829,10 +2829,12 @@ bool IniDx12HashesProvisional()
 
 static constexpr const wchar_t *FingerprintKeys[] = {
 	L"hash", L"hash_dx12", L"hash_vulkan", L"match_mode", L"match_fingerprint",
-	L"match_outputs", L"match_resources", L"match_cb_bytes", L"match_cb_used", L"filter_index", nullptr
+	L"match_outputs", L"match_resources", L"match_cb_bytes", L"match_cb_used", L"filter_index",
+	L"match_vs_fingerprint", L"match_ps_fingerprint", nullptr
 };
 
-static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const wchar_t *id, const IniSection &section)
+static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const wchar_t *id, const IniSection &section,
+	std::optional<ShaderFingerprint::Selector> *companion = nullptr)
 {
 	IniSectionSet seen;
 	for (const auto &line : section.kv_vec) {
@@ -2873,12 +2875,26 @@ static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const
 		if (G->extended_rendering && !dx12_shim && !vk_mods_active && _wcsicmp(key, L"hash"))
 			dx12_hashes_provisional = true;
 	}
-	return ShaderFingerprint::ParseSelector(tokens, value(L"match_mode", "strict"), value(L"match_outputs"),
+	const auto mode = value(L"match_mode", "strict");
+	auto primary = ShaderFingerprint::ParseSelector(tokens, mode, value(L"match_outputs"),
 		value(L"match_resources"), value(L"match_cb_bytes"), value(L"match_cb_used"), hash);
+	const bool vs = seen.contains(L"match_vs_fingerprint");
+	const bool ps = seen.contains(L"match_ps_fingerprint");
+	if (vs || ps) {
+		if (!primary || !companion || (vs && ps) || seen.contains(L"filter_index"))
+			return {};
+		const auto stage = vs ? ShaderFingerprint::Stage::Vertex : ShaderFingerprint::Stage::Pixel;
+		const auto token = value(vs ? L"match_vs_fingerprint" : L"match_ps_fingerprint");
+		*companion = ShaderFingerprint::ParseSelector({&token, 1}, mode, {}, {}, {}, {}, {});
+		if (!*companion || (*companion)->references.front().stage != stage || primary->references.front().stage == stage)
+			return {};
+	}
+	return primary;
 }
 
 struct FingerprintCallback {
 	ShaderFingerprint::Mode mode;
+	std::optional<RunLinkedCommandList::Companion> companion;
 	float filter;
 	CommandList pre, post;
 	std::shared_ptr<RunLinkedCommandList> pre_link, post_link;
@@ -2936,12 +2952,17 @@ static void ParseFingerprintSections(std::vector<ShaderFingerprint::Selector> pa
 	for (auto i = ini_sections.lower_bound(prefix); i != end; ++i) {
 		IniSectionScope scope(*i);
 		auto id = i->first.c_str();
-		auto selector = ParseFingerprintSelector(id, i->second);
+		std::optional<ShaderFingerprint::Selector> companion;
+		auto selector = ParseFingerprintSelector(id, i->second, &companion);
 		if (!selector) {
 			IniWarningW(L"Invalid or unsupported fingerprint selector in [%ls]\n", id);
 			continue;
 		}
 		auto &callback = fingerprint_callbacks.emplace_back();
+		if (companion) {
+			callback.companion = RunLinkedCommandList::Companion{unsigned(companion->references.front().stage), patterns.size()};
+			patterns.push_back(std::move(*companion));
+		}
 		callback.mode = selector->mode;
 		callback.filter = GetIniFloat(id, L"filter_index", FLT_MAX, nullptr);
 		ParseCommandList(id, &callback.pre, &callback.post, FingerprintKeys);
@@ -3062,11 +3083,13 @@ void ShaderRecords::LinkCommands()
 			target.post_command_list.ini_section = target.command_list.ini_section;
 			target.post_command_list.post = true;
 		}
-		auto append = [](CommandList &list, CommandList &source, std::shared_ptr<RunLinkedCommandList> &link) {
+		auto append = [](CommandList &list, CommandList &source, std::shared_ptr<RunLinkedCommandList> &link,
+				const std::optional<RunLinkedCommandList::Companion> &companion) {
 			if (!link) {
 				if (source.noop())
 					return;
 				link = std::make_shared<RunLinkedCommandList>(&source, Source::FingerprintOverride);
+				link->companion = companion;
 				link->ini_line = L"[" + source.ini_section + L"] run = linked command list";
 			}
 			list.AppendLink(link);
@@ -3079,8 +3102,8 @@ void ShaderRecords::LinkCommands()
 				auto &callback = fingerprint_callbacks[id];
 				if (callback.mode != mode)
 					continue;
-				append(target.command_list, callback.pre, callback.pre_link);
-				append(target.post_command_list, callback.post, callback.post_link);
+				append(target.command_list, callback.pre, callback.pre_link, callback.companion);
+				append(target.post_command_list, callback.post, callback.post_link, callback.companion);
 				if (callback.filter != FLT_MAX) {
 					conflict |= filter != FLT_MAX && filter != callback.filter;
 					filter = callback.filter;

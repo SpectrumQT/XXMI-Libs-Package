@@ -12,6 +12,8 @@ struct Fingerprint {
 	Stage stage;
 	bool portable, clamp;
 	uint64_t layout, native;
+	uint64_t access = 0;
+	uint32_t constant_reads = 0;
 	std::vector<uint32_t> distribution;
 	std::vector<uint64_t> triples;
 };
@@ -24,7 +26,7 @@ struct Result {
 };
 
 constexpr size_t MaxInstructions = 4096;
-constexpr size_t MaxTokenChars = 5 + (7 + MaxInstructions) * 8;
+constexpr size_t MaxTokenChars = 5 + (9 + MaxInstructions) * 8;
 std::optional<Fingerprint> Summarize(const Features &features);
 std::string Token(const Features &features);
 std::optional<Fingerprint> ParseToken(std::string_view token);

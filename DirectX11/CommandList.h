@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -461,6 +462,11 @@ public:
 // whatever it is you are using it for.
 class RunLinkedCommandList : public CommandListCommand {
 public:
+	struct Companion {
+		unsigned stage;
+		size_t selector;
+	};
+	std::optional<Companion> companion;
 	enum class Source { ShaderRegex, FingerprintRegex, FingerprintOverride };
 	CommandList *link;
 	Source source;

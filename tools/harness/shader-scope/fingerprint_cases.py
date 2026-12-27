@@ -43,8 +43,12 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
     for fmt in ("dxbc", "dxil", "spirv"):
         cases = list(CASES)
         if fmt != "spirv":
+            cases.append(("triangle", "triangleVS", None, "triangle", "compatibility"))
+            cases.extend((f"channel-{c}", "channelPS", f"CHANNEL={c}", "channel", "compatibility") for c in "rg")
             cases.extend((f"msaa{n}", "msaaPS", f"MSAA={n}", "msaa", "compatibility") for n in (2, 4))
         if fmt == "dxil":
+            cases.extend((f"blur-{axis}", "blurPS", f"AXIS={axis}", "blur", "compatibility") for axis in ("xy", "yx"))
+            cases.append(("raw", "fetchVS", "RAW_VS", "raw", "compatibility"))
             cases.extend((name, "storagePS", f"STORAGE={mode}", "storage", "compatibility")
                          for mode, name in enumerate(("storage", "counter", "ordered", "coherent")))
         for name, entry, define, family, split in cases:

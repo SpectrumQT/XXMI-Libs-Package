@@ -2,6 +2,7 @@
 #include "ByteCodeReader.h"
 #include "um/d3d11TokenizedProgramFormat.hpp"
 #include "ShaderDeclarations.h"
+#include "../ShaderFingerprint/Fnv.h"
 
 static D3D_SRV_DIMENSION dxbc_dimension_to_srv(D3D10_SB_RESOURCE_DIMENSION d)
 {
@@ -43,7 +44,8 @@ void get_buffer_srv_slots(const ShaderBindings& bindings, uint64_t slots[2])
 // Skip only operands with a known extent. A relative index may introduce
 // another operand and cannot identify a unique texture register.
 static bool record_texture_access(D3D10_SB_OPCODE_TYPE op, const uint8_t *tokens, const uint8_t *end, bool ranged,
-		const std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> &range_ids, ShaderBindings &bindings)
+		const std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> &range_ids, ShaderBindings &bindings,
+		DxbcOperations *operations)
 {
 	const bool feedback = op >= D3DWDDM1_3_SB_OPCODE_GATHER4_FEEDBACK;
 	const bool offset = op == D3D11_SB_OPCODE_GATHER4_PO || op == D3D11_SB_OPCODE_GATHER4_PO_C ||
@@ -77,6 +79,10 @@ static bool record_texture_access(D3D10_SB_OPCODE_TYPE op, const uint8_t *tokens
 			if (slot >= bindings.resources.size() || bindings.resources[slot].type != ShaderResourceType::TYPED ||
 			    (ranged && range_ids[slot] != read_u32(tokens)))
 				return false;
+			if (operations && DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(operand) == D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) {
+				const uint32_t read[] = {uint32_t(op), uint32_t(DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(operand))};
+				operations->access = fnv_64_buf(read, sizeof(read), operations->access);
+			}
 			if (bindings.resources[slot].dimension == D3D_SRV_DIMENSION_TEXTURE2D) {
 				const bool bias = op == D3D10_SB_OPCODE_SAMPLE_B || op == D3DWDDM1_3_SB_OPCODE_SAMPLE_B_CLAMP_FEEDBACK;
 				if (bias || op == D3D10_SB_OPCODE_SAMPLE || op == D3D10_SB_OPCODE_SAMPLE_L || op == D3D10_SB_OPCODE_SAMPLE_D ||
@@ -415,7 +421,7 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			{
 				if (!track_access)
 					break;
-				if (!record_texture_access(op, first_operand, end, ranged, range_ids, *out)) {
+				if (!record_texture_access(op, first_operand, end, ranged, range_ids, *out, operations)) {
 					out->sampled.clear();
 					out->samples.clear();
 					track_access = false;

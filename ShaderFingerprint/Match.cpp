@@ -10,10 +10,15 @@ namespace ShaderFingerprint {
 namespace {
 static_assert(std::endian::native == std::endian::little);
 constexpr size_t header = 6;
+constexpr uint32_t has_access = 1u << 18;
 
 void index(Fingerprint &fp, std::span<const uint32_t> operations)
 {
 	fp.distribution.assign(operations.begin(), operations.end());
+	if (fp.format == Format::DXIL)
+		fp.constant_reads = uint32_t(std::ranges::count_if(operations, [](auto op) {
+			return op == 512 + 58 || op == 512 + 59;
+		}));
 	std::ranges::sort(fp.distribution);
 	fp.triples.reserve(operations.size() - 2);
 	for (size_t i = 2; i < operations.size(); ++i)
@@ -55,6 +60,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		f.operations.size() < 5 || f.operations.size() > MaxInstructions)
 		return {};
 	Fingerprint fp{f.format, f.stage};
+	fp.access = f.access;
 	auto mix = [](uint64_t &hash, auto value) {
 		hash = fnv_64_buf(&value, sizeof(value), hash);
 	};
@@ -181,6 +187,11 @@ std::string Token(const Features &f)
 	words[1] = uint32_t(f.operations.size());
 	memcpy(&words[2], &fp->layout, 8);
 	memcpy(&words[4], &fp->native, 8);
+	if (fp->access) {
+		words[0] |= has_access;
+		words.resize(header + 2);
+		memcpy(&words[header], &fp->access, 8);
+	}
 	words.insert(words.end(), f.operations.begin(), f.operations.end());
 	words.push_back(uint32_t(fnv_64_buf(words.data(), words.size() * 4)));
 	std::string token = "sfp1-";
@@ -214,8 +225,9 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 		byte = std::byte(value);
 		token.remove_prefix(2);
 	}
+	const size_t start = header + ((words[0] & has_access) ? 2 : 0);
 	if (words.back() != uint32_t(fnv_64_buf(words.data(), (words.size() - 1) * 4)) ||
-		words[1] != words.size() - header - 1 || (words[0] >> 18))
+		words[1] < 5 || words[1] > MaxInstructions || words[1] != words.size() - start - 1 || (words[0] >> 19))
 		return {};
 	Fingerprint fp{Format((words[0] >> 8) & 255), Stage(words[0] & 255), bool(words[0] & 65536), bool(words[0] & 131072)};
 	if (fp.format > Format::SPIRV || (fp.stage != Stage::Pixel && fp.stage != Stage::Vertex) ||
@@ -223,7 +235,12 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 		return {};
 	memcpy(&fp.layout, &words[2], 8);
 	memcpy(&fp.native, &words[4], 8);
-	auto operations = std::span(words).subspan(header, words[1]);
+	if (words[0] & has_access) {
+		memcpy(&fp.access, &words[header], 8);
+		if (!fp.access)
+			return {};
+	}
+	auto operations = std::span(words).subspan(start, words[1]);
 	if (fp.clamp != std::ranges::any_of(operations, [&](auto op) { return clamp(fp.format, op); }))
 		return {};
 	index(fp, operations);
@@ -241,7 +258,8 @@ Result Compare(const Fingerprint &target, std::span<const Fingerprint> reference
 			continue;
 		if (!native && (!target.portable || !ref.portable))
 			continue;
-		if (target.layout != ref.layout || (native && target.native != ref.native) ||
+		if (target.layout != ref.layout || (native && (target.native != ref.native ||
+				target.constant_reads != ref.constant_reads || (ref.access && ref.access != target.access))) ||
 			(mode == Mode::Strict && target.clamp != ref.clamp)) {
 			if (best.decision == Decision::Insufficient)
 				best.decision = Decision::Structure;

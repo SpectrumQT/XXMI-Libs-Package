@@ -118,6 +118,10 @@ struct Dx12DxilResources {
 	std::shared_ptr<const std::vector<DxilRayQuery>> queries;
 	std::vector<Dx12DxilCBuffer> cbuffers;
 	std::vector<Dx12DxilStructuredBuffer> structured;
+	struct RawBuffer {
+		UINT space, reg;
+	};
+	std::vector<RawBuffer> raw_srvs;
 	std::array<BYTE, 128> srv_dimensions{};
 	std::array<BYTE, 128> srv_component_types{};
 	std::array<BYTE, 128> srv_sample_counts{};
@@ -131,4 +135,4 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 	DxilInputRows *output_rows = nullptr);
 
 // LLVM instruction records below 256, binary operators from 256, DX intrinsics from 512.
-bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations);
+bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access);

@@ -132,12 +132,18 @@ post ps-t1 = ref ps-t0
             if pixels[expected] != 256:
                 raise AssertionError(f"DX11 {name} expected {expected}, got {pixels}")
         for fmt in ("dxbc", "dxil"):
-            if fmt == "dxil":
-                source = shaders / "fullscreen.hlsl"
-                source.write_text("float4 main(uint id : SV_VertexID) : SV_Position {"
-                                  "return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1); }")
-                subprocess.run(["dxc", "-T", "vs_6_0", "-Fo", shaders / "vs.bin", source], check=True)
+            shutil.copyfile(corpus / f"triangle.{fmt}", shaders / "vs.bin")
             for api in (["dx11", "dx12-warm"] if fmt == "dxbc" else ["dx12-warm"]):
+                shutil.copyfile(corpus / f"day.{fmt}", shaders / "ps.bin")
+                for primary, stage, other, skip in (("day", "vs", "triangle", True),
+                                                     ("day", "vs", "prop", False),
+                                                     ("triangle", "ps", "day", True),
+                                                     ("triangle", "ps", "discard", False)):
+                    rule = (f"[FingerprintOverridePair]\nmatch_fingerprint = {tokens[primary + '.' + fmt]}\n"
+                            f"match_{stage}_fingerprint = {tokens[other + '.' + fmt]}\nhandling = skip")
+                    pixels = render(harness, dll, shaders, rule, api)
+                    if pixels["black" if skip else "red"] != 256:
+                        raise AssertionError(f"{api} {fmt} {primary} with {other} got {pixels}")
                 shutil.copyfile(corpus / f"discard.{fmt}", shaders / "ps.bin")
                 early = (f"[FingerprintFixEarly]\nmatch_fingerprint = {tokens['discard.' + fmt]}\n"
                          f"replace_{fmt} = early.{fmt}\n")

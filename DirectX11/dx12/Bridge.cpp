@@ -2723,6 +2723,7 @@ bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_a
 	if (FAILED(fence_hr)
 	    || FAILED(shim.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.allocator)))
 	    || FAILED(shim.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.allocator, NULL, IID_PPV_ARGS(&shim_list)))) {
+		Dx12CheckDeviceRemoval(shim.device);
 		Dx12LogInfo("*** Failed to create the command list for mods, they will not be applied\n");
 		return false;
 	}
@@ -2744,6 +2745,7 @@ bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_a
 	// Everything from here on finds the device through this
 	dx12_shim = &shim;
 	if (!Dx12ShimPipelineInit()) {
+		Dx12CheckDeviceRemoval(shim.device);
 		dx12_shim = NULL;
 		return false;
 	}

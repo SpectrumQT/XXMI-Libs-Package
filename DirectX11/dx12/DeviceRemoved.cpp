@@ -1,4 +1,6 @@
 #include "DeviceRemoved.h"
+#include "../desktop/Channel.h"
+#include "../desktop/GpuFault.h"
 
 #include <atomic>
 #include <vector>
@@ -152,6 +154,7 @@ static void note_removed(ID3D12Device *device, HRESULT reason)
 	if (vk_mods_active)
 		return;
 
+	DesktopGpuFault fault(L"dx12");
 	Dx12ReportNote("*** Frame %u (FRAME_NUMBER %u): the D3D12 device has been removed, reason 0x%x\n",
 		dx12_frame, G->frame_no.load(std::memory_order_relaxed), reason);
 	if (Dx12ShimProcessMemory(&memory)) {
@@ -167,6 +170,15 @@ static void note_removed(ID3D12Device *device, HRESULT reason)
 		fflush(LogFile);
 	if (G->dx12_dred)
 		write_minidump(NULL);
+}
+
+void Dx12CheckDeviceRemoval(ID3D12Device *device)
+{
+	if (!desktop_channel_enabled || vk_mods_active)
+		return;
+	HRESULT reason = device->GetDeviceRemovedReason();
+	if (FAILED(reason))
+		note_removed(device, reason);
 }
 
 static DWORD WINAPI watch_thread(void *param)
@@ -223,7 +235,8 @@ void Dx12WatchDevice(ID3D12Device *device)
 {
 	HANDLE thread;
 
-	if (!G->dx12_dred && !G->dx12_stall_dump_seconds)
+	const bool desktop_removal = desktop_channel_enabled && !vk_mods_active;
+	if (!desktop_removal && !G->dx12_dred && !G->dx12_stall_dump_seconds)
 		return;
 	if (watching.exchange(true))
 		return;

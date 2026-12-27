@@ -8,6 +8,7 @@
 #include "../FrameCapture.h"
 #include "../desktop/Analysis.h"
 #include "../desktop/Commands.h"
+#include "../desktop/GpuFault.h"
 #include <format>
 
 #include <immintrin.h>
@@ -11656,6 +11657,7 @@ void VkModsDeviceLost(VkQueue queue)
 		return;
 	draw_path_active = false;
 
+	DesktopGpuFault fault(L"vk");
 	Dx12ShimLock();
 	if (shader_recovery)
 		shader_recovery->lost = true;

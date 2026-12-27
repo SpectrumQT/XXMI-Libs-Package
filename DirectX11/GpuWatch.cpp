@@ -1,4 +1,6 @@
 #include "GpuWatch.h"
+#include "desktop/Channel.h"
+#include "desktop/GpuFault.h"
 
 #include <d3d11_4.h>
 #include <dxgi1_4.h>
@@ -8,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -103,28 +106,39 @@ const char *call_name(DrawCall call)
 	}
 }
 
+void report(const char *format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	char line[2048];
+	vsnprintf_s(line, _TRUNCATE, format, args);
+	va_end(args);
+	fputs(line, file);
+	DesktopGpuFault::Note(line);
+}
+
 void write_marker(const char *prefix, const Marker &m)
 {
-	fprintf(file, "  %s #%llu frame %llu: ", prefix, m.seq, m.frame);
+	report("  %s #%llu frame %llu: ", prefix, m.seq, m.frame);
 	if (m.kind == Kind::COMMAND_LIST) {
-		fprintf(file, "ExecuteCommandList of a deferred context\n");
+		report("ExecuteCommandList of a deferred context\n");
 		return;
 	}
 	if (m.kind == Kind::SECTION) {
-		fprintf(file, "mod draw or dispatch of [%S], the game has bound", m.section);
+		report("mod draw or dispatch of [%s], the game has bound", DesktopUtf8(m.section).c_str());
 	} else {
-		fprintf(file, "game %s(%u, %u, %u)", call_name(m.call), m.args[0], m.args[1], m.args[2]);
+		report("game %s(%u, %u, %u)", call_name(m.call), m.args[0], m.args[1], m.args[2]);
 		if (m.call == DrawCall::Dispatch || m.call == DrawCall::DispatchIndirect) {
-			fprintf(file, " cs=%016llx\n", m.hashes[0]);
+			report(" cs=%016llx\n", m.hashes[0]);
 			return;
 		}
 	}
 	static const char *const names[] = { "vs", "hs", "ds", "gs", "ps" };
 	for (int i = 0; i < 5; i++) {
 		if (m.hashes[i])
-			fprintf(file, " %s=%016llx", names[i], m.hashes[i]);
+			report(" %s=%016llx", names[i], m.hashes[i]);
 	}
-	fprintf(file, "\n");
+	report("\n");
 }
 
 void write_markers(const char *prefix, UINT64 first, UINT64 last)
@@ -138,7 +152,7 @@ void write_markers(const char *prefix, UINT64 first, UINT64 last)
 	}
 	ReleaseSRWLockShared(&lock);
 	if (copies.size() != last - first + 1)
-		fprintf(file, "  (%llu of these are no longer kept)\n", last - first + 1 - copies.size());
+		report("  (%llu of these are no longer kept)\n", last - first + 1 - copies.size());
 	for (const Marker &m : copies)
 		write_marker(prefix, m);
 }
@@ -148,7 +162,7 @@ void write_video_memory(ID3D11Device *device)
 	DXGI_QUERY_VIDEO_MEMORY_INFO info;
 
 	if (QueryLocalMemory(device, &info)) {
-		fprintf(file, "  video memory of the process: %llu MB of a budget of %llu MB\n",
+		report("  video memory of the process: %llu MB of a budget of %llu MB\n",
 				info.CurrentUsage / (1024 * 1024), info.Budget / (1024 * 1024));
 	}
 }
@@ -158,7 +172,7 @@ void write_report(UINT64 finished, ID3D11Device *device)
 	UINT64 last = submitted.load(std::memory_order_acquire);
 	UINT64 first_finished = finished >= REPORT_FINISHED ? finished - REPORT_FINISHED + 1 : 1;
 
-	fprintf(file, "  finished markers: %llu, submitted: %llu, frame on the CPU: %llu\n", finished, last, (UINT64)G->frame_no);
+	report("  finished markers: %llu, submitted: %llu, frame on the CPU: %llu\n", finished, last, (UINT64)G->frame_no);
 	write_video_memory(device);
 	if (finished)
 		write_markers("finished", first_finished, finished);
@@ -181,7 +195,7 @@ DWORD WINAPI watch_thread(void *)
 	UINT64 seen_generation = 0;
 	UINT64 finished = 0;
 	ULONGLONG progress_time = GetTickCount64();
-	bool stalled = false;
+	std::optional<DesktopGpuFault> stalled;
 	ID3D11Fence *current_fence = NULL;
 	ID3D11Device *device = NULL;
 
@@ -207,7 +221,7 @@ DWORD WINAPI watch_thread(void *)
 			ReleaseSRWLockShared(&lock);
 
 			finished = 0;
-			stalled = false;
+			stalled.reset();
 			progress_time = GetTickCount64();
 		}
 
@@ -220,8 +234,10 @@ DWORD WINAPI watch_thread(void *)
 		ULONGLONG now = GetTickCount64();
 
 		if (completed == UINT64_MAX) {
+			stalled.reset();
+			DesktopGpuFault fault(L"dx11");
 			write_time();
-			fprintf(file, "device removed: reason 0x%08x, %llu ms after the last GPU progress\n", device->GetDeviceRemovedReason(), now - progress_time);
+			report("device removed: reason 0x%08x, %llu ms after the last GPU progress\n", device->GetDeviceRemovedReason(), now - progress_time);
 			write_report(finished, device);
 			// The next device, if the game makes one, comes with a new generation
 			current_fence->Release();
@@ -231,19 +247,19 @@ DWORD WINAPI watch_thread(void *)
 		} else if (completed > finished) {
 			if (stalled) {
 				write_time();
-				fprintf(file, "the GPU went on after %.2f s\n", (now - progress_time) / 1000.0);
+				report("the GPU went on after %.2f s\n", (now - progress_time) / 1000.0);
 				fflush(file);
 			}
 			finished = completed;
 			progress_time = now;
-			stalled = false;
+			stalled.reset();
 		} else if (signalled.load(std::memory_order_acquire) <= finished) {
 			progress_time = now;
-			stalled = false;
+			stalled.reset();
 		} else if (!stalled && now - progress_time >= STALL_MS) {
-			stalled = true;
+			stalled.emplace(L"dx11");
 			write_time();
-			fprintf(file, "no GPU progress for %.2f s\n", (now - progress_time) / 1000.0);
+			report("no GPU progress for %.2f s\n", (now - progress_time) / 1000.0);
 			write_report(finished, device);
 		}
 	}
@@ -321,6 +337,10 @@ void aftermath_dump_callback(const void *dump, uint32_t size, void *)
 	if (out) {
 		fwrite(dump, 1, size, out);
 		fclose(out);
+		if (!enabled) {
+			DesktopGpuFault fault(L"dx11");
+			DesktopGpuFault::Note("Aftermath wrote a GPU crash dump\n");
+		}
 	}
 	write_time();
 	fprintf(file, "Aftermath wrote %u bytes to %ls\n", size, out ? path : L"nothing, the file did not open");

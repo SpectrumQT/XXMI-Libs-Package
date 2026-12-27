@@ -373,6 +373,60 @@ static void check_analysis(HANDLE h)
 
 static void check_trials(HANDLE h)
 {
+	TriggerBindingsReply keys;
+	bool listed = send(h, MessageType::GetTriggerBindings, 130, GetKeyBindings{})
+		&& receive_as(h, MessageType::TriggerBindingsReply, 130, &keys);
+	uint64_t cycle = 0, hold = 0, fade = 0;
+	for (const auto &key : keys.bindings) {
+		if (key.section.ends_with("LogicalCycle"))
+			cycle = key.id;
+		if (key.section.ends_with("Fade"))
+			fade = key.id;
+		if (key.kind == KEY_HOLD)
+			hold = key.id;
+	}
+	expect("logical binding IDs", listed && cycle && hold && cycle != hold);
+	BindingTriggered result;
+	auto trigger = [&](TriggerBinding request, const char *error = nullptr) {
+		return send(h, MessageType::TriggerBinding, 131, request) &&
+			(error ? error_reply(h, 131, error) : receive_as(h, MessageType::BindingTriggered, 131, &result));
+	};
+	expect("IniParams transition blocks a second press", fade && trigger({ fade, 21, BINDING_PRESS, 0, -1 })
+		&& result.transitioning && trigger({ fade, 22, BINDING_PRESS, 0, 0 }, "TRANSITION_PENDING"));
+	SweepBindingsReply sweep;
+	bool conditional = false, sparse = false, pending = false, complete = false;
+	listed = send(h, MessageType::GetSweepBindings, 132, GetKeyBindings{})
+		&& receive_as(h, MessageType::SweepBindingsReply, 132, &sweep);
+	for (const auto &key : sweep.bindings) {
+		if (key.id == fade)
+			pending = key.transitioning;
+		if (key.id == cycle)
+			complete = !key.conditional && key.vars.size() == 1 && key.vars[0].cycle_values.size() == 2;
+		if (key.section.ends_with("Sparse")) {
+			conditional = key.conditional;
+			for (const auto &var : key.vars)
+				if (var.name.ends_with("preview"))
+					sparse = var.cycle_values.empty();
+		}
+	}
+	expect("sweep metadata identifies conditional and partial cycles", listed && complete && conditional && sparse);
+	expect("IniParams transition is visible in binding queries", pending);
+	TriggerBinding next{ cycle, 1, BINDING_NEXT, 0, -1 };
+	expect("logical cycle and retry", trigger(next) && result.before == -1 && result.after == 0
+		&& trigger(next, "DUPLICATE_OPERATION"));
+	expect("check a lost reply without repeating the step", trigger({ cycle, 1, BINDING_CHECK, 0, -2 })
+		&& result.before == -1 && result.after == 0
+		&& trigger({ hold, 1, BINDING_CHECK, 0, -2 }, "UNKNOWN_OPERATION")
+		&& trigger({ cycle, 2, BINDING_CHECK, 0, -2 }, "UNKNOWN_OPERATION"));
+	expect("stale index cannot advance a cycle", trigger({ cycle, 2, BINDING_NEXT, 0, -1 }, "BINDING_CHANGED"));
+	expect("cycle boundaries and back", trigger({ cycle, 3, BINDING_PREVIOUS, 0, 0 }, "CONDITION_OR_BOUNDARY")
+		&& trigger({ cycle, 4, BINDING_NEXT, 0, 0 }) && trigger({ cycle, 5, BINDING_PREVIOUS, 0, 1 })
+		&& result.after == 0);
+	expect("hold starts", trigger({ hold, 6, BINDING_HOLD, 80, -1 }) && result.after == 0);
+	Sleep(350);
+	expect("hold expires and can be released early", trigger({ hold, 7, BINDING_HOLD, 3000, -1 })
+		&& trigger({ hold, 8, BINDING_RELEASE, 0, 0 }) && result.after == -1);
+	Sleep(250);
 	BeginTrial begin;
 	begin.id = 41;
 	begin.duration_ms = 10000;
@@ -398,6 +452,7 @@ static void check_trials(HANDLE h)
 		&& error_reply(h, 110, "INVALID_VARIABLE") && read_values(3, 1));
 	begin.vars.resize(1);
 	expect("a preview is visible", start() && read_values(7, 1));
+	expect("no trigger during preview", trigger({ cycle, 9, BINDING_NEXT, 0, 0 }, "BUSY"));
 	expect("a second preview cannot replace the first", send(h, MessageType::BeginTrial, 114, begin)
 		&& error_reply(h, 114, "BUSY"));
 	expect("a different owner cannot restore a preview", send(h, MessageType::EndTrial, 115, EndTrial{ 42 })
@@ -407,17 +462,39 @@ static void check_trials(HANDLE h)
 	VarsApplied applied;
 	SetVars set;
 	set.vars = { { OTHER_VARIABLE, 6 } };
-	ReloadQueued queued;
-	bool ok = start() && send(h, MessageType::SetVars, 116, set) && receive_as(h, MessageType::VarsApplied, 116, &applied)
-		&& send(h, MessageType::ReloadConfig, 117, ReloadConfig{}) && receive_as(h, MessageType::ReloadQueued, 117, &queued);
-	Received r;
-	Event event;
-	while (ok && (ok = receive(h, &r))) {
-		if (r.header.type == (uint16_t)MessageType::Event && DecodePayload(r.payload.data(), r.payload.size(), &event)
-				&& event.kind == EVENT_RELOADED)
-			break;
-	}
+	auto reload = [&]() {
+		ReloadQueued queued;
+		if (!send(h, MessageType::ReloadConfig, 117, ReloadConfig{}) || !receive_as(h, MessageType::ReloadQueued, 117, &queued))
+			return false;
+		Received r;
+		Event event;
+		while (receive(h, &r)) {
+			if (r.header.type == (uint16_t)MessageType::Event && DecodePayload(r.payload.data(), r.payload.size(), &event)
+					&& event.kind == EVENT_RELOADED)
+				return true;
+		}
+		return false;
+	};
+	bool ok = start() && send(h, MessageType::SetVars, 116, set) && receive_as(h, MessageType::VarsApplied, 116, &applied) && reload();
 	expect("reload saves unrelated persistent edits without the preview", ok && stop(TRIAL_RELOADED) && read_values(3, 6));
+	expect("reload invalidates binding IDs", trigger({ cycle, 10, BINDING_NEXT, 0, -2 }, "STALE_BINDING"));
+	listed = send(h, MessageType::GetTriggerBindings, 130, GetKeyBindings{})
+		&& receive_as(h, MessageType::TriggerBindingsReply, 130, &keys);
+	for (const auto &key : keys.bindings)
+		if (key.kind == KEY_HOLD)
+			hold = key.id;
+	auto overlay = [&](float other, float preview) {
+		set.vars = { { OTHER_VARIABLE, other } };
+		if (!send(h, MessageType::SetVars, 116, set) || !receive_as(h, MessageType::VarsApplied, 116, &applied))
+			return false;
+		for (int i = 0; i < 10; ++i)
+			if (read_values(preview, other))
+				return true;
+		return false;
+	};
+	expect("releasing an overlapping preset restores the active hold", listed
+		&& trigger({ hold, 11, BINDING_HOLD, 5000, -1 }) && read_values(7, 6) && overlay(9, 9) && overlay(6, 7));
+	expect("reload during hold does not persist the temporary value", reload() && read_values(3, 6));
 	begin.id++;
 	begin.duration_ms = 150;
 	expect("a bounded preview starts", start());
@@ -1344,7 +1421,7 @@ static DWORD WINAPI client(LPVOID)
 	HelloReply info;
 	bool ok = send(h, MessageType::Hello, 1, hello) && receive_as(h, MessageType::HelloReply, 1, &info);
 	expect("HelloReply", ok);
-	const uint64_t required = CAPABILITY_VARS | CAPABILITY_OVERLAY | CAPABILITY_TOGGLE_LOCK;
+	const uint64_t required = CAPABILITY_VARS | CAPABILITY_OVERLAY | CAPABILITY_TOGGLE_LOCK | CAPABILITY_TRIGGER_BINDING;
 	expect("HelloReply: version 1, this process, D3D11, VARS, OVERLAY and TOGGLE_LOCK", info.version == 1
 		&& info.pid == GetCurrentProcessId() && info.render_api == RENDER_D3D11
 		&& (info.capabilities & required) == required);
@@ -1676,6 +1753,11 @@ static void write_mod_ini(const std::string &folder)
 		"if $trace >= 0\nrun = CommandListObserved\nendif\n[CommandListObserved]\n"
 		"$trace = 7\n$trace_second = 13\nps-t0 = null\nif $trace == 7\nps-t1 = null\nendif\nps-t[2:3] = null\n",
 		fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize()));
+	fprintf(f, "[KeyLogicalCycle]\nkey = F3\ntype = cycle\nsmart = false\nwrap = false\n$test = 5, 6\n"
+		"[Present]\nif $other == 9\npreset = PresetOverlap\nendif\n[PresetOverlap]\n$preview = 9\n"
+		"[KeyLogicalHold]\nkey = F4\ntype = hold\nrelease_transition = 200\n$preview = 7\n"
+		"[KeySparse]\nkey = F6\ntype = cycle\ncondition = 1, 0, 1\n$test = 0, 1, 2\n$preview = 0,,2\n"
+		"[KeyFade]\nkey = F5\ntype = toggle\nx100 = 1\ntransition = 1500\n");
 	blob->Release();
 	fclose(f);
 }

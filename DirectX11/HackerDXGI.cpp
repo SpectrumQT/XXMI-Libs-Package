@@ -314,6 +314,8 @@ void HackerSwapChain::RunFrameActions()
 	{
 		CriticalSectionGuard(&G->mCriticalSection);
 		newEvent = DispatchInputEvents(mHackerDevice);
+		if (desktop_channel_enabled)
+			newEvent |= DesktopChannelInput(mHackerDevice);
 
 		CurrentTransition.UpdatePresets(mHackerDevice);
 		CurrentTransition.UpdateTransitions(mHackerDevice);

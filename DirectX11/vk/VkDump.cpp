@@ -1,4 +1,5 @@
 #include "VkDump.h"
+#include "../desktop/GpuFault.h"
 
 #include <share.h>
 #include <map>
@@ -300,6 +301,7 @@ void VkDumpNote(const char *format, ...)
 	vsnprintf_s(line, _TRUNCATE, format, args);
 	va_end(args);
 
+	DesktopGpuFault::Note(line);
 	VkLogInfo("%s", line);
 	if (!vk_dump_active)
 		return;

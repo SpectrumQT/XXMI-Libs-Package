@@ -32,6 +32,7 @@ void ParseDesktopSection();
 // device's immediate context, NULL on D3D12 and Vulkan. D3D11 uses swap_chain
 // until that chain is released or another one presented many times without
 // it; other swap chains do not advance the channel.
+bool DesktopChannelInput(HackerDevice *device);
 void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, uint8_t render_api,
 	HackerSwapChain *swap_chain = NULL);
 void DesktopChannelSwapChainReleased(HackerSwapChain *swap_chain);
@@ -44,6 +45,7 @@ void DesktopChannelDetach(bool process_terminating);
 
 // Config load lifecycle, diagnostics, active mods/conflicts, and key bindings
 void DesktopChannelBeginConfigLoad();
+float DesktopValueBeforeTrial(CommandListVariable *var);
 float DesktopPersistentValue(CommandListVariable *var);
 void DesktopChannelEndConfigLoad(uint32_t loaded_inis);
 void DesktopChannelSetParseFile(const wchar_t *ini_path);

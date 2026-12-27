@@ -1,4 +1,5 @@
 #include "HashDump.h"
+#include "../desktop/GpuFault.h"
 #include "../ShaderCache.h"
 #include "../ShaderStats.h"
 
@@ -217,6 +218,8 @@ static void note(bool always, const char *format, va_list args)
 
 	vsnprintf_s(line, _TRUNCATE, format, args);
 
+	if (always)
+		DesktopGpuFault::Note(line);
 	Dx12LogInfo("%s", line);
 
 	AcquireSRWLockExclusive(&dump_lock);

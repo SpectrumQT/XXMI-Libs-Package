@@ -130,6 +130,7 @@ public:
 	void Activate(HackerDevice *device, bool override_has_deactivate_condition, const KeyOverrideBase *key = nullptr);
 	void Deactivate(HackerDevice *device, const KeyOverrideBase *key = nullptr);
 	void Toggle(HackerDevice *device, const KeyOverrideBase *key);
+	bool HasCondition() const { return is_conditional; }
 	bool ConditionMet(HackerDevice *device);
 	bool MatchesCurrent(HackerDevice *device);
 };
@@ -141,13 +142,21 @@ struct DesktopKeyVarInfo
 	std::vector<float> cycle_values;
 };
 
+struct DesktopKeyInfo
+{
+	bool active;
+	bool condition_met;
+	bool conditional;
+	int32_t current_index;
+	std::vector<DesktopKeyVarInfo> vars;
+};
+
 class KeyOverrideBase : public virtual OverrideBase, public InputListener
 {
 public:
 	std::shared_ptr<const DesktopKeySource> desktop_source;
 
-	virtual void DescribeForDesktop(HackerDevice *device, bool *active, bool *condition_met,
-			int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars) = 0;
+	virtual DesktopKeyInfo DescribeForDesktop(HackerDevice *device) = 0;
 	virtual void CollectVars(std::vector<CommandListVariable*> &out) = 0;
 	virtual void CollectCycleMaxima(OverrideVars &out) const {}
 };
@@ -157,8 +166,11 @@ class KeyOverride : public KeyOverrideBase, public Override
 {
 private:
 	KeyOverrideType type;
+	bool desktop_hold = false;
 
 public:
+	void SetDesktopHold(HackerDevice *device, bool down);
+	bool DesktopHeld() const { return desktop_hold; }
 	KeyOverride(KeyOverrideType type) :
 		Override(),
 		type(type)
@@ -180,8 +192,7 @@ public:
 	void DownEvent(HackerDevice *device);
 	void UpEvent(HackerDevice *device);
 	bool CanHandleDownEvent(HackerDevice *device) override;
-	void DescribeForDesktop(HackerDevice *device, bool *active, bool *condition_met,
-			int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars) override;
+	DesktopKeyInfo DescribeForDesktop(HackerDevice *device) override;
 	void CollectVars(std::vector<CommandListVariable*> &out) override;
 #pragma warning(suppress : 4250) // Suppress ParseIniSection inheritance via dominance warning
 };
@@ -206,8 +217,7 @@ public:
 	bool CanHandleDownEvent(HackerDevice *device) override;
 	bool CanHandleBackEvent(HackerDevice *device);
 	void UpdateCurrent(HackerDevice *device);
-	void DescribeForDesktop(HackerDevice *device, bool *active, bool *condition_met,
-			int32_t *current_index, std::vector<DesktopKeyVarInfo> *vars) override;
+	DesktopKeyInfo DescribeForDesktop(HackerDevice *device) override;
 	void CollectVars(std::vector<CommandListVariable*> &out) override;
 private:
 	void CollectCycleMaxima(OverrideVars &out) const override;
@@ -262,6 +272,8 @@ struct OverrideTransitionParam
 	int time;
 	TransitionType transition_type;
 
+	std::shared_ptr<const DesktopKeySource> key;
+
 	OverrideTransitionParam() :
 		start(FLT_MAX),
 		target(FLT_MAX),
@@ -273,7 +285,7 @@ struct OverrideTransitionParam
 
 struct OverrideVariableTransition : OverrideTransitionParam
 {
-	std::shared_ptr<const DesktopKeySource> key;
+	bool desktop_release = false;
 };
 
 class OverrideTransition

@@ -66,6 +66,7 @@
     <ClCompile Include="WaitTiming.cpp" />
     <ClCompile Include="D3D11GpuTiming.cpp" />
     <ClCompile Include="desktop\Channel.cpp" />
+    <ClCompile Include="desktop\GpuFault.cpp" />
     <ClCompile Include="desktop\Analysis.cpp" />
     <ClCompile Include="desktop\Bindings.cpp" />
     <ClCompile Include="desktop\Commands.cpp" />
@@ -256,6 +257,7 @@
     <ClInclude Include="dx12\UploadHashReadback.h" />
     <ClInclude Include="dx12\ReadbackRing.h" />
     <ClInclude Include="desktop\Channel.h" />
+    <ClInclude Include="desktop\GpuFault.h" />
     <ClInclude Include="desktop\Analysis.h" />
     <ClInclude Include="desktop\Bindings.h" />
     <ClInclude Include="desktop\Commands.h" />

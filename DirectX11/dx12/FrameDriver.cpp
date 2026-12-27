@@ -244,6 +244,8 @@ static bool frame_input_actions(HackerDevice *device)
 
 	CriticalSectionGuard(&G->mCriticalSection);
 	new_event = DispatchInputEvents(device);
+	if (desktop_channel_enabled)
+		new_event |= DesktopChannelInput(device);
 
 	CurrentTransition.UpdatePresets(device);
 	CurrentTransition.UpdateTransitions(device);

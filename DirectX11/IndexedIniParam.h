@@ -42,6 +42,12 @@ size_t IndexedIniParamPrefixLength(std::wstring_view target);
 // Returns the offset after the `]` matching the one opened at open, or 0 if unterminated.
 size_t ScanIndexedIniParam(std::wstring_view target, size_t open, size_t* separator);
 
+// True for a single `$PoolFoo[first:last]` token.
+bool IsPoolVariableRange(std::wstring_view text);
+
+inline constexpr const wchar_t* POOL_VARIABLE_RANGE_ERROR =
+	L"A pool variable range is only allowed as `param[a:b] = $PoolFoo[c:d]`: ";
+
 size_t FindIndexedIniParamAssignmentDelimiter(std::wstring_view line, size_t delimiter);
 
 // Evaluates an IniParam assignment, returning false if a nested indexed read failed.

@@ -1274,8 +1274,9 @@ public:
 	// expression is out of range:
 	unsigned ResolveSlot(CommandListState *state);
 	// Range bounds for this draw; false (with a warning) if invalid. Pool
-	// bounds may be negative or past the end, they wrap like PoolFoo[-1]:
-	bool ResolveRange(CommandListState *state, int *first, unsigned *count);
+	// bounds may be negative or past the end, they wrap like PoolFoo[-1].
+	// exact_bounds also rejects infinity and magnitudes of 2^24 or more:
+	bool ResolveRange(CommandListState *state, int *first, unsigned *count, bool exact_bounds = false);
 	// Pool size or slot count, whichever bounds this target's range:
 	unsigned RangeLimit();
 

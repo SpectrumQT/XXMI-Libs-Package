@@ -93,6 +93,16 @@ size_t ScanIndexedIniParam(std::wstring_view target, size_t open, size_t* separa
 	return 0;
 }
 
+bool IsPoolVariableRange(std::wstring_view text)
+{
+	size_t open = text.find(L'[');
+	if (!text.starts_with(L"$pool") || open == std::wstring_view::npos)
+		return false;
+
+	size_t separator;
+	return ScanIndexedIniParam(text, open, &separator) == text.size() && separator != std::wstring_view::npos;
+}
+
 size_t FindIndexedIniParamAssignmentDelimiter(std::wstring_view line, size_t delimiter)
 {
 	size_t prefix = TimingPrefixLength(line);
@@ -324,6 +334,54 @@ public:
 	}
 };
 
+// param[208:223] = $PoolFoo[0:15]
+class IniParamRangeCopy : public CommandListCommand {
+	bool ResolveSource(CommandListState* state, int* first, unsigned* count)
+	{
+		unsigned invalid_reads = state->invalid_ini_param_reads;
+		return source.ResolveRange(state, first, count, true) && invalid_reads == state->invalid_ini_param_reads;
+	}
+
+public:
+	IndexedIniParam target;
+	ResourceCopyTarget source;
+
+	bool optimise(HackerDevice* device) override
+	{
+		bool ret = source.range_start->optimise(device);
+		return source.range_end->optimise(device) || ret;
+	}
+
+	void run(CommandListState* state) override
+	{
+		int source_first, first, last;
+		unsigned source_count;
+
+		COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
+
+		if (!ResolveSource(state, &source_first, &source_count) || !target.Resolve(state, nullptr, &first, &last))
+			return;
+
+		unsigned count = last - first + 1;
+		if (count != source_count) {
+			LogOverlayW(LOG_WARNING, L"Pool range sizes differ (%u vs %u)\n - [%ls]\n", count, source_count, ini_line.c_str());
+			return;
+		}
+
+		for (int i = 0; i < static_cast<int>(count); ++i) {
+			// Range bounds are element indices on every pool type, so skip the fifo and spatial key lookup.
+			float value = source.custom_resource_pool->GetVariable(static_cast<float>(source_first + i), false, true, false)->fval;
+
+			float& dest = target.At(first + i);
+			state->update_params |= (dest != value);
+			dest = value;
+
+			if (G->analyse_frame)
+				COMMAND_LIST_LOG(state, "  ini param override = %s\n", log_float(value).c_str());
+		}
+	}
+};
+
 static bool CheckIndexedIniParamKey(std::wstring_view key, size_t open, size_t* separator, wstring* error)
 {
 	size_t end = ScanIndexedIniParam(key, open, separator);
@@ -334,6 +392,26 @@ static bool CheckIndexedIniParamKey(std::wstring_view key, size_t open, size_t* 
 		*error = L"Unexpected text after the IniParam index";
 
 	return end == key.size();
+}
+
+static bool ParseIniParamRangeCopy(const wchar_t* section, std::wstring_view key, IndexedIniParam& target,
+		const wstring& value, CommandList* command_list, const wstring* ini_namespace)
+{
+	auto copy = std::make_shared<IniParamRangeCopy>();
+	wstring line = wstring(key) + L" = " + value;
+
+	// ParseTarget() accepts a pool range only for resources, which is the same text without the "$".
+	if (!copy->source.ParseTarget(value.c_str() + 1, true, ini_namespace, command_list->scope, true, true)) {
+		LogOverlayW(LOG_WARNING, L"Invalid pool variable range: %ls\n - [%ls] @ [%ls]\n",
+				line.c_str(), section, ini_namespace->c_str());
+		return false;
+	}
+
+	copy->target = std::move(target);
+	copy->target.Reserve();
+	copy->ini_line = L"[" + wstring(section) + L"] " + line;
+	command_list->commands.push_back(std::move(copy));
+	return true;
 }
 
 bool ParseIndexedIniParamAssignment(const wchar_t* section, std::wstring_view key, size_t open,
@@ -350,6 +428,9 @@ bool ParseIndexedIniParamAssignment(const wchar_t* section, std::wstring_view ke
 				error.c_str(), wstring(key).c_str(), section, ini_namespace->c_str());
 		return false;
 	}
+
+	if (!compound && separator != std::wstring_view::npos && IsPoolVariableRange(*value))
+		return ParseIniParamRangeCopy(section, key, param->target, *value, command_list, ini_namespace);
 
 	bool parsed = compound ?
 		param->ParseCompound(*compound, value, ini_namespace, command_list->scope) :

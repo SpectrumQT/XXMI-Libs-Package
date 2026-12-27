@@ -5220,6 +5220,9 @@ static size_t lex_operand(std::wstring_view remain, CommandListOperand* operand,
 					LogDebugW(L"      ResourceCopyTarget: \"%ls\"\n", token.c_str());
 					return pool_len;
 				}
+
+				if (IsPoolVariableRange(token))
+					throw CommandListSyntaxError(POOL_VARIABLE_RANGE_ERROR + token, operand->token_pos);
 			}
 		}
 
@@ -10286,6 +10289,11 @@ CommandListCommand* parse_pool_variable_operation(
 		return nullptr;
 	}
 
+	if (IsPoolVariableRange(key)) {
+		LogOverlayW(LOG_WARNING, L"%ls%ls\n - [%ls] @ [%ls]\n", POOL_VARIABLE_RANGE_ERROR, key, section, ini_namespace->c_str());
+		return nullptr;
+	}
+
 	if (val->empty())
 		return nullptr;
 
@@ -11010,14 +11018,19 @@ unsigned ResourceCopyTarget::RangeLimit()
 	return (type == ResourceCopyTargetType::POOL) ? (unsigned)custom_resource_pool->GetPoolSize() : max_slot;
 }
 
-bool ResourceCopyTarget::ResolveRange(CommandListState *state, int *first, unsigned *count)
+// From 2^24 on a float cannot hold every integer.
+static constexpr float EXACT_INDEX_LIMIT = 16777216.0f;
+
+bool ResourceCopyTarget::ResolveRange(CommandListState *state, int *first, unsigned *count, bool exact_bounds)
 {
 	float start = range_start->evaluate(state);
 	float end = range_end->evaluate(state);
 	unsigned limit = RangeLimit();
 	bool valid;
 
-	if (type == ResourceCopyTargetType::POOL) {
+	if (exact_bounds && !(std::fabs(start) < EXACT_INDEX_LIMIT && std::fabs(end) < EXACT_INDEX_LIMIT)) {
+		valid = false;
+	} else if (type == ResourceCopyTargetType::POOL) {
 		// Pool indices wrap like PoolFoo[-1], so only the size is bounded.
 		// The size is checked on the truncated indices that count is taken from:
 		// [0.9:4.5] spans less than 4 as floats, yet 5 elements as indices.

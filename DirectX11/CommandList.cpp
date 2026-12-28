@@ -60,6 +60,7 @@ std::map<std::wstring, float> unknown_variables;
 std::vector<CommandList*> registered_command_lists;
 VariableWriteLog *variable_write_log;
 std::vector<float*> *variable_keep_log;
+ParamKeepLog *param_keep_log;
 unsigned presentation_owned_depth;
 PoolUndoLog *pool_undo_log;
 unsigned pool_undo_epoch = 1;
@@ -1107,6 +1108,7 @@ void RunViewCommandList(HackerDevice *mHackerDevice,
 }
 
 static void note_frame_state_commands(CommandList *list);
+static void classify_present_readbacks();
 static void analyse_shim_custom_shaders();
 
 void optimise_command_lists(HackerDevice *device)
@@ -1188,6 +1190,7 @@ void optimise_command_lists(HackerDevice *device)
 		analyse_shim_custom_shaders();
 
 	if (dx12_shim && device == dx12_shim->hacker_device) {
+		classify_present_readbacks();
 		for (auto *list : registered_command_lists)
 			if (!list->post && !list->branch_body)
 				collect_material_conditions(*list);
@@ -8319,9 +8322,16 @@ CommandListSyntaxTree::Walk CommandListOperator::walk()
 	return ret;
 }
 
+static float &writable_ini_param(int index, float DirectX::XMFLOAT4::*component)
+{
+	if (param_keep_log && presentation_owned_depth)
+		param_keep_log->emplace_back(index, component);
+	return G->iniParams[index].*component;
+}
+
 void ParamOverride::run(CommandListState *state)
 {
-	float *dest = &(G->iniParams[param_idx].*param_component);
+	float *dest = &writable_ini_param(param_idx, param_component);
 	float orig = *dest;
 
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
@@ -18447,6 +18457,99 @@ static void visit_command_lists(CommandList *list, unsigned depth, std::unordere
 	}
 }
 
+// A split [Present] skips store at the frame boundary. Its readers must also
+// run in the presentation pass only, or replay undoes their computed values.
+static void classify_present_readbacks()
+{
+	// Dynamic indices can alias any element of the same pool.
+	using Input = std::variant<const float*, const CustomResourcePool*>;
+	std::vector<Input> pending;
+	std::unordered_set<CommandList*> lists;
+	auto find_stores = [&](CommandList *list) {
+		for (auto &cmd : list->commands) {
+			if (auto *store = dynamic_cast<StoreCommand*>(cmd.get())) {
+				if (store->var)
+					pending.emplace_back(&store->var->fval);
+				else
+					pending.emplace_back(store->pool_var.custom_resource_pool);
+			}
+		}
+	};
+	visit_command_lists(&G->present_command_list, 0, lists, find_stores);
+	visit_command_lists(&G->post_present_command_list, 0, lists, find_stores);
+	if (pending.empty())
+		return;
+
+	// Reload resizes the live params after optimisation. Use local identities
+	// for the individual components during this traversal.
+	std::vector<DirectX::XMFLOAT4> params(G->iniParamsReserved);
+	std::unordered_map<Input, std::vector<CommandListCommand*>> readers;
+	auto track = [&](this auto &&self, CommandListEvaluatable *node, CommandListCommand *cmd) -> void {
+		if (!node)
+			return;
+		if (auto *op = dynamic_cast<CommandListOperator*>(node)) {
+			self(op->lhs.get(), cmd);
+			self(op->rhs.get(), cmd);
+		} else if (auto *operand = node->as_operand) {
+			if (operand->type == ParamOverrideType::VARIABLE)
+				readers[operand->var_ftarget].push_back(cmd);
+			else if (operand->type == ParamOverrideType::INI_PARAM)
+				readers[&(params[operand->param_idx].*operand->param_component)].push_back(cmd);
+			else if (operand->type == ParamOverrideType::TEXTURE) {
+				auto &target = operand->texture_filter_target;
+				if (target.type == ResourceCopyTargetType::VARIABLE)
+					readers[target.custom_resource_pool].push_back(cmd);
+				if (target.pool_dynamic_index_expression)
+					self(target.pool_dynamic_index_expression->evaluatable.get(), cmd);
+			}
+		}
+	};
+	for (auto *list : lists) {
+		for (auto &cmd : list->commands) {
+			if (auto *assignment = dynamic_cast<AssignmentCommand*>(cmd.get())) {
+				track(assignment->expression.evaluatable.get(), assignment);
+				if (auto *pool = dynamic_cast<PoolVariableOperation*>(assignment); pool && pool->dst.pool_dynamic_index_expression)
+					track(pool->dst.pool_dynamic_index_expression->evaluatable.get(), pool);
+			} else if (auto *branch = dynamic_cast<IfCommand*>(cmd.get()))
+				track(branch->expression.evaluatable.get(), branch);
+		}
+	}
+
+	auto publish = [&](CommandListCommand *cmd) {
+		if (auto *assignment = dynamic_cast<VariableAssignment*>(cmd))
+			pending.emplace_back(&assignment->var->fval);
+		else if (auto *param = dynamic_cast<ParamOverride*>(cmd))
+			pending.emplace_back(&(params[param->param_idx].*param->param_component));
+		else if (auto *pool = dynamic_cast<PoolVariableOperation*>(cmd))
+			pending.emplace_back(pool->dst.custom_resource_pool);
+		else if (auto *batch = dynamic_cast<ConstantAssignmentBatch*>(cmd))
+			for (auto &item : batch->assignments)
+				pending.emplace_back(item.var ? &item.var->fval : &(params[item.param_idx].*item.param_component));
+	};
+	// A branch can select between constant writes, including in a called list.
+	std::unordered_set<CommandList*> conditional;
+	auto outputs = [&](CommandList *list) {
+		for (auto &cmd : list->commands)
+			publish(cmd.get());
+	};
+	while (!pending.empty()) {
+		auto consumers = readers.extract(pending.back());
+		pending.pop_back();
+		if (consumers.empty())
+			continue;
+		for (auto *cmd : consumers.mapped()) {
+			cmd->frame_state = false;
+			publish(cmd);
+			if (auto *branch = dynamic_cast<IfCommand*>(cmd)) {
+				visit_command_lists(branch->true_commands_pre.get(), 0, conditional, outputs);
+				visit_command_lists(branch->false_commands_pre.get(), 0, conditional, outputs);
+				visit_command_lists(branch->true_commands_post.get(), 0, conditional, outputs);
+				visit_command_lists(branch->false_commands_post.get(), 0, conditional, outputs);
+			}
+		}
+	}
+}
+
 static bool palette_runs(CommandList *list, const CommandListVariable *count, const std::unordered_map<const float*, UINT> &writes,
 		PaletteDeclaration &range, PaletteDeclaration::Files &files);
 
@@ -19913,7 +20016,7 @@ void ConstantAssignmentBatch::run(CommandListState *state)
 			if ((assignment.var->flags & VariableFlags::PERSIST) && assignment.val != orig)
 				G->user_config_dirty = true;
 		} else {
-			float *dest = &(G->iniParams[assignment.param_idx].*assignment.param_component);
+			float *dest = &writable_ini_param(assignment.param_idx, assignment.param_component);
 			float orig = *dest;
 
 			*dest = assignment.val;

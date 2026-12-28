@@ -470,6 +470,7 @@ static void presentation_pass()
 	static PoolUndoLog pools;
 	static CustomResourceUndoLog resources, resources_kept;
 	static std::vector<float*> keep;
+	static ParamKeepLog keep_params;
 	static std::vector<PresentationResource> keep_resources;
 	static std::vector<std::pair<float*, float>> kept;
 	static std::vector<DirectX::XMFLOAT4> params_kept;
@@ -490,6 +491,7 @@ static void presentation_pass()
 	writes.clear();
 	pools.clear();
 	keep.clear();
+	keep_params.clear();
 	keep_resources.clear();
 	kept.clear();
 	pool_undo_epoch++;
@@ -520,6 +522,7 @@ static void presentation_pass()
 	CommandListFrame pre = snapshot.pre, post = snapshot.post;
 	pre.limit_frame = post.limit_frame = presentation_serial;
 	variable_keep_log = first ? &keep : NULL;
+	param_keep_log = first ? &keep_params : nullptr;
 	custom_resource_keep_log = first ? &keep_resources : NULL;
 	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window,
 		snapshot.wheel, &pre, CommandListPass::PRESENTATION);
@@ -527,6 +530,7 @@ static void presentation_pass()
 	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true,
 		&post, CommandListPass::PRESENTATION);
 	variable_keep_log = NULL;
+	param_keep_log = nullptr;
 	custom_resource_keep_log = NULL;
 	variable_write_log = NULL;
 	pool_undo_log = NULL;
@@ -560,6 +564,8 @@ static void presentation_pass()
 		}
 	}
 	ReleaseCustomResourceStates(resources);
+	for (auto [index, component] : keep_params)
+		params_kept[index].*component = G->iniParams[index].*component;
 	set_params(params_kept);
 	for (auto &variable : kept)
 		*variable.first = variable.second;

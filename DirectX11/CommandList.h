@@ -291,6 +291,8 @@ extern VariableWriteLog *variable_write_log;
 // While set as well, the variables written by commands that only the
 // presentation pass runs (CommandListPass), which it keeps rather than undo
 extern std::vector<float*> *variable_keep_log;
+using ParamKeepLog = std::vector<std::pair<int, float DirectX::XMFLOAT4::*>>;
+extern ParamKeepLog *param_keep_log;
 extern unsigned presentation_owned_depth;
 extern thread_local bool dx12_skin_variable_tracking;
 void Dx12NoteSkinVariableWrite(float *value);

@@ -18,7 +18,9 @@ namespace DesktopAnalysis {
 using namespace DesktopProtocol;
 
 namespace {
-constexpr uint32_t options = command_option | binding_option | 0x3f | (uint32_t)FrameAnalysisOptions::FMT_BUF_BIN
+constexpr uint32_t directory_option = 1u << 27;
+constexpr uint32_t desktop_options = directory_option | command_option | binding_option;
+constexpr uint32_t options = desktop_options | 0x3f | (uint32_t)FrameAnalysisOptions::FMT_BUF_BIN
 	| (uint32_t)FrameAnalysisOptions::FMT_BUF_TXT | (uint32_t)FrameAnalysisOptions::FMT_2D_DDS;
 
 struct Writes {
@@ -299,10 +301,11 @@ const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &re
 		auto current = G->cur_analyse_options;
 		if (context)
 			context->CloseAnalysisLog();
-		G->def_analyse_options = FrameAnalysisOptions(cmd.options & ~(binding_option | command_option));
+		const bool configured = (cmd.options & directory_option) != 0;
+		G->def_analyse_options = FrameAnalysisOptions(cmd.options & ~desktop_options);
 		if (cmd.frames > 1)
 			G->def_analyse_options |= FrameAnalysisOptions::HOLD;
-		if (!Start(folder)) {
+		if (!Start(folder, configured)) {
 			G->def_analyse_options = defaults;
 			if (context)
 				context->Release();
@@ -321,7 +324,8 @@ const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &re
 		job.connection = connection;
 		job.deadline = GetTickCount64() + 120000;
 		job.state.requested = cmd.frames;
-		job.state.directory = DesktopUtf8(folder, wcslen(folder));
+		const wchar_t *directory = configured ? G->ANALYSIS_PATH : folder;
+		job.state.directory = DesktopUtf8(directory, wcslen(directory));
 		job.state.options = cmd.options;
 		phase(ANALYSIS_RECORDING);
 		recording = true;

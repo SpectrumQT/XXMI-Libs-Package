@@ -1408,23 +1408,28 @@ static void _AnalyseFrameStop()
 // Reloading the INI rebuilds the input actions with no previous key state.
 static bool analysis_key_down;
 
-bool DesktopAnalysis::Start(const wchar_t *subdir)
+static std::filesystem::path analyse_directory;
+
+bool DesktopAnalysis::Start(const wchar_t *subdir, bool configured_directory)
 {
-	wchar_t path[MAX_PATH];
-	auto size = GetModuleFileName(migoto_handle, path, MAX_PATH);
-	if (!size || size >= MAX_PATH)
-		return false;
-	auto slash = wcsrchr(path, L'\\');
-	if (!slash || (slash - path) + 1 + wcslen(subdir) >= MAX_PATH)
-		return false;
-	wcscpy(slash + 1, subdir);
-	LogInfoW(L"Frame analysis directory: %s\n", path);
-	if (!CreateDirectoryEnsuringAccess(path)) {
-		LogInfoW(L"Error creating frame analysis directory: %i\n", GetLastError());
+	const auto parent = configured_directory ? analyse_directory : std::filesystem::path(migoto_directory());
+	const auto path = parent / subdir;
+	// Deferred contexts use a fixed-size buffer for "\log-0x%p.txt".
+	constexpr size_t log_suffix = sizeof(L"\\log-0x.txt") / sizeof(wchar_t) + 2 * sizeof(void *);
+	if (!parent.is_absolute() || path.native().size() + log_suffix > MAX_PATH) {
+		LogOverlayW(LOG_DIRE, L"Frame analysis path is invalid or too long: %ls\n", path.c_str());
 		return false;
 	}
-	wcscpy(G->ANALYSIS_PATH, path);
-	ShaderRecords::SetCaptureDirectory(path);
+	std::error_code error;
+	std::filesystem::create_directories(parent, error);
+	if (error || !CreateDirectoryEnsuringAccess(path.c_str())) {
+		LogOverlayW(LOG_DIRE, L"Cannot create frame analysis directory %ls (error %lu)\n",
+				path.c_str(), error ? (DWORD)error.value() : GetLastError());
+		return false;
+	}
+	LogInfoW(L"Frame analysis directory: %ls\n", path.c_str());
+	wcscpy(G->ANALYSIS_PATH, path.c_str());
+	ShaderRecords::SetCaptureDirectory(G->ANALYSIS_PATH);
 	G->cur_analyse_options = G->def_analyse_options;
 	G->frame_analysis_seen_rts.clear();
 	G->analyse_frame_no = 1;
@@ -1474,7 +1479,7 @@ static void AnalyseFrame(HackerDevice *device, void *private_data)
 	_localtime64_s(&tm, &ltime);
 	wcsftime(subdir, MAX_PATH, L"FrameAnalysis-%Y-%m-%d-%H%M%S", &tm);
 
-	DesktopAnalysis::Start(subdir);
+	DesktopAnalysis::Start(subdir, true);
 }
 
 static void AnalyseFrameStop(HackerDevice *device, void *private_data)
@@ -2506,6 +2511,13 @@ void ParseHuntingSection()
 	static MarkingMode prev_marking_mode = MarkingMode::INVALID;
 
 	LogInfo("[Hunting]\n");
+	const int length = GetIniStringAndLog(L"Hunting", L"analyse_directory", nullptr, buf, MAX_PATH);
+	analyse_directory = length ? buf : L"FrameAnalysis";
+	if (length == MAX_PATH - 1 || (!analyse_directory.is_absolute() && analyse_directory.has_root_path()))
+		analyse_directory.clear();
+	else
+		analyse_directory = (std::filesystem::path(migoto_directory()) / analyse_directory).lexically_normal();
+
 	G->hunting = GetIniInt(L"Hunting", L"hunting", 0, NULL);
 
 	// Number of frames a IB/VB buffer hash can remain in the overlay tracking

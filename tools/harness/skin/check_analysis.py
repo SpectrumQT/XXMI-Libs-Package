@@ -27,7 +27,7 @@ for mode in (None, 55, 82):
                         "Hunting.analyse_options=hold"], check=True)
         subprocess.run([root / "skin.exe", "frames=24", "second"], cwd=root, check=True,
                        stdout=subprocess.DEVNULL, timeout=30)
-        log, = root.glob("FrameAnalysis-*/log.txt")
+        log, = root.glob("FrameAnalysis/FrameAnalysis-*/log.txt")
         assert list(log.parent.iterdir()) == [log], "log-only capture wrote resources"
         draws = {}
         for line in log.read_text().splitlines():

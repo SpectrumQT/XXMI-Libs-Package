@@ -424,7 +424,7 @@ analyse_frame = NO_VK_F24
     subprocess.run([root / "harness.exe", "--pool", fixture, "--submits", "2", "--record-ahead",
                     "--frames", "30", "--min-seconds", "0"],
                    cwd=root, check=True, timeout=60)
-    assert any(log.read_text().count(expected) == 2 for log in root.glob("FrameAnalysis-*/log.txt")), expected
+    assert any(log.read_text().count(expected) == 2 for log in root.glob("FrameAnalysis/FrameAnalysis-*/log.txt")), expected
     print("filter: OK (frame analysis of", fixture, "view)")
 
 with tempfile.TemporaryDirectory() as directory:

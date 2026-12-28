@@ -1189,16 +1189,23 @@ static LRESULT CALLBACK window_proc(HWND w, UINT message, WPARAM wp, LPARAM lp)
 static bool archive_closed_analysis(const wchar_t *destination)
 {
 	WIN32_FIND_DATAW entry;
-	HANDLE search = FindFirstFileW(L"FrameAnalysis-*", &entry);
+	std::wstring folder = L"FrameAnalysis\\";
+	HANDLE search = FindFirstFileW((folder + L"FrameAnalysis-*").c_str(), &entry);
+	if (search == INVALID_HANDLE_VALUE) {
+		// Reference DLLs before analyse_directory write beside the DLL.
+		folder.clear();
+		search = FindFirstFileW(L"FrameAnalysis-*", &entry);
+	}
 	if (search == INVALID_HANDLE_VALUE)
 		return false;
 	FindClose(search);
-	std::wstring path = std::wstring(entry.cFileName) + L"\\log.txt";
+	folder += entry.cFileName;
+	std::wstring path = folder + L"\\log.txt";
 	HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (file == INVALID_HANDLE_VALUE)
 		return false;
 	CloseHandle(file);
-	return MoveFileW(entry.cFileName, destination) != FALSE;
+	return MoveFileW(folder.c_str(), destination) != FALSE;
 }
 
 int main(int argc, char **argv)

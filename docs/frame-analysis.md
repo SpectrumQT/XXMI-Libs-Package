@@ -6,6 +6,7 @@ Use the existing `[Hunting]` bindings. Enable hunting before starting the game s
 [Hunting]
 hunting = 1
 analyse_frame = VK_F8
+analyse_directory = .\FrameAnalysis
 analyse_options = dump_ib dump_vb dump_cb dump_tex buf txt dds
 marking_mode = pink
 marking_actions = asm mono_snapshot
@@ -14,6 +15,14 @@ marking_actions = asm mono_snapshot
 Add `dump_rt` for color targets and writable shader resources, or `dump_depth` for depth. These options can produce a large amount of data per draw. Use `hold` for successive frames while the key is down. For a particular override, `analyse_options = dump_ib buf` selects binary indices for the next call. `dump = buf vb0` requests the currently bound vertex buffer separately. Both commands require an active analysis.
 
 The capture directory contains `log.txt` and the requested files. The numeric prefix follows command recording order. Multiple queues can execute commands in a different order. A recorded indirect call describes the command that the CPU submitted. GPU-generated arguments and the individual draws they produce are not expanded. Mod draws are logged separately with the calling pipeline's shader hashes. Resource files describe bindings that the backend can resolve on the game command list.
+
+## Capture location
+
+On D3D11, D3D12 and Vulkan, `[Hunting] analyse_directory` sets the parent of each new capture. Missing and empty values default to `.\FrameAnalysis`. Relative paths use the DLL folder as their base. Use `.` to save beside the DLL or an absolute path such as `D:\Captures` to use another drive. Both slash styles work.
+
+The first capture creates missing parent folders. A hotkey capture writes to `FrameAnalysis-YYYY-MM-DD-HHMMSS` under that parent. Desktop requests append a 16-digit hexadecimal ID. If the folder already exists or cannot be created, the capture fails. Existing captures stay in place.
+
+On D3D11, `share_dupes` puts `FrameAnalysisDeduped` next to the capture folders so the shared files and their hard links are on the same volume. Each parent has its own shared files. Without this option, deduplicated files stay in the capture's `deduped` folder.
 
 ## Reading the results
 
@@ -29,7 +38,7 @@ The capture directory contains `log.txt` and the requested files. The numeric pr
 
 Use a DLL advertising [HUNTING and ANALYSIS](desktop-channel.md#hunting-and-frame-analysis) with `[Desktop] channel=1`. Start with `[Hunting] hunting=1` for startup tracking. A D3D11 device created without a frame analysis context requires a restart. D3D12 and both Vulkan paths use the shared capture queue. Selection and Mark reuse the runtime hunting functions. Desktop Mark excludes clipboard and screenshot actions.
 
-Start with a log-only frame to locate a shader or draw, then request just the relevant bindings. Each job has a separate folder under the importer. The limits cover capture attempts and readback reservations. Text formatting, deduplication, log files and existing driver allocations can make disk and memory use differ from the readback budget. Avoid captures during timing measurements.
+Start with a log-only frame to locate a shader or draw, then request just the relevant bindings. Desktop captures use the configured parent when both sides support the directory option. Otherwise they go directly into the importer folder. The limits cover capture attempts and readback reservations. Text formatting, deduplication, log files and existing driver allocations can make disk and memory use differ from the readback budget. Avoid captures during timing measurements.
 
 The initial reply confirms recording has started. Wait through saving for GPU work, deferred hashes and log closure before opening files. D3D11 collects immediate-context draws. Binding availability on D3D12 and Vulkan depends on tracked views and descriptor layouts. A matching draw with a missing descriptor may produce a partial capture. Check the detail and log before interpreting missing files. A capture with no draws fails. Cancelling does not delete files already written.
 

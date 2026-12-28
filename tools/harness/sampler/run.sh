@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory(dir=source) as tmp:
     config.write_text(ini.replace("[Rendering]", "[Rendering]\nanalyse_fingerprints = 1"))
     subprocess.run(["bin/harness.exe", root, "5", sys.argv[2]], check=True, stdout=subprocess.DEVNULL, timeout=60)
     fields = "dhash=00ff00ff00ffffff fingerprint=v1:" + "808080ff"*16 + " fp_mip=00 fp_format=28"
-    assert any(fields in log.read_text(errors="replace") for log in root.glob("FrameAnalysis-*/log.txt")), fields
+    assert any(fields in log.read_text(errors="replace") for log in root.glob("FrameAnalysis/FrameAnalysis-*/log.txt")), fields
     print("PASS frame analysis of the UNORM view")
 EOF
 	for tracking in 0 1; do

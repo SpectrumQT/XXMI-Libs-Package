@@ -1915,8 +1915,7 @@ static BOOL CreateDeferredFADirectory(LPCWSTR path)
 void FrameAnalysisContext::get_deduped_dir(wchar_t *path, size_t size)
 {
 	if (analyse_options & FrameAnalysisOptions::SHARE_DEDUPED) {
-		if (!GetModuleFileName(migoto_handle, path, (DWORD)size))
-			return;
+		wcscpy_s(path, size, G->ANALYSIS_PATH);
 		wcsrchr(path, L'\\')[1] = 0;
 		wcscat_s(path, size, L"FrameAnalysisDeduped");
 	} else {

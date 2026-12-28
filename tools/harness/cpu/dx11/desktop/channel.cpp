@@ -293,6 +293,8 @@ static void check_analysis(HANDLE h)
 		return send(h, MessageType::Analyse, 133, cmd) && receive_as(h, MessageType::AnalysisState, 133, &result);
 	};
 	expect("the immediate context can record frame analysis", capture(ANALYSIS_QUERY) && result.ready);
+	constexpr uint32_t configured_directory = 1u << 27;
+	expect("analysis advertises the configured directory", result.options & configured_directory);
 	cmd.id = 321;
 	cmd.action = ANALYSIS_BEGIN;
 	cmd.max_resources = 10;
@@ -341,12 +343,13 @@ static void check_analysis(HANDLE h)
 		}
 	}
 	expect("log-only capture links the output, VS buffer range and matching INI without readback", linked && !result.resources && !result.reserved_bytes);
-	cmd.options = (1u << 26) | (1u << 25) | 0x208;
+	cmd.options = configured_directory | (1u << 26) | (1u << 25) | 0x208;
 	cmd.max_resources = 1;
 	bool saved = capture(ANALYSIS_BEGIN) && await_save();
 	expect("metadata does not count against the buffer limit", saved && result.phase == ANALYSIS_COMPLETE
 		&& result.resources == 1 && result.options == cmd.options);
-	std::ifstream bindings(run_folder + "\\" + result.directory + "\\bindings.jsonl");
+	expect("configured capture uses the default parent", result.directory.starts_with(run_folder + "\\FrameAnalysis\\FrameAnalysis-"));
+	std::ifstream bindings(result.directory + "\\bindings.jsonl");
 	std::string line;
 	bool window = false;
 	while (std::getline(bindings, line)) {
@@ -355,7 +358,7 @@ static void check_analysis(HANDLE h)
 			window = row["draw"] == 1 && row["dump_offset"] == 256 && row["bytes"] == 256;
 	}
 	expect("the CBV preserves the visible DX11.1 range", window);
-	std::ifstream commands(run_folder + "\\" + result.directory + "\\commands.jsonl");
+	std::ifstream commands(result.directory + "\\commands.jsonl");
 	bool branch = false, assignment = false, second = false, outcome = false;
 	std::map<int, std::string> definitions;
 	unsigned slots = 0;

@@ -29,6 +29,9 @@ def run(root, mode, selection, marking="skip"):
 
     settings = ["Loader.target=harness.exe", "Loader.require_admin=false", "System.check_foreground_window=0",
                 "Hunting.hunting=1", "Hunting.repeat_rate=1", f"Hunting.marking_mode={marking}"]
+    if selection in ("log", "capture", "hold"):
+        # A startup reload re-arms the inverted capture key.
+        settings.append("System.config_initialization_delay=-1")
     if selection == "log":
         settings.extend(["Hunting.analyse_frame=NO_VK_F24", "Hunting.capture_shader_fingerprints=1",
                          "Hunting.analyse_options="])
@@ -49,7 +52,7 @@ def run(root, mode, selection, marking="skip"):
             ["warmup=2", "frames=12", "meshes=8", "passes=1", "dump=image.bmp"])
     if selection == "hold":
         execute(exe, ["warmup=2", "frames=6", "meshes=42", "draw-from=41", "passes=1", "animated-rt"], root)
-        folder, = root.glob("FrameAnalysis-*")
+        folder, = root.glob("FrameAnalysis/FrameAnalysis-*")
         red = [path.read_bytes()[148] for path in sorted(folder.glob("*.000001-ps-t0*.dds"))]
         if len(red) < 3 or set(red) != {0, 255} or any(a == b for a, b in zip(red, red[1:])):
             raise AssertionError(f"hold did not preserve alternating texture colors: {red}")
@@ -65,7 +68,7 @@ def run(root, mode, selection, marking="skip"):
 
 
 def check_capture(root, vulkan, log_only):
-    captures = list(root.glob("FrameAnalysis-*"))
+    captures = list(root.glob("FrameAnalysis/FrameAnalysis-*"))
     if len(captures) != 1:
         raise AssertionError(f"expected one frame analysis, got {len(captures)}")
     folder, = captures

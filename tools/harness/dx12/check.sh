@@ -1684,7 +1684,7 @@ analyse_frame = NO_VK_F24
 """, encoding="utf-8")
         subprocess.run([root / "harness.exe", "frames=30", "meshes=64", "passes=2", "test", fixture],
                        cwd=root, check=True, timeout=60)
-        logs = list(root.glob("FrameAnalysis-*/log.txt"))
+        logs = list(root.glob("FrameAnalysis/FrameAnalysis-*/log.txt"))
         assert logs, fixture
         return [log.read_text().splitlines() for log in logs]
 

@@ -18,7 +18,7 @@ const char *Analysis(HackerDevice *device, const DesktopProtocol::Analyse &comma
 	DesktopProtocol::AnalysisState &reply, uint32_t connection);
 void UpdateAnalysis(uint32_t connection);
 void CancelAnalysis();
-bool Start(const wchar_t *subdir);
+bool Start(const wchar_t *subdir, bool configured_directory);
 bool Active();
 bool Recording();
 bool IncludesContext(const FrameAnalysisContext *context);

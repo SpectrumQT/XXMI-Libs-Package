@@ -46,7 +46,7 @@ size_t analysis_bytes(const Original &source)
 {
 	const auto &f = source.record->features;
 	size_t size = source.record->entry.size() + f.operations.capacity() * sizeof(uint32_t)
-		+ f.resources.capacity() * sizeof(Resource);
+		+ f.resources.capacity() * sizeof(Resource) + f.uses.capacity() * sizeof(ResourceUse);
 	for (const auto &resource : f.resources) {
 		size += resource.uniforms.members.capacity() * sizeof(SpirvUniform);
 		size += resource.uniforms.matrices.capacity() * sizeof(SpirvMatrix);

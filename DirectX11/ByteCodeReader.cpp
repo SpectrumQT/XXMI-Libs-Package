@@ -79,6 +79,11 @@ static bool record_texture_access(D3D10_SB_OPCODE_TYPE op, const uint8_t *tokens
 			if (slot >= bindings.resources.size() || bindings.resources[slot].type != ShaderResourceType::TYPED ||
 			    (ranged && range_ids[slot] != read_u32(tokens)))
 				return false;
+			if (operations) {
+				const bool load = op == D3D10_SB_OPCODE_LD || op == D3D10_SB_OPCODE_LD_MS ||
+					op == D3DWDDM1_3_SB_OPCODE_LD_FEEDBACK || op == D3DWDDM1_3_SB_OPCODE_LD_MS_FEEDBACK;
+				operations->texture_reads[slot] += load ? 65536 : 1;
+			}
 			if (operations && DECODE_D3D10_SB_OPERAND_4_COMPONENT_SELECTION_MODE(operand) == D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE_MODE) {
 				const uint32_t read[] = {uint32_t(op), uint32_t(DECODE_D3D10_SB_OPERAND_4_COMPONENT_SWIZZLE(operand))};
 				operations->access = fnv_64_buf(read, sizeof(read), operations->access);
@@ -158,7 +163,7 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 		unsigned branch_depth = 0;
 		uint8_t outputs = 0;
 		uint8_t repeated_outputs = 0;
-		bool track_access = DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER;
+		bool track_access = operations || DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER;
 
 		while (remaining)
 		{
@@ -422,6 +427,8 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 				if (!track_access)
 					break;
 				if (!record_texture_access(op, first_operand, end, ranged, range_ids, *out, operations)) {
+					if (operations)
+						operations->texture_reads.fill(0);
 					out->sampled.clear();
 					out->samples.clear();
 					track_access = false;

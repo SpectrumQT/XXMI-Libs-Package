@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../ShaderFingerprint/Match.h"
+
 #include <memory>
 #include <optional>
 #include <array>
@@ -108,6 +110,7 @@ struct PresentInput {
 
 class CommandListState {
 public:
+	const class RunLinkedCommandList *binding_scope = nullptr;
 	const PixelSlotMap *pixel_slots = nullptr;
 	unsigned resolve_srv_range(wchar_t stage, unsigned first, unsigned count) const;
 	const struct ShaderBindings *material_shader = nullptr;
@@ -467,6 +470,9 @@ public:
 		size_t selector;
 	};
 	std::optional<Companion> companion;
+	wchar_t mapped_stage = 0;
+	std::vector<ShaderFingerprint::SlotMapping> mappings;
+	bool scoped() const { return companion || !mappings.empty(); }
 	enum class Source { ShaderRegex, FingerprintRegex, FingerprintOverride };
 	CommandList *link;
 	Source source;

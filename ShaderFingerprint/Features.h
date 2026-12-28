@@ -57,6 +57,14 @@ struct Resource {
 	auto operator<=>(const Resource &) const = default;
 };
 
+struct ResourceUse {
+	Kind kind;
+	// Descriptor coordinates identify the declaration. Slot is the XXMI command index.
+	// Reads pack sample/gather and direct load counts in the low and high halves.
+	uint32_t space, binding, slot, reads;
+	bool operator==(const ResourceUse &) const = default;
+};
+
 struct Features {
 	Format format;
 	Stage stage;
@@ -68,6 +76,7 @@ struct Features {
 	bool resources_known = true;
 	bool specialized = false;
 	uint64_t access = 0;
+	std::vector<ResourceUse> uses;
 	bool operator==(const Features &) const = default;
 };
 

@@ -78,6 +78,7 @@ run = CommandListMap
 | `hash`, `hash_dx12`, `hash_vulkan` | Optional exact alternative for the active API. A valid fingerprint selector and supported original are still required. |
 | `match_outputs` | Require the listed pixel outputs `o0` through `o7` with exact channel masks. Additional outputs are allowed by this constraint. |
 | `match_resources` | Space-separated exact counts for any of `cb sampler texture structured raw storage`. |
+| `map_resources` | Optional in `FingerprintOverride`. Resolve the listed reference slots on the selected shader. Requires an individual first reference and cannot be combined with `filter_index`. |
 | `match_cb_bytes`, `match_cb_used` | Require a constant buffer with the declared size or observed access extent in bytes. When both are specified the same buffer must satisfy both. An unknown range cannot satisfy a required value. |
 | `filter_index` | Override callback filter. Existing explicit filters take precedence. Conflicting values at the same fingerprint priority leave the fingerprint filter unset. |
 
@@ -86,6 +87,46 @@ A section matching both paths runs once. Separate matching sections can
 all contribute commands. Existing hash and pattern callbacks retain their
 order. Fingerprint overrides append Strict before Family. Moving a command
 into a hybrid section avoids duplicating it in a separate hash section.
+
+### Follow a resource when its slot changes
+
+Use the first individual `match_fingerprint` token as the reference for
+literal command slots. Regenerate it from a fresh capture to include texture
+read counts. A generated Family token has no designated reference slots.
+
+```ini
+[FingerprintOverrideTint]
+match_fingerprint = <pixel-token>
+map_resources = t5 cb0
+pre ResourceSavedTint = ref ps-t5
+pre ps-t5 = ref ResourceTint
+post ps-t5 = ref ResourceSavedTint
+```
+
+Here `ResourceTint` and `ResourceSavedTint` are mod-defined resources. If
+the sampled texture moves from `t5` to `t1`, the save, replacement and restore
+all use `ps-t1`. The requested constant buffer must also resolve uniquely.
+List only the slots that need to follow the shader. Unlisted slots and the
+other stage keep their original meaning. The mapping applies within the
+callback and command lists it runs. A nested texture override receives the
+physical `this` target and uses its own slot numbers.
+
+The runtime resolves all requested slots when linking the callback. A
+missing or ambiguous role disables the entire callback, even for an exact
+hash match. The criteria are texture dimension, scalar type, depth and
+sample count, filtered or gathered reads and direct loads. Structured
+buffers use stride, raw buffers use kind, and constant buffers require equal
+reported byte sizes. Identical roles cannot distinguish two material inputs
+such as albedo and normal maps. DXBC may report a shorter buffer than DXIL
+when the shader reads only its prefix.
+
+Use `t0` through `t127` and `cb0` through `cb13` on the primary stage.
+D3D uses space zero. Vulkan uses XXMI view and uniform buffer indices in
+declaration order. Multi-entry SPIR-V modules and vertex views subject to
+storage buffer reordering cannot supply those mappings. Use individual
+literal commands for mapped slots. Dynamic slot expressions, sampler and
+UAV slots, shader code and replacement binary bindings are outside this
+mapping.
 
 ### Match a vertex and pixel shader together
 
@@ -245,8 +286,13 @@ additional checks. Older runtimes reject tokens carrying the extra data.
 Native references take precedence for their format. Strict requires equal
 instruction counts by operation and at least 90% overlap of consecutive
 triples. Family requires 75% operation and 62.5% triple overlap. Both require
-compatible structure. When the target format has no reference, only selected
-pixel interfaces with strong common evidence qualify. Prefer at least one
+compatible structure. When the target format has no reference, the runtime
+can recognize selected position transforms, vertex-ID geometry with texture
+loads, pixel shaders with direct loads or multiple samples, and the original
+multi-output and clamped pixel shader profiles. The additional profiles
+compare system inputs, typed interfaces, resource shapes and normalized
+operations. A compiler can change these features, and different shaders can
+share them. Prefer at least one
 capture per target format. The [measurements and token layout](../../../tools/harness/shader-scope/fingerprint-measurements.md)
 describe the synthetic corpus and provisional thresholds.
 

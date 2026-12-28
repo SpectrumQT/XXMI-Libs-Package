@@ -93,6 +93,11 @@ int wmain(int argc, wchar_t **argv) try
 		const auto prop = fingerprint(analyze(root / ("prop" + suffix), Stage::Vertex, "propVS"));
 		const auto original = analyze(root / ("music" + suffix), Stage::Pixel, "musicPS");
 		const auto music = fingerprint(original);
+		const auto layers = fingerprint(analyze(root / ("layers" + suffix), Stage::Pixel, "layersPS"));
+		const auto filtered = fingerprint(analyze(root / ("filtered" + suffix), Stage::Pixel, "layersPS"));
+		auto roles = SelectBindings(layers, suffix == ".spirv" ? "t0 t1" : "t1 t4");
+		if (!roles || SelectBindings(filtered, suffix == ".spirv" ? "t0" : "t1"))
+			throw std::runtime_error("indistinguishable texture reads: " + suffix);
 		auto check_resource = [&](const char *first, const char *second, const char *entry) {
 			auto a = analyze(root / (first + suffix), Stage::Pixel, entry);
 			auto b = analyze(root / (second + suffix), Stage::Pixel, entry);
@@ -105,6 +110,7 @@ int wmain(int argc, wchar_t **argv) try
 			incompatible += " comparison sampler" + suffix;
 		if (suffix != ".spirv") {
 			analyze(root / ("triangle" + suffix), Stage::Vertex, "triangleVS");
+			analyze(root / ("shifted" + suffix), Stage::Pixel, "musicPS");
 			const auto red = fingerprint(analyze(root / ("channel-r" + suffix), Stage::Pixel, "channelPS"));
 			const auto green = fingerprint(analyze(root / ("channel-g" + suffix), Stage::Pixel, "channelPS"));
 			if (Compare(green, {&red, 1}, Mode::Family).accepted())
@@ -213,6 +219,21 @@ int wmain(int argc, wchar_t **argv) try
 			if (other == suffix)
 				continue;
 			const auto cross = fingerprint(analyze(root / ("day" + other), Stage::Pixel, "mapPS"));
+			auto target = analyze(root / ("layers" + other), Stage::Pixel, "layersPS");
+			auto mapped = MapBindings(*roles, target);
+			if (!mapped || mapped->size() != 2 || mapped->at(0).physical != (other == ".spirv" ? 0u : 1u) ||
+					mapped->at(1).physical != (other == ".spirv" ? 1u : 4u) ||
+					MapBindings(*roles, analyze(root / ("filtered" + other), Stage::Pixel, "layersPS")))
+				throw std::runtime_error("wrong sample/load mapping: " + suffix + other);
+			for (const std::string name : {"prop", "precise", "instance"}) {
+				auto transform = fingerprint(analyze(root / (name + other), Stage::Vertex, "propVS"));
+				if (Compare(transform, {&prop, 1}, Mode::Strict).accepted() != (name == "prop"))
+					incompatible += " cross-format " + name + suffix + other;
+			}
+			const auto fetched = fingerprint(analyze(root / ("load" + other), Stage::Pixel, "loadPS"));
+			const auto ref_load = fingerprint(load);
+			if (Compare(fetched, {&ref_load, 1}, Mode::Strict).decision != Decision::Common)
+				incompatible += " cross-format load" + suffix + other;
 			if (other != ".spirv") {
 				const auto coverage = fingerprint(analyze(root / ("coverage" + other), Stage::Pixel, "mapPS"));
 				if (Compare(coverage, {&map, 1}, Mode::Strict).accepted())

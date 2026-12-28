@@ -42,7 +42,10 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
     records = []
     for fmt in ("dxbc", "dxil", "spirv"):
         cases = list(CASES)
+        cases.append(("layers", "layersPS", None, "layers", "compatibility"))
+        cases.append(("filtered", "layersPS", "BOTH_FILTERED", "filtered", "compatibility"))
         if fmt != "spirv":
+            cases.append(("shifted", "musicPS", "SHIFTED", "music", "compatibility"))
             cases.append(("triangle", "triangleVS", None, "triangle", "compatibility"))
             cases.extend((f"channel-{c}", "channelPS", f"CHANNEL={c}", "channel", "compatibility") for c in "rg")
             cases.extend((f"msaa{n}", "msaaPS", f"MSAA={n}", "msaa", "compatibility") for n in (2, 4))

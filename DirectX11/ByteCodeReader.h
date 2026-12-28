@@ -95,6 +95,7 @@ struct ShaderBindings
 };
 
 struct DxbcOperations {
+	std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> texture_reads{};
 	std::vector<uint32_t> instructions;
 	uint64_t access = 0;
 	std::array<uint8_t, D3D11_PS_INPUT_REGISTER_COUNT> interpolation{};

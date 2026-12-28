@@ -63,6 +63,8 @@ std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::
 	std::vector<std::string_view> unique(tokens.begin(), tokens.end());
 	std::ranges::sort(unique);
 	unique.erase(std::ranges::unique(unique).begin(), unique.end());
+	// The first reference defines the logical slots for map_resources.
+	std::iter_swap(unique.begin(), std::ranges::find(unique, tokens.front()));
 	for (auto token : unique) {
 		auto reference = ParseToken(token);
 		if (!reference || (!rule.references.empty() && rule.references.front().stage != reference->stage))
@@ -128,8 +130,11 @@ Rules::Rules(std::vector<Selector> input) : selectors(std::move(input))
 {
 	for (size_t id = 0; id < selectors.size(); ++id) {
 		auto &rule = selectors[id];
-		for (auto &ref : rule.references)
+		for (auto &ref : rule.references) {
 			by_layout.emplace(ref.layout, id);
+			if (ref.common)
+				by_common.emplace(ref.common, id);
+		}
 		if (rule.hash)
 			by_hash.emplace(*rule.hash, id);
 	}
@@ -139,6 +144,8 @@ std::vector<size_t> Rules::match(const Record &record, const Fingerprint &target
 {
 	std::vector<size_t> ids;
 	for (auto [i, end] = by_layout.equal_range(target.layout); i != end; ++i)
+		ids.push_back(i->second);
+	for (auto [i, end] = by_common.equal_range(target.common); i != end; ++i)
 		ids.push_back(i->second);
 	for (auto [i, end] = by_hash.equal_range(record.hash); i != end; ++i)
 		ids.push_back(i->second);

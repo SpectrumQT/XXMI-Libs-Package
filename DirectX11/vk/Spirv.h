@@ -97,6 +97,7 @@ struct SpirvEntry {
 };
 
 struct SpirvEntryBinding : SpirvBinding {
+	uint32_t texture_reads = 0;
 	uint32_t array_offset, array_count;
 	SpirvVarying::Scalar element_type;
 	uint8_t element_bits, element_components;

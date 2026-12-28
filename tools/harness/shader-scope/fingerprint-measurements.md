@@ -60,6 +60,45 @@ The paired rule retained both intended draws in each capture. These
 results measure selection on a single game build. They do not estimate
 precision or recall across updates.
 
+### Cross-format and slot mapping checks
+
+A later replay covered 3,714 records from 13 ZZMI D3D12 captures. Of 307
+distinct hashes, 277 supported selection. All 3,315 eligible records accepted
+their earlier tokens in Strict mode. Comparing old and regenerated references
+on the same runtime preserved all 78,938 same-stage, same-format decisions
+across Strict and Family.
+
+For each distinct eligible shader, rotate constant buffer slots by three
+modulo 14 and SRVs by five modulo 128. The replay resolved 790 slots
+(667 constant buffers and 123 views) on 258 shaders to the expected
+positions. It declined 496 ambiguous slots. These older records contain
+declarations without per-texture read counts.
+
+Re-extracting locally cached compiled shaders supplied the read profiles.
+Among 502 eligible DXBC and 265 eligible DXIL binaries, 1,129 texture
+bindings had tracked reads. Rotating SRVs by seven mapped 634 DXBC and
+292 DXIL bindings to their expected slots. Of these, 88 and 2 respectively
+needed read profiles to distinguish identical shapes. Both rotations
+simulate binding changes. The captures contain no observed game update.
+
+Separately, compile installed standalone mod HLSL with FXC SM5, DXC SM6
+and DXC SPIR-V using the same stage and entry point. Count both directions
+for each available pair of eligible binaries. The previous portable path
+selected none of these same-source pairs.
+
+| Format pair | VS matches / comparisons | PS matches / comparisons |
+| --- | ---: | ---: |
+| DXBC and DXIL | 28 / 48 | 4 / 48 |
+| DXBC and SPIR-V | 0 / 48 | 6 / 48 |
+| DXIL and SPIR-V | 0 / 48 | 4 / 54 |
+
+Of 7,212 comparisons between different source files, 44 selected a VS.
+In all 44 the two files compiled to identical bytes in the target format.
+This sample does not establish a general false-positive rate. Repeated
+loads in SPIR-V can prevent a VS match even when the source is identical.
+The separate transform and direct-load fixtures exercise all six directed
+format pairs per stage.
+
 ## Version 1 policy
 
 - Accept VS and PS with known resources, typed interface masks and 5 to
@@ -76,11 +115,15 @@ precision or recall across updates.
   day/night pair retains at least 77.7% and 62.5% across formats.
   These are initial limits with little data near the boundaries.
 - Use common evidence only without a native reference for that stage.
-  Require a color-only PS with three or more full color outputs, or a
-  full color output, a sampled texture, a constant buffer and a clamp
-  operation. Match the shared interface, sampling and resource shape.
-  Strict also requires equal clamp presence. Cross-format equivalence
-  of precise transforms and shader replacement compatibility are unproven.
+  The original PS path accepts three full color outputs or a full color
+  output with sampling, constants and a clamp. Strict checks clamp presence.
+  The additional key covers position transforms, vertex ID with control
+  flow and direct texture loads, and color PS programs with direct loads
+  or repeated sampling. It normalizes a leading position register and
+  compares interface masks, types, interpolation, system inputs, resources,
+  sample and load counts, arithmetic, switch, precision and clamp evidence.
+  Vector and scalar instruction counts are estimates. Matching provides
+  no guarantee of equivalent output or replacement compatibility.
 - For native matches, require equal DXIL constant buffer read counts and
   equal resource access keys when the reference supplies one. DXBC records
   texture swizzles and SPIR-V records direct component extractions. DXIL
@@ -91,10 +134,15 @@ precision or recall across updates.
 - An individual token starts with `sfp1-` and uses lowercase hex for
   little-endian 32-bit words. The first word contains the stage byte,
   format byte and portable and clamp bits at positions 16 and 17.
-  Bit 18 indicates an optional 64-bit resource access key. The operation
-  count, two 64-bit layout keys, optional access key, operation words and
-  low 32 bits of the FNV-1 checksum follow. The maximum length is 32845
-  characters. Parsing rejects truncation and unknown versions.
+  Bits 18, 19 and 20 indicate the optional resource access key, common
+  key and binding table. The operation count, two 64-bit layout keys,
+  optional 64-bit access and common keys, binding triples, operation words
+  and low 32 bits of the FNV-1 checksum follow. Each triple stores a slot
+  (0–127 for views and 128–141 for constant buffers), a shape or byte
+  size and a read profile or structured stride. The low 16 bits of the
+  texture profile count samples and gathers, the high 16 count loads.
+  The maximum length is 36269 characters. Older tokens retain their
+  matching behavior and cannot specify slot mappings.
 - Extraction and summary cost O(n log n) including sorting, with O(n)
   temporary storage. Comparing two summaries takes O(n + m) time and
   constant extra space. All limits and scores apply to original shaders.

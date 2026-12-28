@@ -384,6 +384,8 @@ static void forget_command_bindings(CommandListState *state)
 
 unsigned CommandListState::resolve_srv_range(wchar_t stage, unsigned first, unsigned count) const
 {
+	if (binding_scope && stage == binding_scope->mapped_stage)
+		return UINT_MAX;
 	if (pixel_slots && stage == L'p' && !mHackerContext->mCurrentPixelShaderHandle)
 		return pixel_slots->resolve_range(first, count);
 	return first;
@@ -391,6 +393,10 @@ unsigned CommandListState::resolve_srv_range(wchar_t stage, unsigned first, unsi
 
 static void forget_written_slots(CommandListCommand *command, CommandListState *state)
 {
+	if (state->binding_scope) {
+		forget_command_bindings(state);
+		return;
+	}
 	unsigned first = command->bound_first_slot;
 	if (command->bound_type == ResourceCopyTargetType::SHADER_RESOURCE)
 		first = state->resolve_srv_range(command->bound_shader_type, first, command->bound_slot_count);
@@ -558,7 +564,7 @@ struct CommandProgram::VulkanCommands {
 
 bool CommandProgram::can_run(const CommandList &list, const CommandListState &state) const
 {
-	return state.post == list.post && state.recursion + int(inline_depth) < MAX_COMMAND_LIST_RECURSION &&
+	return !state.binding_scope && state.post == list.post && state.recursion + int(inline_depth) < MAX_COMMAND_LIST_RECURSION &&
 		(!vulkan || (state.shim && ShimNative()));
 }
 
@@ -2196,7 +2202,7 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	// call all being the same) cannot differ later in the same draw call
 	// unless something touched the binding in between, so only look it up
 	// the first time:
-	bool memoise = static_slot && !native_weights.Active() &&
+	bool memoise = static_slot && !state->binding_scope && !native_weights.Active() &&
 		(!state->pixel_slots || srv_stage_index < 0 || target.ResolveSlot(state) == target.slot);
 
 	if (!memoise || !RecallMatches(state, TextureCheckSlot(target), &matches)) {
@@ -2289,6 +2295,16 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 	bool saved_post;
 
 	auto *checked_target = checked ? checked : &target;
+	std::optional<ResourceCopyTarget> physical;
+	if (state->binding_scope && !checked_target->slot_expression &&
+			(checked_target->type == ResourceCopyTargetType::SHADER_RESOURCE ||
+			 checked_target->type == ResourceCopyTargetType::CONSTANT_BUFFER)) {
+		physical.emplace();
+		physical->type = checked_target->type;
+		physical->shader_type = checked_target->shader_type;
+		physical->slot = checked_target->ResolveSlot(state);
+		checked_target = &*physical;
+	}
 	const UINT skin_slot = checked_target->type == ResourceCopyTargetType::VERTEX_BUFFER && !checked_target->slot_expression && dx12_shim
 		&& state->mOrigContext1 == dx12_shim->shim_context ? checked_target->slot : UINT_MAX;
 
@@ -2317,6 +2333,8 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 	}
 	const auto *saved_override = state->texture_override;
 	const auto *saved_slots = state->pixel_slots;
+	const auto *saved_bindings = state->binding_scope;
+	state->binding_scope = nullptr;
 	state->pixel_slots = nullptr;
 	const auto run = [&] {
 		for (auto *match : matches) {
@@ -2339,6 +2357,7 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 	}
 	state->texture_override = saved_override;
 	state->pixel_slots = saved_slots;
+	state->binding_scope = saved_bindings;
 
 	invalidate_resolved_resources(state);
 	state->this_target = saved_this;
@@ -2531,7 +2550,7 @@ bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandLis
 			    || !CommandListOnlyChecksTextureOverrides(&run->command_list_section->post_command_list, slots, depth + 1))
 				return false;
 		} else if (RunLinkedCommandList *linked = dynamic_cast<RunLinkedCommandList*>(cmd)) {
-			if (linked->companion || !linked->link || !CommandListOnlyChecksTextureOverrides(linked->link, slots, depth + 1))
+			if (linked->scoped() || !linked->link || !CommandListOnlyChecksTextureOverrides(linked->link, slots, depth + 1))
 				return false;
 		} else if (CheckTextureOverrideCommand *check = dynamic_cast<CheckTextureOverrideCommand*>(cmd)) {
 			if (!note_checked_slot(check, slots))
@@ -4584,7 +4603,7 @@ void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 		commands.insert(position, entry);
 	} else
 		commands.push_back(entry);
-	if (commands.size() == 1 && !entry->companion && !entry->link->runtime_populated &&
+	if (commands.size() == 1 && !entry->scoped() && !entry->link->runtime_populated &&
 			!entry->link->material_scope() && entry->link->post == post)
 		program = entry->link->program;
 	else if (program || entry->link->program)
@@ -4600,7 +4619,11 @@ void RunLinkedCommandList::run(CommandListState *state)
 		if (!hash || !ShaderRecords::Matches(hash, companion->selector))
 			return;
 	}
+	auto *previous = state->binding_scope;
+	if (!mappings.empty())
+		state->binding_scope = this;
 	_RunCommandList(link, state, false);
+	state->binding_scope = previous;
 }
 
 bool RunLinkedCommandList::noop(bool post, bool ignore_cto_pre, bool ignore_cto_post)
@@ -4685,7 +4708,7 @@ float CommandListOperand::process_texture_filter(CommandListState *state)
 		case ResourceCopyTargetEvaluationMode::RESOURCE:
 		{
 			// An empty check does not distinguish an unbound slot (-0) from a bound miss (+0).
-			if (state->call_info && !state->pixel_slots && !G->track_region_hashes && !G->analyse_frame
+			if (state->call_info && !state->pixel_slots && !state->binding_scope && !G->track_region_hashes && !G->analyse_frame
 					&& is_static_pipeline_slot(texture_filter_target) && !(state->shim && Dx12InSkinDispatch())) {
 				const auto *result = state->mHackerContext->FindCheckTextureOverrideResult(TextureCheckSlot(texture_filter_target), state->call_info);
 				if (result && result->count)
@@ -13221,6 +13244,13 @@ CommandListVariable* ResourceCopyTarget::GetPoolVariable(CommandListState* state
 unsigned ResourceCopyTarget::ResolveSlot(CommandListState *state)
 {
 	if (!slot_expression) {
+		if (state && state->binding_scope && shader_type == state->binding_scope->mapped_stage &&
+				(type == ResourceCopyTargetType::SHADER_RESOURCE || type == ResourceCopyTargetType::CONSTANT_BUFFER)) {
+			const auto base = type == ResourceCopyTargetType::CONSTANT_BUFFER ? ShaderFingerprint::Binding::cb_base : 0u;
+			for (const auto &mapping : state->binding_scope->mappings)
+				if (mapping.logical == slot + base)
+					return mapping.physical - base;
+		}
 		if (type == ResourceCopyTargetType::SHADER_RESOURCE && shader_type == L'p' && state && state->pixel_slots &&
 		    !state->mHackerContext->mCurrentPixelShaderHandle)
 			return state->pixel_slots->resolve(slot);
@@ -17057,7 +17087,7 @@ void CommandProgram::compile(CommandList &list, unsigned depth, unsigned nested)
 				compile_call(section.post_command_list, list.post, depth, nested);
 			continue;
 		}
-		if (auto *link = dynamic_cast<RunLinkedCommandList*>(cmd); link && !link->companion) {
+		if (auto *link = dynamic_cast<RunLinkedCommandList*>(cmd); link && !link->scoped()) {
 			code.push_back({cmd, Op::Link, (uint32_t)calls.size()});
 			calls.push_back(link->link);
 			continue;
@@ -18370,7 +18400,7 @@ static bool is_frame_state_list(CommandList *list, unsigned depth, std::unordere
 			    || !is_frame_state_list(&section->post_command_list, depth + 1, checked, first_other))
 				return false;
 		} else if (auto linked = dynamic_cast<RunLinkedCommandList *>(command.get())) {
-			if (linked->companion || !is_frame_state_list(linked->link, depth + 1, checked, first_other))
+			if (linked->scoped() || !is_frame_state_list(linked->link, depth + 1, checked, first_other))
 				return false;
 		}
 	}
@@ -18663,7 +18693,7 @@ void PaletteBindings::Project(CommandListCommand *command, PaletteDeclaration::F
 		else
 			visit(&run->command_list_section->command_list, current);
 	} else if (auto *link = dynamic_cast<RunLinkedCommandList*>(command)) {
-		if (link->companion)
+		if (link->scoped())
 			current = {};
 		else
 			visit(link->link, current);
@@ -19517,7 +19547,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 	// Material remapping and native skin weights can change which binding a check reads.
 	size_t first_check = 0;
 	if (!G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
-			&& !state->pixel_slots && (!shim || !Dx12InSkinDispatch()))
+			&& !state->pixel_slots && !state->binding_scope && (!shim || !Dx12InSkinDispatch()))
 		first_check = context->CountCachedTextureMisses(checks, state->call_info);
 	if (first_check == checks.size())
 		return;
@@ -19559,7 +19589,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 			? state->resolve_srv_range(fetch.shader_type, fetch.first_slot, fetch.count) : fetch.first_slot;
 		if (shim && state->call_info && !state->post && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && !command->target.slot)
 			Dx12CheckSkinPosition();
-		if (base == UINT_MAX || (shim && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && Dx12SkinCheckNeedsNativeWeights(command->target.slot))) {
+		if (state->binding_scope || base == UINT_MAX || (shim && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && Dx12SkinCheckNeedsNativeWeights(command->target.slot))) {
 			bindings.Release(bindings.fetched);
 			command->run(state);
 			matched = true;

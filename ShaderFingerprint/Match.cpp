@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cstring>
+#include <sstream>
 #include <tuple>
 
 namespace ShaderFingerprint {
@@ -11,6 +13,159 @@ namespace {
 static_assert(std::endian::native == std::endian::little);
 constexpr size_t header = 6;
 constexpr uint32_t has_access = 1u << 18;
+constexpr uint32_t has_common = 1u << 19;
+constexpr uint32_t has_bindings = 1u << 20;
+
+std::vector<Binding> bindings(const Features &f)
+{
+	std::vector<Binding> result;
+	if (f.resources.size() > 2 * Binding::limit)
+		return {};
+	for (auto &r : f.resources) {
+		if (r.kind == Kind::Sampler || r.kind == Kind::Storage)
+			continue;
+		auto use = std::ranges::find_if(f.uses, [&](auto &u) {
+			return u.kind == r.kind && u.space == r.space && u.binding == r.slot;
+		});
+		if (f.format == Format::SPIRV ? use == f.uses.end() : r.space != 0)
+			continue;
+		uint32_t slot = f.format == Format::SPIRV ? use->slot : r.slot;
+		if (r.kind == Kind::Constants) {
+			if (slot >= Binding::limit - Binding::cb_base || !r.bytes)
+				continue;
+			result.push_back({Binding::cb_base + slot, r.bytes, 0});
+		} else if (slot < Binding::cb_base) {
+			uint32_t shape = uint32_t(r.kind) | (uint32_t(r.dimension) << 8) |
+				(uint32_t(r.texture_type) << 16) | (uint32_t(r.depth) << 20) | (uint32_t(r.sample_count) << 24);
+			uint32_t reads = r.kind == Kind::Structured ? r.bytes : use == f.uses.end() ? 0 : use->reads;
+			result.push_back({slot, shape, reads});
+		}
+	}
+	std::ranges::sort(result, {}, &Binding::slot);
+	if (std::ranges::adjacent_find(result, {}, &Binding::slot) != result.end())
+		return {};
+	return result;
+}
+
+bool same_role(const Binding &a, const Binding &b)
+{
+	return (a.slot < Binding::cb_base) == (b.slot < Binding::cb_base) && a.shape == b.shape && a.reads == b.reads;
+}
+
+// DXIL scalarizes arithmetic. Compare full-width transform operations in
+// scalar units, counting fused multiply-adds as both operations.
+uint64_t common_key(const Features &f, bool color_only, bool clamp)
+{
+	const bool vertex = f.stage == Stage::Vertex;
+	if (f.inputs.empty() || f.outputs.empty() || f.resources.empty() || f.discards)
+		return 0;
+	const bool texture = std::ranges::any_of(f.resources, [](auto &r) { return r.kind == Kind::Texture; });
+	if (!vertex && (!color_only || !texture))
+		return 0;
+	uint32_t add = 0, mul = 0, dot = 0, fetch = 0, system = 0;
+	uint32_t switches = 0;
+	bool precise = false, exponent = false, logarithm = false;
+	for (auto &input : f.inputs) {
+		if (!input.semantic.starts_with("sv_"))
+			continue;
+		if (!input.active && f.format != Format::SPIRV) {
+			if (vertex && texture && input.semantic == "sv_instanceid")
+				system |= 8;
+			continue;
+		}
+		if (input.semantic == "sv_vertexid") system |= 1;
+		else if (input.semantic == "sv_instanceid") system |= 2;
+		else if (input.semantic == "sv_position") system |= 4;
+		else return 0;
+	}
+	for (auto op : f.operations) {
+		auto code = op & 0xffff;
+		switch (f.format) {
+		case Format::DXBC:
+			code &= 0x7ff;
+			precise |= (op & 0x780000) != 0;
+			add += 4 * (code == 0 || code == 50);
+			mul += 4 * (code == 56 || code == 50);
+			dot += code >= 15 && code <= 17;
+			fetch += code == 45;
+			switches += code == 76;
+			exponent |= code == 25;
+			logarithm |= code == 47;
+			break;
+		case Format::DXIL:
+			precise |= code >= 256 && code <= 258 && !(op >> 16);
+			add += code == 256 || code == 257 || code == 512 + 46;
+			mul += code == 258 || code == 512 + 46;
+			dot += code >= 512 + 54 && code <= 512 + 56;
+			fetch += code == 512 + 66;
+			switches += code == 12;
+			exponent |= code == 512 + 21;
+			logarithm |= code == 512 + 23;
+			break;
+		case Format::SPIRV: {
+			precise |= (op >> 31) != 0;
+			const bool fma = op == (12 | 50 << 16);
+			add += 4 * (code == 129 || code == 131 || fma);
+			mul += 4 * (code == 133 || code == 142 || fma);
+			dot += code == 148;
+			fetch += code == 95;
+			switches += code == 251;
+			exponent |= op == (12 | 29 << 16) || op == (12 | 26 << 16);
+			logarithm |= op == (12 | 30 << 16) || op == (12 | 26 << 16);
+			break;
+		}
+		}
+	}
+	if (vertex && !texture) {
+		if (add + mul < 12 && dot < 3)
+			return 0;
+	} else {
+		if (!mul || (vertex && (!(system & 1) || !switches || !fetch || !add)) ||
+				(!vertex && !fetch && f.samples < 2))
+			return 0;
+		add = !!add;
+		mul = !!mul;
+	}
+	const uint32_t values[] = {uint32_t(f.stage), system, add, mul, dot, fetch, precise, clamp,
+		f.samples, switches, exponent, logarithm, uint32_t(f.resources.size())};
+	auto key = fnv_64_buf(values, sizeof(values));
+	bool position = false;
+	for (const auto *fields : {&f.inputs, &f.outputs}) {
+		const bool output = fields == &f.outputs;
+		uint32_t base = 0;
+		for (const auto &field : *fields) {
+			if (field.semantic == "sv_position") {
+				if (output && (field.mask != 15 || field.scalar != Scalar::Float))
+					return 0;
+				position |= output;
+				// D3D can reserve the first varying register for the position builtin.
+				if (field.location == 0 && output == vertex)
+					base = 1;
+				continue;
+			}
+			if (field.semantic.starts_with("sv_") && field.semantic != "sv_target") {
+				if (output)
+					return 0;
+				continue;
+			}
+			if (field.location < base)
+				return 0;
+			auto interpolation = field.interpolation == Interpolation::Undefined ? Interpolation::Linear : field.interpolation;
+			const uint32_t io[] = {output, field.location - base, field.mask, uint32_t(field.scalar), uint32_t(interpolation)};
+			key = fnv_64_buf(io, sizeof(io), key);
+		}
+	}
+	if (vertex && !position)
+		return 0;
+	for (const auto &r : f.resources) {
+		if (r.kind > Kind::Texture || (r.kind == Kind::Constants && !r.bytes))
+			return 0;
+		// A DXBC declaration can end at the last used constant. Slot mapping still requires equal sizes.
+		const uint32_t resource[] = {uint32_t(r.kind), uint32_t(r.dimension), uint32_t(r.texture_type), r.sample_count};
+		key = fnv_64_buf(resource, sizeof(resource), key);
+	}
+	return key;
+}
 
 void index(Fingerprint &fp, std::span<const uint32_t> operations)
 {
@@ -52,6 +207,54 @@ uint16_t overlap(const auto &a, const auto &b)
 	}
 	return uint16_t(1000 * common / std::max(a.size(), b.size()));
 }
+}
+
+std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference, std::string_view slots)
+{
+	std::istringstream stream{std::string(slots)};
+	std::vector<Binding> selected;
+	for (std::string word; stream >> word;) {
+		std::string_view number = word;
+		bool cb = number.starts_with("cb");
+		if (!cb && !number.starts_with("t"))
+			return {};
+		number.remove_prefix(cb ? 2 : 1);
+		uint32_t slot;
+		auto end = number.data() + number.size();
+		auto parsed = std::from_chars(number.data(), end, slot);
+		if (parsed.ec != std::errc{} || parsed.ptr != end || slot >= (cb ? Binding::limit - Binding::cb_base : Binding::cb_base))
+			return {};
+		if (cb)
+			slot += Binding::cb_base;
+		auto it = std::ranges::find(reference.bindings, slot, &Binding::slot);
+		if (it == reference.bindings.end() || std::ranges::contains(selected, slot, &Binding::slot) ||
+			std::ranges::count_if(reference.bindings, [&](auto &b) { return same_role(*it, b); }) != 1)
+			return {};
+		selected.push_back(*it);
+	}
+	if (selected.empty())
+		return {};
+	return selected;
+}
+
+std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> requested, const Features &target)
+{
+	auto candidates = bindings(target);
+	std::vector<SlotMapping> result;
+	for (auto &source : requested) {
+		const Binding *match = nullptr;
+		for (auto &candidate : candidates) {
+			if (!same_role(source, candidate))
+				continue;
+			if (match)
+				return {};
+			match = &candidate;
+		}
+		if (!match)
+			return {};
+		result.push_back({source.slot, match->slot});
+	}
+	return result;
 }
 
 std::optional<Fingerprint> Summarize(const Features &f)
@@ -173,6 +376,8 @@ std::optional<Fingerprint> Summarize(const Features &f)
 	fp.clamp = std::ranges::any_of(f.operations, [&](auto op) { return clamp(f.format, op); });
 	fp.portable = color_only && !native_only && f.stage == Stage::Pixel &&
 		(colors >= 3 || (colors && f.samples && texture && constants && fp.clamp));
+	if (!native_only)
+		fp.common = common_key(f, color_only, fp.clamp);
 	index(fp, f.operations);
 	return fp;
 }
@@ -191,6 +396,15 @@ std::string Token(const Features &f)
 		words[0] |= has_access;
 		words.resize(header + 2);
 		memcpy(&words[header], &fp->access, 8);
+	}
+	if (fp->common) {
+		words[0] |= has_common;
+		words.push_back(uint32_t(fp->common));
+		words.push_back(uint32_t(fp->common >> 32));
+	}
+	for (auto &b : bindings(f)) {
+		words[0] |= has_bindings;
+		words.insert(words.end(), {b.slot, b.shape, b.reads});
 	}
 	words.insert(words.end(), f.operations.begin(), f.operations.end());
 	words.push_back(uint32_t(fnv_64_buf(words.data(), words.size() * 4)));
@@ -226,8 +440,10 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 		token.remove_prefix(2);
 	}
 	const size_t start = header + ((words[0] & has_access) ? 2 : 0);
-	if (words.back() != uint32_t(fnv_64_buf(words.data(), (words.size() - 1) * 4)) ||
-		words[1] < 5 || words[1] > MaxInstructions || words[1] != words.size() - start - 1 || (words[0] >> 19))
+	const size_t binding_start = start + ((words[0] & has_common) ? 2 : 0);
+	if (words[1] < 5 || words[1] > MaxInstructions || (words[0] >> 21) ||
+		binding_start + words[1] + 1 > words.size() ||
+		words.back() != uint32_t(fnv_64_buf(words.data(), (words.size() - 1) * 4)))
 		return {};
 	Fingerprint fp{Format((words[0] >> 8) & 255), Stage(words[0] & 255), bool(words[0] & 65536), bool(words[0] & 131072)};
 	if (fp.format > Format::SPIRV || (fp.stage != Stage::Pixel && fp.stage != Stage::Vertex) ||
@@ -240,7 +456,20 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 		if (!fp.access)
 			return {};
 	}
-	auto operations = std::span(words).subspan(start, words[1]);
+	if (words[0] & has_common) {
+		memcpy(&fp.common, &words[start], 8);
+		if (!fp.common)
+			return {};
+	}
+	const size_t extra = words.size() - binding_start - words[1] - 1;
+	if (bool(words[0] & has_bindings) != bool(extra) || extra % 3 || extra > 3 * Binding::limit)
+		return {};
+	for (size_t i = binding_start; i < binding_start + extra; i += 3) {
+		if (words[i] >= Binding::limit || !words[i + 1] || (!fp.bindings.empty() && fp.bindings.back().slot >= words[i]))
+			return {};
+		fp.bindings.push_back({words[i], words[i + 1], words[i + 2]});
+	}
+	auto operations = std::span(words).subspan(binding_start + extra, words[1]);
 	if (fp.clamp != std::ranges::any_of(operations, [&](auto op) { return clamp(fp.format, op); }))
 		return {};
 	index(fp, operations);
@@ -256,7 +485,9 @@ Result Compare(const Fingerprint &target, std::span<const Fingerprint> reference
 	for (const auto &ref : references) {
 		if (ref.stage != target.stage || (ref.format == target.format) != native)
 			continue;
-		if (!native && (!target.portable || !ref.portable))
+		if (!native && ref.common && ref.common == target.common)
+			return {Decision::Common};
+		if (!native && !(target.portable && ref.portable))
 			continue;
 		if (target.layout != ref.layout || (native && (target.native != ref.native ||
 				target.constant_reads != ref.constant_reads || (ref.access && ref.access != target.access))) ||

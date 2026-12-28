@@ -67,7 +67,8 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 		operations.early_depth_stencil || !read_interpolation(features, [&](auto reg) { return operations.interpolation[reg]; }))
 		return false;
 	features.operations = std::move(operations.instructions);
-	features.access = operations.access;
+	if (features.stage == Stage::Pixel)
+		features.access = operations.access;
 	add_coverage_inputs(features, operations.coverage, operations.inner_coverage);
 	features.resources_known = operations.resources_known;
 	features.discards = bindings.discard_count;
@@ -86,6 +87,8 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 		if (resource.type == ShaderResourceType::NONE)
 			continue;
 		if (resource.type == ShaderResourceType::TYPED) {
+			if (operations.texture_reads[i])
+				features.uses.push_back({Kind::Texture, 0, i, i, operations.texture_reads[i]});
 			const auto type = operations.return_types[i];
 			texture(features, dimension(resource.dimension), 0, i,
 				type == D3D_RETURN_TYPE_FLOAT ? Scalar::Float : type == D3D_RETURN_TYPE_UINT ? Scalar::Unsigned :
@@ -103,9 +106,10 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 {
 	Dx12DxilResources bindings;
 	bool fixed;
+	std::array<uint32_t, 128> texture_reads{};
 	if (!Dx12ReadDxilResources(program, &bindings, &fixed) || bindings.early_depth_stencil ||
 		!read_interpolation(features, [&](auto reg) { return bindings.input_rows[reg].interpolation; }) ||
-		!Dx12ReadDxilOperations(program, features.operations, features.access))
+		!Dx12ReadDxilOperations(program, features.operations, features.access, texture_reads))
 		return false;
 	features.resources_known = fixed && bindings.complete;
 	for (auto raw : bindings.raw_srvs)
@@ -124,6 +128,8 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	}
 	for (uint32_t i = 0; i < bindings.srv_dimensions.size(); ++i) {
 		if (auto d = bindings.srv_dimensions[i]) {
+			if (texture_reads[i])
+				features.uses.push_back({Kind::Texture, 0, i, i, texture_reads[i]});
 			constexpr uint8_t I32 = 4, U32 = 5, F32 = 9;
 			const auto type = bindings.srv_component_types[i];
 			texture(features, dimension(d), 0, i, type == F32 ? Scalar::Float :
@@ -387,7 +393,16 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			(output ? features.outputs : features.inputs).push_back(std::move(slot));
 		}
 	}
+	// Vulkan command slots follow module declaration order, not descriptor binding numbers.
+	uint32_t cb = 0, srv = 0;
+	const bool stable_views = stage == Stage::Pixel || std::ranges::none_of(info.bindings,
+		[](const auto &b) { return b.kind == SPIRV_SSBO && b.is_view(); });
 	for (auto &b : info.bindings) {
+		if (entries == 1 && b.kind == SPIRV_UBO)
+			features.uses.push_back({Kind::Constants, b.set, b.binding, cb++, 0});
+		if (entries == 1 && stable_views && b.is_view())
+			features.uses.push_back({b.kind == SPIRV_SSBO ? Kind::Structured : Kind::Texture,
+				b.set, b.binding, srv++, b.texture_reads});
 		switch (b.kind) {
 		case SPIRV_UBO:
 			features.resources.emplace_back(Kind::Constants, Dimension::None, b.set, b.binding, b.bytes,

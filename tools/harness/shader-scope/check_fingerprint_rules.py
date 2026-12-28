@@ -95,6 +95,7 @@ endif
             ("day", combined, True),
             ("day", strict + f"hash = {known}\nmatch_outputs = o0.xyz\nhandling = skip", False),
             ("day", strict + "match_unknown = 1\nhandling = skip", False),
+            ("day", strict + "map_resource = t5\nhandling = skip", False),
             ("day", strict + "match_fingerprint = sfp1-00\nhandling = skip", False),
             ("day", strict + "match_resources = cb=1\nhandling = skip", False),
         ):
@@ -106,6 +107,16 @@ endif
                 raise AssertionError(f"{name} expected {wanted}, got {pixels} for {rule}")
             print(name, "skip" if expected else "original")
         shutil.copyfile(corpus / "music.dxbc", shaders / "ps.bin")
+        shifted = f"""[FingerprintOverrideShift]
+match_fingerprint = {tokens['shifted.dxbc']}
+map_resources = t5
+pre ps-t5 = ref ps-t3
+post ps-t5 = ref ps-t0
+"""
+        for fmt in ("dxbc", "dxil"):
+            rule = shifted.replace(tokens["shifted.dxbc"], tokens[f"shifted.{fmt}"])
+            if render(harness, dll, shaders, rule, "dx11-music")["green"] != 256:
+                raise AssertionError(f"{fmt} reference t5 did not follow the sampled texture to t1")
         for texture, color in (("ffff00000000ffff", "green"), ("ffffffffffffffff", "red")):
             music = f"""[FilterOriginal]
 match_dhash = {texture}

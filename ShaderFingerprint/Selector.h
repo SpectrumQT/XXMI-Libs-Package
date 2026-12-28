@@ -26,7 +26,7 @@ std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::
 
 class Rules {
 	std::vector<Selector> selectors;
-	std::unordered_multimap<uint64_t, size_t> by_layout, by_hash;
+	std::unordered_multimap<uint64_t, size_t> by_layout, by_common, by_hash;
 public:
 	explicit Rules(std::vector<Selector> selectors);
 	std::vector<size_t> match(const Record &record, const Fingerprint &target) const;

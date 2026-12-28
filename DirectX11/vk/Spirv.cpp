@@ -34,6 +34,7 @@ enum {
 	OpImageSampleDrefExplicitLod = 90,
 	OpImageSampleProjDrefImplicitLod = 93,
 	OpImageSampleProjDrefExplicitLod = 94,
+	OpImageFetch = 95,
 	OpImageDrefGather = 97,
 	OpImage = 100,
 	OpDecorate = 71,
@@ -106,6 +107,7 @@ struct Id {
 };
 
 struct EntryId : Id {
+	uint32_t texture_reads = 0;
 	uint32_t component = 0;
 	uint32_t index = 0;
 	uint32_t builtin = NONE;
@@ -392,6 +394,8 @@ static void describe_resource(const std::vector<T> &ids, T *variable, uint32_t s
 			info->unnamed++;
 		info->resources += " ";
 	}
+	if constexpr (fingerprint)
+		binding.texture_reads = variable->texture_reads;
 	info->bindings.push_back(std::move(binding));
 }
 
@@ -768,7 +772,11 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 				}
 				[[fallthrough]];
 			default:
-				if constexpr (!fingerprint) {
+				if constexpr (fingerprint) {
+					if (op >= OpImageSampleImplicitLod && op <= OpImageDrefGather && count >= 4 &&
+						ins[3] < origins.size() && origins[ins[3]] < ids.size())
+						ids[origins[ins[3]]].texture_reads += op == OpImageFetch ? 65536 : 1;
+				} else {
 					// Type, result id, the image, the coordinate
 					if (op < OpImageSampleImplicitLod || op > OpImageDrefGather || count < 4 || ins[3] >= ids.size())
 						break;

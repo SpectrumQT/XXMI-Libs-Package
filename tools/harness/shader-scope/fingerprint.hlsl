@@ -1,7 +1,11 @@
 cbuffer Transform : register(b0) {
     float4 rows[32];
 }
+#ifdef SHIFTED
+Texture2D image : register(t5);
+#else
 Texture2D image : register(t1);
+#endif
 #ifdef RAW_VS
 ByteAddressBuffer stream : register(t0);
 float4 fetchVS(uint id : SV_VertexID) : SV_Position {
@@ -87,6 +91,14 @@ float4 musicPS(float2 uv : TEXCOORD0) : SV_Target0 {
 }
 
 #ifndef COMPARISON
+Texture2D overlay : register(t4);
+float4 layersPS(float2 uv : TEXCOORD0) : SV_Target {
+#ifdef BOTH_FILTERED
+    return image.Sample(linearSampler, uv) * overlay.Sample(linearSampler, abs(uv) + 0.5);
+#else
+    return image.Sample(linearSampler, uv) * overlay.Load(int3(uv * 16, 0));
+#endif
+}
 #ifdef AXIS
 float4 blurPS(float2 uv : TEXCOORD0) : SV_Target {
     float2 offset = rows[0].xy * float2(0.4, 1.25).AXIS;

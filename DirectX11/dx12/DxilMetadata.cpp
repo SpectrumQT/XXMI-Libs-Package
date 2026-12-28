@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 // DXIL is LLVM 3.7 bitcode. This reads as much of the bitstream as it takes
 // to read signature IDs from dx.entryPoints and buffer sizes and strides from
@@ -464,6 +465,9 @@ struct PrimitiveAccess {
 
 struct FingerprintOperations {
 	std::vector<uint32_t> &instructions;
+	std::array<uint32_t, 128> &texture_reads;
+	std::unordered_map<UINT64, UINT> textures;
+	bool unresolved = false;
 	// SSA IDs are local to the bitcode. Only mix the expressions feeding resource reads.
 	std::vector<uint64_t> sources;
 	uint64_t access = 0;
@@ -863,6 +867,21 @@ struct Reader {
 			auto literal = [&](size_t i) {
 				return args[i] <= result ? constant(result - args[i]).value_or(UINT_MAX) : UINT_MAX;
 			};
+			if (*op == DXIL_CREATE_HANDLE && args.size() == 5 && literal(1) == 0)
+				fp->textures.emplace(result, literal(3));
+			if (*op == DXIL_CREATE_HANDLE_FROM_BINDING && args.size() == 4)
+				fp->textures.emplace(result, literal(2));
+			if (*op == DXIL_ANNOTATE_HANDLE && args.size() == 3 && args[1] <= result) {
+				if (auto it = fp->textures.find(result - args[1]); it != fp->textures.end())
+					fp->textures.emplace(result, it->second);
+			}
+			if (((*op >= 60 && *op <= 66) || *op == 73 || *op == 74) && args.size() > 1) {
+				auto it = fp->textures.find(result - args[1]);
+				if (it == fp->textures.end() || it->second >= fp->texture_reads.size())
+					fp->unresolved = true;
+				else
+					fp->texture_reads[it->second] += *op == 66 ? 65536 : 1;
+			}
 			if (*op == 4 && args.size() >= 4)
 				fp->define(result, code, literal(1), literal(3));
 			else if ((*op == 58 || *op == 59) && args.size() >= 3) {
@@ -1365,16 +1384,19 @@ static bool read_module(std::span<const BYTE> data, Reader &reader)
 	return reader.block(~0u, 2, 0);
 }
 
-bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access)
+bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access,
+	std::array<uint32_t, 128> &texture_reads)
 {
 	RayCalls calls;
-	FingerprintOperations fingerprint{operations};
+	FingerprintOperations fingerprint{operations, texture_reads};
 	calls.operations = &fingerprint;
 	Reader reader = {};
 	reader.rays = &calls;
 	if (!read_module(program, reader) || !reader.read_entry())
 		return false;
 	access = fingerprint.access;
+	if (fingerprint.unresolved)
+		texture_reads.fill(0);
 	return true;
 }
 

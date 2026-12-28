@@ -135,4 +135,5 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 	DxilInputRows *output_rows = nullptr);
 
 // LLVM instruction records below 256, binary operators from 256, DX intrinsics from 512.
-bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access);
+bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access,
+	std::array<uint32_t, 128> &texture_reads);

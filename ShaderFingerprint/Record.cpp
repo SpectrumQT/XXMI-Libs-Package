@@ -1,6 +1,8 @@
 #include "Record.h"
 #include "../ThirdPartyLibs/nlohmann/json.hpp"
 #include <algorithm>
+#include <set>
+#include <tuple>
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SpirvArray, count, stride)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SpirvUniform, offset, scalar, bits, components, arrays)
@@ -89,6 +91,7 @@ inline void from_json(const nlohmann::json &document, Resource &resource)
 		resource.dynamic = document.at("dynamic").get<bool>();
 }
 
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ResourceUse, kind, space, binding, slot, reads)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Features, format, stage, inputs, outputs, resources, operations,
 	samples, discards, resources_known, specialized)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Record, id, hash, entry, features)
@@ -98,6 +101,8 @@ std::string Encode(const Record &record)
 	nlohmann::json document = record;
 	if (record.features.access)
 		document["features"]["access"] = record.features.access;
+	if (!record.features.uses.empty())
+		document["features"]["uses"] = record.features.uses;
 	document["version"] = 1;
 	return document.dump();
 }
@@ -113,6 +118,21 @@ std::optional<Record> Decode(std::string_view text)
 		auto record = document.get<Record>();
 		auto &f = record.features;
 		f.access = document.at("features").value("access", uint64_t{});
+		if (document.at("features").contains("uses"))
+			document.at("features").at("uses").get_to(f.uses);
+		if (f.uses.size() > f.resources.size())
+			return {};
+		if (!f.uses.empty()) {
+			std::set<std::tuple<Kind, uint32_t, uint32_t>> declarations;
+			for (auto &r : f.resources)
+				declarations.emplace(r.kind, r.space, r.slot);
+			for (auto &u : f.uses)
+				if (!declarations.erase({u.kind, u.space, u.binding}) ||
+					(f.format != Format::SPIRV && (u.kind != Kind::Texture || u.slot != u.binding || u.space)) ||
+					(u.kind != Kind::Texture && (u.reads || (u.kind != Kind::Constants && u.kind != Kind::Structured))) ||
+					(u.reads >> 16) + (u.reads & 0xffff) > f.operations.size())
+					return {};
+		}
 		if (!record.id || f.format > Format::SPIRV || f.stage > Stage::Compute ||
 			(f.format == Format::SPIRV) != !record.entry.empty() || record.entry.contains('\0') ||
 			f.operations.empty() || f.discards > f.operations.size() || f.samples > f.operations.size())

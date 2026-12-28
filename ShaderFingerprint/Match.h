@@ -7,6 +7,15 @@ namespace ShaderFingerprint {
 enum class Mode { Strict, Family };
 enum class Decision { Insufficient, Structure, Operations, Native, Common };
 
+struct Binding {
+	uint32_t slot, shape, reads;
+	static constexpr uint32_t cb_base = 128, limit = cb_base + 14;
+};
+
+struct SlotMapping {
+	uint32_t logical, physical;
+};
+
 struct Fingerprint {
 	Format format;
 	Stage stage;
@@ -14,6 +23,8 @@ struct Fingerprint {
 	uint64_t layout, native;
 	uint64_t access = 0;
 	uint32_t constant_reads = 0;
+	uint64_t common = 0;
+	std::vector<Binding> bindings;
 	std::vector<uint32_t> distribution;
 	std::vector<uint64_t> triples;
 };
@@ -26,7 +37,9 @@ struct Result {
 };
 
 constexpr size_t MaxInstructions = 4096;
-constexpr size_t MaxTokenChars = 5 + (9 + MaxInstructions) * 8;
+constexpr size_t MaxTokenChars = 5 + (11 + Binding::limit * 3 + MaxInstructions) * 8;
+std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> requested, const Features &target);
+std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference, std::string_view slots);
 std::optional<Fingerprint> Summarize(const Features &features);
 std::string Token(const Features &features);
 std::optional<Fingerprint> ParseToken(std::string_view token);

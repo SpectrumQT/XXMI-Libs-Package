@@ -206,14 +206,17 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 	return session;
 }
 
-FrameCapture &FrameCapture::RecordIssued(const char *api, const void *commands, const DrawCallInfo &call, const UINT64 *hashes,
+FrameCapture *FrameCapture::RecordIssued(const char *api, const void *commands, const DrawCallInfo &call, const UINT64 *hashes,
 	const std::string *entries)
 {
-	DesktopAnalysis::CommandScope trace(G->analyse_frame);
+	// Present may have closed the log while the caller waited for the shim lock.
+	if (!G->analyse_frame)
+		return nullptr;
+	DesktopAnalysis::CommandScope trace(true);
 	auto &session = Begin(api, commands, call, hashes, false, entries);
 	if (DesktopAnalysis::commands)
 		DesktopAnalysis::commands->Outcome("issued");
-	return session;
+	return &session;
 }
 
 std::wstring FrameCapture::Name(const std::wstring &binding, uint32_t hash) const

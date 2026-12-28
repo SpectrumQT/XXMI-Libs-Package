@@ -557,7 +557,7 @@ struct Globals
 	bool deferred_contexts_enabled;
 
 	bool frame_analysis_registered;
-	bool analyse_frame;
+	std::atomic<bool> analyse_frame;
 	unsigned analyse_frame_no;
 	wchar_t ANALYSIS_PATH[MAX_PATH];
 	FrameAnalysisOptions def_analyse_options, cur_analyse_options;

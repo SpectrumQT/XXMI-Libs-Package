@@ -69,10 +69,11 @@ def check_capture(root, vulkan, log_only):
     if len(captures) != 1:
         raise AssertionError(f"expected one frame analysis, got {len(captures)}")
     folder, = captures
+    first = "000002" if vulkan else "000001"
     if vulkan:
         log = (folder / "log.txt").read_text()
         assert "Dispatch(ThreadGroupCountX:1, ThreadGroupCountY:1, ThreadGroupCountZ:1)" in log
-    first = "000002" if vulkan else "000001"
+        assert f"{first} DrawIndexedInstanced(" in log, "capture lost the draw following Dispatch"
     draws = [row.split("\t") for row in (folder / "shader-draws.tsv").read_text().splitlines()]
     stages = {}
     for _, _, draw, stage, record_id in draws:

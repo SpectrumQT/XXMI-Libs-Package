@@ -294,12 +294,13 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 			for (UINT i = 0; i < DX12_STAGE_COUNT; ++i)
 				if (pipeline->shaders[i])
 					hashes[i] = pipeline->shaders[i]->hash;
-		auto &session = FrameCapture::RecordIssued("D3D12", this, call, hashes);
-		if (pipeline)
-			Dx12RecordPass(this, pipeline, true);
-		if (session.log)
-			fprintf(session.log, "       maximum commands=%u stride=%u argument offset=%llu\n",
-				MaxCommandCount, info.stride, ArgumentBufferOffset);
+		if (auto *session = FrameCapture::RecordIssued("D3D12", this, call, hashes)) {
+			if (pipeline)
+				Dx12RecordPass(this, pipeline, true);
+			if (session->log)
+				fprintf(session->log, "       maximum commands=%u stride=%u argument offset=%llu\n",
+					MaxCommandCount, info.stride, ArgumentBufferOffset);
+		}
 		Dx12ShimUnlock();
 	}
 	if (MaxCommandCount && info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)

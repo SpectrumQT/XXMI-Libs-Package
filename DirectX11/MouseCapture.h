@@ -71,16 +71,16 @@ struct MouseCapture {
 		return true;
 	}
 
-	bool raw(const RAWMOUSE &mouse, POINT point, const RECT &client, bool no_legacy)
+	bool raw(const RAWMOUSE &mouse, POINT point, const RECT &client, bool no_legacy, bool web = false)
 	{
 		USHORT flags = mouse.usButtonFlags;
 		bool motion = mouse.lLastX || mouse.lLastY || (mouse.usFlags & MOUSE_MOVE_ABSOLUTE);
-		bool inside = move && hit(MouseRegion::MOVE, point, client);
+		bool inside = web || (move && hit(MouseRegion::MOVE, point, client));
 		if (!flags)
 			return motion && raw_drag.blocks_motion(inside);
 
 		USHORT consumed = 0;
-		if ((flags & RI_MOUSE_WHEEL) && wheel(point, client, no_legacy ? (SHORT)mouse.usButtonData : 0))
+		if ((flags & RI_MOUSE_WHEEL) && (web || wheel(point, client, no_legacy ? (SHORT)mouse.usButtonData : 0)))
 			consumed |= RI_MOUSE_WHEEL;
 		UINT pressed = 0, released = 0;
 		for (unsigned i = 0; i < ARRAYSIZE(buttons); ++i) {
@@ -89,7 +89,7 @@ struct MouseCapture {
 			if (flags & down) {
 				raw_drag.press(masks[i], inside);
 				raw_held &= ~masks[i];
-				if (hit(buttons[i], point, client)) {
+				if ((web && buttons[i] == VK_LBUTTON) || hit(buttons[i], point, client)) {
 					pressed |= masks[i];
 					consumed |= down;
 				}

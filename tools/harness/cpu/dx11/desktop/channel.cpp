@@ -1602,6 +1602,16 @@ static void check_raw_mouse()
 	expect("a separate MOVE region preserves a raw click with motion", capture.raw(mouse, inside, client, true));
 	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_UP;
 	expect("the raw release with motion stays captured", capture.raw(mouse, inside, client, true));
+	capture.clear();
+	mouse = {};
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
+	expect("a web click filters its raw duplicate", capture.raw(mouse, inside, client, false, true));
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_UP;
+	expect("a closed web panel still owns the raw release", capture.raw(mouse, outside, client, false));
+	mouse.usButtonFlags = RI_MOUSE_RIGHT_BUTTON_DOWN;
+	expect("a web panel preserves the game's right button", !capture.raw(mouse, inside, client, false, true));
+	mouse.usButtonFlags = RI_MOUSE_RIGHT_BUTTON_UP;
+	expect("a web panel preserves the game's right release", !capture.raw(mouse, inside, client, false, true));
 }
 
 static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)

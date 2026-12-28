@@ -30,6 +30,7 @@
 //   sync=N      signal the test runner before frame N and wait for input
 //   min-ms=MS   keep drawing for at least MS milliseconds
 //   key=VK         a key press the shim sees at frame keyframe
+//   webui          exercise the test DLL's WebUI endpoint around generated presents
 //   preload=file.dll  loads that DLL from the harness's folder before
 //                  d3d11.dll, as a program injected before the DLL is
 //                  (check.sh reshade)
@@ -1992,6 +1993,8 @@ int main(int argc, char **argv)
 	UINT sync_frame = UINT_MAX;
 	bool cycle_pipelines = false;
 	bool wheel = false;
+	bool webui = false;
+	const char *(*webui_probe)(const char *) = nullptr;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL, *preload = NULL, *postload = NULL;
 	bool early_device = false, concurrent_init = false;
@@ -2013,6 +2016,10 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strcmp(argv[a], "webui")) {
+			webui = true;
+			continue;
+		}
 		if (!strncmp(argv[a], "transfer", 8)) {
 			const char *mode = argv[a] + 8;
 			if (!*mode) material_transfer = 1;
@@ -2346,9 +2353,15 @@ int main(int argc, char **argv)
 
 		GetModuleFileNameW(NULL, path, MAX_PATH);
 		wcscpy_s(wcsrchr(path, L'\\') + 1, 16, L"d3d11.dll");
-		if (!LoadLibraryW(path)) {
+		HMODULE importer = LoadLibraryW(path);
+		if (!importer) {
 			printf("could not load %ls: %lu\n", path, GetLastError());
 			return 1;
+		}
+		if (webui) {
+			webui_probe = reinterpret_cast<decltype(webui_probe)>(GetProcAddress(importer, "WebUIProbe"));
+			if (!webui_probe)
+				return 1;
 		}
 	}
 
@@ -2658,6 +2671,8 @@ int main(int argc, char **argv)
 		if (appear_frames && profile)
 			profiling = getenv("STEADY") ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1;
 		finish_generated();
+		if (webui_probe && f == GENERATED_FROM + 1)
+			printf("webui repeat %s\n", webui_probe("state"));
 		UINT index = (swap_chain->GetCurrentBackBufferIndex() + deferred_generated) % BACK_BUFFERS;
 		Frame *frame = &frames[index];
 		D3D12_VIEWPORT viewport = { 0, 0, (float)WIDTH, (float)HEIGHT, 0, 1 };
@@ -3564,7 +3579,13 @@ int main(int argc, char **argv)
 				marker_failure_reported = true;
 			}
 		}
+		if (webui_probe && f == GENERATED_FROM + 1)
+			printf("webui boundary %s\n", webui_probe("state"));
 		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+		if (webui_probe && f == GENERATED_FROM)
+			printf("webui request %s\n", webui_probe(R"({"id":0,"seq":1})"));
+		if (webui_probe && f == GENERATED_FROM + 1)
+			printf("webui present %s\n", webui_probe("state"));
 		if (wheel && f >= GENERATED_FROM && !check_wheel(hwnd, f - GENERATED_FROM + 1))
 			return 1;
 		if (interleave)

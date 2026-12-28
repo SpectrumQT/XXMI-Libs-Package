@@ -1760,6 +1760,14 @@ float DesktopPersistentValue(CommandListVariable *var)
 	return DesktopValueBeforeTrial(var);
 }
 
+bool DesktopTrialOwns(CommandListVariable *var)
+{
+	if (trial.status != TRIAL_ACTIVE)
+		return false;
+	auto it = trial_values.find(var);
+	return it != trial_values.end() && !it->second.superseded;
+}
+
 float DesktopValueBeforeTrial(CommandListVariable *var)
 {
 	if (trial.status == TRIAL_ACTIVE) {

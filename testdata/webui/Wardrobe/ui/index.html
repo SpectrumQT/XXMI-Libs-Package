@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Wardrobe</title>
+    <link rel="stylesheet" href="theme.css">
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Wardrobe</h1>
+        <button type="button" data-xxmi-close aria-label="Close menu">Close</button>
+      </header>
+      <fieldset>
+        <legend>Outfit</legend>
+        <label><input type="radio" name="outfit" data-xxmi-bind="outfit" value="0"> Original</label>
+        <label><input type="radio" name="outfit" data-xxmi-bind="outfit" value="1"> Travel</label>
+        <label><input type="radio" name="outfit" data-xxmi-bind="outfit" value="2"> Formal</label>
+      </fieldset>
+      <label for="intensity">Intensity <output data-xxmi-text="intensity"></output></label>
+      <input id="intensity" type="range" data-xxmi-bind="intensity">
+      <footer>
+        <span>Revision <output data-xxmi-text="revision"></output></span>
+        <button type="button" data-xxmi-action="reset">Reset</button>
+      </footer>
+      <output role="status" data-xxmi-status></output>
+    </main>
+  </body>
+</html>

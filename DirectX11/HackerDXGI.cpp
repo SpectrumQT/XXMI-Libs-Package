@@ -78,6 +78,7 @@
 #include "dx12/Bridge.h"
 #include "vk/VkHooks.h"
 #include "desktop/Channel.h"
+#include "webui/Runtime.h"
 #include "HookSupport.h"
 
 #include <atomic>
@@ -192,6 +193,7 @@ bool HackerSwapChain::RefuseD3D12Interface(REFIID riid, void **ppvObject)
 HackerSwapChain::HackerSwapChain(IDXGISwapChain1 *pSwapChain, HackerDevice *pDevice, HackerContext *pContext)
 {
 	mOrigSwapChain1 = pSwapChain;
+	mPresentWindow.swap_chain = pSwapChain;
 	DXGI_SWAP_CHAIN_DESC desc;
 	if (SUCCEEDED(pSwapChain->GetDesc(&desc)))
 		mPresentWindow.hwnd = desc.OutputWindow;
@@ -319,6 +321,7 @@ void HackerSwapChain::RunFrameActions()
 
 		CurrentTransition.UpdatePresets(mHackerDevice);
 		CurrentTransition.UpdateTransitions(mHackerDevice);
+		newEvent |= WebUI::Frame(mHackerDevice, mPresentWindow);
 
 		// The input handler only queues the reload because it replaces the key bindings.
 		if (G->gReloadConfigPending)
@@ -486,7 +489,7 @@ STDMETHODIMP_(ULONG) HackerSwapChain::Release(THIS)
 	{
 		if (desktop_channel_enabled)
 			DesktopChannelSwapChainReleased(this);
-		mPresentWindow.clear();
+		mPresentWindow.retire();
 		if (mHackerDevice) {
 			if (mHackerDevice->GetHackerSwapChain() == this) {
 				LogInfo("  Clearing mHackerDevice->mHackerSwapChain\n");

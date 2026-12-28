@@ -206,6 +206,7 @@ bool Dx12Presenter::resolution(UINT &width, UINT &height)
 	if (FAILED(chain->mOrig->GetDesc(&desc)))
 		return false;
 	window.hwnd = desc.OutputWindow;
+	window.swap_chain = chain->mOrig;
 	width = desc.BufferDesc.Width;
 	height = desc.BufferDesc.Height;
 	return true;

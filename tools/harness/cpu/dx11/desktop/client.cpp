@@ -11,6 +11,8 @@
 //
 //   get <name> ...      GetVars, for example get $\Mods\a\mod.ini\swap
 //   set <name> <value>  SetVars
+//   trial <id> <duration_ms> <name> <value>  BeginTrial
+//   end-trial <id>      EndTrial
 //   get-locks           GetToggleLocks
 //   set-lock <0|1> "<directory>"  SetToggleLock
 //   ping
@@ -136,6 +138,7 @@ static DWORD WINAPI reader(LPVOID)
 		case MessageType::Error: ok = show<Error>("Error", h, payload); break;
 		case MessageType::VarsReply: ok = show<VarsReply>("VarsReply", h, payload); break;
 		case MessageType::VarsApplied: ok = show<VarsApplied>("VarsApplied", h, payload); break;
+		case MessageType::TrialState: ok = show<TrialState>("TrialState", h, payload); break;
 		case MessageType::ToggleLocks: ok = show<ToggleLocks>("ToggleLocks", h, payload); break;
 		case MessageType::ToggleLockApplied: ok = show<ToggleLockApplied>("ToggleLockApplied", h, payload); break;
 		case MessageType::ActiveModsReply: ok = show<ActiveModsReply>("ActiveModsReply", h, payload); break;
@@ -273,6 +276,20 @@ static DWORD WINAPI commands(LPVOID)
 			while (in >> n)
 				get.names.push_back(n);
 			ok = send(MessageType::GetVars, get);
+		} else if (cmd == "trial") {
+			BeginTrial request;
+			Assign a;
+			if (in >> request.id >> request.duration_ms >> a.name >> a.value) {
+				request.vars.push_back(a);
+				ok = send(MessageType::BeginTrial, request);
+			} else
+				print("usage: trial <id> <duration_ms> <name> <value>\n");
+		} else if (cmd == "end-trial") {
+			EndTrial request;
+			if (in >> request.id)
+				ok = send(MessageType::EndTrial, request);
+			else
+				print("usage: end-trial <id>\n");
 		} else if (cmd == "set") {
 			SetVars set;
 			Assign a;
@@ -327,7 +344,7 @@ static DWORD WINAPI commands(LPVOID)
 		} else if (cmd == "quit") {
 			ExitProcess(0);
 		} else {
-			print("commands: get, set, get-locks, set-lock, active-mods, keys, watch, reload, diagnostics, ping, quit\n");
+			print("commands: get, set, trial, end-trial, get-locks, set-lock, active-mods, keys, watch, reload, diagnostics, ping, quit\n");
 		}
 		if (!ok)
 			print("send failed (%lu)\n", GetLastError());

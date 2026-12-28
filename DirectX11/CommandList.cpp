@@ -9,6 +9,7 @@
 #include "CommandSimd.h"
 #include "desktop/Channel.h"
 #include "desktop/Commands.h"
+#include "webui/Config.h"
 
 #include "ResourceLoading.h"
 #include <algorithm>
@@ -1218,6 +1219,7 @@ void optimise_command_lists(HackerDevice *device)
 		if (!list->branch_body && !list->commands.empty() && !list->runtime_populated)
 			list->Compile();
 
+	WebUI::FinalizeActions();
 	Profiling::update_cto_warning(!ignore_cto_post);
 
 	LogInfo("Command List Optimiser finished after %ums\n", GetTickCount() - start);

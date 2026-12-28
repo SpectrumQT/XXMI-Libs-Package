@@ -15,6 +15,10 @@ This fork builds on upstream XXMI DLL with experimental DirectX 12 and Vulkan mo
 
 ## What's New in This Fork
 
+### Web menus for mods
+
+The [v1 preview](docs/webview2-mod-ui-preview-v1.md) uses WebView2 and DirectComposition to display local HTML and CSS menus. Mod authors can [bind controls to INI variables and CommandLists](docs/webview2-mod-ui-authoring.md) or start with the [Wardrobe example](testdata/webui/Wardrobe). Menus are enabled by default. WebView2 starts only when a mod opens a menu. See the [validation results](docs/webview2-mod-ui-validation.md) for performance and game testing limits.
+
 ### Rendering & Multi-API Support
 * **Experimental DirectX 12 and Vulkan support**: Enabled by default via `[Rendering] extended_rendering = 1` in [`Dependencies/d3dx.ini`](Dependencies/d3dx.ini). The rendering API is detected automatically while D3D11 games retain their native path (set `extended_rendering = 0` and restart the game for D3D11-only mode). Vulkan defaults to the native backend. Only the D3D12 backend requires the driver to present through a D3D12 swap chain.
 * **DXIL & SPIR-V `ShaderRegex`**: Patch Direct3D 12 DXIL shaders via [`DxilPattern`](docs/ini-language-extensions/dxil-shader-regex/README.md) and Vulkan SPIR-V vertex/pixel shaders via [`SpirvPattern`](docs/ini-language-extensions/spirv-shader-regex/README.md) (with on-disk caching via `vk_cache_patched_shaders`).

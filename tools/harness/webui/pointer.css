@@ -1,0 +1,23 @@
+body { margin: 0; }
+header { height: 120px; -webkit-app-region: drag; }
+button, input { -webkit-app-region: no-drag; }
+main {
+  height: 1200px;
+  background: linear-gradient(#37d194 0 90px, #55aaff 90px);
+}
+main:has([value="1"]:checked:enabled) {
+  background: linear-gradient(#ff528c 0 90px, #55aaff 90px);
+}
+input[value="1"], button, input[type="range"] {
+  position: fixed;
+  top: 80px;
+  left: 50px;
+  width: 64px;
+  height: 36px;
+  margin: 0;
+}
+input[type="range"] { left: 30px; width: 300px; top: 135px; }
+button[data-xxmi-close] { left: 230px; }
+button[data-xxmi-action] { left: 150px; }
+fieldset { border: 0; }
+header h1, legend, output, footer span, label:not(:has([value="1"])) { display: none; }

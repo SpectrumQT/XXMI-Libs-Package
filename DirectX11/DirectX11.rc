@@ -15,6 +15,10 @@
 /////////////////////////////////////////////////////////////////////////////
 #undef APSTUDIO_READONLY_SYMBOLS
 
+WEBUI_BRIDGE RCDATA "webui\\bridge.js"
+WEBVIEW2_LICENSE RCDATA "..\\build\\WebView2\\LICENSE.txt"
+WEBVIEW2_NOTICE RCDATA "..\\build\\WebView2\\NOTICE.txt"
+
 /////////////////////////////////////////////////////////////////////////////
 // English (United States) resources
 

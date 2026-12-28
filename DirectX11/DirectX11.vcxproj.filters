@@ -96,6 +96,21 @@
     <ClCompile Include="FrameAnalysis.cpp">
       <Filter>COM Wrappers</Filter>
     </ClCompile>
+    <ClCompile Include="webui\Bridge.cpp">
+      <Filter>Configuration</Filter>
+    </ClCompile>
+    <ClCompile Include="webui\Content.cpp">
+      <Filter>Configuration</Filter>
+    </ClCompile>
+    <ClCompile Include="webui\Host.cpp">
+      <Filter>Configuration</Filter>
+    </ClCompile>
+    <ClCompile Include="webui\Runtime.cpp">
+      <Filter>Configuration</Filter>
+    </ClCompile>
+    <ClCompile Include="webui\Config.cpp">
+      <Filter>Configuration</Filter>
+    </ClCompile>
     <ClCompile Include="IniHandler.cpp">
       <Filter>Configuration</Filter>
     </ClCompile>
@@ -284,6 +299,24 @@
     <ClInclude Include="FrameCapture.h" />
     <ClInclude Include="FrameAnalysis.h">
       <Filter>COM Wrappers</Filter>
+    </ClInclude>
+    <ClInclude Include="webui\Bridge.h">
+      <Filter>Configuration</Filter>
+    </ClInclude>
+    <ClInclude Include="webui\Content.h">
+      <Filter>Configuration</Filter>
+    </ClInclude>
+    <ClInclude Include="webui\Host.h">
+      <Filter>Configuration</Filter>
+    </ClInclude>
+    <ClInclude Include="webui\Runtime.h">
+      <Filter>Configuration</Filter>
+    </ClInclude>
+    <ClInclude Include="webui\Input.h">
+      <Filter>Configuration</Filter>
+    </ClInclude>
+    <ClInclude Include="webui\Config.h">
+      <Filter>Configuration</Filter>
     </ClInclude>
     <ClInclude Include="IniHandler.h">
       <Filter>Configuration</Filter>

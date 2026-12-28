@@ -8956,7 +8956,7 @@ struct SpirvShaderPlan {
 	std::shared_ptr<const ShaderRecords::Replacement> fix;
 };
 
-static struct {
+static struct SpirvPatchState {
 	bool any;
 	// What all of the sections declare, in the order of their bindings, and
 	// the stages of the sections that declare each

@@ -91,7 +91,24 @@ inline void from_json(const nlohmann::json &document, Resource &resource)
 		resource.dynamic = document.at("dynamic").get<bool>();
 }
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(ResourceUse, kind, space, binding, slot, reads)
+inline void to_json(nlohmann::json &document, const ResourceUse &use)
+{
+	document = {{"kind", use.kind}, {"space", use.space}, {"binding", use.binding}, {"slot", use.slot}, {"reads", use.reads}};
+	if (use.outputs)
+		document["outputs"] = use.outputs;
+}
+
+inline void from_json(const nlohmann::json &document, ResourceUse &use)
+{
+	document.at("kind").get_to(use.kind);
+	document.at("space").get_to(use.space);
+	document.at("binding").get_to(use.binding);
+	document.at("slot").get_to(use.slot);
+	document.at("reads").get_to(use.reads);
+	use.outputs = document.value("outputs", uint64_t{});
+}
+
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Semantics, coordinates, branches, predicates, outputs, loads)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Features, format, stage, inputs, outputs, resources, operations,
 	samples, discards, resources_known, specialized)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Record, id, hash, entry, features)
@@ -101,8 +118,12 @@ std::string Encode(const Record &record)
 	nlohmann::json document = record;
 	if (record.features.access)
 		document["features"]["access"] = record.features.access;
+	if (record.features.texel_addresses)
+		document["features"]["texel_addresses"] = record.features.texel_addresses;
 	if (!record.features.uses.empty())
 		document["features"]["uses"] = record.features.uses;
+	if (record.features.semantics != Semantics{})
+		document["features"]["semantics"] = record.features.semantics;
 	document["version"] = 1;
 	return document.dump();
 }
@@ -118,6 +139,17 @@ std::optional<Record> Decode(std::string_view text)
 		auto record = document.get<Record>();
 		auto &f = record.features;
 		f.access = document.at("features").value("access", uint64_t{});
+		f.texel_addresses = document.at("features").value("texel_addresses", uint64_t{});
+		if (f.texel_addresses && f.format != Format::DXBC)
+			return {};
+		if (document.at("features").contains("semantics")) {
+			document.at("features").at("semantics").get_to(f.semantics);
+			const auto &s = f.semantics;
+			if (bool(s.loads) != bool(s.coordinates) || s.loads > f.operations.size() ||
+				(s.branches && f.stage != Stage::Vertex) || (s.predicates && !f.discards) ||
+				(s.outputs && (!f.resources.empty() || f.discards)))
+				return {};
+		}
 		if (document.at("features").contains("uses"))
 			document.at("features").at("uses").get_to(f.uses);
 		if (f.uses.size() > f.resources.size())
@@ -129,7 +161,7 @@ std::optional<Record> Decode(std::string_view text)
 			for (auto &u : f.uses)
 				if (!declarations.erase({u.kind, u.space, u.binding}) ||
 					(f.format != Format::SPIRV && (u.kind != Kind::Texture || u.slot != u.binding || u.space)) ||
-					(u.kind != Kind::Texture && (u.reads || (u.kind != Kind::Constants && u.kind != Kind::Structured))) ||
+					(u.kind != Kind::Texture && (u.reads || u.outputs || (u.kind != Kind::Constants && u.kind != Kind::Structured))) ||
 					(u.reads >> 16) + (u.reads & 0xffff) > f.operations.size())
 					return {};
 		}

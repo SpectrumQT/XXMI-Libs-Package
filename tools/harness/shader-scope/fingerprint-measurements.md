@@ -99,6 +99,124 @@ loads in SPIR-V can prevent a VS match even when the source is identical.
 The separate transform and direct-load fixtures exercise all six directed
 format pairs per stage.
 
+### Semantic comparison
+
+The shared expression graph is built during shader analysis. The DXBC
+reader tracks register components, write masks and swizzles. The DXIL
+and SPIR-V readers resolve SSA values and supported phi nodes. The graph
+normalizes vector lanes, commutative add and multiply, multiply-add and
+selected constant expressions. Temporary IDs and physical texture slots
+do not enter the cross-format expression keys. The graph stops at 32,768
+entries including the unknown value. Only compact summaries survive
+analysis.
+
+- Constant 1D loads require one known source and mip zero. The semantic
+  VS profile compares the distinct indices, switch labels, default
+  values, constant output lanes and directly loaded output components.
+  It retains the original read counts for binding checks.
+- The cutout PS profile requires one sample, known input and sample
+  comparisons, all discard conditions and tracked output values.
+  It supports a two-value merge and includes the comparisons and
+  sample coordinate expressions. It does not prove general control-flow
+  equivalence.
+- Straight-line shaders without resources need an input, arithmetic
+  and a complete single output. For textures, a reverse traversal
+  collects the output channels that depend on each read. The mapper
+  uses these masks only to separate otherwise identical reference
+  profiles and declines unresolved or ambiguous mappings.
+- Native format selection still takes priority. Differences in known
+  coordinate sets, switch outputs, cutout expressions or resource-free
+  output expressions reject a candidate before operation overlap.
+  Unsupported evidence cannot create a new semantic match.
+
+Recompiling the same installed ZZMI mod sources with FXC SM5, DXC SM6
+and DXC SPIR-V gave the following Strict results. Each pair is counted
+in both directions. The baseline uses the earlier keys on the same
+binaries. The selector index returned every accepted comparison.
+
+| Format pair | Earlier matches | With semantic evidence | Comparisons |
+| --- | ---: | ---: | ---: |
+| DXBC and DXIL | 32 | 36 | 96 |
+| DXBC and SPIR-V | 6 | 18 | 96 |
+| DXIL and SPIR-V | 4 | 16 | 102 |
+| Total | 42 | 70 | 294 |
+
+The 28 additional same-source matches comprise 16 VS and 12 PS
+comparisons. The earlier 42 matches were retained. Among 7,212
+different-source comparisons the number selected rose from 44 to 72.
+In every selection, compiling the reference source to the target format
+produced the exact target bytes. These duplicates cannot distinguish
+source intent. The corpus informed the feature design and provides no
+independent estimate of false positives or resilience across game updates.
+
+Replaying all 3,714 older capture records produced byte-identical tool
+output, including 3,315 eligible tokens. This checks compatibility.
+The new evidence comes from reanalyzing binaries and cannot be recovered
+from older feature records alone.
+
+For a rendering check, compile a resource-free color shader and a variant
+with exchanged input components. Use a reference from each other format
+with `handling = skip`. All six directions selected the original and
+retained the variant. DX11 and DX12 checked 256 pixels per draw. Vulkan
+compared picture checksums with the original and an exact-hash skip.
+
+The following local Release x64 measurements use the original reference,
+training and evaluation fixtures. Each run times 100 in-memory analyses
+and summaries per binary. The table gives the median of four per-format
+medians per build, alternating build order.
+
+| Format | Earlier analysis (µs) | Semantic analysis (µs) |
+| --- | ---: | ---: |
+| DXBC | 0.84 | 2.35 |
+| DXIL | 32.51 | 37.06 |
+| SPIR-V | 2.39 | 4.99 |
+
+These figures include extraction, expression tracing and summary
+construction. They exclude compilation, I/O, draw dispatch and GPU work.
+
+### Additional offline checks
+
+The expanded corpus used standalone HLSL from ZZMI, APMI, EFMI, GIMI,
+SRMI and WWMI. Deduplicate by source contents across profiles, starting
+with ZZMI. Exclude disabled directories, includes and files larger than
+500,000 bytes. Compile `main` with the corresponding `VERTEX_SHADER` or
+`PIXEL_SHADER` define. Use FXC SM5, DXC SM6 and DXC SPIR-V at O3.
+The SPIR-V build uses DX layout, a texture shift of 16 and a sampler
+shift of 160 in set zero. Of 114 source and stage combinations attempted,
+103 compiled in all three formats. 291 individual binaries supported
+selection. The local source files and binaries are not part of the tests.
+
+| Same-source directed comparisons | P1 Strict | P2 Strict |
+| --- | ---: | ---: |
+| ZZMI | 42 / 294 | 70 / 294 |
+| Five additional profiles | 24 / 274 | 30 / 274 |
+| Combined | 66 / 568 | 100 / 568 |
+
+Among 27,708 other-source comparisons across formats, P2 selected
+252. In all 252, compiling the reference source in the target format
+produced the same bytes as the target. P1 also selected 180 pairs with
+different target bytes. Differences included UV case assignments and
+parameter indices. Distinct bytecode is a reason for review, not proof
+that the shaders have different roles.
+
+To probe sensitivity to compilation, compare each O3 reference with its
+same-format recompilation. Count only eligible targets whose bytes changed.
+The O1 comparison has 93 DXBC and 41 DXIL targets. The SPIR-V binaries
+were unchanged. Disabling optimization left four SPIR-V targets ineligible.
+
+| Recompilation | Strict | Family | Other-source pairs with distinct target bytes | Strict selections | Family selections |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| O1 | 120 / 134 | 130 / 134 | 5,925 | 0 | 6 |
+| Od | 2 / 287 | 8 / 287 | 13,300 | 0 | 0 |
+
+The six O1 Family selections differ by an alpha multiplier. The O1
+check also exposed two DXBC atlas shaders with different grid sizes.
+Tracing the X, Y and mip expressions rejected both directions in Strict
+and Family. Tracing 1D parameter loads separately from 2D fetches rejected
+two more Family selections with different parameter indices. Both
+checks require fresh evidence on both sides. No compiler setting
+substitutes for comparisons across actual game updates.
+
 ## Version 1 policy
 
 - Accept VS and PS with known resources, typed interface masks and 5 to
@@ -135,19 +253,80 @@ format pairs per stage.
   little-endian 32-bit words. The first word contains the stage byte,
   format byte and portable and clamp bits at positions 16 and 17.
   Bits 18, 19 and 20 indicate the optional resource access key, common
-  key and binding table. The operation count, two 64-bit layout keys,
-  optional 64-bit access and common keys, binding triples, operation words
-  and low 32 bits of the FNV-1 checksum follow. Each triple stores a slot
+  key and binding table. Bits 21 and 22 indicate a semantic summary and
+  extended binding rows. Bit 23 indicates a DXBC texel address key.
+  The operation count, two 64-bit layout keys,
+  optional 64-bit access and common keys, optional semantic summary,
+  optional 64-bit texel address key, binding rows, operation words
+  and low 32 bits of the FNV-1 checksum
+  follow. The summary contains five 64-bit keys for semantic selection,
+  coordinates, switch outputs, discard predicates and output expressions,
+  followed by a 32-bit distinct load count. Each row stores a slot
   (0–127 for views and 128–141 for constant buffers), a shape or byte
   size and a read profile or structured stride. The low 16 bits of the
   texture profile count samples and gathers, the high 16 count loads.
-  The maximum length is 36269 characters. Older tokens retain their
-  matching behavior and cannot specify slot mappings.
+  Extended rows append a 64-bit output mask, with bit `4 * slot + lane`
+  identifying an output component. Zero denotes missing evidence.
+  The maximum length is 38,645 characters. Tokens without a binding
+  table cannot specify slot mappings. Older tokens can still use the
+  evidence they contain.
 - Extraction and summary cost O(n log n) including sorting, with O(n)
   temporary storage. Comparing two summaries takes O(n + m) time and
   constant extra space. All limits and scores apply to original shaders.
 
-## DX11 runtime comparison
+## P2 lookup, dispatch and reload checks
+
+An isolated x64 Release probe used 277 eligible original records from
+the ZZMI captures. It selected evenly spaced references in hash order
+and repeated the full set 100 times per run. The following medians of
+nine runs exclude token parsing, extraction, rule construction and draw
+execution. Hash membership uses a plain 64-bit unordered map as a
+baseline. The indexed selector uses `Rules::match` and returns all
+matching rule IDs, including multiple matches. Neither number represents
+the cached lookup inside a draw.
+
+| References | Hash membership (ns) | P2 indexed Strict match (ns) |
+| ---: | ---: | ---: |
+| 1 | 3.3 | 23.8 |
+| 32 | 3.9 | 77.0 |
+| 128 | 2.6 | 293.5 |
+
+With one matching cross-format reference, the quad, cutout and
+resource-free fixtures took 72–78 ns per indexed selection. These
+include allocation of the result vector. The DLL links callbacks in
+advance. To measure steady-state dispatch separately, the hardware
+DX11 CPU harness submitted 1,544 draws per frame with 400 scenery
+objects, 48 materials, three passes and 60 UI draws. Each configuration
+ran six times with alternating order, 1,400 frames and 200 warmup frames.
+Times are the medians of per-run percentiles for the draw loop, excluding
+Present. The timed rules only set a filter index.
+
+| Configuration | p50 ms | p95 ms | p99 ms | WARP F10 ms |
+| --- | ---: | ---: | ---: | ---: |
+| P2 disabled rules | 0.2876 | 0.4101 | 0.4763 | 1.987 |
+| P2 hash | 0.2955 | 0.4109 | 0.4761 | 1.941 |
+| P1 Strict | 0.2979 | 0.4020 | 0.4861 | 1.987 |
+| P2 Strict | 0.3053 | 0.4254 | 0.5042 | 2.179 |
+| P1 Family | 0.3094 | 0.4228 | 0.5097 | 2.099 |
+| P2 Family | 0.3089 | 0.4295 | 0.5126 | 1.883 |
+| P1 Family with 999 extra constraints | 0.3146 | 0.4548 | 0.5164 | 27.704 |
+| P2 Family with 999 extra constraints | 0.3029 | 0.4260 | 0.5152 | 29.524 |
+
+P2 Strict frame medians ranged from 0.2904 to 0.3087 ms and hash
+medians from 0.2899 to 0.2979 ms. The overlap and background load
+limit interpretation of small differences. F10 times cover seven
+reload Presents after one warmup in a separate WARP process. The
+additional constraints all use the same token and require an absent
+output. A separate skip check on a smaller scene selected two draws
+for hash and Strict and six for Family, consistently across builds.
+
+A WARP replay cycled through P2 Strict, Family, a rejected layout,
+P1 Strict, hash and an empty configuration five times. All 180 frames
+after the 30 reloads had the expected draw counts. A separate atlas
+render check skipped the reference while preserving the original pixels
+for both the tile-width and opacity-index variants in both modes.
+
+## Earlier DX11 runtime comparison
 
 These local measurements used a Release x64 build and the DX11 CPU harness
 on an RTX 4070 SUPER. Each configuration ran eight times, reversing order

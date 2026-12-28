@@ -208,8 +208,11 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 					op == D3DWDDM1_3_SB_OPCODE_SAMPLE_L_FEEDBACK || op == D3DWDDM1_3_SB_OPCODE_SAMPLE_D_CLAMP_FEEDBACK)
 					++operations->samples;
 				if (!(op >= D3D10_SB_OPCODE_DCL_RESOURCE && op <= D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS) &&
-					!(op >= D3D11_SB_OPCODE_DCL_STREAM && op <= D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED))
+					!(op >= D3D11_SB_OPCODE_DCL_STREAM && op <= D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED)) {
 					operations->instructions.push_back(op | (token & (D3D10_SB_INSTRUCTION_SATURATE_MASK | D3D11_SB_INSTRUCTION_PRECISE_VALUES_MASK)));
+					if (operations->sink && !ranged)
+						operations->sink->instruction(token, first_operand, end);
+				}
 			}
 
 			const auto sample_count = out->samples.size();

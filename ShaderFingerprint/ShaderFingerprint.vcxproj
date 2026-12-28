@@ -42,6 +42,11 @@
     <ClCompile Include="..\DirectX11\dx12\DxilMetadata.cpp" />
     <ClCompile Include="..\DirectX11\vk\Spirv.cpp" />
     <ClCompile Include="Features.cpp" />
+    <ClInclude Include="Semantics.h" />
+    <ClCompile Include="Semantics.cpp" />
+    <ClCompile Include="DxbcSemantics.cpp" />
+    <ClCompile Include="DxilSemantics.cpp" />
+    <ClCompile Include="SpirvSemantics.cpp" />
     <ClCompile Include="Match.cpp" />
     <ClCompile Include="Selector.cpp" />
     <ClInclude Include="Selector.h" />

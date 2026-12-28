@@ -1,4 +1,5 @@
 #include "Features.h"
+#include "Semantics.h"
 #include "Fnv.h"
 #include "Container.h"
 #include "../DirectX11/ByteCodeReader.h"
@@ -63,7 +64,9 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 	ShaderBindings bindings;
 	ShaderSamplers states;
 	DxbcOperations operations;
-	if (!get_shader_bindings_from_bytecode(code.data(), code.size(), &bindings, &states, &operations) ||
+	IR::Graph graph;
+	if (!IR::read_dxbc(code, bindings, states, operations,
+			features.stage == Stage::Vertex || features.stage == Stage::Pixel ? &graph : nullptr) ||
 		operations.early_depth_stencil || !read_interpolation(features, [&](auto reg) { return operations.interpolation[reg]; }))
 		return false;
 	features.operations = std::move(operations.instructions);
@@ -99,6 +102,7 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 		}
 	}
 	samplers(features, states);
+	graph.finish(features);
 	return true;
 }
 
@@ -107,9 +111,10 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	Dx12DxilResources bindings;
 	bool fixed;
 	std::array<uint32_t, 128> texture_reads{};
+	IR::Graph graph;
 	if (!Dx12ReadDxilResources(program, &bindings, &fixed) || bindings.early_depth_stencil ||
 		!read_interpolation(features, [&](auto reg) { return bindings.input_rows[reg].interpolation; }) ||
-		!Dx12ReadDxilOperations(program, features.operations, features.access, texture_reads))
+		!IR::read_dxil(program, features, texture_reads, graph))
 		return false;
 	features.resources_known = fixed && bindings.complete;
 	for (auto raw : bindings.raw_srvs)
@@ -149,6 +154,7 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	}
 	features.samples = samples;
 	add_coverage_inputs(features, coverage, inner_coverage);
+	graph.finish(features);
 	return true;
 }
 
@@ -434,6 +440,9 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 		}
 	}
 	canonicalize(features);
+	if (entries == 1 && selected.functions.size() == 1 && features.resources_known &&
+		(stage == Stage::Pixel || stage == Stage::Vertex))
+		IR::read_spirv(code, root, features);
 	return features;
 }
 }

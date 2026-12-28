@@ -15,6 +15,10 @@ constexpr size_t header = 6;
 constexpr uint32_t has_access = 1u << 18;
 constexpr uint32_t has_common = 1u << 19;
 constexpr uint32_t has_bindings = 1u << 20;
+constexpr uint32_t has_semantics = 1u << 21;
+constexpr uint32_t has_roles = 1u << 22;
+constexpr uint32_t has_texel_addresses = 1u << 23;
+constexpr size_t semantic_words = 11;
 
 std::vector<Binding> bindings(const Features &f)
 {
@@ -38,7 +42,7 @@ std::vector<Binding> bindings(const Features &f)
 			uint32_t shape = uint32_t(r.kind) | (uint32_t(r.dimension) << 8) |
 				(uint32_t(r.texture_type) << 16) | (uint32_t(r.depth) << 20) | (uint32_t(r.sample_count) << 24);
 			uint32_t reads = r.kind == Kind::Structured ? r.bytes : use == f.uses.end() ? 0 : use->reads;
-			result.push_back({slot, shape, reads});
+			result.push_back({slot, shape, reads, use == f.uses.end() ? 0 : use->outputs});
 		}
 	}
 	std::ranges::sort(result, {}, &Binding::slot);
@@ -47,20 +51,25 @@ std::vector<Binding> bindings(const Features &f)
 	return result;
 }
 
-bool same_role(const Binding &a, const Binding &b)
+bool same_profile(const Binding &a, const Binding &b)
 {
 	return (a.slot < Binding::cb_base) == (b.slot < Binding::cb_base) && a.shape == b.shape && a.reads == b.reads;
 }
 
 // DXIL scalarizes arithmetic. Compare full-width transform operations in
 // scalar units, counting fused multiply-adds as both operations.
-uint64_t common_key(const Features &f, bool color_only, bool clamp)
+uint64_t common_key(const Features &f, bool color_only, bool clamp, bool semantic)
 {
 	const bool vertex = f.stage == Stage::Vertex;
-	if (f.inputs.empty() || f.outputs.empty() || f.resources.empty() || f.discards)
+	const auto &s = f.semantics;
+	const bool arithmetic = semantic && s.outputs && f.resources.empty() && !f.discards;
+	if (f.inputs.empty() || f.outputs.empty() || (!semantic && (f.resources.empty() || f.discards)))
+		return 0;
+	if (semantic && !arithmetic && !(s.coordinates && (vertex ?
+		s.loads >= 2 && s.branches && !f.discards && !f.samples : s.predicates && f.samples == 1)))
 		return 0;
 	const bool texture = std::ranges::any_of(f.resources, [](auto &r) { return r.kind == Kind::Texture; });
-	if (!vertex && (!color_only || !texture))
+	if (!vertex && (!color_only || (!texture && !arithmetic)))
 		return 0;
 	uint32_t add = 0, mul = 0, dot = 0, fetch = 0, system = 0;
 	uint32_t switches = 0;
@@ -116,7 +125,9 @@ uint64_t common_key(const Features &f, bool color_only, bool clamp)
 		}
 		}
 	}
-	if (vertex && !texture) {
+	if (arithmetic) {
+		add = mul = 0;
+	} else if (vertex && !texture) {
 		if (add + mul < 12 && dot < 3)
 			return 0;
 	} else {
@@ -125,10 +136,20 @@ uint64_t common_key(const Features &f, bool color_only, bool clamp)
 			return 0;
 		add = !!add;
 		mul = !!mul;
+		if (semantic) {
+			auto direct = std::ranges::find_if(f.uses, [](const auto &use) { return use.reads >> 16; });
+			if (direct == f.uses.end() || (direct->reads >> 16) != fetch || (vertex && switches != 1))
+				return 0;
+			fetch = s.loads;
+		}
 	}
 	const uint32_t values[] = {uint32_t(f.stage), system, add, mul, dot, fetch, precise, clamp,
 		f.samples, switches, exponent, logarithm, uint32_t(f.resources.size())};
 	auto key = fnv_64_buf(values, sizeof(values));
+	if (semantic) {
+		const uint64_t evidence[] = {s.coordinates, s.branches, s.predicates, s.outputs, f.discards};
+		key = fnv_64_buf(evidence, sizeof(evidence), key);
+	}
 	bool position = false;
 	for (const auto *fields : {&f.inputs, &f.outputs}) {
 		const bool output = fields == &f.outputs;
@@ -227,10 +248,18 @@ std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference,
 		if (cb)
 			slot += Binding::cb_base;
 		auto it = std::ranges::find(reference.bindings, slot, &Binding::slot);
-		if (it == reference.bindings.end() || std::ranges::contains(selected, slot, &Binding::slot) ||
-			std::ranges::count_if(reference.bindings, [&](auto &b) { return same_role(*it, b); }) != 1)
+		if (it == reference.bindings.end() || std::ranges::contains(selected, slot, &Binding::slot))
 			return {};
-		selected.push_back(*it);
+		Binding role = *it;
+		role.outputs = 0;
+		for (const auto &other : reference.bindings) {
+			if (other.slot == slot || !same_profile(*it, other))
+				continue;
+			if (!it->outputs || !other.outputs || it->outputs == other.outputs)
+				return {};
+			role.outputs = it->outputs;
+		}
+		selected.push_back(role);
 	}
 	if (selected.empty())
 		return {};
@@ -244,7 +273,11 @@ std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> req
 	for (auto &source : requested) {
 		const Binding *match = nullptr;
 		for (auto &candidate : candidates) {
-			if (!same_role(source, candidate))
+			if (!same_profile(source, candidate))
+				continue;
+			if (source.outputs && !candidate.outputs)
+				return {};
+			if (source.outputs && candidate.outputs != source.outputs)
 				continue;
 			if (match)
 				return {};
@@ -264,6 +297,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		return {};
 	Fingerprint fp{f.format, f.stage};
 	fp.access = f.access;
+	fp.texel_addresses = f.texel_addresses;
 	auto mix = [](uint64_t &hash, auto value) {
 		hash = fnv_64_buf(&value, sizeof(value), hash);
 	};
@@ -376,8 +410,11 @@ std::optional<Fingerprint> Summarize(const Features &f)
 	fp.clamp = std::ranges::any_of(f.operations, [&](auto op) { return clamp(f.format, op); });
 	fp.portable = color_only && !native_only && f.stage == Stage::Pixel &&
 		(colors >= 3 || (colors && f.samples && texture && constants && fp.clamp));
-	if (!native_only)
-		fp.common = common_key(f, color_only, fp.clamp);
+	fp.semantics = f.semantics;
+	if (!native_only) {
+		fp.common = common_key(f, color_only, fp.clamp, false);
+		fp.semantic_key = common_key(f, color_only, fp.clamp, true);
+	}
 	index(fp, f.operations);
 	return fp;
 }
@@ -402,9 +439,31 @@ std::string Token(const Features &f)
 		words.push_back(uint32_t(fp->common));
 		words.push_back(uint32_t(fp->common >> 32));
 	}
-	for (auto &b : bindings(f)) {
+	auto append = [&](uint64_t value) {
+		words.push_back(uint32_t(value));
+		words.push_back(uint32_t(value >> 32));
+	};
+	if (fp->semantics != Semantics{}) {
+		words[0] |= has_semantics;
+		append(fp->semantic_key);
+		append(fp->semantics.coordinates);
+		append(fp->semantics.branches);
+		append(fp->semantics.predicates);
+		append(fp->semantics.outputs);
+		words.push_back(fp->semantics.loads);
+	}
+	if (fp->texel_addresses) {
+		words[0] |= has_texel_addresses;
+		append(fp->texel_addresses);
+	}
+	auto slots = bindings(f);
+	if (std::ranges::any_of(slots, &Binding::outputs))
+		words[0] |= has_roles;
+	for (auto &b : slots) {
 		words[0] |= has_bindings;
 		words.insert(words.end(), {b.slot, b.shape, b.reads});
+		if (words[0] & has_roles)
+			append(b.outputs);
 	}
 	words.insert(words.end(), f.operations.begin(), f.operations.end());
 	words.push_back(uint32_t(fnv_64_buf(words.data(), words.size() * 4)));
@@ -440,8 +499,10 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 		token.remove_prefix(2);
 	}
 	const size_t start = header + ((words[0] & has_access) ? 2 : 0);
-	const size_t binding_start = start + ((words[0] & has_common) ? 2 : 0);
-	if (words[1] < 5 || words[1] > MaxInstructions || (words[0] >> 21) ||
+	const size_t semantic_start = start + ((words[0] & has_common) ? 2 : 0);
+	const size_t address_start = semantic_start + ((words[0] & has_semantics) ? semantic_words : 0);
+	const size_t binding_start = address_start + ((words[0] & has_texel_addresses) ? 2 : 0);
+	if (words[1] < 5 || words[1] > MaxInstructions || (words[0] >> 24) ||
 		binding_start + words[1] + 1 > words.size() ||
 		words.back() != uint32_t(fnv_64_buf(words.data(), (words.size() - 1) * 4)))
 		return {};
@@ -461,14 +522,32 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 		if (!fp.common)
 			return {};
 	}
+	auto wide = [&](size_t i) { return words[i] | (uint64_t(words[i + 1]) << 32); };
+	if (words[0] & has_texel_addresses) {
+		fp.texel_addresses = wide(address_start);
+		if (fp.format != Format::DXBC || !fp.texel_addresses)
+			return {};
+	}
+	if (words[0] & has_semantics) {
+		fp.semantic_key = wide(semantic_start);
+		auto &s = fp.semantics;
+		s = {wide(semantic_start + 2), wide(semantic_start + 4), wide(semantic_start + 6),
+			wide(semantic_start + 8), words[semantic_start + 10]};
+		if (s == Semantics{} || bool(s.loads) != bool(s.coordinates) || s.loads > words[1] ||
+				(s.branches && fp.stage != Stage::Vertex) || (s.predicates && fp.stage != Stage::Pixel))
+			return {};
+	}
 	const size_t extra = words.size() - binding_start - words[1] - 1;
-	if (bool(words[0] & has_bindings) != bool(extra) || extra % 3 || extra > 3 * Binding::limit)
+	const size_t stride = words[0] & has_roles ? 5 : 3;
+	if (bool(words[0] & has_bindings) != bool(extra) || extra % stride || extra > stride * Binding::limit)
 		return {};
-	for (size_t i = binding_start; i < binding_start + extra; i += 3) {
+	for (size_t i = binding_start; i < binding_start + extra; i += stride) {
 		if (words[i] >= Binding::limit || !words[i + 1] || (!fp.bindings.empty() && fp.bindings.back().slot >= words[i]))
 			return {};
-		fp.bindings.push_back({words[i], words[i + 1], words[i + 2]});
+		fp.bindings.push_back({words[i], words[i + 1], words[i + 2], stride == 5 ? wide(i + 3) : 0});
 	}
+	if (bool(words[0] & has_roles) != std::ranges::any_of(fp.bindings, &Binding::outputs))
+		return {};
 	auto operations = std::span(words).subspan(binding_start + extra, words[1]);
 	if (fp.clamp != std::ranges::any_of(operations, [&](auto op) { return clamp(fp.format, op); }))
 		return {};
@@ -485,7 +564,17 @@ Result Compare(const Fingerprint &target, std::span<const Fingerprint> reference
 	for (const auto &ref : references) {
 		if (ref.stage != target.stage || (ref.format == target.format) != native)
 			continue;
-		if (!native && ref.common && ref.common == target.common)
+		auto conflict = [](uint64_t a, uint64_t b) { return a && b && a != b; };
+		const auto &a = ref.semantics, &b = target.semantics;
+		if (conflict(ref.texel_addresses, target.texel_addresses) ||
+			conflict(a.coordinates, b.coordinates) || conflict(a.branches, b.branches) ||
+			conflict(a.predicates, b.predicates) || conflict(a.outputs, b.outputs)) {
+			if (best.decision == Decision::Insufficient)
+				best.decision = Decision::Structure;
+			continue;
+		}
+		if (!native && ((ref.common && ref.common == target.common) ||
+			(ref.semantic_key && ref.semantic_key == target.semantic_key)))
 			return {Decision::Common};
 		if (!native && !(target.portable && ref.portable))
 			continue;

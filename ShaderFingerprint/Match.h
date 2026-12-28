@@ -9,6 +9,7 @@ enum class Decision { Insufficient, Structure, Operations, Native, Common };
 
 struct Binding {
 	uint32_t slot, shape, reads;
+	uint64_t outputs = 0;
 	static constexpr uint32_t cb_base = 128, limit = cb_base + 14;
 };
 
@@ -22,8 +23,11 @@ struct Fingerprint {
 	bool portable, clamp;
 	uint64_t layout, native;
 	uint64_t access = 0;
+	uint64_t texel_addresses = 0;
 	uint32_t constant_reads = 0;
 	uint64_t common = 0;
+	Semantics semantics;
+	uint64_t semantic_key = 0;
 	std::vector<Binding> bindings;
 	std::vector<uint32_t> distribution;
 	std::vector<uint64_t> triples;
@@ -36,8 +40,7 @@ struct Result {
 	bool accepted() const { return decision == Decision::Native || decision == Decision::Common; }
 };
 
-constexpr size_t MaxInstructions = 4096;
-constexpr size_t MaxTokenChars = 5 + (11 + Binding::limit * 3 + MaxInstructions) * 8;
+constexpr size_t MaxTokenChars = 5 + (24 + Binding::limit * 5 + MaxInstructions) * 8;
 std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> requested, const Features &target);
 std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference, std::string_view slots);
 std::optional<Fingerprint> Summarize(const Features &features);

@@ -539,6 +539,12 @@ tools\harness\shader-scope\check_features.bat C:\temp\shader-cases
 The corpus contains DXBC, DXIL and SPIR-V versions of the same HLSL entry
 points. The CPU check links the same library as the DLL and checks interfaces,
 resource ranges, stripped binaries, truncation and SPIR-V entry selection.
+It also checks indexed matches across all three formats, changes to case
+and default UV values, discard thresholds, sample coordinates and color
+channels. The texture mapping cases swap output roles between two
+otherwise identical views and require rejection when a role is missing.
+The DXBC atlas cases change tile width and the separate opacity parameter
+index while preserving the texture layouts.
 The DX11 WARP baseline draws each map variant with no override, the
 reference hash and a declaration pattern. A skipped draw produces a black
 target. Removing reflection changes the hash. The pattern accepts a cutout

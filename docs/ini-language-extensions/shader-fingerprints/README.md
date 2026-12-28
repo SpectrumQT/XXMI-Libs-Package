@@ -92,7 +92,7 @@ into a hybrid section avoids duplicating it in a separate hash section.
 
 Use the first individual `match_fingerprint` token as the reference for
 literal command slots. Regenerate it from a fresh capture to include texture
-read counts. A generated Family token has no designated reference slots.
+read counts and output dependencies. A generated Family token has no designated reference slots.
 
 ```ini
 [FingerprintOverrideTint]
@@ -116,8 +116,12 @@ missing or ambiguous role disables the entire callback, even for an exact
 hash match. The criteria are texture dimension, scalar type, depth and
 sample count, filtered or gathered reads and direct loads. Structured
 buffers use stride, raw buffers use kind, and constant buffers require equal
-reported byte sizes. Identical roles cannot distinguish two material inputs
-such as albedo and normal maps. DXBC may report a shorter buffer than DXIL
+reported byte sizes. If two textures have the same profile, the runtime
+can distinguish them by the output channels they feed in straight-line
+code. For example, one may supply red and green while the other supplies
+blue and alpha. Missing or identical channel masks leave the mapping
+ambiguous. The runtime cannot infer material names such as albedo or
+normal from a channel mask. DXBC may report a shorter buffer than DXIL
 when the shader reads only its prefix.
 
 Use `t0` through `t127` and `cb0` through `cb13` on the primary stage.
@@ -291,10 +295,38 @@ can recognize selected position transforms, vertex-ID geometry with texture
 loads, pixel shaders with direct loads or multiple samples, and the original
 multi-output and clamped pixel shader profiles. The additional profiles
 compare system inputs, typed interfaces, resource shapes and normalized
-operations. A compiler can change these features, and different shaders can
-share them. Prefer at least one
-capture per target format. The [measurements and token layout](../../../tools/harness/shader-scope/fingerprint-measurements.md)
-describe the synthetic corpus and provisional thresholds.
+operations.
+
+Fresh captures also record selected dependencies between inputs, texture
+reads and outputs. The runtime can recognize the following cases across
+DXBC, DXIL and SPIR-V when it can trace the required values.
+
+- A vertex-ID switch writes constant components for each case and the
+  default path. Repeated reads of the same constant index in one 1D
+  texture at mip zero count once in this profile. It requires at least
+  two distinct indices.
+- A pixel shader tests both an input and a sampled channel before
+  discarding pixels. The profile compares the thresholds, sample
+  coordinates and color expressions, including supported branch merges.
+- A single-output shader without resources computes its result from
+  inputs and arithmetic. Vector operations and multiply-adds are compared
+  as scalar expressions for each output component.
+
+For DXBC, fresh references also compare the X, Y and mip expressions
+of supported direct 2D texture loads. This can separate atlas layouts
+that have identical operation counts but use different tile sizes.
+Constant indices in a 1D parameter texture remain distinguishable when
+the shader also reads a 2D texture.
+
+Conflicting evidence on both sides can reject a match even in Family
+mode. Old captures have no such evidence. Regenerate the reference from
+the original shader to use it. Unsupported control flow, reassociation
+and compiler optimizations can prevent recognition. Different shaders
+can still share the observed features. Use Strict when a small change
+such as an extra alpha multiplier must distinguish two passes. Verify
+both examples before enabling a rule. Prefer at least one capture per
+target format. The [measurements and token layout](../../../tools/harness/shader-scope/fingerprint-measurements.md)
+describe the tested cases and provisional thresholds.
 
 The runtime analyzes an original on first observation and keeps the original
 and summary in process memory. The registry uses `shader_cache_memory_mb`

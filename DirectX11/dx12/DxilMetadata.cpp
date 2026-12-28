@@ -466,6 +466,7 @@ struct PrimitiveAccess {
 struct FingerprintOperations {
 	std::vector<uint32_t> &instructions;
 	std::array<uint32_t, 128> &texture_reads;
+	DxilInstructionSink *sink;
 	std::unordered_map<UINT64, UINT> textures;
 	bool unresolved = false;
 	// SSA IDs are local to the bitcode. Only mix the expressions feeding resource reads.
@@ -761,6 +762,15 @@ struct Reader {
 			return;
 		if (rays && rays->operations && ops[0] == CST_FLOAT && ops.size() == 2)
 			rays->operations->define(values.size(), CST_FLOAT, ops[1]);
+		if (rays && rays->operations && rays->operations->sink) {
+			auto sink = rays->operations->sink;
+			if (ops[0] == CST_NULL)
+				sink->literal(values.size(), 0);
+			else if (ops[0] == CST_FLOAT && ops.size() == 2 && ops[1] <= UINT_MAX)
+				sink->literal(values.size(), UINT(ops[1]));
+			else if (ops[0] == CST_INTEGER && ops.size() == 2 && (ops[1] >> 1) <= UINT_MAX)
+				sink->literal(values.size(), (ops[1] & 1) ? 0u - UINT(ops[1] >> 1) : UINT(ops[1] >> 1));
+		}
 		if (rays && ops[0] == CST_AGGREGATE && ops.size() == 5)
 			rays->aggregates[values.size()] = {ops[1], ops[2], ops[3], ops[4]};
 		if (rays && rays->library && rays->library->mesh) {
@@ -805,6 +815,8 @@ struct Reader {
 		auto &scan = *rays;
 		const UINT64 result = values.size() + scan.results;
 		if (auto *fp = scan.operations; fp && ops[0] != 34 && ops[0] != 33 && ops[0] != 35) {
+			if (fp->sink)
+				fp->sink->instruction(result, ops);
 			// LLVM EXTRACTVAL uses a relative aggregate ID followed by literal indices.
 			if (ops[0] == 26 && ops.size() == 3 && ops[2] < 4) {
 				if (auto producer = fp->source(result, ops[1])) {
@@ -875,13 +887,18 @@ struct Reader {
 				if (auto it = fp->textures.find(result - args[1]); it != fp->textures.end())
 					fp->textures.emplace(result, it->second);
 			}
+			UINT texture = UINT_MAX;
 			if (((*op >= 60 && *op <= 66) || *op == 73 || *op == 74) && args.size() > 1) {
 				auto it = fp->textures.find(result - args[1]);
 				if (it == fp->textures.end() || it->second >= fp->texture_reads.size())
 					fp->unresolved = true;
-				else
+				else {
+					texture = it->second;
 					fp->texture_reads[it->second] += *op == 66 ? 65536 : 1;
+				}
 			}
+			if (fp->sink)
+				fp->sink->intrinsic(result, *op, args, texture);
 			if (*op == 4 && args.size() >= 4)
 				fp->define(result, code, literal(1), literal(3));
 			else if ((*op == 58 || *op == 59) && args.size() >= 3) {
@@ -1385,10 +1402,10 @@ static bool read_module(std::span<const BYTE> data, Reader &reader)
 }
 
 bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access,
-	std::array<uint32_t, 128> &texture_reads)
+	std::array<uint32_t, 128> &texture_reads, DxilInstructionSink *sink)
 {
 	RayCalls calls;
-	FingerprintOperations fingerprint{operations, texture_reads};
+	FingerprintOperations fingerprint{operations, texture_reads, sink};
 	calls.operations = &fingerprint;
 	Reader reader = {};
 	reader.rays = &calls;

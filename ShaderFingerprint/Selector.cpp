@@ -134,6 +134,8 @@ Rules::Rules(std::vector<Selector> input) : selectors(std::move(input))
 			by_layout.emplace(ref.layout, id);
 			if (ref.common)
 				by_common.emplace(ref.common, id);
+			if (ref.semantic_key)
+				by_semantic.emplace(ref.semantic_key, id);
 		}
 		if (rule.hash)
 			by_hash.emplace(*rule.hash, id);
@@ -146,6 +148,8 @@ std::vector<size_t> Rules::match(const Record &record, const Fingerprint &target
 	for (auto [i, end] = by_layout.equal_range(target.layout); i != end; ++i)
 		ids.push_back(i->second);
 	for (auto [i, end] = by_common.equal_range(target.common); i != end; ++i)
+		ids.push_back(i->second);
+	for (auto [i, end] = by_semantic.equal_range(target.semantic_key); i != end; ++i)
 		ids.push_back(i->second);
 	for (auto [i, end] = by_hash.equal_range(record.hash); i != end; ++i)
 		ids.push_back(i->second);

@@ -13,6 +13,8 @@
 
 namespace ShaderFingerprint {
 
+constexpr size_t MaxInstructions = 4096;
+
 enum class Format : uint8_t { DXBC, DXIL, SPIRV };
 enum class Stage : uint8_t { Vertex, Hull, Domain, Geometry, Pixel, Compute };
 enum class Scalar : uint8_t { Unknown, Float, Signed, Unsigned };
@@ -62,7 +64,14 @@ struct ResourceUse {
 	// Descriptor coordinates identify the declaration. Slot is the XXMI command index.
 	// Reads pack sample/gather and direct load counts in the low and high halves.
 	uint32_t space, binding, slot, reads;
+	uint64_t outputs = 0;
 	bool operator==(const ResourceUse &) const = default;
+};
+
+struct Semantics {
+	uint64_t coordinates = 0, branches = 0, predicates = 0, outputs = 0;
+	uint32_t loads = 0;
+	bool operator==(const Semantics &) const = default;
 };
 
 struct Features {
@@ -76,7 +85,9 @@ struct Features {
 	bool resources_known = true;
 	bool specialized = false;
 	uint64_t access = 0;
+	uint64_t texel_addresses = 0;
 	std::vector<ResourceUse> uses;
+	Semantics semantics;
 	bool operator==(const Features &) const = default;
 };
 

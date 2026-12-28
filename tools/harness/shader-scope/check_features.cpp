@@ -82,6 +82,38 @@ int wmain(int argc, wchar_t **argv) try
 	if (!ShaderRecords::IsAmbiguous(18) || ShaderRecords::Find(18, "ps"))
 		incompatible += " dropped original";
 	for (const std::string suffix : {".dxbc", ".dxil", ".spirv"}) {
+		for (const auto &[name, entry] : {std::pair{"quad", "quadVS"}, {"plain", "plainPS"},
+				{"plain-vertex", "plainVS"}, {"cut", "cutPS"}, {"split", "splitPS"}}) {
+			const auto stage = std::string_view(entry).ends_with("VS") ? Stage::Vertex : Stage::Pixel;
+			const auto ref = fingerprint(analyze(root / (name + suffix), stage, entry));
+			for (const std::string other : {".dxbc", ".dxil", ".spirv"}) {
+				auto target = analyze(root / (name + other), stage, entry);
+				Selector rule;
+				rule.references.push_back(ref);
+				if (Rules({rule}).match({1, 0, "", target}, fingerprint(target)) != std::vector<size_t>{0})
+					incompatible += " missing " + std::string(name) + suffix + other;
+				for (const auto &changed : {"quad-default", "cut-uv", "cut-color"}) {
+					if (!std::string_view(changed).starts_with(name))
+						continue;
+					auto negative = fingerprint(analyze(root / (changed + other), stage, entry));
+					if (Compare(negative, {&ref, 1}, Mode::Family).accepted())
+						incompatible += " false match " + std::string(changed) + suffix + other;
+				}
+				if (std::string_view(name) == "plain-vertex")
+					continue;
+				auto variant = analyze(root / (std::string(name) + "-variant" + other), stage, entry);
+				if (std::string_view(name) == "split") {
+					auto selected = SelectBindings(ref, suffix == ".spirv" ? "t0" : "t1");
+					auto mapped = selected ? MapBindings(*selected, variant) : std::nullopt;
+					if (!mapped || mapped->front().physical != (other == ".spirv" ? 1u : 4u))
+						incompatible += " output role " + suffix + other;
+					variant.uses.front().outputs = 0;
+					if (selected && MapBindings(*selected, variant))
+						incompatible += " ambiguous output role " + suffix + other;
+				} else if (Compare(fingerprint(variant), {&ref, 1}, Mode::Strict).accepted())
+					incompatible += " false match " + std::string(name) + suffix + other;
+			}
+		}
 		const auto load = analyze(root / ("load" + suffix), Stage::Pixel, "loadPS");
 		const auto integer = analyze(root / ("uint-load" + suffix), Stage::Pixel, "loadPS");
 		const auto flat = analyze(root / ("flat" + suffix), Stage::Pixel, "loadPS");
@@ -108,6 +140,15 @@ int wmain(int argc, wchar_t **argv) try
 		auto comparison = analyze(root / ("comparison" + suffix), Stage::Pixel, "musicPS");
 		if (comparison.resources == original.resources)
 			incompatible += " comparison sampler" + suffix;
+		if (suffix == ".dxbc") {
+			const auto atlas = fingerprint(analyze(root / "atlas-4.dxbc", Stage::Pixel, "atlasPS"));
+			const auto other = fingerprint(analyze(root / "atlas-6.dxbc", Stage::Pixel, "atlasPS"));
+			if (Compare(other, {&atlas, 1}, Mode::Strict).accepted() || Compare(other, {&atlas, 1}, Mode::Family).accepted())
+				incompatible += " changed atlas coordinates";
+			const auto opacity = fingerprint(analyze(root / "atlas-opacity.dxbc", Stage::Pixel, "atlasPS"));
+			if (Compare(opacity, {&atlas, 1}, Mode::Family).accepted())
+				incompatible += " changed opacity source";
+		}
 		if (suffix != ".spirv") {
 			analyze(root / ("triangle" + suffix), Stage::Vertex, "triangleVS");
 			analyze(root / ("shifted" + suffix), Stage::Pixel, "musicPS");

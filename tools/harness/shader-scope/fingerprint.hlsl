@@ -91,7 +91,98 @@ float4 musicPS(float2 uv : TEXCOORD0) : SV_Target0 {
 }
 
 #ifndef COMPARISON
+Texture1D<float4> parameters : register(t8);
+struct QuadVertex {
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+    float4 color : COLOR;
+};
+QuadVertex quadVS(uint id : SV_VertexID) {
+    QuadVertex v;
+    float2 origin = parameters[3].zw * 2 - 1;
+    float2 size = parameters[3].xy * 2;
+    switch (id) {
+    case 0:
+        v.position.xy = origin + size;
+#ifdef FLIP
+        v.uv = float2(0.25, 1);
+#else
+        v.uv = float2(1, 1);
+#endif
+        break;
+    case 1: v.position.xy = origin + float2(size.x, 0); v.uv = float2(1, 0); break;
+    case 2: v.position.xy = origin + float2(0, size.y); v.uv = float2(0, 1); break;
+    case 3: v.position.xy = origin; v.uv = 0; break;
+    default:
+        v.position.xy = 0;
+#ifdef OTHER_DEFAULT
+        v.uv = float2(0.75, 0);
+#else
+        v.uv = 0;
+#endif
+        break;
+    }
+    v.position.zw = float2(0, 1);
+    v.color = parameters[6];
+    return v;
+}
+
+float4 plainPS(float4 color : COLOR, float4 tint : TEXCOORD0) : SV_Target {
+#ifdef SWAP
+    color = color.bgra;
+#endif
+    float4 v = color * tint + tint.wxyz;
+    return (v * color + v.wxyz) * (v + tint);
+}
+
+float4 plainVS(float4 p : POSITION, float4 delta : TEXCOORD0) : SV_Position {
+    float4 v = p * delta + p.wxyz;
+    return (v * delta + v.wxyz) * (v + p);
+}
+
+float4 cutPS(float2 uv : TEXCOORD0, float4 color : COLOR) : SV_Target {
+#ifdef HIGH_THRESHOLD
+    if (color.w < 0.375) discard;
+#else
+    if (color.w < 0.125) discard;
+#endif
+#ifdef OTHER_UV
+    uv = uv.yx;
+#endif
+    float a = image.Sample(linearSampler, uv * parameters[2].xy).x;
+    if (a < 0.25) discard;
+#ifdef OTHER_COLOR
+    color = color.bgra;
+#endif
+    return color * a;
+}
+
 Texture2D overlay : register(t4);
+#ifdef COLUMNS
+float4 atlasPS(float2 uv : TEXCOORD0) : SV_Target {
+    uint w, h;
+    image.GetDimensions(w, h);
+    if (!w || !h) discard;
+    float frame = round(parameters[7].z) / COLUMNS;
+    float2 tile = float2(fmod(frame, 1), floor(frame) / 8);
+    float4 color = image.Load(int3((tile + uv / float2(COLUMNS, 8)) * float2(w, h), 0));
+#ifdef OTHER_OPACITY
+    color.a *= parameters[9].w;
+#else
+    color.a *= parameters[8].w;
+#endif
+    return color;
+}
+#endif
+float4 splitPS(float2 uv : TEXCOORD0) : SV_Target {
+    float4 a = image.Sample(linearSampler, uv);
+    float4 b = overlay.Sample(linearSampler, uv);
+#ifdef REVERSE
+    return (float4(b.xy, a.zw) * 0.5 + 0.125) * uv.x;
+#else
+    return (float4(a.xy, b.zw) * 0.5 + 0.125) * uv.x;
+#endif
+}
 float4 layersPS(float2 uv : TEXCOORD0) : SV_Target {
 #ifdef BOTH_FILTERED
     return image.Sample(linearSampler, uv) * overlay.Sample(linearSampler, abs(uv) + 0.5);

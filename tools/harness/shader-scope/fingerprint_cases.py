@@ -42,8 +42,20 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
     records = []
     for fmt in ("dxbc", "dxil", "spirv"):
         cases = list(CASES)
+        for name, entry, variant in (
+                ("quad", "quadVS", "FLIP"), ("plain", "plainPS", "SWAP"),
+                ("plain-vertex", "plainVS", None), ("cut", "cutPS", "HIGH_THRESHOLD"),
+                ("split", "splitPS", "REVERSE")):
+            cases.append((name, entry, None, name, "compatibility"))
+            if variant:
+                cases.append((name + "-variant", entry, variant, name, "compatibility"))
         cases.append(("layers", "layersPS", None, "layers", "compatibility"))
+        cases.append(("quad-default", "quadVS", "OTHER_DEFAULT", "quad", "compatibility"))
+        cases.append(("cut-uv", "cutPS", "OTHER_UV", "cut", "compatibility"))
+        cases.append(("cut-color", "cutPS", "OTHER_COLOR", "cut", "compatibility"))
         cases.append(("filtered", "layersPS", "BOTH_FILTERED", "filtered", "compatibility"))
+        if fmt == "dxbc":
+            cases.extend((f"atlas-{n}", "atlasPS", f"COLUMNS={n}", "atlas", "compatibility") for n in (4, 6))
         if fmt != "spirv":
             cases.append(("shifted", "musicPS", "SHIFTED", "music", "compatibility"))
             cases.append(("triangle", "triangleVS", None, "triangle", "compatibility"))
@@ -63,6 +75,8 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
             if fmt == "spirv":
                 args += ["-spirv"]
             variants = [(name, split, [])]
+            if name == "atlas-4":
+                variants.append(("atlas-opacity", split, ["-D", "OTHER_OPACITY"]))
             if name == "music" and fmt == "spirv":
                 variants.append(("secondary", "compatibility", ["-D", "SECONDARY"]))
             if name == "instance" and fmt == "spirv":

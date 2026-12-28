@@ -94,7 +94,12 @@ struct ShaderBindings
 	ShaderSlotRange resource_slots{};
 };
 
+struct DxbcInstructionSink {
+	virtual void instruction(uint32_t token, const uint8_t *operands, const uint8_t *end) = 0;
+};
+
 struct DxbcOperations {
+	DxbcInstructionSink *sink = nullptr;
 	std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> texture_reads{};
 	std::vector<uint32_t> instructions;
 	uint64_t access = 0;

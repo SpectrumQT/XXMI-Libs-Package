@@ -9,6 +9,7 @@
 #include "um/d3d11TokenizedProgramFormat.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <unordered_map>
 
 namespace ShaderFingerprint {
@@ -44,7 +45,7 @@ bool read_interpolation(Features &features, auto mode_for_register)
 			continue;
 		if (field.location >= D3D11_PS_INPUT_REGISTER_COUNT)
 			return false;
-		field.interpolation = Interpolation(mode_for_register(field.location));
+		field.interpolation = Interpolation(mode_for_register(field));
 		if (field.interpolation > Interpolation::NoPerspectiveSample ||
 			(field.interpolation == Interpolation::Undefined && field.active && !field.semantic.starts_with("sv_")))
 			return false;
@@ -66,15 +67,14 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 	ShaderBindings bindings;
 	ShaderSamplers states;
 	DxbcOperations operations;
-	IR::Graph graph;
+	IR::Graph graph(features);
 	if (!IR::read_dxbc(code, bindings, states, operations,
 			features.stage == Stage::Vertex || features.stage == Stage::Pixel ? &graph : nullptr) ||
-		operations.early_depth_stencil || !read_interpolation(features, [&](auto reg) { return operations.interpolation[reg]; }))
+		operations.early_depth_stencil || !read_interpolation(features, [&](const Interface &field) { return operations.interpolation[field.location]; }))
 		return false;
 	features.operations = std::move(operations.instructions);
 	features.execution = operations.execution;
-	if (features.stage == Stage::Pixel)
-		features.access = operations.access;
+	features.access = operations.access;
 	add_coverage_inputs(features, operations.coverage, operations.inner_coverage);
 	features.resources_known = operations.resources_known;
 	for (auto uav : operations.uavs) {
@@ -126,13 +126,20 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 {
 	Dx12DxilResources bindings;
 	DxilStageInfo stage;
+	DxilSignature signature;
 	bool fixed;
 	std::array<uint32_t, 128> texture_reads{};
-	IR::Graph graph;
+	IR::Graph graph(features);
 	if (!Dx12ReadDxilResources(program, &bindings, &fixed, false, nullptr,
-			requires_execution(features.stage) ? &stage : nullptr) || bindings.early_depth_stencil ||
-		!read_interpolation(features, [&](auto reg) { return bindings.input_rows[reg].interpolation; }) ||
-		!IR::read_dxil(program, features, texture_reads, graph))
+			requires_execution(features.stage) ? &stage : nullptr, requires_execution(features.stage) ? nullptr : &signature) || bindings.early_depth_stencil ||
+		!read_interpolation(features, [&](const Interface &field) -> BYTE {
+			for (auto &[id, e] : signature.inputs)
+				if (field.location >= e.start && field.location - e.start < e.rows &&
+					(field.mask & (((1u << e.width) - 1) << e.column)))
+					return e.interpolation;
+			return 0;
+		}) ||
+		!IR::read_dxil(program, features, signature, bindings, texture_reads, graph))
 		return false;
 	features.resources_known = fixed && bindings.complete;
 	features.execution = stage.execution;
@@ -210,6 +217,23 @@ Dimension dimension(const SpirvEntryBinding &binding)
 }
 }
 
+VaryingLocations::VaryingLocations(std::span<const Interface> fields)
+{
+	uint32_t user = 0;
+	for (const auto &field : fields) {
+		if (field.location >= 32)
+			continue;
+		auto &mask = field.semantic.starts_with("sv_") && field.semantic != "sv_target" ? builtins : user;
+		mask |= 1u << field.location;
+	}
+	builtins &= ~user;
+}
+
+uint32_t VaryingLocations::operator()(uint32_t location) const
+{
+	return location < 32 ? location - std::popcount(builtins & ((1u << location) - 1)) : location;
+}
+
 std::optional<Features> AnalyzeD3D(std::span<const uint8_t> code)
 {
 	ShaderContainer::Blob container{code.data(), code.size()}, part;
@@ -250,12 +274,22 @@ std::optional<Features> AnalyzeD3D(std::span<const uint8_t> code)
 		return {};
 	if (features.stage == Stage::Hull || features.stage == Stage::Domain || features.stage == Stage::Geometry) {
 		// Patch constants and GS output streams aren't represented by the rasterized signature.
-		const bool geometry = features.stage == Stage::Geometry;
-		if (!ShaderContainer::find_part(container, geometry ? "OSG1" : "PSG1", &part) &&
-			!ShaderContainer::find_part(container, geometry ? "OSGN" : "PCSG", &part) &&
-			!(geometry && ShaderContainer::find_part(container, "OSG5", &part)))
+		const auto kind = features.stage == Stage::Geometry ? SignatureKind::AllStreams : SignatureKind::Patch;
+		std::vector<Dx12SignatureElement> signature;
+		if (!Dx12ReadSignature(code.data(), code.size(), kind, &signature))
 			return {};
-		features.execution = fnv_64_buf(part.data, part.size, features.execution);
+		std::vector<uint64_t> keys;
+		keys.reserve(signature.size());
+		for (const auto &e : signature) {
+			const auto length = strlen(e.name);
+			if (!length || length == sizeof(e.name) - 1)
+				return {};
+			const UINT shape[] = {e.stream, e.index, e.system_value, e.component_type, e.reg,
+				e.mask, e.read_write_mask, e.precision};
+			keys.push_back(fnv_64_buf(e.name, length, fnv_64_buf(shape, sizeof(shape))));
+		}
+		std::ranges::sort(keys);
+		features.execution = fnv_64_buf(keys.data(), keys.size() * sizeof(uint64_t), features.execution);
 	}
 	canonicalize(features);
 	return features;
@@ -275,7 +309,9 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	uint32_t root = 0, function = 0, glsl = 0;
 	bool replaces_depth = false;
 	uint32_t depth_mode = 0;
+	std::vector<uint64_t> execution;
 	std::unordered_set<uint32_t> precise;
+	std::unordered_map<uint32_t, uint32_t> widths;
 	size_t begin = 0;
 	unsigned entries = 0;
 	for (size_t pos = 5; pos < code.size();) {
@@ -285,6 +321,8 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 		auto words = code.subspan(pos, length);
 		if (op == 11 && length == 6 && !memcmp(words.data() + 2, "GLSL.std.450", 13))
 			glsl = words[1];
+		if (op == 23 && length == 4 && words[3] <= 4)
+			widths[words[1]] = words[3];
 		if (op == 71 && length == 3 && words[2] == 42) // NoContraction
 			precise.insert(words[1]);
 		if (stage == Stage::Compute && op == 71 && length == 4 && words[2] == 11 && words[3] == 25) { // BuiltIn WorkgroupSize
@@ -325,7 +363,7 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			domain |= mode == 22 || mode == 24 || mode == 25;
 			topology |= mode >= 27 && mode <= 29;
 			if (op == 16 && mode != 17)
-				features.execution = fnv_64_buf(words.data() + 2, (length - 2) * 4, features.execution);
+				execution.push_back(fnv_64_buf(words.data() + 2, (length - 2) * 4, 1));
 		} else if (op == 16 && length >= 3 && words[1] == root && stage == Stage::Pixel) {
 			switch (words[2]) {
 			case 9: // EarlyFragmentTests
@@ -382,13 +420,21 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 				const uint32_t read[] = {op, instruction[4]};
 				features.access = fnv_64_buf(read, sizeof(read), features.access);
 			}
+			if (op == 79 && instruction.size() >= 6 && (sampled.contains(instruction[3]) || sampled.contains(instruction[4]))) {
+				features.access = fnv_64_buf(instruction.data() + 5, (instruction.size() - 5) * 4, features.access);
+				sampled.insert(instruction[2]);
+			}
+			const bool exact = instruction.size() >= 3 && precise.contains(instruction[2]);
+			const auto width = instruction.size() >= 3 && widths.contains(instruction[1]) ? widths.at(instruction[1]) : 1u;
 			if (op == 12) { // OpExtInst
 				if (!glsl || instruction.size() < 5 || instruction[3] != glsl || instruction[4] > 0xffff)
 					return {};
-				features.operations.push_back(op | (instruction[4] << 16));
+				features.operations.push_back(op | (instruction[4] << 16) |
+					(instruction[4] == 50 ? (width << 24) | (exact ? 0x80000000u : 0u) : 0u));
 			} else {
-				const bool exact = op >= 126 && op <= 148 && instruction.size() >= 3 && precise.contains(instruction[2]);
-				features.operations.push_back(op | (exact ? 0x80000000u : 0u));
+				const bool arithmetic = op == 129 || op == 131 || op == 133 || op == 142;
+				features.operations.push_back(op | (arithmetic ? width << 24 : 0u) |
+					(op >= 126 && op <= 148 && exact ? 0x80000000u : 0u));
 			}
 		}
 	}
@@ -448,8 +494,8 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 				if (field.location == UINT32_MAX && field.builtin == UINT32_MAX)
 					return {};
 				const uint32_t shape[] = {output, field.location, field.builtin, field.array_count, field.member_count, field.patch,
-					field.component, field.index, field.flat, field.no_perspective, field.centroid, field.sample};
-				features.execution = fnv_64_buf(shape, sizeof(shape), features.execution);
+					field.component, field.index, field.flat, field.no_perspective, field.centroid, field.sample, field.scalar, field.components};
+				execution.push_back(fnv_64_buf(shape, sizeof(shape), 2));
 			} else if (!output && field.location == UINT32_MAX) {
 				constexpr uint32_t VertexIndex = 42, InstanceIndex = 43, FragCoord = 15;
 				if (stage == Stage::Vertex && (field.builtin == VertexIndex || field.builtin == InstanceIndex) &&
@@ -509,7 +555,8 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			else {
 				auto &resource = features.resources.emplace_back(Kind::Storage, dimension(b), b.set, b.binding);
 				resource.texture_type = Scalar(b.sampled_type);
-				features.execution = fnv_64_buf(&b.image_format, sizeof(b.image_format), features.execution);
+				const uint32_t storage[] = {b.image_format, uint32_t(resource.dimension), uint32_t(resource.texture_type)};
+				execution.push_back(fnv_64_buf(storage, sizeof(storage), 3));
 			}
 			break;
 		case SPIRV_TEXTURE_SAMPLER:
@@ -527,10 +574,14 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			features.resources_known = false;
 		}
 	}
+	if (!execution.empty()) {
+		std::ranges::sort(execution);
+		features.execution = fnv_64_buf(execution.data(), execution.size() * sizeof(uint64_t), features.execution);
+	}
 	canonicalize(features);
-	if (entries == 1 && selected.functions.size() == 1 && features.resources_known &&
+	if (selected.functions.size() == 1 && features.resources_known && (entries == 1 || features.resources.empty()) &&
 		(stage == Stage::Pixel || stage == Stage::Vertex))
-		IR::read_spirv(code, root, features);
+		IR::read_spirv(code, root, precise, features);
 	return features;
 }
 }

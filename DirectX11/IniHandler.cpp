@@ -2889,7 +2889,7 @@ static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const
 	auto primary = ShaderFingerprint::ParseSelector(tokens, mode, value(L"match_outputs"),
 		value(L"match_resources"), value(L"match_cb_bytes"), value(L"match_cb_used"), hash);
 	if (seen.contains(L"map_resources")) {
-		if (!primary || !bindings || seen.contains(L"filter_index") || !tokens.front().starts_with("sfp1-"))
+		if (!primary || !bindings || seen.contains(L"filter_index") || !tokens.front().starts_with(ShaderFingerprint::TokenPrefix))
 			return {};
 		auto selected = ShaderFingerprint::SelectBindings(primary->references.front(), value(L"map_resources"));
 		if (!selected)

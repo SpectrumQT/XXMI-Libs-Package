@@ -28,7 +28,8 @@ def main():
             print(f"{len(records)} originals, {len(draws)} draw references")
         invalid = Path(root) / "invalid.sfc"
         original = next(folder.glob("*.sfc")).read_bytes()
-        for data in (original[:-1], json.dumps(dict(records[0], version=99), separators=(",", ":")).encode()):
+        versions = (json.dumps(dict(records[0], version=v), separators=(",", ":")).encode() for v in (2, 99))
+        for data in (original[:-1], *versions):
             invalid.write_bytes(data)
             assert subprocess.run([tool, "replay", invalid], capture_output=True).returncode == 1
 

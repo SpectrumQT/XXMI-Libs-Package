@@ -10,6 +10,7 @@ enum class Decision { Insufficient, Structure, Operations, Native, Common };
 struct Binding {
 	uint32_t slot, shape, reads;
 	uint64_t outputs = 0;
+	bool requires_outputs = false;
 	static constexpr uint32_t cb_base = 128, limit = cb_base + 14;
 };
 
@@ -40,7 +41,8 @@ struct Result {
 	bool accepted() const { return decision == Decision::Native || decision == Decision::Common; }
 };
 
-constexpr size_t MaxTokenChars = 5 + (24 + Binding::limit * 5 + MaxComputeInstructions) * 8;
+inline constexpr std::string_view TokenPrefix = "sfp1-";
+constexpr size_t MaxTokenChars = TokenPrefix.size() + (40 + Binding::limit * 5 + MaxComputeInstructions) * 8;
 std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> requested, const Features &target);
 std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference, std::string_view slots);
 std::optional<Fingerprint> Summarize(const Features &features);

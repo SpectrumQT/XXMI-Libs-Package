@@ -121,7 +121,8 @@ int wmain(int argc, wchar_t **argv) try
 				incompatible += " stage execution mismatch " + (name + suffix);
 		}
 		for (const auto &[name, entry] : {std::pair{"quad", "quadVS"}, {"plain", "plainPS"},
-				{"plain-vertex", "plainVS"}, {"cut", "cutPS"}, {"split", "splitPS"}}) {
+				{"plain-vertex", "plainVS"}, {"cut", "cutPS"}, {"split", "splitPS"},
+				{"weightedLoads", "weightedLoadsPS"}, {"product", "productPS"}}) {
 			const auto stage = std::string_view(entry).ends_with("VS") ? Stage::Vertex : Stage::Pixel;
 			const auto ref = fingerprint(analyze(root / (name + suffix), stage, entry));
 			for (const std::string other : {".dxbc", ".dxil", ".spirv"}) {
@@ -141,15 +142,27 @@ int wmain(int argc, wchar_t **argv) try
 					continue;
 				auto variant = analyze(root / (std::string(name) + "-variant" + other), stage, entry);
 				if (std::string_view(name) == "split") {
+					const auto mixed = fingerprint(analyze(root / ("filtered" + other), Stage::Pixel, "layersPS"));
+					if (Compare(mixed, {&ref, 1}, Mode::Family).accepted())
+						incompatible += " different texture contributions " + suffix + other;
 					auto selected = SelectBindings(ref, suffix == ".spirv" ? "t0" : "t1");
 					auto mapped = selected ? MapBindings(*selected, variant) : std::nullopt;
 					if (!mapped || mapped->front().physical != (other == ".spirv" ? 1u : 4u))
 						incompatible += " output role " + suffix + other;
+					auto single = ref;
+					single.bindings.resize(1);
+					auto unique = SelectBindings(single, suffix == ".spirv" ? "t0" : "t1");
+					auto expanded = unique ? MapBindings(*unique, variant) : std::nullopt;
+					if (!expanded || expanded->front().physical != (other == ".spirv" ? 1u : 4u))
+						incompatible += " new competing slot " + suffix + other;
 					variant.uses.front().outputs = 0;
 					if (selected && MapBindings(*selected, variant))
 						incompatible += " ambiguous output role " + suffix + other;
-				} else if (Compare(fingerprint(variant), {&ref, 1}, Mode::Strict).accepted())
-					incompatible += " false match " + std::string(name) + suffix + other;
+				} else {
+					const auto changed = fingerprint(variant);
+					if (Compare(changed, {&ref, 1}, Mode::Strict).accepted() || Compare(changed, {&ref, 1}, Mode::Family).accepted())
+						incompatible += " false match " + std::string(name) + suffix + other;
+				}
 			}
 		}
 		const auto load = analyze(root / ("load" + suffix), Stage::Pixel, "loadPS");
@@ -163,6 +176,20 @@ int wmain(int argc, wchar_t **argv) try
 		const auto prop = fingerprint(analyze(root / ("prop" + suffix), Stage::Vertex, "propVS"));
 		const auto original = analyze(root / ("music" + suffix), Stage::Pixel, "musicPS");
 		const auto music = fingerprint(original);
+		if (suffix == ".dxbc") {
+			auto swapped = original;
+			auto second = original.resources.front();
+			second.slot = 1;
+			second.bytes += 256;
+			swapped.resources.insert(swapped.resources.begin() + 1, second);
+			auto before = fingerprint(swapped);
+			std::swap(swapped.resources[0].bytes, swapped.resources[1].bytes);
+			if (!Compare(fingerprint(swapped), {&before, 1}, Mode::Strict).accepted())
+				incompatible += " reordered constant buffers";
+			swapped.resources[0].bytes += 16;
+			if (Compare(fingerprint(swapped), {&before, 1}, Mode::Family).accepted())
+				incompatible += " changed constant buffer size";
+		}
 		const auto layers = fingerprint(analyze(root / ("layers" + suffix), Stage::Pixel, "layersPS"));
 		const auto filtered = fingerprint(analyze(root / ("filtered" + suffix), Stage::Pixel, "layersPS"));
 		auto roles = SelectBindings(layers, suffix == ".spirv" ? "t0 t1" : "t1 t4");
@@ -178,16 +205,37 @@ int wmain(int argc, wchar_t **argv) try
 		auto comparison = analyze(root / ("comparison" + suffix), Stage::Pixel, "musicPS");
 		if (comparison.resources == original.resources)
 			incompatible += " comparison sampler" + suffix;
-		if (suffix == ".dxbc") {
-			const auto atlas = fingerprint(analyze(root / "atlas-4.dxbc", Stage::Pixel, "atlasPS"));
-			const auto other = fingerprint(analyze(root / "atlas-6.dxbc", Stage::Pixel, "atlasPS"));
+		const auto tint = fingerprint(analyze(root / ("tint-0.5" + suffix), Stage::Pixel, "tintPS"));
+		const auto brighter = fingerprint(analyze(root / ("tint-0.75" + suffix), Stage::Pixel, "tintPS"));
+		if (!Compare(brighter, {&tint, 1}, Mode::Family).accepted() || Compare(brighter, {&tint, 1}, Mode::Strict).accepted())
+			incompatible += " native tint " + suffix;
+		const auto blur = fingerprint(analyze(root / ("blur-xy" + suffix), Stage::Pixel, "blurPS"));
+		const auto other_axis = fingerprint(analyze(root / ("blur-yx" + suffix), Stage::Pixel, "blurPS"));
+		if (Compare(blur, {&other_axis, 1}, Mode::Family).accepted())
+			incompatible += " sample coordinates " + suffix;
+		{
+			const auto atlas = fingerprint(analyze(root / ("atlas-4" + suffix), Stage::Pixel, "atlasPS"));
+			const auto other = fingerprint(analyze(root / ("atlas-6" + suffix), Stage::Pixel, "atlasPS"));
 			if (Compare(other, {&atlas, 1}, Mode::Strict).accepted() || Compare(other, {&atlas, 1}, Mode::Family).accepted())
 				incompatible += " changed atlas coordinates";
-			const auto opacity = fingerprint(analyze(root / "atlas-opacity.dxbc", Stage::Pixel, "atlasPS"));
+			const auto opacity = fingerprint(analyze(root / ("atlas-opacity" + suffix), Stage::Pixel, "atlasPS"));
 			if (Compare(opacity, {&atlas, 1}, Mode::Family).accepted())
 				incompatible += " changed opacity source";
 		}
 		if (suffix != ".spirv") {
+			const auto clip = fingerprint(analyze(root / ("clipDistance" + suffix), Stage::Pixel, "clipDistancePS"));
+			const auto swapped = fingerprint(analyze(root / ("clipDistance-variant" + suffix), Stage::Pixel, "clipDistancePS"));
+			if (Compare(swapped, {&clip, 1}, Mode::Strict).accepted() || Compare(swapped, {&clip, 1}, Mode::Family).accepted())
+				incompatible += " clip distance input " + suffix;
+			const auto clipped = fingerprint(analyze(root / ("split-alpha" + suffix), Stage::Pixel, "splitPS"));
+			if (!SelectBindings(clipped, "t1 t4"))
+				incompatible += " clipped roles " + suffix;
+			if (suffix == ".dxbc") {
+				const auto packed = fingerprint(analyze(root / "packed.dxbc", Stage::Pixel, "packedPS"));
+				auto target = fingerprint(analyze(root / "packed.dxil", Stage::Pixel, "packedPS"));
+				if (Compare(target, {&packed, 1}, Mode::Strict).decision != Decision::Common)
+					incompatible += " packed input or nonzero color target";
+			}
 			analyze(root / ("triangle" + suffix), Stage::Vertex, "triangleVS");
 			analyze(root / ("shifted" + suffix), Stage::Pixel, "musicPS");
 			const auto red = fingerprint(analyze(root / ("channel-r" + suffix), Stage::Pixel, "channelPS"));
@@ -195,10 +243,12 @@ int wmain(int argc, wchar_t **argv) try
 			if (Compare(green, {&red, 1}, Mode::Family).accepted())
 				incompatible += " sampled channel" + suffix;
 			if (suffix == ".dxil") {
-				const auto xy = fingerprint(analyze(root / "blur-xy.dxil", Stage::Pixel, "blurPS"));
-				const auto yx = fingerprint(analyze(root / "blur-yx.dxil", Stage::Pixel, "blurPS"));
-				if (Compare(xy, {&yx, 1}, Mode::Strict).accepted())
-					incompatible += " sample coordinates";
+				const auto dimensions = analyze(root / "dimensions.dxil", Stage::Compute, "dimensionsCS");
+				if (!SelectBindings(fingerprint(dimensions), "t1 t4"))
+					incompatible += " texture roles after UAV GetDimensions";
+				const auto lookup = analyze(root / "lookup.dxil", Stage::Pixel, "lookupPS");
+				if (!std::ranges::any_of(lookup.operations, [](auto op) { return (op & 0xffff) == 256; }))
+					incompatible += " untyped table addition";
 				const auto raw = analyze(root / "raw.dxil", Stage::Vertex, "fetchVS");
 				if (std::ranges::count(raw.resources, Kind::Raw, &Resource::kind) != 1)
 					throw std::runtime_error("missing raw vertex stream");
@@ -251,10 +301,22 @@ int wmain(int argc, wchar_t **argv) try
 		}
 		if (suffix == ".dxbc" && day != analyze(root / "stripped.dxbc", Stage::Pixel, "mapPS"))
 			throw std::runtime_error("stripping metadata changed shader features");
+		if (suffix != ".spirv") {
+			const auto dim = fingerprint(analyze(root / ("color-0.5" + suffix), Stage::Pixel, "mapPS"));
+			const auto bright = fingerprint(analyze(root / ("color-0.75" + suffix), Stage::Pixel, "mapPS"));
+			if (!Compare(bright, {&dim, 1}, Mode::Family).accepted() || Compare(bright, {&dim, 1}, Mode::Strict).accepted())
+				incompatible += " single output scale " + suffix;
+			const auto changed = fingerprint(analyze(root / ("other-light" + suffix), Stage::Pixel, "mapPS"));
+			if (Compare(changed, {&map, 1}, Mode::Family).accepted())
+				incompatible += " changed output multiplier " + suffix;
+		}
+		const auto night = fingerprint(analyze(root / ("night" + suffix), Stage::Pixel, "mapPS"));
 		for (const std::string variant : {"night", "update", "partial", "discard"}) {
 			const auto shader = analyze(root / (variant + suffix), Stage::Pixel, "mapPS");
 			const bool member = variant == "night" || variant == "update";
 			const auto result = Compare(fingerprint(shader), {&map, 1}, Mode::Family);
+			if (variant == "update" && !Compare(fingerprint(shader), {&night, 1}, Mode::Family).accepted())
+				incompatible += " missed family variant " + suffix;
 			if (result.accepted() != member || Compare(fingerprint(shader), {&map, 1}, Mode::Strict).accepted())
 				throw std::runtime_error("wrong map family: " + variant + suffix);
 			if ((shader.discards != 0) != (variant == std::string_view("discard")) ||
@@ -309,11 +371,28 @@ int wmain(int argc, wchar_t **argv) try
 				if (Compare(transform, {&prop, 1}, Mode::Strict).accepted() != (name == "prop"))
 					incompatible += " cross-format " + name + suffix + other;
 			}
+			const auto changed_tint = fingerprint(analyze(root / ("tint-0.75" + other), Stage::Pixel, "tintPS"));
+			if (Compare(changed_tint, {&tint, 1}, Mode::Family).accepted())
+				incompatible += " cross-format tint " + suffix + other;
 			const auto fetched = fingerprint(analyze(root / ("load" + other), Stage::Pixel, "loadPS"));
 			const auto ref_load = fingerprint(load);
 			if (Compare(fetched, {&ref_load, 1}, Mode::Strict).decision != Decision::Common)
 				incompatible += " cross-format load" + suffix + other;
+			for (const auto &[name, entry] : {std::pair{"night", "mapPS"}, {"discard", "mapPS"}, {"masked", "musicPS"},
+					{"effect", "effectPS"}, {"blur-xy", "blurPS"}, {"tint-0.5", "tintPS"}}) {
+				const auto source = fingerprint(analyze(root / (name + suffix), Stage::Pixel, entry));
+				const auto same = fingerprint(analyze(root / (name + other), Stage::Pixel, entry));
+				if (Compare(same, {&source, 1}, Mode::Strict).decision != Decision::Common)
+					incompatible += " lost traced output " + (name + suffix + other);
+			}
 			if (other != ".spirv") {
+				const Fingerprint examples[] = {map, night};
+				auto update = fingerprint(analyze(root / ("update" + other), Stage::Pixel, "mapPS"));
+				const auto light = fingerprint(analyze(root / ("other-light" + other), Stage::Pixel, "mapPS"));
+				const auto mask = fingerprint(analyze(root / ("other-mask" + other), Stage::Pixel, "musicPS"));
+				if (!Compare(update, examples, Mode::Family).accepted() || Compare(light, examples, Mode::Family).accepted() ||
+					Compare(light, {&map, 1}, Mode::Strict).accepted() || Compare(mask, {&music, 1}, Mode::Strict).accepted())
+					incompatible += " different output or CB component " + suffix + other;
 				const auto coverage = fingerprint(analyze(root / ("coverage" + other), Stage::Pixel, "mapPS"));
 				if (Compare(coverage, {&map, 1}, Mode::Strict).accepted())
 					incompatible += " coverage" + other;

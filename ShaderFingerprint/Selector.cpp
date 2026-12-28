@@ -8,6 +8,8 @@
 
 namespace ShaderFingerprint {
 namespace {
+constexpr std::string_view family_prefix = "sff1-";
+
 bool number(std::string_view field, std::optional<uint32_t> &out)
 {
 	uint32_t value;
@@ -21,11 +23,11 @@ bool number(std::string_view field, std::optional<uint32_t> &out)
 
 std::string FamilyToken(std::span<const std::string> tokens)
 {
-	std::string result = "sff1-";
+	std::string result(family_prefix);
 	for (const auto &token : tokens) {
-		if (!token.starts_with("sfp1-"))
+		if (!token.starts_with(TokenPrefix))
 			return {};
-		result.append(token, 5);
+		result.append(token, TokenPrefix.size());
 		result += '.';
 	}
 	return result + std::format("{:016x}", fnv_64_buf(result.data(), result.size()));
@@ -44,17 +46,17 @@ std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::
 	if (tokens.empty() || tokens.size() > 64)
 		return {};
 	std::vector<std::string> family;
-	if (tokens.front().starts_with("sff1-")) {
+	if (tokens.front().starts_with(family_prefix)) {
 		if (rule.mode != Mode::Family || tokens.size() != 1 || tokens.front().size() > 64 * MaxTokenChars + 21)
 			return {};
 		const auto &token = tokens.front();
 		const auto end = token.rfind('.');
 		if (end == std::string::npos || token.size() - end != 17)
 			return {};
-		for (auto part : std::string_view(token).substr(5, end - 5) | std::views::split('.')) {
-			if (family.size() == 64 || part.empty() || part.size() > MaxTokenChars - 5)
+		for (auto part : std::string_view(token).substr(family_prefix.size(), end - family_prefix.size()) | std::views::split('.')) {
+			if (family.size() == 64 || part.empty() || part.size() > MaxTokenChars - TokenPrefix.size())
 				return {};
-			family.emplace_back("sfp1-").append(part.begin(), part.end());
+			family.emplace_back(TokenPrefix).append(part.begin(), part.end());
 		}
 		if (family.empty() || FamilyToken(family) != token)
 			return {};

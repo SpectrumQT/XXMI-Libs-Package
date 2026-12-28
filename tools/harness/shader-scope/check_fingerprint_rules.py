@@ -182,6 +182,9 @@ endif
             ("day", strict + "match_unknown = 1\nhandling = skip", False),
             ("day", strict + "map_resource = t5\nhandling = skip", False),
             ("day", strict + "match_fingerprint = sfp1-00\nhandling = skip", False),
+            ("day", strict + f"match_fingerprint = sfp2-{day[5:]}\nhash = {known}\nhandling = skip", False),
+            ("day", strict.replace("sfp1-", "sfp2-") + f"hash = {known}\nhandling = skip", False),
+            ("day", auto.replace("sff1-", "sff2-") + f"hash = {known}\nhandling = skip", False),
             ("day", strict + "match_resources = cb=1\nhandling = skip", False),
         ):
             shutil.copyfile(corpus / f"{name}.dxbc", shaders / "ps.bin")

@@ -469,6 +469,28 @@ struct FingerprintOperations {
 	DxilInstructionSink *sink;
 	std::unordered_map<UINT64, UINT> textures;
 	bool unresolved = false;
+	struct Type {
+		DxilNumber number = DxilNumber::Unknown;
+		UINT64 element = UINT64_MAX;
+		std::vector<UINT64> members;
+	};
+	std::vector<Type> types;
+	std::vector<UINT64> value_types;
+	UINT64 constant_type = UINT64_MAX;
+
+	void set_type(UINT64 id, UINT64 type)
+	{
+		if (id >= value_types.size())
+			value_types.resize(id + 1, UINT64_MAX);
+		value_types[id] = type;
+	}
+
+	UINT64 operand_type(UINT64 result, UINT64 delta) const
+	{
+		return delta && delta <= result && result - delta < value_types.size() ?
+			value_types[result - delta] : UINT64_MAX;
+	}
+
 	// SSA IDs are local to the bitcode. Only mix the expressions feeding resource reads.
 	std::vector<uint64_t> sources;
 	uint64_t access = 0;
@@ -758,10 +780,15 @@ struct Reader {
 
 	void constants_record(const std::vector<UINT64> &ops)
 	{
-		if (ops[0] == CST_SETTYPE)
+		if (ops[0] == CST_SETTYPE) {
+			if (rays && rays->operations)
+				rays->operations->constant_type = ops.size() == 2 ? ops[1] : UINT64_MAX;
 			return;
-		if (rays && rays->operations && ops[0] == CST_FLOAT && ops.size() == 2)
-			rays->operations->define(values.size(), CST_FLOAT, ops[1]);
+		}
+		if (rays && rays->operations)
+			rays->operations->set_type(values.size(), rays->operations->constant_type);
+		if (rays && rays->operations && (ops[0] == CST_FLOAT || ops[0] == CST_INTEGER) && ops.size() == 2)
+			rays->operations->define(values.size(), ops[0], ops[1]);
 		if (rays && rays->operations && rays->operations->sink) {
 			auto sink = rays->operations->sink;
 			if (ops[0] == CST_NULL)
@@ -816,17 +843,43 @@ struct Reader {
 		const UINT64 result = values.size() + scan.results;
 		UINT64 binop[5];
 		if (auto *fp = scan.operations; fp && ops[0] != 34 && ops[0] != 33 && ops[0] != 35) {
+			UINT64 type = ops.size() > 1 ? fp->operand_type(result, ops[1]) : UINT64_MAX;
 			// LLVM BINOP encodes a type after a forward first operand. Its relative ID wraps at 32 bits.
 			if (ops[0] == 2 && ops.size() >= 2 && ops[1] > result) {
 				if (ops[1] > UINT32_MAX || ops.size() < 5 || ops.size() > 6 || ops[2] >= scan.type_count)
 					return false;
+				type = ops[2];
 				binop[0] = ops[0];
 				binop[1] = ops[1];
 				std::copy(ops.begin() + 3, ops.end(), binop + 2);
 				ops = {binop, ops.size() - 1};
 			}
+			// Both BINOP operands have the same type, including when one producer is untracked.
+			if (ops[0] == 2 && type == UINT64_MAX && ops.size() >= 4)
+				type = fp->operand_type(result, ops[2]);
+			if (ops[0] == 20 || ops[0] == 6) {
+				const bool forward = ops.size() > 2 && ops[1] > result;
+				const auto source = forward ? ops[2] : type;
+				const size_t first = forward ? 3 : 2;
+				// A typed LOAD puts the result type before alignment and volatility.
+				if (ops[0] == 20 && ops.size() == first + 3)
+					fp->set_type(result, ops[first]);
+				else if (source < fp->types.size())
+					fp->set_type(result, fp->types[source].element);
+			} else if (ops[0] == 16 && ops.size() > 1)
+				fp->set_type(result, ops[1]);
+			else if (ops[0] == 3 && ops.size() >= 4)
+				fp->set_type(result, ops[ops.size() - 2]);
+			else if (ops[0] == 2 || ops[0] == 29 || ops[0] == 5)
+				fp->set_type(result, type);
+			else if (ops[0] == 26 && ops.size() == 3 && type < fp->types.size()) {
+				const auto &members = fp->types[type].members;
+				if (ops[2] < members.size())
+					fp->set_type(result, members[ops[2]]);
+			}
+			const auto number = type < fp->types.size() ? fp->types[type].number : DxilNumber::Unknown;
 			if (fp->sink)
-				fp->sink->instruction(result, ops);
+				fp->sink->instruction(result, ops, number);
 			// LLVM EXTRACTVAL uses a relative aggregate ID followed by literal indices.
 			if (ops[0] == 26 && ops.size() == 3 && ops[2] < 4) {
 				if (auto producer = fp->source(result, ops[1])) {
@@ -838,9 +891,17 @@ struct Reader {
 				if (ops.size() < 4 || ops.size() > 5 || ops[3] > 255 || (ops.size() == 5 && ops[4] > 0xffff))
 					return false;
 				const auto flags = ops.size() == 5 ? UINT(ops[4]) : 0;
-				const UINT op = UINT(256 + ops[3]) | (flags << 16);
+				const UINT base = number == DxilNumber::Floating ? 256 : number == DxilNumber::Integer ? 0x4000 : 0x4100;
+				const UINT op = UINT(base + ops[3]) | (flags << 16);
 				fp->instructions.push_back(op);
 				fp->define(result, op, fp->source(result, ops[1]), fp->source(result, ops[2]));
+			} else if ((ops[0] == 3 || ops[0] == 28) && ops.size() >= 4) {
+				if (ops[0] == 28 && ops[1] > result && ops.size() < 5)
+					return false;
+				const UINT64 detail = ops[0] == 3 ? ops.back() : ops[ops[1] > result ? 4 : 3];
+				if (detail > 0xffff)
+					return false;
+				fp->instructions.push_back(UINT(ops[0]) | (UINT(detail) << 16));
 			} else
 				fp->instructions.push_back(UINT(ops[0]));
 		}
@@ -884,6 +945,8 @@ struct Reader {
 			auto op = constant(result - args.front());
 			if (!op || *op > 0xffff)
 				return false;
+			if (sig->second.result != scan.void_type)
+				fp->set_type(result, sig->second.result);
 			const UINT code = 512 + *op;
 			fp->instructions.push_back(code);
 			auto literal = [&](size_t i) {
@@ -898,26 +961,26 @@ struct Reader {
 					fp->textures.emplace(result, it->second);
 			}
 			UINT texture = UINT_MAX;
-			if (((*op >= 60 && *op <= 66) || *op == 73 || *op == 74) && args.size() > 1) {
+			if (((*op >= 60 && *op <= 66) || *op == 72 || *op == 73 || *op == 74) && args.size() > 1) {
 				auto it = fp->textures.find(result - args[1]);
-				if (it == fp->textures.end() || it->second >= fp->texture_reads.size())
-					fp->unresolved = true;
-				else {
+				if (it != fp->textures.end() && it->second < fp->texture_reads.size()) {
 					texture = it->second;
-					fp->texture_reads[it->second] += *op == 66 ? 65536 : 1;
-				}
+					if (*op != 72)
+						fp->texture_reads[it->second] += *op == 66 ? 65536 : 1;
+				} else if (*op != 72) // GetDimensions can query a UAV without reading any SRV.
+					fp->unresolved = true;
 			}
 			if (fp->sink)
 				fp->sink->intrinsic(result, *op, args, texture);
 			if (*op == 4 && args.size() >= 4)
-				fp->define(result, code, literal(1), literal(3));
+				fp->define(result, code, literal(1), (UINT64(literal(2)) << 32) | literal(3));
 			else if ((*op == 58 || *op == 59) && args.size() >= 3) {
 				fp->define(result, code, literal(2));
 				fp->read(result);
-			} else if (*op >= 60 && *op <= 65 && args.size() >= 5) {
+			} else if (*op >= 60 && *op <= 66 && args.size() >= 5) {
 				fp->define(result, code, fp->source(result, args[3]), fp->source(result, args[4]));
 				fp->read(result);
-			} else if (*op == 66 || *op == 68 || *op == 139)
+			} else if (*op == 68 || *op == 139)
 				fp->define(result, code, 0);
 			return true;
 		}
@@ -1188,6 +1251,29 @@ struct Reader {
 				case TYPE_BLOCK:
 					if (ops[0] == TYPE_COUNT || ops[0] == TYPE_NAME)
 						break;
+					if (auto *fp = rays->operations) {
+						auto &type = fp->types.emplace_back();
+						switch (ops[0]) {
+						case 3: case 4: case 10: // float, double, half
+							type.number = DxilNumber::Floating;
+							break;
+						case 7:
+							type.number = DxilNumber::Integer;
+							break;
+						case 8: // Pointer
+							if (ops.size() >= 2)
+								type.element = ops[1];
+							break;
+						case 12: // Vector
+							if (ops.size() == 3)
+								type.element = ops[2];
+							break;
+						case 18: case 20: // Anonymous and named structs
+							if (ops.size() > 2)
+								type.members.assign(ops.begin() + 2, ops.end());
+							break;
+						}
+					}
 					if (ops[0] == TYPE_VOID)
 						rays->void_type = rays->type_count;
 					if (ops[0] == TYPE_FUNCTION && ops.size() >= 3 && !ops[1])
@@ -1337,7 +1423,7 @@ struct Reader {
 		return node(entry->operands[2]);
 	}
 
-	DxilInputRows input_rows(const MetadataEntry *inputs)
+	DxilInputRows input_rows(const MetadataEntry *inputs, std::map<UINT, DxilSignature::Element> *layout = nullptr)
 	{
 		DxilInputRows result{};
 		if (!inputs)
@@ -1350,6 +1436,15 @@ struct Reader {
 			    !integer(element->operands[6], &rows) || !integer(element->operands[8], &start) ||
 			    !integer(element->operands[9], &column))
 				return {};
+			if (layout && start < result.size()) {
+				UINT width;
+				if (!rows || rows > result.size() - start || column >= 4 ||
+					!integer(element->operands[7], &width) || !width || width > 4 - column ||
+					!layout->emplace(id, DxilSignature::Element{BYTE(start), BYTE(rows), BYTE(column), BYTE(width), BYTE(interpolation)}).second) {
+					layout->clear();
+					return {};
+				}
+			}
 			if (column || start >= result.size())
 				continue;
 			if (id >= UINT8_MAX || rows > result.size() - start)
@@ -1480,6 +1575,7 @@ bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t>
 			reader.value_known.resize(globals);
 			calls.results = 0;
 			fingerprint.sources = sources;
+			fingerprint.value_types.resize(globals, UINT64_MAX);
 			fingerprint.textures.clear();
 			if (!reader.read_section(FUNCTION_BLOCK, hull->bodies[i]))
 				return false;
@@ -1573,7 +1669,7 @@ std::optional<DxilRayLibrary> Dx12ReadRayLibrary(std::span<const BYTE> program, 
 }
 
 bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays,
-	DxilInputRows *output_rows, DxilStageInfo *stage)
+	DxilInputRows *output_rows, DxilStageInfo *stage, DxilSignature *layout)
 {
 	Dx12DxilResources found;
 	const MetadataEntry *resources, *list, *buffer;
@@ -1598,7 +1694,7 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 	}
 	if (const auto *signature = reader.signature(); signature && signature->operands.size() >= 2) {
 		const auto *inputs = reader.node(signature->operands[0]);
-		found.input_rows = reader.input_rows(inputs);
+		found.input_rows = reader.input_rows(inputs, layout ? &layout->inputs : nullptr);
 		if (trace_rays && inputs && (load32(data.data()) >> 16) == 1) {
 			for (auto operand : inputs->operands) {
 				const auto *element = reader.node(operand);
@@ -1609,8 +1705,11 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 			}
 		}
 		found.target_ids = reader.target_ids(reader.node(signature->operands[1]));
-		if (output_rows)
-			*output_rows = reader.input_rows(reader.node(signature->operands[1]));
+		if (output_rows || layout) {
+			auto rows = reader.input_rows(reader.node(signature->operands[1]), layout ? &layout->outputs : nullptr);
+			if (output_rows)
+				*output_rows = rows;
+		}
 	}
 	auto named = reader.named.find("dx.resources");
 	if (named == reader.named.end()) {

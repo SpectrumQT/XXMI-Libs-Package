@@ -51,31 +51,34 @@ struct Dx12SignatureElement {
 	UINT reg;
 	UINT system_value;
 	UINT component_type;
+	UINT stream, precision;
 };
+
+enum class SignatureKind { Input, Output, AllStreams, Patch };
 // The elements of the signature parts in full: name, index, system value,
 // component type, register, mask, read/write mask. The *SG1 form has a
 // stream number in front and a minimum precision after. OSG5, the output of
 // a DXBC geometry shader with streams, has only the stream number in front.
-// Of an output with stream numbers only the elements of stream 0, the one
-// rasterized, are read.
-inline bool Dx12ReadSignature(const void *bytecode, size_t size, bool output, std::vector<Dx12SignatureElement> *elements)
+// The rasterized output signature only includes stream zero.
+inline bool Dx12ReadSignature(const void *bytecode, size_t size, SignatureKind kind, std::vector<Dx12SignatureElement> *elements)
 {
 	ShaderContainer::Blob container = { (const BYTE*)bytecode, size }, part;
-	UINT32 count, offset, value, stream, i;
+	const bool output = kind == SignatureKind::Output || kind == SignatureKind::AllStreams;
+	const bool patch = kind == SignatureKind::Patch;
+	UINT32 count, offset, value, i;
 	size_t entry, base;
-	bool stream_first, stream_zero_only = false;
+	bool stream_first;
 
 	elements->clear();
-	if (ShaderContainer::find_part(container, output ? "OSG1" : "ISG1", &part)) {
+	if (ShaderContainer::find_part(container, patch ? "PSG1" : output ? "OSG1" : "ISG1", &part)) {
 		entry = 32;
 		stream_first = true;
-		stream_zero_only = output;
-	} else if (ShaderContainer::find_part(container, output ? "OSGN" : "ISGN", &part)) {
+	} else if (ShaderContainer::find_part(container, patch ? "PCSG" : output ? "OSGN" : "ISGN", &part)) {
 		entry = 24;
 		stream_first = false;
 	} else if (output && ShaderContainer::find_part(container, "OSG5", &part)) {
 		entry = 28;
-		stream_first = stream_zero_only = true;
+		stream_first = true;
 	} else {
 		return false;
 	}
@@ -86,8 +89,12 @@ inline bool Dx12ReadSignature(const void *bytecode, size_t size, bool output, st
 		Dx12SignatureElement element = {};
 
 		base = 8 + i * entry + (stream_first ? 4 : 0);
-		if (stream_zero_only && (!ShaderContainer::read32(part, base - 4, &stream) || stream != 0))
+		if (stream_first && !ShaderContainer::read32(part, base - 4, &element.stream))
+			return false;
+		if (kind == SignatureKind::Output && element.stream != 0)
 			continue;
+		if (entry == 32 && !ShaderContainer::read32(part, base + 24, &element.precision))
+			return false;
 		if (!ShaderContainer::read32(part, base, &offset) || offset >= part.size)
 			return false;
 		const size_t capacity = sizeof(element.name) - 1;
@@ -101,4 +108,9 @@ inline bool Dx12ReadSignature(const void *bytecode, size_t size, bool output, st
 		elements->push_back(element);
 	}
 	return true;
+}
+
+inline bool Dx12ReadSignature(const void *bytecode, size_t size, bool output, std::vector<Dx12SignatureElement> *elements)
+{
+	return Dx12ReadSignature(bytecode, size, output ? SignatureKind::Output : SignatureKind::Input, elements);
 }

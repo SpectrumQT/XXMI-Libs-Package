@@ -109,6 +109,13 @@ struct DxilVertexFetch {
 	std::optional<Masked> masked;
 };
 
+struct DxilSignature {
+	struct Element {
+		BYTE start, rows, column, width, interpolation;
+	};
+	std::map<UINT, Element> inputs, outputs;
+};
+
 struct DxilStageInfo {
 	uint64_t execution = 0;
 	struct Uav {
@@ -141,14 +148,16 @@ struct Dx12DxilResources {
 
 // Reads sizes and strides from the DXIL part of the container. PSV0 omits them.
 bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays = false,
-	DxilInputRows *output_rows = nullptr, DxilStageInfo *stage = nullptr);
+	DxilInputRows *output_rows = nullptr, DxilStageInfo *stage = nullptr, DxilSignature *signature = nullptr);
+
+enum class DxilNumber { Unknown, Integer, Floating };
 
 struct DxilInstructionSink {
 	virtual void literal(uint64_t id, uint32_t bits) = 0;
-	virtual void instruction(uint64_t result, std::span<const uint64_t> record) = 0;
+	virtual void instruction(uint64_t result, std::span<const uint64_t> record, DxilNumber number) = 0;
 	virtual void intrinsic(uint64_t result, uint32_t op, std::span<const uint64_t> args, UINT texture) = 0;
 };
 
-// LLVM instruction records below 256, binary operators from 256, DX intrinsics from 512.
+// LLVM instruction records below 256, floating-point binary operators from 256, DX intrinsics from 512.
 bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access,
 	std::array<uint32_t, 128> &texture_reads, DxilInstructionSink *sink);

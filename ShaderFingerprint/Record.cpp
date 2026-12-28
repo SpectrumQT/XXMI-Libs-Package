@@ -10,6 +10,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(SpirvMatrix, offset, stride, rows, columns, b
 
 namespace ShaderFingerprint {
 
+constexpr int record_version = 1;
+
 inline void to_json(nlohmann::json &document, const Interface &field)
 {
 	document = {{"location", field.location}, {"mask", field.mask}, {"scalar", field.scalar},
@@ -108,7 +110,7 @@ inline void from_json(const nlohmann::json &document, ResourceUse &use)
 	use.outputs = document.value("outputs", uint64_t{});
 }
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Semantics, coordinates, branches, predicates, outputs, loads)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Semantics, coordinates, branches, predicates, outputs, family_outputs, loads, input_channels, colors)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Features, format, stage, inputs, outputs, resources, operations,
 	samples, discards, resources_known, specialized)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Record, id, hash, entry, features)
@@ -126,7 +128,7 @@ std::string Encode(const Record &record)
 		document["features"]["uses"] = record.features.uses;
 	if (record.features.semantics != Semantics{})
 		document["features"]["semantics"] = record.features.semantics;
-	document["version"] = 1;
+	document["version"] = record_version;
 	return document.dump();
 }
 
@@ -136,7 +138,7 @@ std::optional<Record> Decode(std::string_view text)
 		return {};
 	try {
 		auto document = nlohmann::json::parse(text);
-		if (document.at("version") != 1)
+		if (document.at("version") != record_version)
 			return {};
 		auto record = document.get<Record>();
 		auto &f = record.features;
@@ -145,14 +147,16 @@ std::optional<Record> Decode(std::string_view text)
 			return {};
 		f.access = document.at("features").value("access", uint64_t{});
 		f.texel_addresses = document.at("features").value("texel_addresses", uint64_t{});
-		if (f.texel_addresses && f.format != Format::DXBC)
+		if (f.texel_addresses && requires_execution(f.stage))
 			return {};
 		if (document.at("features").contains("semantics")) {
 			document.at("features").at("semantics").get_to(f.semantics);
 			const auto &s = f.semantics;
 			if (bool(s.loads) != bool(s.coordinates) || s.loads > f.operations.size() ||
 				(s.branches && f.stage != Stage::Vertex) || (s.predicates && !f.discards) ||
-				(s.outputs && (!f.resources.empty() || f.discards)))
+				(s.outputs && f.discards) || (s.family_outputs && (!s.outputs || f.stage != Stage::Pixel)) ||
+				(bool(s.input_channels) != (s.colors != Semantics{}.colors)) ||
+				(s.input_channels && (!s.outputs || f.stage != Stage::Pixel || !f.resources.empty())))
 				return {};
 		}
 		if (document.at("features").contains("uses"))

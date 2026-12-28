@@ -24,7 +24,8 @@ constexpr uint32_t has_bindings = 1u << 20;
 constexpr uint32_t has_semantics = 1u << 21;
 constexpr uint32_t has_roles = 1u << 22;
 constexpr uint32_t has_texel_addresses = 1u << 23;
-constexpr size_t semantic_words = 11;
+constexpr size_t semantic_words = 13;
+constexpr uint32_t has_colors = 1u << 24;
 
 std::vector<Binding> bindings(const Features &f)
 {
@@ -64,18 +65,18 @@ bool same_profile(const Binding &a, const Binding &b)
 
 // DXIL scalarizes arithmetic. Compare full-width transform operations in
 // scalar units, counting fused multiply-adds as both operations.
-uint64_t common_key(const Features &f, bool color_only, bool clamp, bool semantic)
+uint64_t common_key(const Features &f, std::span<const Resource *const> resources, bool color_only, bool clamp, bool semantic)
 {
 	const bool vertex = f.stage == Stage::Vertex;
 	const auto &s = f.semantics;
-	const bool arithmetic = semantic && s.outputs && f.resources.empty() && !f.discards;
+	const bool arithmetic = semantic && s.outputs && f.outputs.size() == 1 && f.resources.empty() && !f.discards;
 	if (f.inputs.empty() || f.outputs.empty() || (!semantic && (f.resources.empty() || f.discards)))
 		return 0;
 	if (semantic && !arithmetic && !(s.coordinates && (vertex ?
 		s.loads >= 2 && s.branches && !f.discards && !f.samples : s.predicates && f.samples == 1)))
 		return 0;
 	const bool texture = std::ranges::any_of(f.resources, [](auto &r) { return r.kind == Kind::Texture; });
-	if (!vertex && (!color_only || (!texture && !arithmetic)))
+	if (!vertex && (!color_only || (!texture && !arithmetic) || (f.samples >= 2 && !s.outputs)))
 		return 0;
 	uint32_t add = 0, mul = 0, dot = 0, fetch = 0, system = 0;
 	uint32_t switches = 0;
@@ -99,8 +100,8 @@ uint64_t common_key(const Features &f, bool color_only, bool clamp, bool semanti
 		case Format::DXBC:
 			code &= 0x7ff;
 			precise |= (op & 0x780000) != 0;
-			add += 4 * (code == 0 || code == 50);
-			mul += 4 * (code == 56 || code == 50);
+			add += (op >> 24) * (code == 0 || code == 50);
+			mul += (op >> 24) * (code == 56 || code == 50);
 			dot += code >= 15 && code <= 17;
 			fetch += code == 45;
 			switches += code == 76;
@@ -119,9 +120,10 @@ uint64_t common_key(const Features &f, bool color_only, bool clamp, bool semanti
 			break;
 		case Format::SPIRV: {
 			precise |= (op >> 31) != 0;
-			const bool fma = op == (12 | 50 << 16);
-			add += 4 * (code == 129 || code == 131 || fma);
-			mul += 4 * (code == 133 || code == 142 || fma);
+			const bool fma = (op & 0xffffff) == (12 | 50 << 16);
+			const auto width = (op >> 24) & 7;
+			add += width * (code == 129 || code == 131 || fma);
+			mul += width * (code == 133 || code == 142 || fma);
 			dot += code == 148;
 			fetch += code == 95;
 			switches += code == 251;
@@ -159,15 +161,12 @@ uint64_t common_key(const Features &f, bool color_only, bool clamp, bool semanti
 	bool position = false;
 	for (const auto *fields : {&f.inputs, &f.outputs}) {
 		const bool output = fields == &f.outputs;
-		uint32_t base = 0;
+		const VaryingLocations varying(*fields);
 		for (const auto &field : *fields) {
 			if (field.semantic == "sv_position") {
 				if (output && (field.mask != 15 || field.scalar != Scalar::Float))
 					return 0;
 				position |= output;
-				// D3D can reserve the first varying register for the position builtin.
-				if (field.location == 0 && output == vertex)
-					base = 1;
 				continue;
 			}
 			if (field.semantic.starts_with("sv_") && field.semantic != "sv_target") {
@@ -175,16 +174,15 @@ uint64_t common_key(const Features &f, bool color_only, bool clamp, bool semanti
 					return 0;
 				continue;
 			}
-			if (field.location < base)
-				return 0;
 			auto interpolation = field.interpolation == Interpolation::Undefined ? Interpolation::Linear : field.interpolation;
-			const uint32_t io[] = {output, field.location - base, field.mask, uint32_t(field.scalar), uint32_t(interpolation)};
+			const uint32_t io[] = {output, varying(field.location), field.mask, uint32_t(field.scalar), uint32_t(interpolation)};
 			key = fnv_64_buf(io, sizeof(io), key);
 		}
 	}
 	if (vertex && !position)
 		return 0;
-	for (const auto &r : f.resources) {
+	for (auto *item : resources) {
+		const auto &r = *item;
 		if (r.kind > Kind::Texture || (r.kind == Kind::Constants && !r.bytes))
 			return 0;
 		// A DXBC declaration can end at the last used constant. Slot mapping still requires equal sizes.
@@ -216,6 +214,70 @@ bool clamp(Format format, uint32_t op)
 	case Format::SPIRV: return op == (12 | 43 << 16);
 	}
 	return false;
+}
+
+// Only native comparisons have instruction overlap as independent evidence for a single example.
+bool shared_colors(const Fingerprint &target, std::span<const Fingerprint> references, bool native)
+{
+	const auto &colors = target.semantics.colors;
+	if (!target.portable || !target.semantics.input_channels)
+		return false;
+	const Fingerprint *first = nullptr;
+	unsigned variable = 0;
+	for (auto &ref : references) {
+		if ((ref.format == target.format) != native || !ref.portable || ref.layout != target.layout || ref.common || ref.semantic_key)
+			continue;
+		if (!first)
+			first = &ref;
+		for (unsigned i = 0; i < colors.size(); ++i) {
+			if (bool(colors[i]) != bool(ref.semantics.colors[i]))
+				return false;
+			if (ref.semantics.colors[i] != first->semantics.colors[i])
+				variable |= 1u << i;
+		}
+	}
+	if (!first)
+		return false;
+	if (native && !variable) {
+		if (target.semantics.input_channels == first->semantics.input_channels &&
+			(!target.semantics.family_outputs || target.semantics.family_outputs != first->semantics.family_outputs))
+			return false;
+		for (unsigned i = 0; i < colors.size(); ++i)
+			if (colors[i] != first->semantics.colors[i])
+				variable |= 1u << i;
+	}
+	if (!std::has_single_bit(variable))
+		return false;
+	unsigned shared = 0;
+	for (unsigned i = 0; i < colors.size(); ++i) {
+		if (!colors[i] || (variable & (1u << i)))
+			continue;
+		if (colors[i] != first->semantics.colors[i])
+			return false;
+		++shared;
+	}
+	return shared >= 3;
+}
+
+// FXC can combine scalar writes into a vector multiply with identity lanes.
+// Only compare unmodified arithmetic this way after every color expression has matched.
+bool same_dxbc_arithmetic(const Fingerprint &a, const Fingerprint &b)
+{
+	auto counts = [](const Fingerprint &fp) -> std::optional<std::array<size_t, 3>> {
+		std::array<size_t, 3> result{};
+		for (auto op : fp.distribution) {
+			switch (op & 0xffffff) {
+			case 0: ++result[0]; break;
+			case 50: ++result[1]; break;
+			case 56: ++result[2]; break;
+			case 54: case 62: break; // MOV, RET
+			default: return {};
+			}
+		}
+		return result;
+	};
+	auto left = counts(a);
+	return left && left == counts(b);
 }
 
 uint16_t overlap(const auto &a, const auto &b)
@@ -257,13 +319,12 @@ std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference,
 		if (it == reference.bindings.end() || std::ranges::contains(selected, slot, &Binding::slot))
 			return {};
 		Binding role = *it;
-		role.outputs = 0;
 		for (const auto &other : reference.bindings) {
 			if (other.slot == slot || !same_profile(*it, other))
 				continue;
 			if (!it->outputs || !other.outputs || it->outputs == other.outputs)
 				return {};
-			role.outputs = it->outputs;
+			role.requires_outputs = true;
 		}
 		selected.push_back(role);
 	}
@@ -278,19 +339,25 @@ std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> req
 	std::vector<SlotMapping> result;
 	for (auto &source : requested) {
 		const Binding *match = nullptr;
-		for (auto &candidate : candidates) {
+		const Binding *role = nullptr;
+		unsigned profiles = 0, roles = 0;
+		bool complete = true;
+		for (const auto &candidate : candidates) {
 			if (!same_profile(source, candidate))
 				continue;
-			if (source.outputs && !candidate.outputs)
-				return {};
-			if (source.outputs && candidate.outputs != source.outputs)
-				continue;
-			if (match)
-				return {};
+			++profiles;
 			match = &candidate;
+			complete &= candidate.outputs != 0;
+			if (source.outputs && candidate.outputs == source.outputs) {
+				role = &candidate;
+				++roles;
+			}
 		}
-		if (!match)
-			return {};
+		if (profiles != 1 || source.requires_outputs) {
+			if (!complete || roles != 1)
+				return {};
+			match = role;
+		}
 		result.push_back({source.slot, match->slot});
 	}
 	return result;
@@ -317,6 +384,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 	bool color_only = true;
 	for (const auto *fields : {&f.inputs, &f.outputs}) {
 		const bool output = fields == &f.outputs;
+		const VaryingLocations varying(*fields);
 		mix(fp.native, uint32_t(fields->size()));
 		for (const auto &field : *fields) {
 			if (!field.mask || field.scalar == Scalar::Unknown)
@@ -328,12 +396,12 @@ std::optional<Fingerprint> Summarize(const Features &f)
 			}
 			mix(fp.native, field.index);
 			mix(fp.native, field.active);
-			// Preserve the v1 encoding for ordinary linear inputs and SV_Position.
 			const auto standard = field.semantic == "sv_position" ? Interpolation::NoPerspective : Interpolation::Linear;
 			if (field.interpolation != Interpolation::Undefined && field.interpolation != standard)
 				mix(fp.layout, field.interpolation);
 			fp.native = fnv_64_buf(field.semantic.c_str(), field.semantic.size() + 1, fp.native);
 			if (field.semantic.starts_with("sv_") && field.semantic != "sv_target") {
+				mix(fp.native, field.location);
 				if (!output && f.stage == Stage::Pixel && field.semantic != "sv_position")
 					fp.layout = fnv_64_buf(field.semantic.c_str(), field.semantic.size() + 1, fp.layout);
 				mix(fp.native, field.mask);
@@ -341,14 +409,26 @@ std::optional<Fingerprint> Summarize(const Features &f)
 				continue;
 			}
 			mix(fp.layout, output);
-			mix(fp.layout, field.location);
+			mix(fp.layout, varying(field.location));
+			mix(fp.native, field.location);
 			mix(fp.layout, field.mask);
 			mix(fp.layout, field.scalar);
 		}
 	}
 	mix(fp.layout, uint32_t(f.resources.size()));
 	bool texture = false, constants = false, native_only = f.execution != 0;
-	for (const auto &resource : f.resources) {
+	std::vector<const Resource *> resources;
+	resources.reserve(f.resources.size());
+	for (auto &r : f.resources)
+		resources.push_back(&r);
+	// The common fields form a prefix so native details cannot reorder distinct portable shapes.
+	std::ranges::sort(resources, {}, [](const Resource *r) {
+		return std::tie(r->kind, r->dimension, r->texture_type, r->sample_count, r->bytes, r->used,
+			r->dynamic, r->sampler_mode, r->depth, r->has_counter, r->globally_coherent, r->rasterizer_ordered,
+			r->array_offset, r->array_count, r->element_type, r->element_bits, r->element_components, r->uniforms);
+	});
+	for (auto *item : resources) {
+		const auto &resource = *item;
 		if (resource.kind == Kind::Texture && resource.dimension == Dimension::None)
 			return {};
 		texture |= resource.kind == Kind::Texture;
@@ -363,23 +443,17 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		}
 		const uint8_t uav_flags = (resource.has_counter ? 1 : 0) | (resource.globally_coherent ? 2 : 0) |
 			(resource.rasterizer_ordered ? 4 : 0);
-		if (uav_flags) {
-			mix(fp.native, uav_flags);
-			native_only = true;
-		}
-		if (resource.depth) {
-			mix(fp.native, resource.depth);
-			native_only = true;
-		}
-		if (resource.element_type != Scalar::Unknown || resource.array_offset || resource.array_count ||
-			(f.execution && (resource.kind == Kind::Structured || resource.kind == Kind::Storage))) {
-			mix(fp.native, resource.array_offset);
-			mix(fp.native, resource.array_count);
-			mix(fp.native, resource.element_type);
-			mix(fp.native, resource.element_bits);
-			mix(fp.native, resource.element_components);
-			native_only = true;
-		}
+		native_only |= uav_flags || resource.depth || resource.element_type != Scalar::Unknown ||
+			resource.array_offset || resource.array_count || (f.execution &&
+				(resource.kind == Kind::Structured || resource.kind == Kind::Storage));
+		mix(fp.native, resource.texture_type);
+		mix(fp.native, uav_flags);
+		mix(fp.native, resource.depth);
+		mix(fp.native, resource.array_offset);
+		mix(fp.native, resource.array_count);
+		mix(fp.native, resource.element_type);
+		mix(fp.native, resource.element_bits);
+		mix(fp.native, resource.element_components);
 		auto mix_arrays = [&](const std::vector<SpirvArray> &arrays) {
 			mix(fp.native, uint32_t(arrays.size()));
 			for (auto array : arrays) {
@@ -387,44 +461,39 @@ std::optional<Fingerprint> Summarize(const Features &f)
 				mix(fp.native, array.stride);
 			}
 		};
-		if (!resource.uniforms.members.empty()) {
-			mix(fp.native, uint32_t(resource.uniforms.members.size()));
-			for (const auto &member : resource.uniforms.members) {
-				mix(fp.native, member.offset);
-				mix(fp.native, member.scalar);
-				mix(fp.native, member.bits);
-				mix(fp.native, member.components);
-				mix_arrays(member.arrays);
-			}
+		mix(fp.native, uint32_t(resource.uniforms.members.size()));
+		for (const auto &member : resource.uniforms.members) {
+			mix(fp.native, member.offset);
+			mix(fp.native, member.scalar);
+			mix(fp.native, member.bits);
+			mix(fp.native, member.components);
+			mix_arrays(member.arrays);
 		}
-		if (!resource.uniforms.matrices.empty()) {
-			mix(fp.native, uint32_t(resource.uniforms.matrices.size()));
-			for (const auto &matrix : resource.uniforms.matrices) {
-				mix(fp.native, matrix.offset);
-				mix(fp.native, matrix.stride);
-				mix(fp.native, matrix.rows);
-				mix(fp.native, matrix.columns);
-				mix(fp.native, matrix.bits);
-				mix(fp.native, matrix.row_major);
-				mix_arrays(matrix.arrays);
-			}
-			native_only = true;
+		mix(fp.native, uint32_t(resource.uniforms.matrices.size()));
+		for (const auto &matrix : resource.uniforms.matrices) {
+			mix(fp.native, matrix.offset);
+			mix(fp.native, matrix.stride);
+			mix(fp.native, matrix.rows);
+			mix(fp.native, matrix.columns);
+			mix(fp.native, matrix.bits);
+			mix(fp.native, matrix.row_major);
+			mix_arrays(matrix.arrays);
 		}
-		if (resource.sampler_mode == ShaderSamplers::Comparison || resource.sampler_mode == ShaderSamplers::Mono) {
-			mix(fp.native, resource.sampler_mode);
-			native_only = true;
-		}
+		native_only |= !resource.uniforms.matrices.empty();
+		mix(fp.native, resource.sampler_mode);
+		native_only |= resource.sampler_mode == ShaderSamplers::Comparison || resource.sampler_mode == ShaderSamplers::Mono;
 		mix(fp.native, resource.bytes);
 		mix(fp.native, resource.used.value_or(UINT32_MAX));
 		mix(fp.native, uint8_t(resource.dynamic ? unsigned(*resource.dynamic) : 2));
 	}
 	fp.clamp = std::ranges::any_of(f.operations, [&](auto op) { return clamp(f.format, op); });
-	fp.portable = color_only && !native_only && f.stage == Stage::Pixel &&
-		(colors >= 3 || (colors && f.samples && texture && constants && fp.clamp));
+	const bool traced = f.semantics.outputs || (f.discards == 1 && f.semantics.predicates);
+	fp.portable = traced && color_only && !native_only && f.stage == Stage::Pixel &&
+		(colors >= 3 || (colors && f.samples && texture && constants && (fp.clamp || f.semantics.outputs)));
 	fp.semantics = f.semantics;
 	if (!native_only) {
-		fp.common = common_key(f, color_only, fp.clamp, false);
-		fp.semantic_key = common_key(f, color_only, fp.clamp, true);
+		fp.common = common_key(f, resources, color_only, fp.clamp, false);
+		fp.semantic_key = common_key(f, resources, color_only, fp.clamp, true);
 	}
 	index(fp, f.operations);
 	return fp;
@@ -461,7 +530,14 @@ std::string Token(const Features &f)
 		append(fp->semantics.branches);
 		append(fp->semantics.predicates);
 		append(fp->semantics.outputs);
+		append(fp->semantics.family_outputs);
 		words.push_back(fp->semantics.loads);
+		if (fp->semantics.input_channels) {
+			words[0] |= has_colors;
+			words.push_back(fp->semantics.input_channels);
+			for (auto color : fp->semantics.colors)
+				append(color);
+		}
 	}
 	if (fp->texel_addresses) {
 		words[0] |= has_texel_addresses;
@@ -478,7 +554,7 @@ std::string Token(const Features &f)
 	}
 	words.insert(words.end(), f.operations.begin(), f.operations.end());
 	words.push_back(uint32_t(fnv_64_buf(words.data(), words.size() * 4)));
-	std::string token = "sfp1-";
+	std::string token(TokenPrefix);
 	constexpr char hex[] = "0123456789abcdef";
 	token.reserve(token.size() + words.size() * 8);
 	for (auto byte : std::as_bytes(std::span(words))) {
@@ -490,9 +566,9 @@ std::string Token(const Features &f)
 
 std::optional<Fingerprint> ParseToken(std::string_view token)
 {
-	if (!token.starts_with("sfp1-") || token.size() > MaxTokenChars)
+	if (!token.starts_with(TokenPrefix) || token.size() > MaxTokenChars)
 		return {};
-	token.remove_prefix(5);
+	token.remove_prefix(TokenPrefix.size());
 	if (token.size() % 8 || token.size() < (header + 4) * 8)
 		return {};
 	std::vector<uint32_t> words(token.size() / 8);
@@ -511,9 +587,10 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 	}
 	const size_t start = header + ((words[0] & has_access) ? 2 : 0);
 	const size_t semantic_start = start + ((words[0] & has_common) ? 2 : 0);
-	const size_t address_start = semantic_start + ((words[0] & has_semantics) ? semantic_words : 0);
+	const size_t color_start = semantic_start + ((words[0] & has_semantics) ? semantic_words : 0);
+	const size_t address_start = color_start + ((words[0] & has_colors) ? 17 : 0);
 	const size_t binding_start = address_start + ((words[0] & has_texel_addresses) ? 2 : 0);
-	if (!valid_operation_count(Stage(words[0] & 255), words[1]) || (words[0] >> 24) ||
+	if (!valid_operation_count(Stage(words[0] & 255), words[1]) || (words[0] >> 25) ||
 		binding_start + words[1] + 1 > words.size() ||
 		words.back() != uint32_t(fnv_64_buf(words.data(), (words.size() - 1) * 4)))
 		return {};
@@ -537,17 +614,25 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 	auto wide = [&](size_t i) { return words[i] | (uint64_t(words[i + 1]) << 32); };
 	if (words[0] & has_texel_addresses) {
 		fp.texel_addresses = wide(address_start);
-		if (fp.format != Format::DXBC || !fp.texel_addresses)
+		if (!fp.texel_addresses)
 			return {};
 	}
 	if (words[0] & has_semantics) {
 		fp.semantic_key = wide(semantic_start);
 		auto &s = fp.semantics;
 		s = {wide(semantic_start + 2), wide(semantic_start + 4), wide(semantic_start + 6),
-			wide(semantic_start + 8), words[semantic_start + 10]};
+			wide(semantic_start + 8), wide(semantic_start + 10), words[semantic_start + 12]};
 		if (s == Semantics{} || bool(s.loads) != bool(s.coordinates) || s.loads > words[1] ||
+				(s.family_outputs && (!s.outputs || fp.stage != Stage::Pixel)) ||
 				(s.branches && fp.stage != Stage::Vertex) || (s.predicates && fp.stage != Stage::Pixel))
 			return {};
+	}
+	if (words[0] & has_colors) {
+		if (!fp.portable || !fp.semantics.outputs || !words[color_start])
+			return {};
+		fp.semantics.input_channels = words[color_start];
+		for (size_t i = 0; i < fp.semantics.colors.size(); ++i)
+			fp.semantics.colors[i] = wide(color_start + 1 + 2 * i);
 	}
 	const size_t extra = words.size() - binding_start - words[1] - 1;
 	const size_t stride = words[0] & has_roles ? 5 : 3;
@@ -561,7 +646,7 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 	if (bool(words[0] & has_roles) != std::ranges::any_of(fp.bindings, &Binding::outputs))
 		return {};
 	auto operations = std::span(words).subspan(binding_start + extra, words[1]);
-	if (fp.clamp != std::ranges::any_of(operations, [&](auto op) { return clamp(fp.format, op); }))
+	if ((fp.portable && !fp.semantics.outputs && !fp.semantics.predicates) || fp.clamp != std::ranges::any_of(operations, [&](auto op) { return clamp(fp.format, op); }))
 		return {};
 	index(fp, operations);
 	return fp;
@@ -572,23 +657,29 @@ Result Compare(const Fingerprint &target, std::span<const Fingerprint> reference
 	const bool native = std::ranges::any_of(references, [&](const auto &ref) {
 		return ref.format == target.format && ref.stage == target.stage;
 	});
+	const bool family_colors = mode == Mode::Family && !target.common && !target.semantic_key &&
+		shared_colors(target, references, native);
 	Result best{Decision::Insufficient};
 	for (const auto &ref : references) {
 		if (ref.stage != target.stage || (ref.format == target.format) != native)
 			continue;
-		auto conflict = [](uint64_t a, uint64_t b) { return a && b && a != b; };
 		const auto &a = ref.semantics, &b = target.semantics;
-		if (conflict(ref.texel_addresses, target.texel_addresses) ||
-			conflict(a.coordinates, b.coordinates) || conflict(a.branches, b.branches) ||
-			conflict(a.predicates, b.predicates) || conflict(a.outputs, b.outputs)) {
+		const bool tint = native && mode == Mode::Family && !a.input_channels && !b.input_channels &&
+			a.family_outputs && a.family_outputs == b.family_outputs;
+		if (ref.texel_addresses != target.texel_addresses || a.coordinates != b.coordinates ||
+			a.branches != b.branches || a.predicates != b.predicates || (!family_colors && !tint && a.outputs != b.outputs)) {
 			if (best.decision == Decision::Insufficient)
 				best.decision = Decision::Structure;
 			continue;
 		}
-		if (!native && ((ref.common && ref.common == target.common) ||
-			(ref.semantic_key && ref.semantic_key == target.semantic_key)))
+		if (!native && (ref.semantic_key || target.semantic_key)) {
+			if (ref.semantic_key == target.semantic_key)
+				return {Decision::Common};
+			continue;
+		}
+		if (!native && ref.common && ref.common == target.common)
 			return {Decision::Common};
-		if (!native && !(target.portable && ref.portable))
+		if (!native && (ref.common || target.common || !target.portable || !ref.portable))
 			continue;
 		if (target.layout != ref.layout || (native && (target.native != ref.native ||
 				target.constant_reads != ref.constant_reads || (ref.access && ref.access != target.access))) ||
@@ -600,8 +691,10 @@ Result Compare(const Fingerprint &target, std::span<const Fingerprint> reference
 		if (!native)
 			return {Decision::Common};
 		Result result{Decision::Operations, overlap(target.distribution, ref.distribution), overlap(target.triples, ref.triples)};
-		if (mode == Mode::Strict ? result.operations == 1000 && result.triples >= 900 :
-				result.operations >= 750 && result.triples >= 625) {
+		const bool similar = mode == Mode::Strict ? result.operations == 1000 && result.triples >= 900 :
+			result.operations >= 750 && result.triples >= 625;
+		if (similar || (family_colors && target.format == Format::DXBC && a.family_outputs &&
+				a.family_outputs == b.family_outputs && same_dxbc_arithmetic(ref, target))) {
 			result.decision = Decision::Native;
 			return result;
 		}

@@ -95,7 +95,7 @@ struct ShaderBindings
 };
 
 struct DxbcInstructionSink {
-	virtual void instruction(uint32_t token, const uint8_t *operands, const uint8_t *end) = 0;
+	virtual void instruction(uint32_t token, bool offset, const uint8_t *operands, const uint8_t *end) = 0;
 };
 
 struct DxbcOperations {

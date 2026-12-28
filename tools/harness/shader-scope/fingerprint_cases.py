@@ -48,7 +48,8 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
         for name, entry, variant in (
                 ("quad", "quadVS", "FLIP"), ("plain", "plainPS", "SWAP"),
                 ("plain-vertex", "plainVS", None), ("cut", "cutPS", "HIGH_THRESHOLD"),
-                ("split", "splitPS", "REVERSE")):
+                ("split", "splitPS", "REVERSE"), ("weightedLoads", "weightedLoadsPS", "SWAP"),
+                ("product", "productPS", "REGROUP")):
             cases.append((name, entry, None, name, "compatibility"))
             if variant:
                 cases.append((name + "-variant", entry, variant, name, "compatibility"))
@@ -57,18 +58,27 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
         cases.append(("cut-uv", "cutPS", "OTHER_UV", "cut", "compatibility"))
         cases.append(("cut-color", "cutPS", "OTHER_COLOR", "cut", "compatibility"))
         cases.append(("filtered", "layersPS", "BOTH_FILTERED", "filtered", "compatibility"))
+        cases.extend((f"atlas-{n}", "atlasPS", f"COLUMNS={n}", "atlas", "compatibility") for n in (4, 6))
+        cases.extend((f"blur-{axis}", "blurPS", f"AXIS={axis}", "blur", "compatibility") for axis in ("xy", "yx"))
+        cases.extend((f"tint-{n}", "tintPS", f"TINT={n}", "tint", "compatibility") for n in ("0.5", "0.75"))
         if fmt == "spirv":
             cases.append(("sync", "syncCS", "SYNC", "sync", "compatibility"))
-        if fmt == "dxbc":
-            cases.extend((f"atlas-{n}", "atlasPS", f"COLUMNS={n}", "atlas", "compatibility") for n in (4, 6))
         if fmt != "spirv":
+            cases.append(("clipDistance", "clipDistancePS", None, "clipDistance", "compatibility"))
+            cases.append(("clipDistance-variant", "clipDistancePS", "SWAP", "clipDistance", "compatibility"))
+            cases.extend((f"color-{n}", "mapPS", f"COLOR_SCALE={n}", "map", "compatibility") for n in ("0.5", "0.75"))
+            cases.append(("split-alpha", "splitPS", "ALPHA_TEST", "split", "compatibility"))
+            cases.append(("packed", "packedPS", None, "packed", "compatibility"))
+            cases.append(("other-light", "mapPS", "OTHER_LIGHT", "other-light", "compatibility"))
+            cases.append(("other-mask", "musicPS", "OTHER_MASK", "other-mask", "compatibility"))
             cases.append(("dispatch", "dispatchCS", "DISPATCH", "dispatch", "compatibility"))
             cases.append(("shifted", "musicPS", "SHIFTED", "music", "compatibility"))
             cases.append(("triangle", "triangleVS", None, "triangle", "compatibility"))
             cases.extend((f"channel-{c}", "channelPS", f"CHANNEL={c}", "channel", "compatibility") for c in "rg")
             cases.extend((f"msaa{n}", "msaaPS", f"MSAA={n}", "msaa", "compatibility") for n in (2, 4))
         if fmt == "dxil":
-            cases.extend((f"blur-{axis}", "blurPS", f"AXIS={axis}", "blur", "compatibility") for axis in ("xy", "yx"))
+            cases.append(("dimensions", "dimensionsCS", "DIMENSIONS", "dimensions", "compatibility"))
+            cases.append(("lookup", "lookupPS", "LOOKUP", "lookup", "compatibility"))
             cases.append(("raw", "fetchVS", "RAW_VS", "raw", "compatibility"))
             cases.extend((name, "storagePS", f"STORAGE={mode}", "storage", "compatibility")
                          for mode, name in enumerate(("storage", "counter", "ordered", "coherent")))

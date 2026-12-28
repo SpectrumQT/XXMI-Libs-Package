@@ -50,7 +50,11 @@ float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
 #ifdef PARTIAL
     light = material.xyz;
 #else
+#ifdef OTHER_LIGHT
+    light = material * 0.75;
+#else
     light = material * 0.5;
+#endif
 #endif
 #ifdef EARLY
     clip(uv.x - 0.5);
@@ -62,6 +66,8 @@ float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
     return float4(sampleIndex + 1, 0, 0, 1);
 #elif defined(COVERAGE)
     return float4(coverage + 1, 0, 0, 1);
+#elif defined(COLOR_SCALE)
+    return float4(uv.x * COLOR_SCALE, 0, 0, 1);
 #elif defined(NIGHT)
     return float4(0, 0, saturate(uv.x * 0.75 + 0.25), 1);
 #elif defined(UPDATE)
@@ -75,7 +81,11 @@ float4 mapPS(float4 pos : SV_Position, out float4 normal : SV_Target1,
 [[vk::location(0), vk::index(1)]]
 #endif
 float4 musicPS(float2 uv : TEXCOORD0) : SV_Target0 {
+#ifdef OTHER_MASK
+    float2 mask = saturate((rows[0].zw - rows[0].xy - abs(uv)) * rows[1].xy);
+#else
     float2 mask = saturate((rows[0].zw - rows[0].xy - abs(uv)) * rows[1].zw);
+#endif
 #ifdef COMPARISON
     float value = image.SampleCmpLevelZero(linearSampler, uv, 0.4);
     return float4(0, 1, value * mask.x * mask.y, 1);
@@ -127,6 +137,12 @@ QuadVertex quadVS(uint id : SV_VertexID) {
     return v;
 }
 
+float4 packedPS(float2 a : TEXCOORD0, float2 b : TEXCOORD1) : SV_Target1 {
+    float2 uv = a * b + b.yx;
+    float4 v = float4(uv * a, uv * b);
+    return (v * v.wxyz + v.zwxy) * (v + v.yxwz);
+}
+
 float4 plainPS(float4 color : COLOR, float4 tint : TEXCOORD0) : SV_Target {
 #ifdef SWAP
     color = color.bgra;
@@ -158,6 +174,41 @@ float4 cutPS(float2 uv : TEXCOORD0, float4 color : COLOR) : SV_Target {
 }
 
 Texture2D overlay : register(t4);
+#ifdef DIMENSIONS
+RWTexture2D<float4> destination : register(u0);
+[numthreads(8, 8, 1)]
+void dimensionsCS(uint3 id : SV_DispatchThreadID) {
+    uint w, h;
+    destination.GetDimensions(w, h);
+    if (id.x < w && id.y < h)
+        destination[id.xy] = image.Load(int3(id.xy, 0)) +
+            overlay.Load(int3(id.xy, 0)) * overlay.Load(int3(id.xy + 1, 0));
+}
+#endif
+float4 clipDistancePS(float4 dist : SV_ClipDistance0, float4 uv : TEXCOORD0) : SV_Target {
+#ifdef SWAP
+    float4 v = dist * 0.5 + uv;
+#else
+    float4 v = uv * 0.5 + dist;
+#endif
+    return (v * v.wxyz + v.zwxy) * (v + v.yxwz);
+}
+float4 weightedLoadsPS(float2 uv : TEXCOORD0) : SV_Target {
+#ifdef SWAP
+    float2 scales = float2(32, 16);
+#else
+    float2 scales = float2(16, 32);
+#endif
+    return image.Load(int3(uv * scales.x, 0)) * 0.75 + image.Load(int3(uv * scales.y, 0));
+}
+float4 productPS(float4 a : TEXCOORD0, float4 b : TEXCOORD1, float4 c : TEXCOORD2) : SV_Target {
+#ifdef REGROUP
+    precise float4 product = a * (b * c);
+#else
+    precise float4 product = (a * b) * c;
+#endif
+    return (product + a) * (product + b);
+}
 #ifdef COLUMNS
 float4 atlasPS(float2 uv : TEXCOORD0) : SV_Target {
     uint w, h;
@@ -177,6 +228,9 @@ float4 atlasPS(float2 uv : TEXCOORD0) : SV_Target {
 float4 splitPS(float2 uv : TEXCOORD0) : SV_Target {
     float4 a = image.Sample(linearSampler, uv);
     float4 b = overlay.Sample(linearSampler, uv);
+#ifdef ALPHA_TEST
+    if (a.w < 0.5) discard;
+#endif
 #ifdef REVERSE
     return (float4(b.xy, a.zw) * 0.5 + 0.125) * uv.x;
 #else
@@ -201,6 +255,20 @@ float4 channelPS(float2 uv : TEXCOORD0) : SV_Target {
     float mask = image.Sample(linearSampler, uv).CHANNEL;
     float v = saturate(mask * rows[0].x + rows[0].y);
     return float4(v * rows[0].z, v * rows[0].w, v, 1);
+}
+#endif
+#ifdef TINT
+float4 tintPS(float2 uv : TEXCOORD0) : SV_Target {
+    float4 color = image.Sample(linearSampler, uv);
+    float mask = saturate(uv.x * rows[1].w + rows[2].y);
+    return float4(color.rgb * mask * TINT, color.a);
+}
+#endif
+#ifdef LOOKUP
+float4 lookupPS(float2 uv : TEXCOORD0) : SV_Target {
+    static const float weights[4] = {0.125, 0.75, 0.25, 0.5};
+    uint i = uint(uv.x) & 3;
+    return (weights[i] + weights[i ^ 1]) * uv.y;
 }
 #endif
 float4 effectPS(float2 uv : TEXCOORD0) : SV_Target0 {

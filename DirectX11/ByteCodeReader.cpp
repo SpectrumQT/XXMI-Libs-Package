@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <bitset>
 #include "ByteCodeReader.h"
+#include <bit>
 #include "um/d3d11TokenizedProgramFormat.hpp"
 #include "ShaderDeclarations.h"
 #include "../ShaderFingerprint/Fnv.h"
@@ -164,6 +165,7 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 		unsigned branch_depth = 0;
 		const auto stage = DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version);
 		std::bitset<D3D10_SB_NUM_OPCODES> declarations;
+		std::vector<uint64_t> execution;
 		uint8_t outputs = 0;
 		uint8_t repeated_outputs = 0;
 		bool track_access = operations || DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER;
@@ -195,8 +197,15 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			
 			const uint8_t* end = tokens + length * sizeof(uint32_t);
 			const uint8_t* first_operand = tokens + 4;
-			while (first_operand < end && DECODE_IS_D3D10_SB_OPCODE_EXTENDED(read_u32(first_operand - 4)))
+			bool offset = false;
+			while (first_operand < end && DECODE_IS_D3D10_SB_OPCODE_EXTENDED(read_u32(first_operand - 4))) {
+				const auto extra = read_u32(first_operand);
+				if (operations && DECODE_D3D10_SB_EXTENDED_OPCODE_TYPE(extra) == D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS) {
+					offset = true;
+					operations->access = fnv_64_buf(&extra, sizeof(extra), operations->access);
+				}
 				first_operand += 4;
+			}
 
 			if (operations) {
 				if (op >= D3D10_SB_NUM_OPCODES || DECODE_IS_D3D10_SB_OPCODE_EXTENDED(read_u32(first_operand - 4)))
@@ -234,7 +243,13 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 						op == D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED ||
 						(stage == D3D11_SB_COMPUTE_SHADER && op == D3D10_SB_OPCODE_DCL_INPUT)) {
 						declarations.set(op);
-						operations->execution = fnv_64_buf(tokens, length * 4, operations->execution);
+						const auto key = fnv_64_buf(tokens, length * 4);
+						if (op == D3D11_SB_OPCODE_DCL_STREAM ||
+							op == D3D11_SB_OPCODE_DCL_HS_FORK_PHASE_INSTANCE_COUNT ||
+							op == D3D11_SB_OPCODE_DCL_HS_JOIN_PHASE_INSTANCE_COUNT)
+							operations->execution = fnv_64_buf(&key, sizeof(key), operations->execution);
+						else
+							execution.push_back(key);
 					}
 				}
 				if (op == D3D10_SB_OPCODE_SAMPLE || op == D3D10_SB_OPCODE_SAMPLE_B ||
@@ -243,10 +258,18 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 					op == D3DWDDM1_3_SB_OPCODE_SAMPLE_L_FEEDBACK || op == D3DWDDM1_3_SB_OPCODE_SAMPLE_D_CLAMP_FEEDBACK)
 					++operations->samples;
 				if (!(op >= D3D10_SB_OPCODE_DCL_RESOURCE && op <= D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS) &&
-					!(op >= D3D11_SB_OPCODE_DCL_STREAM && op <= D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED)) {
-					operations->instructions.push_back(op | (token & (D3D10_SB_INSTRUCTION_SATURATE_MASK | D3D11_SB_INSTRUCTION_PRECISE_VALUES_MASK)));
+					!(op >= D3D11_SB_OPCODE_DCL_STREAM && op <= D3D11_SB_OPCODE_DCL_RESOURCE_STRUCTURED) &&
+					op != D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT && op != D3D11_SB_OPCODE_HS_DECLS) {
+					UINT flags = token & (D3D10_SB_INSTRUCTION_SATURATE_MASK | D3D11_SB_INSTRUCTION_PRECISE_VALUES_MASK);
+					if (op == D3D10_SB_OPCODE_IF || op == D3D10_SB_OPCODE_DISCARD || op == D3D10_SB_OPCODE_BREAKC ||
+						op == D3D10_SB_OPCODE_CONTINUEC || op == D3D10_SB_OPCODE_RETC || op == D3D10_SB_OPCODE_CALLC)
+						flags |= token & D3D10_SB_INSTRUCTION_TEST_BOOLEAN_MASK;
+					if ((op == D3D10_SB_OPCODE_ADD || op == D3D10_SB_OPCODE_MUL || op == D3D10_SB_OPCODE_MAD) &&
+						end - first_operand >= 4)
+						flags |= std::popcount(read_u32(first_operand) & 0xf0u) << 24;
+					operations->instructions.push_back(op | flags);
 					if (operations->sink && !ranged)
-						operations->sink->instruction(token, first_operand, end);
+						operations->sink->instruction(token, offset, first_operand, end);
 				}
 			}
 
@@ -265,12 +288,12 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 				}
 				break;
 			case D3D10_SB_OPCODE_DCL_INPUT_PS:
+			case D3D10_SB_OPCODE_DCL_INPUT_PS_SGV:
 			case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
 			{
 				if (!operations)
 					break;
-				// SIV has a name token after the register index.
-				const auto tail = op == D3D10_SB_OPCODE_DCL_INPUT_PS_SIV ? 8 : 4;
+				const auto tail = op == D3D10_SB_OPCODE_DCL_INPUT_PS ? 4 : 8;
 				if (end - first_operand < tail + 4)
 					return false;
 				const auto operand = read_u32(first_operand);
@@ -280,7 +303,8 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 					DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, operand) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
 					return false;
 				const auto reg = read_u32(end - tail);
-				const auto mode = DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(token);
+				const auto mode = op == D3D10_SB_OPCODE_DCL_INPUT_PS_SGV ?
+					D3D10_SB_INTERPOLATION_CONSTANT : DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(token);
 				if (reg >= operations->interpolation.size() ||
 					(operations->interpolation[reg] && operations->interpolation[reg] != mode))
 					return false;
@@ -528,6 +552,10 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 		if (repeated_outputs)
 			for (auto &sample : out->samples)
 				sample.direct_outputs &= ~repeated_outputs;
+		if (!execution.empty()) {
+			std::ranges::sort(execution);
+			operations->execution = fnv_64_buf(execution.data(), execution.size() * sizeof(uint64_t), operations->execution);
+		}
 		return true;
 	}
 

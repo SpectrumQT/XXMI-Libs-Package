@@ -3,6 +3,7 @@
 #include "../DirectX11/ShaderDeclarations.h"
 #include "../DirectX11/vk/SpirvLayout.h"
 
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <optional>
@@ -42,6 +43,14 @@ struct Interface {
 	auto operator<=>(const Interface &) const = default;
 };
 
+// Only remove registers occupied exclusively by builtins. Explicit location gaps remain significant.
+class VaryingLocations {
+	uint32_t builtins = 0;
+public:
+	explicit VaryingLocations(std::span<const Interface> fields);
+	uint32_t operator()(uint32_t location) const;
+};
+
 struct Resource {
 	Kind kind;
 	Dimension dimension;
@@ -76,7 +85,9 @@ struct ResourceUse {
 
 struct Semantics {
 	uint64_t coordinates = 0, branches = 0, predicates = 0, outputs = 0;
-	uint32_t loads = 0;
+	uint64_t family_outputs = 0;
+	uint32_t loads = 0, input_channels = 0;
+	std::array<uint64_t, 8> colors{};
 	bool operator==(const Semantics &) const = default;
 };
 

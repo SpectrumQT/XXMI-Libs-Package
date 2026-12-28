@@ -10,6 +10,10 @@ Use `FingerprintOverride` for commands, `FingerprintRegex` for a pattern gate an
 section prefixes. Putting a fingerprint key in a legacy `ShaderRegex` section
 could leave its commands unconditional on older versions.
 
+The tool reads version 1 `.sfc` records. The runtime rejects the entire
+selector if any reference has an unsupported version, even when the
+shader hash matches.
+
 ## Collect a reference
 
 1. In `[Hunting]`, set `marking_actions = fingerprint` before starting the game.
@@ -118,10 +122,13 @@ sample count, filtered or gathered reads and direct loads. Structured
 buffers use stride, raw buffers use kind, and constant buffers require equal
 reported byte sizes. If two textures have the same profile, the runtime
 can distinguish them by the output channels they feed in straight-line
-code. For example, one may supply red and green while the other supplies
-blue and alpha. Missing or identical channel masks leave the mapping
-ambiguous. The runtime cannot infer material names such as albedo or
-normal from a channel mask. DXBC may report a shorter buffer than DXIL
+code. A conditional discard that leaves only one path to the output
+can retain these roles. For example, one may supply red and green while the other supplies
+blue and alpha. If a profile is unique in the reference but occurs twice
+in the target, both target masks must be known and exactly one must
+match the reference. Missing or identical masks leave the mapping ambiguous.
+The runtime cannot infer material names such as albedo or normal from a
+channel mask. DXBC may report a shorter buffer than DXIL
 when the shader reads only its prefix.
 
 Use `t0` through `t127` and `cb0` through `cb13` on the primary stage.
@@ -236,11 +243,10 @@ Commands in other sections are independent and can run when a fix fails.
 | DX12 | DXBC and DXIL | WARP and hardware, pixel shader with a retained graphics pipeline and binary replacement, DXIL pattern callback |
 | Vulkan | SPIR-V | Native graphics pipeline, pixel shader pattern callback, vertex and pixel replacement and reload |
 
-Version 1 retains the existing VS and PS tokens and their range of 5 to
-4096 normalized operations. HS, DS and GS accept 3 to 4096 operations.
-CS accepts 3 to 8192 operations. These four stages require known resources
-and stage execution metadata. Recapture older records that
-lack this metadata. Mesh and amplification shaders are unsupported.
+Version 1 accepts VS and PS with 5 to 4096 normalized operations.
+HS, DS and GS accept 3 to 4096 operations. CS accepts 3 to 8192 operations.
+These four stages require known resources and stage execution metadata.
+Mesh and amplification shaders are unsupported.
 
 The additional stages match within the original binary format. Include a
 reference for each target format when generating a Family. The execution
@@ -317,31 +323,27 @@ Recapture affected shaders if the reference predates these checks.
 
 SPIR-V input references include the type and identity of `VertexIndex`,
 `InstanceIndex` and `FragCoord`. Other built-in inputs prevent automatic
-selection and whole replacement. Recapture shaders with built-in inputs
-before using older SPIR-V references for native matching.
+selection and whole replacement.
 
 SPIR-V vertex references include position, point size, clip distances and
-cull distances, whether declared separately or in a built-in block. Recapture
-older SPIR-V references that omitted built-in outputs before using these rules.
+cull distances, whether declared separately or in a built-in block.
 
 DXIL supports single read-only raw buffer bindings (`ByteAddressBuffer`).
 Raw buffer arrays and writable raw buffers prevent automatic selection.
 
-Native matches check texture swizzles in DXBC, direct sample component
-extractions in SPIR-V and selected resource reads in DXIL when the
-reference contains that information. DXIL also requires equal constant
-buffer read counts. Changing offsets or sample coordinate calculations
-can require another reference even in Family mode. Older tokens remain
-readable. Recapture both shaders and regenerate Family tokens to use the
-additional checks. Older runtimes reject tokens carrying the extra data.
+Native matches check texture swizzles, operand modifiers and supported
+constant buffer reads in DXBC, sample component selections and uniform
+offsets in SPIR-V, and selected resource reads in DXIL. DXIL also requires
+equal constant buffer read counts. Changing offsets or sample coordinate
+calculations can require another reference even in Family mode.
 
 Native references take precedence for their format. Strict requires equal
 instruction counts by operation and at least 90% overlap of consecutive
-triples. Family requires 75% operation and 62.5% triple overlap. Both require
-compatible structure. When the target format has no reference, the runtime
-can recognize selected position transforms, vertex-ID geometry with texture
-loads, pixel shaders with direct loads or multiple samples, and the original
-multi-output and clamped pixel shader profiles. The additional profiles
+triples. Family normally requires 75% operation and 62.5% triple overlap.
+Both require compatible structure. When the target format has no reference,
+the runtime can recognize selected position transforms, vertex-ID geometry
+with texture loads, pixel shaders with direct loads or multiple samples,
+and traced multi-output and single-sample pixel shaders. The profiles
 compare system inputs, typed interfaces, resource shapes and normalized
 operations.
 
@@ -360,15 +362,33 @@ DXBC, DXIL and SPIR-V when it can trace the required values.
   inputs and arithmetic. Vector operations and multiply-adds are compared
   as scalar expressions for each output component.
 
-For DXBC, fresh references also compare the X, Y and mip expressions
-of supported direct 2D texture loads. This can separate atlas layouts
+For multi-output pixel shaders without resources, Strict compares traced
+color expressions. Family can vary one full color output when at least
+three other full outputs agree. Across formats, include examples that
+demonstrate which output varies. With one native example, the varying
+output must change which channels depend on inputs or differ only by a
+positive final RGB scale on a computed value. In the latter case FXC may
+repack scalar writes. DXBC Family can accept lower overlap if all output
+expressions agree after removing the scale and the shader uses only
+unmodified moves, returns and the same counts of add, multiply and
+multiply-add operations.
+
+For supported UI and layered pixel shaders, native Family can also vary
+a positive final RGB scale while preserving the alpha expression, sample
+coordinates, buffer components and operation overlap. Strict and
+cross-format matching still compare the exact traced expressions.
+One texture may be sampled several times with one sampler and one
+constant buffer. A clamp is optional when the full expression is known.
+A matching layout alone cannot authorize a cross-format match.
+
+All three formats compare the X, Y and mip expressions of supported
+direct 2D texture loads. This can separate atlas layouts
 that have identical operation counts but use different tile sizes.
 Constant indices in a 1D parameter texture remain distinguishable when
 the shader also reads a 2D texture.
 
-Conflicting evidence on both sides can reject a match even in Family
-mode. Old captures have no such evidence. Regenerate the reference from
-the original shader to use it. Unsupported control flow, reassociation
+Missing or conflicting expression evidence can reject a match even in
+Family mode. Unsupported control flow, reassociation
 and compiler optimizations can prevent recognition. Different shaders
 can still share the observed features. Use Strict when a small change
 such as an extra alpha multiplier must distinguish two passes. Verify

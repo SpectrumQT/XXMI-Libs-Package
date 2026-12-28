@@ -1,5 +1,121 @@
 # Shader fingerprint selection
 
+## Version 1 selection and limits
+
+Version 1 uses `sfp1-` for individual tokens, `sff1-` for Family tokens
+and version 1 for `.sfc` records. An unsupported token version invalidates
+the whole selector, including mixed lists and rules with a hash.
+The stage limits are 5–4096 operations for VS and PS, 3–4096 for HS, DS
+and GS and 3–8192 for CS. A record has a 4 MiB limit. The individual
+token parser accepts at most 71,541 characters and a Family has at most
+64 references.
+
+The semantic summary includes a sixth 64-bit key, for native Family
+color scaling, immediately before the distinct load count.
+Bit 23 covers traced 2D loads across formats. Bit 24 adds a
+32-bit input dependency mask and eight 64-bit color expression keys
+after the distinct load count. Each mask bit identifies one output lane
+that depends on an input. Zero color keys indicate absent outputs.
+Binding rows retain physical slots. Matching sorts resource properties
+independently of those slots. A known output dependency can separate
+texture roles even when the exact arithmetic cannot be reconstructed.
+
+### Controlled comparison
+
+Compile the 12 entries in `CASES` from `fingerprint_cases.py`, plus `quad`,
+`cut`, `plain`, `split`, `layers`, `filtered`, `other-light`, `other-mask`,
+`cut-color`, `cut-uv`, `quad-default`, `plain-variant` and `shifted` from
+`fingerprint.hlsl`. Use FXC SM5, DXC SM6 and DXC SPIR-V at O3. Compare
+each same-stage ordered pair with one reference per rule. Both the
+baseline (`f68f1dbd`) and v1 summarized all 75 binaries. For each build, indexed
+selection agreed with direct comparison on all 7,650 decisions across
+Strict and Family.
+
+| Pair group | Pairs per mode | Baseline Strict | v1 Strict | Baseline Family | v1 Family |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Same binary | 75 | 75 | 75 | 75 | 75 |
+| Same configuration across formats | 150 | 144 | 150 | 144 | 150 |
+| Different configurations within a format | 1,200 | 22 | 6 | 50 | 24 |
+| Different configurations across formats | 2,400 | 72 | 12 | 120 | 12 |
+
+Counts are selections. Different configurations can intentionally match.
+The baseline missed six cross-format pairs in each mode, all for `effectPS`.
+Version 1 traces the threshold and interpolation in all three formats.
+The 12 cross-format selections between different configurations in v1
+all move the UI texture register. Native
+Family also accepts all directed day, night and update pairs. Across
+formats the changing color output requires at least two examples that
+demonstrate the variation, with three or more unchanged full outputs.
+
+A focused negative set pairs day with changed lighting, music with a
+different mask component, cut with changed UV and changed color, plain
+with its swizzle variant and quad with a different default. In each
+mode, the baseline accepted 5 of 18 native and 12 of 36 cross-format negatives.
+Version 1 accepted none. The nine positive controls (day, music, quad,
+cut, plain, split, layers, load and prop) retained all 27 self matches
+and 54 directed cross-format matches. These fixtures informed the design.
+They do not estimate accuracy across game updates.
+
+Additional cases cover SPIR-V atlas addresses and scalar uniform loads,
+two samples of the same texture with different offsets, a DXIL lookup
+table and conditional discard before writing split texture channels.
+The native tint cases change a positive RGB factor from 0.5 to 0.75.
+The single-output UI cases must still reject that change in Strict and
+across formats. The multi-output cases keep the same input dependencies.
+FXC repacks one scalar write into a vector multiply. A native Family rule
+may accept that packing change with complete matching scale-independent
+expressions, at least three unchanged color outputs and identical counts
+of unmodified ADD, MUL and MAD, with only MOV and RET otherwise.
+
+A separate local x64 Release timing check used the same 153 binaries
+in both builds. For each file take the median of the reported 100-run
+in-memory extraction and summary averages, then the median across files.
+The measurements exclude compilation, device creation, I/O and rendering.
+
+| Format | Binaries | Baseline microseconds | v1 microseconds |
+| --- | ---: | ---: | ---: |
+| DXBC | 50 | 2.10 | 2.54 |
+| DXIL | 54 | 27.64 | 29.25 |
+| SPIR-V | 49 | 4.25 | 5.05 |
+
+### Family experiments
+
+The 75 O3 to O1 same-configuration checks all matched in Family in the
+baseline and final runs. Optimizer settings can produce identical bytes.
+With an intermediate extractor, sorting DXIL access keys retained
+50 selections among the 1,200 different native pairs. Ignoring the access
+key raised this to 56, admitting different texture contributions and
+mask components. Dropping the constant read count as well gave the same
+56. Removing SSA load, extraction and interface operations before scoring
+lost legitimate day variants in DXIL and SPIR-V and left one O1 pair
+below the minimum length. Keep ordered reads, the constant read check
+and overlap thresholds of 750 and 625 per thousand. The final 24 native
+Family selections reflect output and access evidence changes.
+
+### DXIL size experiment
+
+These limit trials used an earlier extractor before the additional
+Family key. Their serialized sizes refer to that build.
+The previously observed 4,374- and 5,108-operation shaders were unavailable.
+Use a synthetic precise multiply-add chain with one changed multiplier at
+iteration 120. The default limit accepts 4,096 operations and refuses
+4,098. A trial limit of 6,144 separated the untextured pairs at 4,376,
+5,110 and 6,144 operations and refused 6,146. Analysis and summary of
+one member averaged 873 microseconds at 4,096 and 1,173 at 6,144 in a
+local 15-iteration Release run. The token grew from 32,917 to 49,301
+characters and the JSON record from 16,878 to 25,070 bytes. Both round
+tripped. Operation and triple storage grows by 24 KiB per maximum-size
+reference, excluding allocator overhead. The graph still stops at
+32,768 nodes.
+
+When the same chain multiplied a sample from one texture without a
+constant buffer, the trial accepted both changed multipliers in Strict
+at 4,385 and 5,119 operations. Neither had a complete output expression
+key for this profile. Keep the 4,096 limit for graphics stages. The
+higher limit had measurable costs and admitted incorrect selections.
+
+## Historical development results
+
 Run `check_features.bat` on the [reference cases](README.md#shader-fingerprint-reference-cases),
 then run `python measure_features.py bin/features.exe <case-directory>` here.
 The executable uses the DLL's static library. The Python script compares candidate
@@ -217,7 +333,7 @@ two more Family selections with different parameter indices. Both
 checks require fresh evidence on both sides. No compiler setting
 substitutes for comparisons across actual game updates.
 
-## Version 1 policy
+## Historical selection policy and token layout
 
 - Accept VS and PS with known resources, typed interface masks and 5 to
   4096 normalized operations. Five covers the shortest reference and
@@ -268,8 +384,8 @@ substitutes for comparisons across actual game updates.
   Extended rows append a 64-bit output mask, with bit `4 * slot + lane`
   identifying an output component. Zero denotes missing evidence.
   The maximum length is 38,645 characters. Tokens without a binding
-  table cannot specify slot mappings. Older tokens can still use the
-  evidence they contain.
+  table cannot specify slot mappings. This development layout used the
+  same prefix as v1. Regenerate these references from the original shaders.
 - Extraction and summary cost O(n log n) including sorting, with O(n)
   temporary storage. Comparing two summaries takes O(n + m) time and
   constant extra space. All limits and scores apply to original shaders.

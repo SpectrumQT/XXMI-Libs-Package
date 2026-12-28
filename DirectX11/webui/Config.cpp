@@ -84,9 +84,14 @@ static bool domain(const wstring &input, bool range, Domain &d)
 	d.minimum = v[0];
 	d.step = v[2];
 	d.ticks = int(std::round(count));
-	double magnitude = (std::max)(std::abs(v[0]), std::abs(v[1]));
-	return d.step >= (std::max)(double(std::numeric_limits<float>::denorm_min()),
-			std::ldexp(1.0, std::ilogb(magnitude) - 23)) && d.value(d.ticks) == float(v[1]);
+	float previous = -std::numeric_limits<float>::infinity();
+	for (int tick = 0; tick <= d.ticks; ++tick) {
+		float value = d.value(tick);
+		if (value <= previous || d.nearest_tick(value) != tick)
+			return false;
+		previous = value;
+	}
+	return previous == float(v[1]);
 }
 
 static bool geometry(const wstring &input, int &x, int &y, int minimum)
@@ -161,7 +166,9 @@ static wstring parse(Panel &p, const IniSection &s)
 
 	std::unordered_set<CommandListVariable*> used{p.visible};
 	std::map<wstring, std::set<wstring>> aliases;
-	for (const auto &[key, value] : s.kv_map) {
+	for (const auto &[original, value] : s.kv_map) {
+		auto key = original;
+		std::transform(key.begin(), std::ranges::find(key, L'.'), key.begin(), ascii_tolower);
 		if (key == L"persist_position") {
 			if (value != L"0" && value != L"1")
 				return L"persist_position must be 0 or 1";
@@ -177,11 +184,11 @@ static wstring parse(Panel &p, const IniSection &s)
 			continue;
 		auto dot = key.find(L'.');
 		if (dot == wstring::npos)
-			return L"unknown field " + key;
+			return L"unknown field " + original;
 		auto alias = key.substr(dot + 1);
 		if (alias.empty() || alias.size() > 48 || alias[0] < L'a' || alias[0] > L'z'
 				|| alias.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789_") != wstring::npos)
-			return L"invalid alias " + key;
+			return L"invalid alias " + original;
 		aliases[alias].insert(key.substr(0, dot));
 	}
 	for (auto &[id, keys] : aliases) {

@@ -1606,12 +1606,20 @@ static void check_raw_mouse()
 	mouse = {};
 	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
 	expect("a web click filters its raw duplicate", capture.raw(mouse, inside, client, false, true));
+	mouse.usButtonFlags = 0;
+	mouse.lLastX = 1;
+	expect("a web drag keeps raw motion outside the panel", capture.raw(mouse, outside, client, false));
 	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_UP;
 	expect("a closed web panel still owns the raw release", capture.raw(mouse, outside, client, false));
 	mouse.usButtonFlags = RI_MOUSE_RIGHT_BUTTON_DOWN;
 	expect("a web panel preserves the game's right button", !capture.raw(mouse, inside, client, false, true));
+	mouse.usButtonFlags = 0;
+	expect("the game keeps raw right-drag motion across the web panel",
+		!capture.raw(mouse, inside, client, false, true) && !capture.raw(mouse, outside, client, false));
 	mouse.usButtonFlags = RI_MOUSE_RIGHT_BUTTON_UP;
 	expect("a web panel preserves the game's right release", !capture.raw(mouse, inside, client, false, true));
+	mouse.usButtonFlags = 0;
+	expect("the web panel captures raw hover after release", capture.raw(mouse, inside, client, false, true));
 }
 
 static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)

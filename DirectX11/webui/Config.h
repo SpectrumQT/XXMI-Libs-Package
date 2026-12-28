@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -21,6 +22,7 @@ struct Domain {
 
 	bool writable() const { return step || !choices.empty(); }
 	float value(int tick) const { return float(minimum + tick * step); }
+	double nearest_tick(float value) const { return std::round((value - minimum) / step); }
 };
 
 struct Action {

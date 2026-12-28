@@ -42,6 +42,7 @@ struct WindowInput : MouseCapture {
 	RECT bounds{};
 	bool hover = false;
 	bool web_down = false;
+	bool web_held = false;
 
 	bool interactive() const
 	{
@@ -287,6 +288,8 @@ bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
 	if (button_message) {
 		unsigned i = button - BUTTON_LEFT;
 		UINT mask = MouseCapture::masks[i];
+		if (button == BUTTON_LEFT)
+			input.web_held = web_press;
 		if (down) {
 			if (!input.drag.buttons && (pressed & ~mask))
 				input.drag = { pressed & ~mask, false };
@@ -389,7 +392,11 @@ static WindowInput *hook_window(HWND window)
 		if (previous != current)
 			SetPropW(window, PROP_ORIGINAL, (HANDLE)previous);
 	}
-	return &windows.try_emplace(window).first->second;
+	auto &input = windows.try_emplace(window).first->second;
+	for (unsigned i = 0; i < ARRAYSIZE(MouseCapture::buttons); ++i)
+		if (GetAsyncKeyState(MouseCapture::buttons[i]) < 0)
+			input.raw_drag.press(MouseCapture::masks[i], false);
+	return &input;
 }
 
 static void try_unhook(HWND hwnd)
@@ -471,7 +478,9 @@ void WebUI::TakePointers(const Document &document, std::vector<Pointer> &events)
 bool WebUI::OwnsLeftButton()
 {
 	std::lock_guard lock(input_lock);
-	return std::ranges::any_of(windows, [](const auto &entry) { return entry.second.web_down; });
+	return std::ranges::any_of(windows, [](const auto &entry) {
+		return entry.second.web_held && (entry.second.held & MK_LBUTTON);
+	});
 }
 
 std::unique_lock<std::mutex> HookDesktopInputWindow(HWND window)

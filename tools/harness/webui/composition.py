@@ -323,6 +323,11 @@ def run_case(directory, case, cycles=0, interactive=False):
                 pointer(down, 970, 122, 1)
                 frame(1)
                 assert state()[r"Mods\Wardrobe\Wardrobe.ini"]["bindings"]["revision"]["value"] == 0
+                if case == "capture":
+                    pointer(0x215, 0, 0)
+                    frame(1)
+                    assert state()[r"Mods\Wardrobe\Wardrobe.ini"]["bindings"]["revision"]["value"] == 0
+                    pointer(up, 700, 200)
                 frame()
                 if case == "pointer":
                     pointer(up, 970, 122)
@@ -356,10 +361,7 @@ def run_case(directory, case, cycles=0, interactive=False):
                 elif case == "cancel":
                     frame(191)
                     pointer(up, 700, 200)
-                elif case == "capture":
-                    pointer(0x215, 0, 0)
-                    pointer(up, 700, 200)
-                else:
+                elif case == "focus":
                     pointer(0x1C, 0, 0)
                 until(lambda s: s["revoked"])
                 pointer(down, 970, 122, 1, True)

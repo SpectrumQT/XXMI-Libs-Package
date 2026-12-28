@@ -51,7 +51,7 @@ bool valid(const Domain &domain, float value)
 		return true;
 	if (!domain.step)
 		return std::ranges::find(domain.choices, value) != domain.choices.end();
-	double tick = std::round((value - domain.minimum) / domain.step);
+	double tick = domain.nearest_tick(value);
 	return tick >= 0 && tick <= domain.ticks && domain.value(int(tick)) == value;
 }
 

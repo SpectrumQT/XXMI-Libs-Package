@@ -50,7 +50,17 @@ def check_config(directory):
     mods = directory / "Mods"
     shutil.copytree(FIXTURE, mods / "Wardrobe")
     source = (FIXTURE / "Wardrobe.ini").read_text()
-    (mods / "other.ini").write_text("namespace = Other\n" + source)
+    mixed = configparser.RawConfigParser()
+    mixed.optionxform = str
+    mixed.read_string(source)
+    panel = mixed["WebUIWardrobe"]
+    panel["range.intensity"] = "0, 1, 0.25"
+    for key in list(panel):
+        prefix, dot, alias = key.partition(".")
+        panel[prefix.upper() + dot + alias] = panel.pop(key)
+    with (mods / "other.ini").open("w") as output:
+        output.write("namespace = Other\n")
+        mixed.write(output)
     (mods / "grant.ini").write_text("[System]\nenable_web_ui = 1\n")
     for name in ("first", "second"):
         (mods / f"{name}.ini").write_text("namespace = shared\n" + source)
@@ -58,12 +68,16 @@ def check_config(directory):
         "missing": "bind.intensity = $absent",
         "foreign": r"action.reset = CommandList\Other\Reset",
         "offgrid": "range.intensity = 0, 1, 0.3",
+        "collapsed": "range.intensity = 8388609.5, 8388610.5, 1",
+        "roundtrip": "range.intensity = 8388608.5, 8388609.5, 1",
+        "alias": "action.Other = CommandListReset",
         "collision": "bind.intensity = $outfit",
         "escape": "entry = ../private/index.html",
         "duplicates": "choices.outfit = 1, 1",
         "invalid": "range.intensity = 0, 1, nan",
     }.items():
         ini = configparser.RawConfigParser()
+        ini.optionxform = str
         ini.read_string(source)
         key, value = field.split(" = ")
         ini["WebUIWardrobe"][key] = value
@@ -102,7 +116,7 @@ visible = $menu_open
         assert panel["visible"] == prefix + "menu_open"
         assert panel["bindings"]["outfit"]["name"] == prefix + "outfit"
         assert panel["bindings"]["outfit"]["choices"] == [0, 1, 2]
-        assert panel["bindings"]["intensity"]["ticks"] == 20
+        assert panel["bindings"]["intensity"]["ticks"] == (4 if namespace == "Other" else 20)
         assert panel["bindings"]["intensity"]["callback"]
         assert not panel["bindings"]["revision"]["callback"]
         assert panel["actions"] == ["reset"]

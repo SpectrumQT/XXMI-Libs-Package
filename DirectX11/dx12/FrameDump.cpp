@@ -23,6 +23,7 @@
 #include "DrawPath.h"
 #include "Dx12CommandList.h"
 #include "ResourceTracker.h"
+#include "PresentPass.h"
 #include "ShimObjects.h"
 
 struct DumpedTexture {
@@ -346,6 +347,108 @@ static void capture_view(FrameCapture &session, Dx12GraphicsCommandList *list, c
 		UINT64(view.size) * stride, usage));
 }
 
+static void pass_view(DesktopAnalysis::PassDraw &draw, std::string slot, const Dx12DescriptorSlot &view,
+		const Dx12ResourceInfo &info, UINT binding = 0)
+{
+	const auto &desc = info.desc;
+	if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+		UINT64 stride = view.format ? DirectX::BitsPerPixel(DXGI_FORMAT(view.format)) / 8
+			: binding < DX12_BUFFER_FLOAT ? binding : 4;
+		if (!stride || view.offset > desc.Width / stride || view.size > desc.Width / stride - view.offset) {
+			draw.partial = true;
+			return;
+		}
+		draw.Buffer(std::move(slot), info.serial, view.offset * stride, view.size * stride);
+		return;
+	}
+	bool input = view.kind == DX12_VIEW_SRV;
+	UINT mip = input ? view.texture.first_mip : view.target.mip;
+	if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || mip >= 32 ||
+			(desc.MipLevels && mip >= desc.MipLevels) || (desc.DepthOrArraySize > 1 && (input || view.target.slices != 1)) ||
+			(input && (view.dimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY ||
+				(view.dimension == D3D12_SRV_DIMENSION_TEXTURE2D && !view.texture.component_mapping))) ||
+			(view.kind == DX12_VIEW_UAV && view.dimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY)) {
+		draw.partial = true;
+		return;
+	}
+	draw.views.push_back({std::move(slot), info.serial, (std::max)(1u, UINT(desc.Width >> mip)),
+		(std::max)(1u, desc.Height >> mip), view.format ? UINT(view.format) : UINT(desc.Format),
+		desc.SampleDesc.Count, mip, input ? 0u : view.target.slice, input ? 0u : view.target.plane});
+}
+
+void Dx12RecordPass(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, bool targets_only,
+		const Dx12SkinCapture *skin)
+{
+	auto *passes = DesktopAnalysis::Passes();
+	auto *row = passes ? passes->Current() : nullptr;
+	if (!row)
+		return;
+	auto &draw = *row;
+	const auto &state = list->mState;
+	draw.partial = targets_only;
+	draw.blended = pipeline->blended;
+	draw.boundary = (UINT64(list->mResets) << 32) | list->mCapturePass;
+	auto buffer = [&](std::string slot, UINT64 va, UINT64 bytes) {
+		ID3D12Resource *resource;
+		UINT64 offset, id;
+		if (Dx12FindBuffer(va, &resource, &offset, &id))
+			draw.Buffer(std::move(slot), id, offset, bytes);
+		else
+			draw.partial = true;
+	};
+	auto target = [&](std::string slot, const Dx12DescriptorSlot &view, UINT binding = 0) {
+		Dx12ResourceInfo info{};
+		if (view.resource && Dx12GetResourceInfo(view.resource, &info)) {
+			pass_view(draw, std::move(slot), view, info, binding);
+			return;
+		}
+		// Swap-chain buffers do not go through CreateCommittedResource.
+		if (view.kind == DX12_VIEW_RTV && view.resource) {
+			Microsoft::WRL::ComPtr<ID3D11Resource> buffer;
+			buffer.Attach(Dx12ShimBackBuffer());
+			if (buffer && ShimResourceOf(buffer.Get())->resource == view.resource) {
+				info.desc = ShimResourceOf(buffer.Get())->desc;
+				info.serial = UINT64(view.resource) | (1ull << 63);
+				pass_view(draw, std::move(slot), view, info, binding);
+				return;
+			}
+		}
+		draw.partial = true;
+	};
+	bool compute = pipeline->shaders[DX12_STAGE_CS] != nullptr;
+	if (!compute) {
+		for (UINT i = 0; i < state.render_target_count; ++i)
+			target("o" + std::to_string(i), state.render_targets[i]);
+		if (state.has_depth_stencil)
+			target("oD", state.depth_stencil);
+		if (targets_only)
+			return;
+		for (auto mask = pipeline->vb_slots; mask; mask &= mask - 1) {
+			UINT i = std::countr_zero(mask);
+			auto &vb = state.vertex_buffers[i];
+			if (vb.BufferLocation)
+				buffer("vb" + std::to_string(i), vb.BufferLocation, vb.SizeInBytes);
+		}
+	}
+	if (targets_only)
+		return;
+	if (skin && skin->output_va)
+		buffer("skin", skin->output_va, UINT64(skin->vertex_count) * skin->vertex_stride);
+	auto stage = compute ? DX12_STAGE_CS : DX12_STAGE_PS;
+	auto *shader = pipeline->shaders[stage];
+	auto *signature = Dx12ListRootSignature(list, compute);
+	if (!shader || !signature || skin)
+		return;
+	for (auto mask = shader->uav; mask; mask &= mask - 1) {
+		UINT i = std::countr_zero(mask);
+		Dx12DescriptorSlot view{};
+		if (Dx12ResolveRegister(&state, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, i, &view))
+			target((compute ? "cs-u" : "ps-u") + std::to_string(i), view, shader->uav_buffer[i]);
+		else
+			draw.partial = true;
+	}
+}
+
 static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, Dx12ShaderStage stage,
 		FrameCapture &session)
 {
@@ -359,16 +462,28 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 	uint32_t hash;
 	UINT reg;
 
-	if (!shader || !shader->reflected || !signature)
+	auto *passes = DesktopAnalysis::Passes();
+	auto *draw = passes ? passes->Current() : nullptr;
+	if (!shader || !shader->reflected || !signature) {
+		if (draw)
+			draw->partial = true;
 		return;
+	}
 
 	for (reg = 0; reg < 128; reg++) {
 		if (!(shader->srv[reg / 64] & (1ull << (reg % 64))))
 			continue;
 		// Has the texture hashed the way the mods get to see it
 		srv = Dx12ScopeShaderResource(stage, reg);
-		if (!srv || !Dx12ResolveRegister(&list->mState, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, &view)
-		    || !view.resource || !Dx12GetResourceInfo(view.resource, &info))
+		if ((!srv && !draw) || !Dx12ResolveRegister(&list->mState, signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, &view)
+		    || !view.resource || !Dx12GetResourceInfo(view.resource, &info)) {
+			if (draw)
+				draw->partial = true;
+			continue;
+		}
+		if (draw)
+			pass_view(*draw, std::string(dx12_stage_names[stage]) + "-t" + std::to_string(reg), view, info, shader->srv_buffer[reg]);
+		if (!srv)
 			continue;
 		hash = hash_of(ShimViewOf(srv)->resource11);
 
@@ -431,6 +546,7 @@ void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pi
 		if (pipeline->shaders[stage])
 			hashes[stage] = pipeline->shaders[stage]->hash;
 	auto &session = FrameCapture::Begin("D3D12", list, call, hashes);
+	Dx12RecordPass(list, pipeline, false, skin);
 	if (skin && session.log) {
 		fprintf(session.log, "       skinning vertex_count=%u vertex_stride=%u", skin->vertex_count, skin->vertex_stride);
 		if (skin->vlr)

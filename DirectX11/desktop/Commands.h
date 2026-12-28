@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Passes.h"
 #include <cstdint>
 #include <map>
 #include <string>
@@ -73,15 +74,26 @@ extern thread_local CommandBatch *commands;
 CommandBatch *RecordingCommands();
 
 class CommandScope {
+	bool owner = false;
 	CommandBatch *batch = nullptr;
 public:
 	explicit CommandScope(bool enabled) {
+		if (enabled && !pass_execution) {
+			if (auto *passes = Passes()) {
+				pass_execution = passes->Begin();
+				owner = true;
+			}
+		}
 		if (enabled && !commands && (batch = RecordingCommands())) {
 			batch->begin();
 			commands = batch;
 		}
 	}
 	void Finish() {
+		if (owner) {
+			pass_execution = 0;
+			owner = false;
+		}
 		if (batch) {
 			commands = nullptr;
 			batch->end();

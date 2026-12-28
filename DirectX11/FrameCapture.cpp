@@ -152,6 +152,8 @@ FrameCapture &FrameCapture::Begin(const char *api, const void *commands, const D
 		session.options |= Options::FMT_BUF_TXT;
 	session.frame = G->def_analyse_options & Options::HOLD ? G->analyse_frame_no : 0;
 	++session.number;
+	if (auto *passes = DesktopAnalysis::Passes())
+		passes->Link(session.frame, session.number);
 	const bool matched = DesktopAnalysis::Matches(session.number, hashes, DX12_STAGE_COUNT);
 	if (!matched)
 		session.options = Options::INVALID;

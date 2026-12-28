@@ -59,6 +59,7 @@ public:
 	// Counts the times the list was reset, to tell one recording of it
 	// from the next
 	UINT mResets;
+	UINT mCapturePass = 0;
 
 	Dx12CmdState mState;
 	Dx12RayRecording mRays;

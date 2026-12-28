@@ -1956,6 +1956,9 @@ void DesktopChannelRecordIniHit(uint32_t ini_id)
 	if (!table || ini_id > table->count)
 		return;
 	size_t idx = ini_id - 1;
+	if (G->analyse_frame && DesktopAnalysis::pass_execution)
+		if (auto *passes = DesktopAnalysis::Passes())
+			passes->Hit(table->ini_paths[idx]);
 	uint64_t frame = G->frame_no.load(std::memory_order_relaxed);
 	if (!frame)
 		frame = 1;

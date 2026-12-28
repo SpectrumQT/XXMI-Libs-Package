@@ -2895,6 +2895,11 @@ void FrameAnalysisContext::FrameAnalysisAfterDraw(bool compute, DrawCallInfo *ca
 	if (DesktopAnalysis::Recording()) {
 		const uint64_t stages[] = { mCurrentVertexShader, mCurrentHullShader, mCurrentDomainShader,
 			mCurrentGeometryShader, mCurrentPixelShader, mCurrentComputeShader };
+		if (auto *passes = DesktopAnalysis::Passes(); passes && DesktopAnalysis::IncludesContext(this)) {
+			passes->Link(G->analyse_frame_no, draw_call);
+			if (auto *row = passes->Current())
+				row->Context(GetPassThroughOrigContext1(), compute);
+		}
 		if (!DesktopAnalysis::IncludesContext(this) ||
 				!DesktopAnalysis::Matches(draw_call, stages + (compute ? 5 : 0), compute ? 1 : 5)) {
 			++draw_call;

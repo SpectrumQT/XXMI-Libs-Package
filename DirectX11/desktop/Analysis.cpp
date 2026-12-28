@@ -22,6 +22,7 @@ constexpr uint32_t options = command_option | binding_option | 0x3f | (uint32_t)
 	| (uint32_t)FrameAnalysisOptions::FMT_BUF_TXT | (uint32_t)FrameAnalysisOptions::FMT_2D_DDS;
 
 struct Writes {
+	PassBatch passes;
 	std::unique_ptr<BindingBatch> bindings;
 	std::unique_ptr<CommandBatch> commands;
 	uint64_t bytes = 0;
@@ -100,6 +101,11 @@ FrameAnalysisContext *immediate_context(HackerDevice *device)
 }
 
 bool Recording() { return recording.load(std::memory_order_relaxed); }
+
+PassBatch *Passes()
+{
+	return Recording() ? &job.writes->passes : nullptr;
+}
 
 BindingBatch *Bindings()
 {
@@ -203,6 +209,10 @@ void LogClosed(bool success)
 	auto &writes = *job.writes;
 	if (writes.submitted && !writes.done)
 		return;
+	if (!writes.submitted && job.state.draws && success && !job.cancelled)
+		writes.files.emplace_back([batch = std::move(writes.passes), path = std::wstring(G->ANALYSIS_PATH)] {
+			return batch.Write(path);
+		});
 	if (writes.bindings && success && !job.cancelled)
 		writes.files.emplace_back([batch = std::move(writes.bindings), path = std::wstring(G->ANALYSIS_PATH)] {
 			return batch->Write(path);

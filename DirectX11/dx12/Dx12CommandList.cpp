@@ -10,6 +10,7 @@
 #include "BufferHash.h"
 #include "DrawPath.h"
 #include "Dx12Device.h"
+#include "FrameDump.h"
 #include "HashDump.h"
 #include "ResourceTracker.h"
 #include "TextureHash.h"
@@ -288,11 +289,14 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 		call.type = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ? DrawCall::DispatchIndirect :
 			info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED ? DrawCall::DrawIndexedInstancedIndirect : DrawCall::DrawInstancedIndirect;
 		UINT64 hashes[DX12_STAGE_COUNT]{};
-		if (auto *pipeline = Dx12ListPipeline(this))
+		auto *pipeline = Dx12ListPipeline(this);
+		if (pipeline)
 			for (UINT i = 0; i < DX12_STAGE_COUNT; ++i)
 				if (pipeline->shaders[i])
 					hashes[i] = pipeline->shaders[i]->hash;
 		auto &session = FrameCapture::RecordIssued("D3D12", this, call, hashes);
+		if (pipeline)
+			Dx12RecordPass(this, pipeline, true);
 		if (session.log)
 			fprintf(session.log, "       maximum commands=%u stride=%u argument offset=%llu\n",
 				MaxCommandCount, info.stride, ArgumentBufferOffset);
@@ -572,6 +576,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginRenderPass(UINT NumRenderTa
 		pDepthStencil = &depth_stencil;
 	}
 
+	++mCapturePass;
 	mOrig->BeginRenderPass(NumRenderTargets, pRenderTargets, pDepthStencil, Flags);
 	mInRenderPass = true;
 }

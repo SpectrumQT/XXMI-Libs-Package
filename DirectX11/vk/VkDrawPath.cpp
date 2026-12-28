@@ -278,6 +278,7 @@ struct PipelineVariant {
 };
 
 struct Pipeline {
+	bool blended = false;
 	VkPipeline handle;
 	VkPipelineLayout pipeline_layout;
 	VkRenderPass render_pass;
@@ -913,6 +914,10 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	}
 	entry->can_modify = !descriptor_buffer;
 	entry->recipe = recipe;
+	if (recipe && recipe->info.pColorBlendState) {
+		auto *blend = recipe->info.pColorBlendState;
+		entry->blended = blend->attachmentCount && blend->pAttachments && blend->pAttachments[0].blendEnable;
+	}
 	memcpy(entry->shaders, shaders, sizeof(shaders));
 	memcpy(entry->layouts, layouts, sizeof(layouts));
 	for (stage = 0; stage < DX12_STAGE_COUNT; stage++)
@@ -5032,6 +5037,7 @@ static const GameFormat game_formats[] = {
 };
 
 struct GameImage {
+	uint64_t capture_id;
 	VkImage handle;
 	bool transfer_source;
 	const GameFormat *format;
@@ -5530,6 +5536,9 @@ struct BoundSets {
 };
 
 struct CmdState : BoundSets {
+	uint32_t recording, capture_pass;
+
+	uint64_t capture_boundary() const { return (uint64_t(recording) << 32) | capture_pass; }
 	std::shared_ptr<BoundSets> compute_sets;
 	VkRenderPassBeginInfo pass;
 	VkFramebuffer last_framebuffer;
@@ -5602,6 +5611,8 @@ static CmdState* cmd_state(VkCommandBuffer cmd)
 void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkSubpassContents contents)
 {
 	auto *state = cmd_state(cmd);
+	if (G->analyse_frame)
+		++state->capture_pass;
 	state->last_framebuffer = info.framebuffer;
 	state->restart_disabled = false;
 	auto &pass = state->pass;
@@ -5637,7 +5648,9 @@ void VkModsBeginCommands(VkCommandBuffer cmd)
 		forget_pending(state);
 		Dx12ShimUnlock();
 	}
+	const auto recording = state->recording + 1;
 	*state = {};
+	state->recording = recording;
 	// What was recorded before and never submitted is not written
 	if (index_writes)
 		index_writes->clear();
@@ -5656,6 +5669,8 @@ static CmdState* known_cmd_state(VkCommandBuffer cmd)
 	return state;
 }
 
+static void pass_graphics(const CmdState &state, bool targets_only);
+
 void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws, bool indexed)
 {
 	auto *state = cmd_state(cmd);
@@ -5665,6 +5680,7 @@ void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws, bool indexed)
 		DrawCallInfo call;
 		call.type = indexed ? DrawCall::DrawIndexedInstancedIndirect : DrawCall::DrawInstancedIndirect;
 		auto &session = FrameCapture::RecordIssued("Vulkan", cmd, call, state->pipeline->shaders, state->pipeline->entries);
+		pass_graphics(*state, false);
 		if (session.log)
 			fprintf(session.log, "       maximum draws=%u\n", draws);
 		Dx12ShimUnlock();
@@ -8512,8 +8528,10 @@ static bool record_mod_draws()
 				api.CmdDrawIndexed(scope->cmd, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
 			else
 				api.CmdDraw(scope->cmd, draw.count, draw.instances, draw.start, draw.start_instance);
-			if (G->analyse_frame)
+			if (G->analyse_frame) {
 				FrameCapture::Begin("Vulkan", scope->cmd, draw.call_info(batch.indexed), game->pipeline->shaders, true, game->pipeline->entries);
+				pass_graphics(*game, true);
+			}
 		}
 		first = end;
 	}
@@ -10730,6 +10748,20 @@ void VkScopeDump(FrameCapture &session, ID3D11Resource *resource, const std::wst
 	});
 }
 
+static SetImage capture_bound_image(const BoundSets &state, const SpirvBinding &view)
+{
+	SetImage bound{};
+	AcquireSRWLockShared(&descriptor_lock);
+	auto *set = view.set < MAX_SETS ? find_set(state.sets[view.set]) : nullptr;
+	if (set && view.binding < set->layout->bindings.size()) {
+		auto &binding = set->layout->bindings[view.binding];
+		if (binding.image && binding.count == 1 && !binding.update_after_bind)
+			bound = set->images[binding.first_image];
+	}
+	ReleaseSRWLockShared(&descriptor_lock);
+	return bound;
+}
+
 static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const BoundSets &state,
 		const ShaderLayout &shader, int stage)
 {
@@ -10767,15 +10799,7 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 				}
 				session.Buffer(session.Name(name), {constant ? Kind::Constant : Kind::Resource, i, view.stride}, std::move(data));
 			} else {
-				SetImage bound{};
-				AcquireSRWLockShared(&descriptor_lock);
-				auto *set = view.set < MAX_SETS ? find_set(state.sets[view.set]) : nullptr;
-				if (set && view.binding < set->layout->bindings.size()) {
-					auto &binding = set->layout->bindings[view.binding];
-					if (binding.image && binding.count == 1 && !binding.update_after_bind)
-						bound = set->images[binding.first_image];
-				}
-				ReleaseSRWLockShared(&descriptor_lock);
+				auto bound = capture_bound_image(state, view);
 				if (bound.view)
 					capture_image(session, cmd, game_image(bound.view), bound.layout, name, bound.view);
 				else
@@ -10789,6 +10813,98 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 		bindings(shader.views, L"t");
 	if (session.options & Options::DUMP_RT)
 		bindings(shader.outputs, L"u");
+}
+
+static void pass_buffer(DesktopAnalysis::PassDraw &draw, std::string slot, const SetBuffer &source)
+{
+	AcquireSRWLockShared(&memory_lock);
+	auto found = buffers.find(source.buffer);
+	Buffer buffer = found != buffers.end() ? found->second : Buffer{};
+	ReleaseSRWLockShared(&memory_lock);
+	if (source.offset >= buffer.size) {
+		draw.partial = true;
+		return;
+	}
+	draw.Buffer(std::move(slot), buffer.serial, source.offset, (std::min)(source.range, buffer.size - source.offset));
+}
+
+static void pass_image(DesktopAnalysis::PassDraw &draw, std::string slot, VkImageView view)
+{
+	auto *record = original_texture(view);
+	if (!record || record->mip >= 32) {
+		draw.partial = true;
+		return;
+	}
+	const auto &desc = record->desc;
+	UINT layer = 0;
+	if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY && desc.Texture2DArray.ArraySize == 1)
+		layer = desc.Texture2DArray.FirstArraySlice;
+	else if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) {
+		draw.partial = true;
+		return;
+	}
+	auto &image = *record->source;
+	static uint64_t next_image = 0;
+	if (!image.capture_id)
+		image.capture_id = ++next_image;
+	draw.views.push_back({std::move(slot), image.capture_id, (std::max)(1u, image.width >> record->mip),
+		(std::max)(1u, image.height >> record->mip), UINT(desc.Format), 1, record->mip, layer});
+}
+
+static void pass_stage(DesktopAnalysis::PassDraw &draw, const BoundSets &state, const ShaderLayout &shader, int stage)
+{
+	for (auto slots : {&shader.views, &shader.outputs}) {
+		for (size_t i = 0; i < slots->size(); ++i) {
+			auto &view = (*slots)[i];
+			auto slot = std::string(dx12_stage_names[stage]) + (slots == &shader.views ? "-t" : "-u") + std::to_string(i);
+			if (view.kind == SPIRV_SSBO) {
+				SetBuffer source{};
+				if (!bound_buffer(&view, &source, &state))
+					pass_buffer(draw, slot, source);
+				else
+					draw.partial = true;
+			} else if (view.kind != SPIRV_UBO)
+				pass_image(draw, slot, capture_bound_image(state, view).view);
+		}
+	}
+}
+
+static void pass_graphics(const CmdState &state, bool targets_only)
+{
+	auto *passes = DesktopAnalysis::Passes();
+	auto *row = passes ? passes->Current() : nullptr;
+	if (!row)
+		return;
+	auto &draw = *row;
+	draw.partial = targets_only;
+	draw.blended = state.pipeline->blended;
+	draw.boundary = state.capture_boundary();
+	auto pass = render_passes.find(state.pass.renderPass);
+	auto fb = framebuffers.find(state.pass.framebuffer);
+	if (pass == render_passes.end() || fb == framebuffers.end())
+		draw.partial = true;
+	else {
+		auto target = [&](std::string slot, UINT index) {
+			if (index == VK_ATTACHMENT_UNUSED) return;
+			if (index < fb->second.size())
+				pass_image(draw, std::move(slot), fb->second[index]);
+			else
+				draw.partial = true;
+		};
+		const auto &layout = pass->second;
+		for (size_t i = 0; i < layout.colors.size(); ++i)
+			target("o" + std::to_string(i), layout.colors[i].attachment);
+		if (layout.depth)
+			target("oD", layout.depth->attachment);
+	}
+	if (targets_only)
+		return;
+	for (UINT i = 0; i < MAX_VBS; ++i)
+		if ((state.pipeline->vbs & state.vbs_bound & (1u << i)) && state.vbs[i])
+			pass_buffer(draw, "vb" + std::to_string(i), {state.vbs[i], state.vb_offsets[i], VK_WHOLE_SIZE});
+	for (int stage = 0; stage < DX12_STAGE_CS; ++stage)
+		if (auto *shader = state.pipeline->layouts[stage])
+			pass_stage(draw, state, *shader, stage);
 }
 
 void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirect)
@@ -10810,20 +10926,31 @@ void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirec
 	ReleaseSRWLockShared(&registry_lock);
 	DrawCallInfo call(indirect ? DrawCall::DispatchIndirect : DrawCall::Dispatch, 0, 0, 0, 0, 0, 0, nullptr, 0, x, y, z);
 	auto &session = FrameCapture::RecordIssued("Vulkan", cmd, call, shaders, entries);
+	if (auto *passes = DesktopAnalysis::Passes()) {
+		if (auto *draw = passes->Current()) {
+			draw->boundary = state.capture_boundary();
+			if (shader && state.compute_sets) {
+				draw->partial = false;
+				pass_stage(*draw, *state.compute_sets, *shader, DX12_STAGE_CS);
+			}
+		}
+	}
 	if (shader && state.compute_sets) {
 		capture_transfers(cmd, [&] { capture_stage(session, cmd, *state.compute_sets, *shader, DX12_STAGE_CS); });
 	}
 	Dx12ShimUnlock();
 }
 
-static void capture_draw(DrawCallInfo &call)
+static void capture_draw(DrawCallInfo call)
 {
+	call.skip = false;
 	using Options = FrameAnalysisOptions;
 	using Kind = CapturedBuffer::Kind;
 	auto cmd = scope->cmd;
 	const auto &state = scope->state;
 	auto *pipeline = state.pipeline;
 	auto &session = FrameCapture::Begin("Vulkan", cmd, call, pipeline->shaders, false, pipeline->entries);
+	pass_graphics(state, false);
 	if (G->analyse_fingerprints && session.log) {
 		auto *shader = pipeline->layouts[DX12_STAGE_PS];
 		for (UINT slot = 0; shader && slot < shader->views.size(); ++slot) {
@@ -11044,8 +11171,10 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		reads_shim(VkShimDrawValue());
 	if (!game_drawn && opened.mod_draws_failed)
 		draw_game();
-	else if (!game_drawn && G->analyse_frame)
+	else if (!game_drawn && G->analyse_frame) {
 		FrameCapture::Begin("Vulkan", cmd, c.call_info, opened.state.pipeline->shaders, false, opened.state.pipeline->entries);
+		pass_graphics(opened.state, true);
+	}
 	stats.idle_draws += game_drawn && stats.mod_draws == mod_draws_before;
 	if (G->analyse_frame && DesktopAnalysis::commands)
 		DesktopAnalysis::commands->Outcome(opened.mod_draws_failed ? "fallback" : game_drawn ? "issued" : "skipped");

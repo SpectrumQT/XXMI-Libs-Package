@@ -8008,6 +8008,8 @@ static bool record_mod_draw(bool indexed, const ModDraw &draw)
 			if (auto *shader = scope->pipeline->shaders[stage])
 				hashes[stage] = shader->hash;
 		FrameCapture::Begin("D3D12", scope->list, draw.call_info(indexed), hashes, true);
+		if (game_target)
+			Dx12RecordPass(scope->list, scope->pipeline, true);
 	}
 	if (draw.count && draw.instances && game_target)
 		scope->mod_draw_submitted = true;
@@ -9419,15 +9421,21 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	std::optional<MaterialDrawCallbacks> callbacks;
 	if (!c.call_info.skip && !(indexed && dx12_shim->shim_context->mState->ib_unbound))
 		begin_material_callbacks(callbacks.emplace(), c.call_info);
-	if (G->analyse_frame)
-		Dx12FrameDumpDraw(list, pipeline, c.call_info);
-	if (timed)
-		times[2] = ticks();
-	stats.draws++;
 	// D3D11 draws no triangles when the index buffer is explicitly unbound.
 	// The D3D12 command list still has the game's index buffer bound.
 	const bool index_unbound = indexed && dx12_shim->shim_context->mState->ib_unbound;
 	const bool skip_draw = c.call_info.skip || index_unbound;
+	DesktopAnalysis::PassDraw *record = nullptr;
+	if (G->analyse_frame) {
+		auto call = c.call_info;
+		call.skip = skip_draw;
+		Dx12FrameDumpDraw(list, pipeline, call);
+		if (auto *passes = DesktopAnalysis::Passes())
+			record = passes->Current();
+	}
+	if (timed)
+		times[2] = ticks();
+	stats.draws++;
 	const auto draw_game = [&] {
 		trace_shader_draw();
 		const auto native = [&] {
@@ -9503,6 +9511,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		Profiling::Spike::Scope spike_apply(Profiling::Spike::DX12_APPLY);
 		restore_list();
 		draw_game();
+		if (record)
+			record->fallback = true;
 		stats.skipped--;
 		if (G->analyse_frame && DesktopAnalysis::commands)
 			DesktopAnalysis::commands->Outcome("fallback");
@@ -9635,6 +9645,8 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 				capture.position = skin_buffer_view(skin.source_va, skin.count * skin.stride, skin.stride).hash;
 			if (!capture.blend)
 				capture.blend = skin_buffer_view(skin.weights_va, skin.count * skin.weight_stride, skin.weight_stride).hash;
+			c.call_info.skip = skip_dispatch;
+			capture.output_va = skip_dispatch ? 0 : skin.output_va;
 			Dx12FrameDumpDraw(list, pipeline, c.call_info, &capture);
 		}
 		// A mod's replacement vertices live in a separate buffer. The game's
@@ -9683,8 +9695,11 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 	bool modified = false;
 	if (G->analyse_frame && DesktopAnalysis::commands)
 		DesktopAnalysis::commands->Outcome(ran ? "issued" : "skipped");
-	if (G->analyse_frame)
-		Dx12FrameDumpDraw(list, pipeline, c.call_info);
+	if (G->analyse_frame) {
+		auto call = c.call_info;
+		call.skip = !ran;
+		Dx12FrameDumpDraw(list, pipeline, call);
+	}
 	if (ran) {
 		std::optional<Dx12GameListResources> writes;
 		apply_overrides(false, writes);

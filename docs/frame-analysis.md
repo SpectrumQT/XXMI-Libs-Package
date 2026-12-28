@@ -33,6 +33,14 @@ Start with a log-only frame to locate a shader or draw, then request just the re
 
 The initial reply confirms recording has started. Wait through saving for GPU work, deferred hashes and log closure before opening files. D3D11 collects immediate-context draws. Binding availability on D3D12 and Vulkan depends on tracked views and descriptor layouts. A matching draw with a missing descriptor may produce a partial capture. Check the detail and log before interpreting missing files. A capture with no draws fails. Cancelling does not delete files already written.
 
+### Pass metadata
+
+Desktop captures include `passes.jsonl` when the runtime can record pass metadata. A log-only capture needs no image or buffer readback for this file. Saving includes the asynchronous metadata write. The normal analysis log remains usable if the file is missing or incomplete.
+
+Version 1 starts with `{"version":1}`, followed by an INI dictionary, view definitions and draw records. Each view references a capture-local resource ID. Image views describe the slot, dimensions, DXGI format, sample count and subresource. Buffer views describe byte ranges. The IDs cannot be compared across captures or used as resource hashes.
+
+Draws use the frame and draw numbers from the capture log. An omitted `views` field reuses the previous view list. An empty list clears it. The `inis` array identifies distinct command hits in the draw scope. An empty array means no hits were observed. A missing array or a zero entry means the complete set is unavailable. A `fallback` record means the runtime issued the original draw after a failed replacement, superseding the preliminary skip in the log. A `partial` record indicates missing view information, for example an unsupported array view. Consumers should treat dependencies as observations in recording order. Command lists can execute in a different order.
+
 ## Verification
 
 Build the x64 Release DLL, then build both GPU harnesses and run the following checks from the repository root.

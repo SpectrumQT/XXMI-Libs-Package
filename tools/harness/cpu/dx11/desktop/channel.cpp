@@ -311,17 +311,39 @@ static void check_analysis(HANDLE h)
 	InterlockedExchange(&analysis_scene, TWO_SWAP_CHAINS);
 	expect("the secondary swap chain is presenting", wait_count(&analysis_frames, 0));
 	cmd.id++;
-	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+	auto await_save = [&] {
+		for (int i = 0; i < 200; ++i) {
+			if (!capture(ANALYSIS_QUERY))
+				return false;
+			if (result.phase != ANALYSIS_SAVING)
+				return true;
+		}
+		return false;
+	};
+	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && await_save()
 		&& result.phase == ANALYSIS_COMPLETE && result.draws == 1);
 	cmd.id++;
+	std::ifstream passes(run_folder + "\\" + result.directory + "\\passes.jsonl");
+	unsigned color = 0, ini = 0, input = 0;
+	bool linked = false;
+	for (std::string text; std::getline(passes, text);) {
+		auto row = nlohmann::json::parse(text);
+		if (row.value("path", "") == "Mods\\channel\\mod.ini")
+			ini = row.at("id");
+		if (row.value("slot", "") == "o0" && row.at("width") == 320 && row.at("height") == 180)
+			color = row.at("id");
+		if (row.value("slot", "") == "vs-t1" && row.at("offset") == 32 && row.at("bytes") == 64)
+			input = row.at("id");
+		if (row.value("draw", 0) == 1 && ini && color && input) {
+			auto &views = row.at("views");
+			linked = std::find(views.begin(), views.end(), color) != views.end()
+				&& std::find(views.begin(), views.end(), input) != views.end() && row.at("inis").at(0) == ini;
+		}
+	}
+	expect("log-only capture links the output, VS buffer range and matching INI without readback", linked && !result.resources && !result.reserved_bytes);
 	cmd.options = (1u << 26) | (1u << 25) | 0x208;
 	cmd.max_resources = 1;
-	bool saved = capture(ANALYSIS_BEGIN);
-	for (int i = 0; saved && i < 200; ++i) {
-		saved = capture(ANALYSIS_QUERY);
-		if (result.phase != ANALYSIS_RECORDING && result.phase != ANALYSIS_SAVING)
-			break;
-	}
+	bool saved = capture(ANALYSIS_BEGIN) && await_save();
 	expect("metadata does not count against the buffer limit", saved && result.phase == ANALYSIS_COMPLETE
 		&& result.resources == 1 && result.options == cmd.options);
 	std::ifstream bindings(run_folder + "\\" + result.directory + "\\bindings.jsonl");
@@ -364,7 +386,7 @@ static void check_analysis(HANDLE h)
 	InterlockedExchange(&analysis_scene, VOLUME_TEXTURE);
 	cmd.id++;
 	cmd.options = 0x104; // DUMP_SRV | FMT_2D_DDS
-	expect("an unsupported volume texture makes the capture partial", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+	expect("an unsupported volume texture makes the capture partial", capture(ANALYSIS_BEGIN) && await_save()
 		&& result.phase == ANALYSIS_PARTIAL && result.missing == 1 && !result.detail.empty());
 	InterlockedExchange(&analysis_scene, NO_SCENE);
 	expect("ending the hunt restores previous settings", hunt(HUNT_END, state)
@@ -1514,6 +1536,15 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 	CHECK(dev->CreateTexture3D(&desc, NULL, &volume));
 	CHECK(dev->CreateShaderResourceView(volume, NULL, &view));
 	volume->Release();
+	D3D11_BUFFER_DESC buffer_desc{128, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE};
+	ID3D11Buffer *buffer;
+	CHECK(dev->CreateBuffer(&buffer_desc, nullptr, &buffer));
+	D3D11_SHADER_RESOURCE_VIEW_DESC srv{DXGI_FORMAT_R32_UINT, D3D11_SRV_DIMENSION_BUFFER};
+	srv.Buffer.FirstElement = 8;
+	srv.Buffer.NumElements = 16;
+	ID3D11ShaderResourceView *input;
+	CHECK(dev->CreateShaderResourceView(buffer, &srv, &input));
+	buffer->Release();
 	ID3DBlob *blob = analysis_vertex_shader();
 	ID3D11VertexShader *vs, *other_vs;
 	CHECK(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &vs));
@@ -1537,6 +1568,8 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 		}
 		ctx->VSSetShader(vs, NULL, 0);
 		ctx->VSSetShaderResources(0, 1, &view);
+		ID3D11ShaderResourceView *range = analysis_scene == TWO_SWAP_CHAINS ? input : nullptr;
+		ctx->VSSetShaderResources(1, 1, &range);
 		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		ctx->Draw(3, 0);
 		CHECK(swap->Present(0, 0));
@@ -1549,6 +1582,7 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 	other_context->Release();
 	other_vs->Release();
 	vs->Release();
+	input->Release();
 	view->Release();
 	secondary->Release();
 	device->Release();

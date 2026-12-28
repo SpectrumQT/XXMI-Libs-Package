@@ -11,6 +11,7 @@ struct Dx12CaptureFence;
 struct Dx12SkinCapture {
 	UINT vertex_count, vertex_stride;
 	uint32_t vlr, blend, position, original_position;
+	UINT64 output_va;
 };
 
 struct ID3D11Resource;
@@ -18,6 +19,8 @@ struct ShimResource;
 bool Dx12ReadPresentImage(ShimResource *image, BYTE *pixels, size_t pitch, size_t size);
 void Dx12DumpResource(FrameCapture &session, ID3D11Resource *resource, const std::wstring &name,
 		DXGI_FORMAT format, UINT stride, UINT offset);
+void Dx12RecordPass(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, bool targets_only,
+		const Dx12SkinCapture *skin = nullptr);
 void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, DrawCallInfo &call,
 		const Dx12SkinCapture *skin = nullptr);
 void Dx12FrameDumpOutputs(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline);

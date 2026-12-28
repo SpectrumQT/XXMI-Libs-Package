@@ -1550,6 +1550,7 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_GRAPHICS_PIPELINE_
 	info->shaders[DX12_STAGE_HS] = shader_info(*info, DX12_STAGE_HS, &desc->HS);
 	info->shaders[DX12_STAGE_DS] = shader_info(*info, DX12_STAGE_DS, &desc->DS);
 	info->color_writes = Dx12ColorWriteMask(desc->BlendState);
+	info->blended = desc->BlendState.RenderTarget[0].BlendEnable != FALSE;
 	info->blend_offset = offsetof(D3D12_GRAPHICS_PIPELINE_STATE_DESC, BlendState);
 	info->sample_mask = desc->SampleMask;
 	set_input_layout(info.get(), &desc->InputLayout);
@@ -1824,7 +1825,9 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 			signature = *(ID3D12RootSignature *const*)value;
 		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND) {
 			info->blend_offset = pos + offsetof(StreamSubobject<D3D12_BLEND_DESC>, value);
-			info->color_writes = Dx12ColorWriteMask(*stream_value<D3D12_BLEND_DESC>(stream + pos));
+			auto &blend = *stream_value<D3D12_BLEND_DESC>(stream + pos);
+			info->color_writes = Dx12ColorWriteMask(blend);
+			info->blended = blend.RenderTarget[0].BlendEnable != FALSE;
 		} else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK)
 			info->sample_mask = *stream_value<UINT>(stream + pos);
 		else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT)

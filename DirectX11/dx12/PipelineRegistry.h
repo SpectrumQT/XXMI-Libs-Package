@@ -328,6 +328,7 @@ struct Dx12PipelineInfo {
 	size_t depth_stencil_offset = SIZE_MAX;
 	bool default_depth_enabled = false;
 	UINT color_writes = 0xff;
+	bool blended = false;
 	UINT sample_mask = UINT_MAX;
 	size_t blend_offset = 0;
 	// Whether those are all the shaders it has. Not so with a mesh shader,

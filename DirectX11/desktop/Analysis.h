@@ -2,6 +2,7 @@
 
 #include "Protocol.h"
 #include "Bindings.h"
+#include "Passes.h"
 #include <functional>
 
 class HackerDevice;

@@ -69,6 +69,7 @@
     <ClCompile Include="desktop\GpuFault.cpp" />
     <ClCompile Include="desktop\Analysis.cpp" />
     <ClCompile Include="desktop\Bindings.cpp" />
+    <ClCompile Include="desktop\Passes.cpp" />
     <ClCompile Include="desktop\Commands.cpp" />
     <ClCompile Include="desktop\DesktopOverlay.cpp" />
     <ClCompile Include="desktop\Protocol.cpp" />
@@ -270,6 +271,7 @@
     <ClInclude Include="desktop\GpuFault.h" />
     <ClInclude Include="desktop\Analysis.h" />
     <ClInclude Include="desktop\Bindings.h" />
+    <ClInclude Include="desktop\Passes.h" />
     <ClInclude Include="desktop\Commands.h" />
     <ClInclude Include="desktop\Profile.h" />
     <ClInclude Include="desktop\DesktopOverlay.h" />

@@ -99,6 +99,13 @@ struct DxbcInstructionSink {
 };
 
 struct DxbcOperations {
+	struct Uav {
+		uint32_t slot, stride, flags;
+		D3D_SRV_DIMENSION dimension;
+		uint32_t return_type;
+	};
+	std::vector<Uav> uavs;
+	uint64_t execution = 0;
 	DxbcInstructionSink *sink = nullptr;
 	std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> texture_reads{};
 	std::vector<uint32_t> instructions;

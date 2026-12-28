@@ -12,6 +12,12 @@ namespace ShaderFingerprint {
 namespace {
 static_assert(std::endian::native == std::endian::little);
 constexpr size_t header = 6;
+constexpr bool valid_operation_count(Stage stage, size_t count)
+{
+	// One complete triple is sufficient when the stage execution contract must also match.
+	return count >= (requires_execution(stage) ? 3u : 5u) &&
+		count <= (stage == Stage::Compute ? MaxComputeInstructions : MaxInstructions);
+}
 constexpr uint32_t has_access = 1u << 18;
 constexpr uint32_t has_common = 1u << 19;
 constexpr uint32_t has_bindings = 1u << 20;
@@ -292,8 +298,8 @@ std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> req
 
 std::optional<Fingerprint> Summarize(const Features &f)
 {
-	if ((f.stage != Stage::Vertex && f.stage != Stage::Pixel) || !f.resources_known || f.specialized ||
-		f.operations.size() < 5 || f.operations.size() > MaxInstructions)
+	if (f.stage > Stage::Compute || requires_execution(f.stage) != bool(f.execution) || !f.resources_known || f.specialized ||
+		!valid_operation_count(f.stage, f.operations.size()))
 		return {};
 	Fingerprint fp{f.format, f.stage};
 	fp.access = f.access;
@@ -303,6 +309,10 @@ std::optional<Fingerprint> Summarize(const Features &f)
 	};
 	mix(fp.layout, f.samples);
 	mix(fp.layout, f.discards);
+	if (f.execution) {
+		mix(fp.layout, f.stage);
+		mix(fp.layout, f.execution);
+	}
 	uint32_t colors = 0;
 	bool color_only = true;
 	for (const auto *fields : {&f.inputs, &f.outputs}) {
@@ -337,7 +347,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		}
 	}
 	mix(fp.layout, uint32_t(f.resources.size()));
-	bool texture = false, constants = false, native_only = false;
+	bool texture = false, constants = false, native_only = f.execution != 0;
 	for (const auto &resource : f.resources) {
 		if (resource.kind == Kind::Texture && resource.dimension == Dimension::None)
 			return {};
@@ -345,7 +355,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		constants |= resource.kind == Kind::Constants;
 		mix(fp.layout, resource.kind);
 		mix(fp.layout, resource.dimension);
-		if (resource.texture_type == Scalar::Signed || resource.texture_type == Scalar::Unsigned)
+		if ((f.execution && resource.kind == Kind::Storage) || resource.texture_type == Scalar::Signed || resource.texture_type == Scalar::Unsigned)
 			mix(fp.layout, resource.texture_type);
 		if (resource.multisampled()) {
 			mix(fp.layout, resource.sample_count);
@@ -361,7 +371,8 @@ std::optional<Fingerprint> Summarize(const Features &f)
 			mix(fp.native, resource.depth);
 			native_only = true;
 		}
-		if (resource.element_type != Scalar::Unknown || resource.array_offset || resource.array_count) {
+		if (resource.element_type != Scalar::Unknown || resource.array_offset || resource.array_count ||
+			(f.execution && (resource.kind == Kind::Structured || resource.kind == Kind::Storage))) {
 			mix(fp.native, resource.array_offset);
 			mix(fp.native, resource.array_count);
 			mix(fp.native, resource.element_type);
@@ -482,7 +493,7 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 	if (!token.starts_with("sfp1-") || token.size() > MaxTokenChars)
 		return {};
 	token.remove_prefix(5);
-	if (token.size() % 8 || token.size() < (header + 6) * 8)
+	if (token.size() % 8 || token.size() < (header + 4) * 8)
 		return {};
 	std::vector<uint32_t> words(token.size() / 8);
 	for (auto &byte : std::as_writable_bytes(std::span(words))) {
@@ -502,12 +513,13 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 	const size_t semantic_start = start + ((words[0] & has_common) ? 2 : 0);
 	const size_t address_start = semantic_start + ((words[0] & has_semantics) ? semantic_words : 0);
 	const size_t binding_start = address_start + ((words[0] & has_texel_addresses) ? 2 : 0);
-	if (words[1] < 5 || words[1] > MaxInstructions || (words[0] >> 24) ||
+	if (!valid_operation_count(Stage(words[0] & 255), words[1]) || (words[0] >> 24) ||
 		binding_start + words[1] + 1 > words.size() ||
 		words.back() != uint32_t(fnv_64_buf(words.data(), (words.size() - 1) * 4)))
 		return {};
 	Fingerprint fp{Format((words[0] >> 8) & 255), Stage(words[0] & 255), bool(words[0] & 65536), bool(words[0] & 131072)};
-	if (fp.format > Format::SPIRV || (fp.stage != Stage::Pixel && fp.stage != Stage::Vertex) ||
+	if (fp.format > Format::SPIRV || fp.stage > Stage::Compute ||
+		(requires_execution(fp.stage) && (words[0] & (has_common | has_semantics | has_texel_addresses))) ||
 		(fp.portable && fp.stage != Stage::Pixel))
 		return {};
 	memcpy(&fp.layout, &words[2], 8);

@@ -41,6 +41,87 @@ endif
     with tempfile.TemporaryDirectory() as temp:
         shaders = Path(temp)
         execute(harness, ["compile", shaders], shaders)
+        stages = ("hs", "ds", "gs")
+        for stage in stages:
+            shutil.copyfile(corpus / f"{stage}.dxbc", shaders / f"{stage}.bin")
+        for api in ("dx11-patch", "dx12-patch"):
+            for primary in stages:
+                rule = f"[FingerprintOverridePatch]\nmatch_fingerprint = {tokens[primary + '.dxbc']}\n"
+                for stage in stages:
+                    if stage != primary:
+                        rule += f"match_{stage}_fingerprint = {tokens[stage + '.dxbc']}\n"
+                rule += "handling = skip\n"
+                if render(harness, dll, shaders, rule, api)["black"] != 256:
+                    raise RuntimeError(f"{api} missed {primary} with both companion stages")
+                other = next(stage for stage in stages if stage != primary)
+                mismatch = rule.replace(tokens[other + ".dxbc"], tokens[other + "-variant.dxbc"])
+                pixels = render(harness, dll, shaders, mismatch, api)
+                if pixels["red"] != 256:
+                    raise RuntimeError(f"{api} {primary} mismatched {other} companion: {pixels}")
+        for fmt in ("dxbc", "dxil"):
+            shutil.copyfile(corpus / f"dispatch.{fmt}", shaders / "cb_cs.bin")
+            token = tokens[f"dispatch.{fmt}"]
+            fix = f"[FingerprintFixDispatch]\nmatch_fingerprint = {token}\nreplace_{fmt} = "
+            for name, expected in (("dispatch-fix", "red"), ("dispatch-incompatible", "black")):
+                binary = corpus / f"{name}.{fmt}"
+                for api in ("dx12-dispatch", "dx12-dispatch-indirect"):
+                    pixels = render(harness, dll, shaders, fix + binary.name + "\n", api, [binary])
+                    if pixels[expected] != 256:
+                        raise AssertionError(f"{api} {binary.name}: expected {expected}, got {pixels}")
+            binary = corpus / f"dispatch-fix.{fmt}"
+            skip = f"""[Constants]
+global $index = 0
+[FingerprintOverrideSkipDispatch]
+match_fingerprint = {token}
+$index = $index + 1
+if $index == 3
+    handling = skip
+endif
+"""
+            pixels = render(harness, dll, shaders, skip + fix + binary.name + "\n", "dx12-dispatch-indirect", [binary])
+            if pixels["black"] != 256:
+                raise AssertionError(f"indirect skip {fmt}: {pixels}")
+            for skip_indirect, expected in ((False, -1), (True, 702)):
+                rule = f"""[Constants]
+global $calls = 0
+global $inherited = 0
+[FingerprintOverrideRoot]
+match_fingerprint = {token}
+$calls = $calls + 1
+if $calls == 2
+    $inherited = cs-cb0->Uint(65 * 16 + 4)
+    handling = skip
+elif {int(skip_indirect)}
+    handling = skip
+endif
+[ShaderOverrideDraw]
+hash = {fnv64((shaders / "vs.bin").read_bytes())}
+if $inherited == {expected}
+    handling = skip
+endif
+"""
+                pixels = render(harness, dll, shaders, rule, "dx12-cb-indirect")
+                if pixels["black"] != 256:
+                    raise AssertionError(f"indirect root CBV {fmt} {skip_indirect=}: {pixels}")
+            for api, vertex, count in (("dx12-cb-warm", "vs.bin", 5), ("dx12-dispatch-indirect", "slices.bin", 4)):
+                rule = f"""[Constants]
+global $calls = 0
+global $posts = 0
+[FingerprintOverrideDispatch]
+match_fingerprint = {token}
+$calls = $calls + 1
+post $posts = $posts + 1
+[ShaderOverrideDraw]
+hash = {fnv64((shaders / vertex).read_bytes())}
+if $calls == {count} && $posts == {count}
+    handling = skip
+endif
+"""
+                if api == "dx12-dispatch-indirect":
+                    rule += fix + binary.name + "\n"
+                pixels = render(harness, dll, shaders, rule, api, [binary])
+                if pixels["black"] != 256:
+                    raise AssertionError(f"{api} compute callback {fmt}: {pixels}")
         shutil.copyfile(corpus / "day.dxbc", shaders / "ps.bin")
         shutil.copyfile(corpus / "stripped.dxbc", shaders / "stripped.dxbc")
         fix = strict.replace("OverrideA", "FixA") + "replace_dxbc = night.dxbc\n"
@@ -70,6 +151,10 @@ endif
         for key, data in captures.items():
             (shaders / (key + ".sfc")).write_bytes(data.encode())
         tool = dll.with_name("ShaderFingerprintTool.exe")
+        stages = ("cs", "gs", "hs", "ds")
+        subprocess.run([tool, "family", "stages.ini", "--include",
+                        *(f"{stage}.{fmt}.sfc" for stage in stages for fmt in ("dxbc", "dxil", "spirv")),
+                        "--exclude", *(f"{stage}-variant.dxbc.sfc" for stage in stages)], cwd=shaders, check=True)
         include = ["day.dxbc.sfc", "night.dxbc.sfc", "day.spirv.sfc"]
         labels = ["--exclude", "discard.dxbc.sfc", "--review", "update.dxbc.sfc"]
         for filename, examples in (("first.ini", include), ("second.ini", [*reversed(include), include[1]])):

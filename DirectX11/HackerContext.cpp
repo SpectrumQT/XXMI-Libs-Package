@@ -707,10 +707,16 @@ void HackerContext::UpdateDeferredShaderGeneration()
 	// still the one to decide under the lock:
 	mDeferredShaderGeneration = G->deferred_shader_generation;
 	if (ShaderRecords::enabled.load(std::memory_order_relaxed) && !IsDx12ShimContext()) {
-		if (mCurrentVertexShaderHandle && !mCurrentVertexShader)
-			mCurrentVertexShader = LookupShaderHandle(mCurrentVertexShaderHandle.Get())->hash;
-		if (mCurrentPixelShaderHandle && !mCurrentPixelShader)
-			mCurrentPixelShader = LookupShaderHandle(mCurrentPixelShaderHandle.Get())->hash;
+		auto restore = [&](const auto &handle, UINT64 &hash) {
+			if (handle && !hash)
+				hash = LookupShaderHandle(handle.Get())->hash;
+		};
+		restore(mCurrentVertexShaderHandle, mCurrentVertexShader);
+		restore(mCurrentHullShaderHandle, mCurrentHullShader);
+		restore(mCurrentDomainShaderHandle, mCurrentDomainShader);
+		restore(mCurrentGeometryShaderHandle, mCurrentGeometryShader);
+		restore(mCurrentPixelShaderHandle, mCurrentPixelShader);
+		restore(mCurrentComputeShaderHandle, mCurrentComputeShader);
 	}
 	mVertexShaderDeferredPending = true;
 	mHullShaderDeferredPending = true;
@@ -867,7 +873,7 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 
 void HackerContext::DeferredShaderReplacementBeforeDispatch()
 {
-	if (!shader_regex_d3d_groups)
+	if (!shader_regex_d3d_groups && !ShaderRecords::fixes && mDeferredShaderGeneration == G->deferred_shader_generation)
 		return;
 
 	UpdateDeferredShaderGeneration();
@@ -2311,6 +2317,8 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 		return true;
 	}
 
+	if (ShaderRecords::pending.load(std::memory_order_acquire) && !IsDx12ShimContext())
+		ShaderRecords::LinkCommands();
 	DeferredShaderReplacementBeforeDispatch();
 
 	// Override settings?

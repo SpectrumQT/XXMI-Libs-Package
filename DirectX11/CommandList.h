@@ -471,10 +471,10 @@ public:
 		unsigned stage;
 		size_t selector;
 	};
-	std::optional<Companion> companion;
+	std::vector<Companion> companions;
 	wchar_t mapped_stage = 0;
 	std::vector<ShaderFingerprint::SlotMapping> mappings;
-	bool scoped() const { return companion || !mappings.empty(); }
+	bool scoped() const { return !companions.empty() || !mappings.empty(); }
 	enum class Source { ShaderRegex, FingerprintRegex, FingerprintOverride };
 	CommandList *link;
 	Source source;

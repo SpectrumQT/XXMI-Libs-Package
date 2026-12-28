@@ -797,7 +797,7 @@ struct Reader {
 			values.push_back(0);
 		} else {
 			value_known.push_back(false);
-			values.push_back(0);
+			values.push_back(ops[0] == CST_FLOAT && ops.size() == 2 ? ops[1] : 0);
 		}
 	}
 
@@ -814,7 +814,17 @@ struct Reader {
 	{
 		auto &scan = *rays;
 		const UINT64 result = values.size() + scan.results;
+		UINT64 binop[5];
 		if (auto *fp = scan.operations; fp && ops[0] != 34 && ops[0] != 33 && ops[0] != 35) {
+			// LLVM BINOP encodes a type after a forward first operand. Its relative ID wraps at 32 bits.
+			if (ops[0] == 2 && ops.size() >= 2 && ops[1] > result) {
+				if (ops[1] > UINT32_MAX || ops.size() < 5 || ops.size() > 6 || ops[2] >= scan.type_count)
+					return false;
+				binop[0] = ops[0];
+				binop[1] = ops[1];
+				std::copy(ops.begin() + 3, ops.end(), binop + 2);
+				ops = {binop, ops.size() - 1};
+			}
 			if (fp->sink)
 				fp->sink->instruction(result, ops);
 			// LLVM EXTRACTVAL uses a relative aggregate ID followed by literal indices.
@@ -1261,6 +1271,44 @@ struct Reader {
 		return false;
 	}
 
+	uint64_t execution(UINT kind)
+	{
+		// dx.entryPoints properties: GSState, DSState, HSState, NumThreads.
+		constexpr UINT tags[] = {0, 0, 1, 3, 2, 4};
+		constexpr size_t sizes[] = {0, 0, 5, 7, 2, 3};
+		const auto *entry = entry_point();
+		const auto *properties = entry && entry->operands.size() >= 5 ? node(entry->operands[4]) : nullptr;
+		if (!properties || kind < 2 || kind >= std::size(tags))
+			return 0;
+		uint64_t hash = 0;
+		for (auto pair : properties->operands | std::views::chunk(2)) {
+			UINT tag;
+			if (pair.size() != 2 || !integer(pair[0], &tag))
+				return 0;
+			if (tag != tags[kind])
+				continue;
+			const auto *state = node(pair[1]);
+			if (hash || !state || state->operands.size() != sizes[kind])
+				return 0;
+			// HSState begins with the patch function reference and ends with a float tessellation limit.
+			for (size_t i = kind == 3; i < state->operands.size(); ++i) {
+				UINT value;
+				auto id = state->operands[i];
+				if (kind == 3 && i == 6) {
+					if (!id || id > metadata.size() || metadata[id - 1].kind != MetadataEntry::VALUE ||
+							metadata[id - 1].value >= values.size())
+						return 0;
+					value = UINT(values[metadata[id - 1].value]);
+				} else if (!integer(id, &value))
+					return 0;
+				if (!value)
+					return 0;
+				hash = fnv_64_buf(&value, sizeof(value), hash);
+			}
+		}
+		return hash;
+	}
+
 	UINT threads_x()
 	{
 		const auto *entry = entry_point();
@@ -1409,8 +1457,34 @@ bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t>
 	calls.operations = &fingerprint;
 	Reader reader = {};
 	reader.rays = &calls;
-	if (!read_module(program, reader) || !reader.read_entry())
+	// A hull shader has both the control point and the patch constant function.
+	std::optional<RayCalls::Library> hull;
+	if (program.size() >= 4 && load32(program.data()) >> 16 == 3)
+		calls.library = &hull.emplace();
+	if (!read_module(program, reader))
 		return false;
+	if (!calls.library) {
+		if (!reader.read_entry())
+			return false;
+	} else {
+		if (calls.unsupported || !calls.relative || hull->bodies.size() != 2 || hull->definitions.size() != 2 ||
+				!reader.read_section(TYPE_BLOCK, calls.types))
+			return false;
+		const size_t globals = reader.values.size();
+		const auto sources = fingerprint.sources;
+		for (size_t i = 0; i < hull->bodies.size(); ++i) {
+			auto sig = calls.signatures.find(calls.functions.at(hull->definitions[i]));
+			if (sig == calls.signatures.end() || sig->second.arguments || sig->second.result != calls.void_type)
+				return false;
+			reader.values.resize(globals);
+			reader.value_known.resize(globals);
+			calls.results = 0;
+			fingerprint.sources = sources;
+			fingerprint.textures.clear();
+			if (!reader.read_section(FUNCTION_BLOCK, hull->bodies[i]))
+				return false;
+		}
+	}
 	access = fingerprint.access;
 	if (fingerprint.unresolved)
 		texture_reads.fill(0);
@@ -1499,7 +1573,7 @@ std::optional<DxilRayLibrary> Dx12ReadRayLibrary(std::span<const BYTE> program, 
 }
 
 bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays,
-	DxilInputRows *output_rows)
+	DxilInputRows *output_rows, DxilStageInfo *stage)
 {
 	Dx12DxilResources found;
 	const MetadataEntry *resources, *list, *buffer;
@@ -1508,6 +1582,8 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 	reader.inspect_symbols = no_heap_handles != nullptr;
 	reader.trace_rays = trace_rays;
 	if (!read_module(data, reader))
+		return false;
+	if (stage && !(stage->execution = reader.execution(load32(data.data()) >> 16)))
 		return false;
 	if (no_heap_handles)
 		*no_heap_handles = reader.inspect_symbols && reader.saw_function && reader.unnamed_functions.empty();
@@ -1615,7 +1691,17 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 					D3D12_SRV_DIMENSION_TEXTURE2DMS, D3D12_SRV_DIMENSION_TEXTURE3D, D3D12_SRV_DIMENSION_TEXTURECUBE,
 					D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
 					D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY, D3D12_SRV_DIMENSION_TEXTURECUBEARRAY, D3D12_SRV_DIMENSION_BUFFER };
-				if (!i && !binding.space && kind < ARRAYSIZE(dimensions)) {
+				if (i && stage && binding.count == 1 && (kind == DXIL_RAW_BUFFER || (kind && kind < ARRAYSIZE(dimensions)))) {
+					UINT coherent, counter, ordered;
+					if (buffer->operands.size() < 10 || !reader.integer(buffer->operands[7], &coherent) ||
+						!reader.integer(buffer->operands[8], &counter) || counter || !reader.integer(buffer->operands[9], &ordered))
+						return false;
+					const bool raw = kind == DXIL_RAW_BUFFER;
+					stage->uavs.push_back({binding.space, binding.reg, raw ? UINT(D3D12_SRV_DIMENSION_BUFFER) : UINT(dimensions[kind]),
+						raw ? 0 : reader.resource_property(tags, DXIL_ELEMENT_TYPE_TAG), coherent != 0, ordered != 0});
+					if (!raw && !stage->uavs.back().component)
+						found.complete = false;
+				} else if (!i && !binding.space && kind < ARRAYSIZE(dimensions)) {
 					if (!kind || !binding.count || binding.reg >= found.srv_dimensions.size() ||
 							binding.count > found.srv_dimensions.size() - binding.reg)
 						found.complete = false;
@@ -1641,7 +1727,7 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 			binding.uav = i != 0;
 			if (binding.uav) {
 				UINT coherent, counter, ordered;
-				if (!reader.integer(buffer->operands[7], &coherent) || !reader.integer(buffer->operands[8], &counter) ||
+				if (buffer->operands.size() < 10 || !reader.integer(buffer->operands[7], &coherent) || !reader.integer(buffer->operands[8], &counter) ||
 						!reader.integer(buffer->operands[9], &ordered))
 					found.complete = false;
 				else {

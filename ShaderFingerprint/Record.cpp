@@ -116,6 +116,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Record, id, hash, entry, features)
 std::string Encode(const Record &record)
 {
 	nlohmann::json document = record;
+	if (record.features.execution)
+		document["features"]["execution"] = record.features.execution;
 	if (record.features.access)
 		document["features"]["access"] = record.features.access;
 	if (record.features.texel_addresses)
@@ -138,6 +140,9 @@ std::optional<Record> Decode(std::string_view text)
 			return {};
 		auto record = document.get<Record>();
 		auto &f = record.features;
+		f.execution = document.at("features").value("execution", uint64_t{});
+		if (f.execution && !requires_execution(f.stage))
+			return {};
 		f.access = document.at("features").value("access", uint64_t{});
 		f.texel_addresses = document.at("features").value("texel_addresses", uint64_t{});
 		if (f.texel_addresses && f.format != Format::DXBC)
@@ -186,16 +191,17 @@ std::optional<Record> Decode(std::string_view text)
 				resource.texture_type > Scalar::Unsigned ||
 				(resource.sample_count && (f.format == Format::SPIRV || resource.kind != Kind::Texture || !resource.multisampled())) ||
 				((resource.has_counter || resource.globally_coherent || resource.rasterizer_ordered) &&
-					(f.format != Format::DXIL || resource.kind != Kind::Storage)) ||
+					(f.format == Format::SPIRV || resource.kind != Kind::Storage)) ||
 				(resource.depth && (f.format != Format::SPIRV || resource.kind != Kind::Texture)) ||
 				((!resource.uniforms.members.empty() || !resource.uniforms.matrices.empty()) &&
-					(f.format != Format::SPIRV || resource.kind != Kind::Constants)) ||
+					(f.format != Format::SPIRV || (resource.kind != Kind::Constants &&
+						(!f.execution || (resource.kind != Kind::Structured && resource.kind != Kind::Storage))))) ||
 				(resource.element_type != Scalar::Unknown && (resource.element_type > Scalar::Unsigned ||
 					resource.element_components < 1 || resource.element_components > 4 ||
 					(resource.element_bits != 8 && resource.element_bits != 16 && resource.element_bits != 32 && resource.element_bits != 64))) ||
 				((resource.array_offset || resource.array_count || resource.element_type != Scalar::Unknown) && (f.format != Format::SPIRV ||
 					(resource.kind != Kind::Storage && resource.kind != Kind::Structured))) ||
-				(resource.texture_type != Scalar::Unknown && resource.kind != Kind::Texture) ||
+				(resource.texture_type != Scalar::Unknown && resource.kind != Kind::Texture && resource.kind != Kind::Storage) ||
 				(resource.sampler_mode != ShaderSamplers::None && (resource.kind != Kind::Sampler ||
 					(f.format == Format::SPIRV && resource.sampler_mode != ShaderSamplers::Comparison))))
 				return {};

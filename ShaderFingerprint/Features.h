@@ -14,9 +14,15 @@
 namespace ShaderFingerprint {
 
 constexpr size_t MaxInstructions = 4096;
+constexpr size_t MaxComputeInstructions = 8192;
 
 enum class Format : uint8_t { DXBC, DXIL, SPIRV };
 enum class Stage : uint8_t { Vertex, Hull, Domain, Geometry, Pixel, Compute };
+inline constexpr std::string_view StageNames[] = {"vs", "hs", "ds", "gs", "ps", "cs"};
+constexpr bool requires_execution(Stage stage)
+{
+	return stage != Stage::Vertex && stage != Stage::Pixel;
+}
 enum class Scalar : uint8_t { Unknown, Float, Signed, Unsigned };
 // DXBC and DXIL use the same interpolation mode numbers.
 enum class Interpolation : uint8_t {
@@ -84,6 +90,7 @@ struct Features {
 	uint32_t discards = 0;
 	bool resources_known = true;
 	bool specialized = false;
+	uint64_t execution = 0;
 	uint64_t access = 0;
 	uint64_t texel_addresses = 0;
 	std::vector<ResourceUse> uses;

@@ -42,6 +42,9 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
     records = []
     for fmt in ("dxbc", "dxil", "spirv"):
         cases = list(CASES)
+        for stage in ("CS", "GS", "HS", "DS"):
+            cases.append((stage.lower(), "stage" + stage, "COMPUTE" if stage == "CS" else None,
+                          stage, "compatibility"))
         for name, entry, variant in (
                 ("quad", "quadVS", "FLIP"), ("plain", "plainPS", "SWAP"),
                 ("plain-vertex", "plainVS", None), ("cut", "cutPS", "HIGH_THRESHOLD"),
@@ -54,9 +57,12 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
         cases.append(("cut-uv", "cutPS", "OTHER_UV", "cut", "compatibility"))
         cases.append(("cut-color", "cutPS", "OTHER_COLOR", "cut", "compatibility"))
         cases.append(("filtered", "layersPS", "BOTH_FILTERED", "filtered", "compatibility"))
+        if fmt == "spirv":
+            cases.append(("sync", "syncCS", "SYNC", "sync", "compatibility"))
         if fmt == "dxbc":
             cases.extend((f"atlas-{n}", "atlasPS", f"COLUMNS={n}", "atlas", "compatibility") for n in (4, 6))
         if fmt != "spirv":
+            cases.append(("dispatch", "dispatchCS", "DISPATCH", "dispatch", "compatibility"))
             cases.append(("shifted", "musicPS", "SHIFTED", "music", "compatibility"))
             cases.append(("triangle", "triangleVS", None, "triangle", "compatibility"))
             cases.extend((f"channel-{c}", "channelPS", f"CHANNEL={c}", "channel", "compatibility") for c in "rg")
@@ -74,7 +80,14 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
                 args += ["-D", define]
             if fmt == "spirv":
                 args += ["-spirv"]
+            if entry == "syncCS":
+                args.append("-fspv-entrypoint-name=main")
             variants = [(name, split, [])]
+            if entry.startswith("stage"):
+                variants.append((name + "-variant", split, ["-D", "VARIANT"]))
+            if name == "dispatch":
+                variants.append(("dispatch-fix", split, ["-D", "REPLACE"]))
+                variants.append(("dispatch-incompatible", split, ["-D", "REPLACE", "-D", "WIDE"]))
             if name == "atlas-4":
                 variants.append(("atlas-opacity", split, ["-D", "OTHER_OPACITY"]))
             if name == "music" and fmt == "spirv":
@@ -102,10 +115,11 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
                 if fmt == "spirv" and spirv_fixtures:
                     shutil.copyfile(spirv_fixtures / path.name, path)
                 else:
-                    subprocess.run([*args, *flags, "-Fo", path, Path(__file__).with_name("fingerprint.hlsl")],
+                    source = "stages.hlsl" if entry.startswith("stage") or entry in ("dispatchCS", "syncCS") else "fingerprint.hlsl"
+                    subprocess.run([*args, *flags, "-Fo", path, Path(__file__).with_name(source)],
                                    check=True, stdout=subprocess.DEVNULL)
                 records.append(dict(file=path.name, format=fmt, stage=stage,
-                                    entry=entry if fmt == "spirv" else None,
+                                    entry=("main" if entry == "syncCS" else entry) if fmt == "spirv" else None,
                                     hash=fnv64(path.read_bytes()), family=family,
                                     split=subset))
     for variant, flags in (

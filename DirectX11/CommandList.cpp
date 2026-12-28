@@ -4617,12 +4617,14 @@ void CommandList::AppendLink(const std::shared_ptr<RunLinkedCommandList> &entry)
 
 void RunLinkedCommandList::run(CommandListState *state)
 {
-	if (companion) {
+	if (!companions.empty()) {
 		UINT64 hashes[5];
 		state->mHackerContext->GetShaderHashes(hashes);
-		auto hash = hashes[companion->stage];
-		if (!hash || !ShaderRecords::Matches(hash, companion->selector))
-			return;
+		for (auto &companion : companions) {
+			auto hash = hashes[companion.stage];
+			if (!hash || !ShaderRecords::Matches(hash, companion.selector))
+				return;
+		}
 	}
 	auto *previous = state->binding_scope;
 	if (!mappings.empty())

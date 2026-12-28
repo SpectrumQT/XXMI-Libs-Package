@@ -24,7 +24,7 @@ struct Fix {
 	std::array<std::shared_ptr<const Replacement>, 3> binaries;
 };
 
-extern std::atomic<bool> fixes;
+extern std::atomic<unsigned> fixes;
 void Configure(std::shared_ptr<const ShaderFingerprint::Rules> rules, size_t command_count = SIZE_MAX,
 	std::vector<Fix> replacements = {});
 std::vector<uint64_t> FixHashes();

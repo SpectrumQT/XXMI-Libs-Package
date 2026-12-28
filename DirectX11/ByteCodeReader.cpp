@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bitset>
 #include "ByteCodeReader.h"
 #include "um/d3d11TokenizedProgramFormat.hpp"
 #include "ShaderDeclarations.h"
@@ -161,6 +162,8 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 		uint32_t remaining = dword_count - 2;
 		std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> range_ids{};
 		unsigned branch_depth = 0;
+		const auto stage = DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version);
+		std::bitset<D3D10_SB_NUM_OPCODES> declarations;
 		uint8_t outputs = 0;
 		uint8_t repeated_outputs = 0;
 		bool track_access = operations || DECODE_D3D10_SB_TOKENIZED_PROGRAM_TYPE(version) == D3D10_SB_PIXEL_SHADER;
@@ -200,8 +203,40 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 					return false;
 				if (op == D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS && (token & D3D11_SB_GLOBAL_FLAG_FORCE_EARLY_DEPTH_STENCIL))
 					operations->early_depth_stencil = true;
-				if (op >= D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED && op <= D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED)
-					operations->resources_known = false;
+				if (op >= D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED && op <= D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED) {
+					const bool typed = op == D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_TYPED;
+					const bool structured = op == D3D11_SB_OPCODE_DCL_UNORDERED_ACCESS_VIEW_STRUCTURED;
+					if (ranged || length != 3u + (typed || structured)) {
+						operations->resources_known = false;
+					} else {
+						const auto operand = read_u32(tokens + 4);
+						if (DECODE_D3D10_SB_OPERAND_TYPE(operand) != D3D11_SB_OPERAND_TYPE_UNORDERED_ACCESS_VIEW ||
+							DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(operand) != D3D10_SB_OPERAND_INDEX_1D ||
+							DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, operand) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+							return false;
+						auto dim = typed ? dxbc_dimension_to_srv(DECODE_D3D10_SB_RESOURCE_DIMENSION(token)) : D3D_SRV_DIMENSION_BUFFER;
+						const uint32_t stride = structured ? read_u32(tokens + 12) : 0;
+						const uint32_t types = typed ? read_u32(tokens + 12) : 0;
+						const auto type = DECODE_D3D10_SB_RESOURCE_RETURN_TYPE(types, 0);
+						if ((structured && !stride) || types != unsigned(type) * 0x1111u || dim == D3D_SRV_DIMENSION_UNKNOWN)
+							operations->resources_known = false;
+						operations->uavs.push_back({read_u32(tokens + 8), stride, token, dim, unsigned(type)});
+					}
+				}
+				if (stage != D3D10_SB_VERTEX_SHADER && stage != D3D10_SB_PIXEL_SHADER) {
+					if (op == D3D11_SB_OPCODE_DCL_THREAD_GROUP &&
+							(length != 4 || !read_u32(tokens + 4) || !read_u32(tokens + 8) || !read_u32(tokens + 12)))
+						return false;
+					if ((op >= D3D10_SB_OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY && op <= D3D10_SB_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT) ||
+						(op >= D3D11_SB_OPCODE_DCL_INPUT_CONTROL_POINT_COUNT && op <= D3D11_SB_OPCODE_DCL_THREAD_GROUP) ||
+						op == D3D11_SB_OPCODE_DCL_STREAM || op == D3D11_SB_OPCODE_DCL_GS_INSTANCE_COUNT ||
+						op == D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_RAW ||
+						op == D3D11_SB_OPCODE_DCL_THREAD_GROUP_SHARED_MEMORY_STRUCTURED ||
+						(stage == D3D11_SB_COMPUTE_SHADER && op == D3D10_SB_OPCODE_DCL_INPUT)) {
+						declarations.set(op);
+						operations->execution = fnv_64_buf(tokens, length * 4, operations->execution);
+					}
+				}
 				if (op == D3D10_SB_OPCODE_SAMPLE || op == D3D10_SB_OPCODE_SAMPLE_B ||
 					op == D3D10_SB_OPCODE_SAMPLE_L || op == D3D10_SB_OPCODE_SAMPLE_D ||
 					op == D3DWDDM1_3_SB_OPCODE_SAMPLE_CLAMP_FEEDBACK || op == D3DWDDM1_3_SB_OPCODE_SAMPLE_B_CLAMP_FEEDBACK ||
@@ -467,6 +502,28 @@ bool get_shader_bindings_from_bytecode(const void* data, size_t size, ShaderBind
 			if (branch_depth)
 				return false;
 			operations->resources_known &= !ranged;
+			switch (stage) {
+			case D3D11_SB_COMPUTE_SHADER:
+				if (!declarations[D3D11_SB_OPCODE_DCL_THREAD_GROUP])
+					return false;
+				break;
+			case D3D10_SB_GEOMETRY_SHADER:
+				if (!declarations[D3D10_SB_OPCODE_DCL_GS_INPUT_PRIMITIVE] ||
+					!declarations[D3D10_SB_OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY] ||
+					!declarations[D3D10_SB_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT])
+					return false;
+				break;
+			case D3D11_SB_HULL_SHADER:
+				if (!declarations[D3D11_SB_OPCODE_DCL_OUTPUT_CONTROL_POINT_COUNT] ||
+					!declarations[D3D11_SB_OPCODE_DCL_TESS_PARTITIONING] ||
+					!declarations[D3D11_SB_OPCODE_DCL_TESS_OUTPUT_PRIMITIVE])
+					return false;
+				[[fallthrough]];
+			case D3D11_SB_DOMAIN_SHADER:
+				if (!declarations[D3D11_SB_OPCODE_DCL_INPUT_CONTROL_POINT_COUNT] || !declarations[D3D11_SB_OPCODE_DCL_TESS_DOMAIN])
+					return false;
+				break;
+			}
 		}
 		if (repeated_outputs)
 			for (auto &sample : out->samples)

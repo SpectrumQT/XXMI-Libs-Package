@@ -2838,11 +2838,12 @@ bool IniDx12HashesProvisional()
 static constexpr const wchar_t *FingerprintKeys[] = {
 	L"hash", L"hash_dx12", L"hash_vulkan", L"match_mode", L"match_fingerprint",
 	L"match_outputs", L"match_resources", L"match_cb_bytes", L"match_cb_used", L"filter_index",
-	L"match_vs_fingerprint", L"match_ps_fingerprint", L"map_resources", nullptr
+	L"match_vs_fingerprint", L"match_hs_fingerprint", L"match_ds_fingerprint", L"match_gs_fingerprint",
+	L"match_ps_fingerprint", L"map_resources", nullptr
 };
 
 static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const wchar_t *id, const IniSection &section,
-	std::optional<ShaderFingerprint::Selector> *companion = nullptr,
+	std::vector<ShaderFingerprint::Selector> *companions = nullptr,
 	std::vector<ShaderFingerprint::Binding> *bindings = nullptr)
 {
 	IniSectionSet seen;
@@ -2895,16 +2896,22 @@ static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const
 			return {};
 		*bindings = std::move(*selected);
 	}
-	const bool vs = seen.contains(L"match_vs_fingerprint");
-	const bool ps = seen.contains(L"match_ps_fingerprint");
-	if (vs || ps) {
-		if (!primary || !companion || (vs && ps) || seen.contains(L"filter_index"))
+	constexpr const wchar_t *stages[] = {L"match_vs_fingerprint", L"match_hs_fingerprint",
+		L"match_ds_fingerprint", L"match_gs_fingerprint", L"match_ps_fingerprint"};
+	for (size_t i = 0; i < std::size(stages); ++i) {
+		if (!seen.contains(stages[i]))
+			continue;
+		if (!primary || !companions || seen.contains(L"filter_index"))
 			return {};
-		const auto stage = vs ? ShaderFingerprint::Stage::Vertex : ShaderFingerprint::Stage::Pixel;
-		const auto token = value(vs ? L"match_vs_fingerprint" : L"match_ps_fingerprint");
-		*companion = ShaderFingerprint::ParseSelector({&token, 1}, mode, {}, {}, {}, {}, {});
-		if (!*companion || (*companion)->references.front().stage != stage || primary->references.front().stage == stage)
+		const auto stage = ShaderFingerprint::Stage(i);
+		auto source = primary->references.front().stage;
+		if (source == ShaderFingerprint::Stage::Compute || source == stage)
 			return {};
+		const auto token = value(stages[i]);
+		auto selector = ShaderFingerprint::ParseSelector({&token, 1}, mode, {}, {}, {}, {}, {});
+		if (!selector || selector->references.front().stage != stage)
+			return {};
+		companions->push_back(std::move(*selector));
 	}
 	return primary;
 }
@@ -2913,7 +2920,7 @@ struct FingerprintCallback {
 	ShaderFingerprint::Mode mode;
 	ShaderFingerprint::Stage stage;
 	std::vector<ShaderFingerprint::Binding> bindings;
-	std::optional<RunLinkedCommandList::Companion> companion;
+	std::vector<RunLinkedCommandList::Companion> companions;
 	float filter;
 	CommandList pre, post;
 	std::shared_ptr<RunLinkedCommandList> pre_link, post_link;
@@ -2971,17 +2978,17 @@ static void ParseFingerprintSections(std::vector<ShaderFingerprint::Selector> pa
 	for (auto i = ini_sections.lower_bound(prefix); i != end; ++i) {
 		IniSectionScope scope(*i);
 		auto id = i->first.c_str();
-		std::optional<ShaderFingerprint::Selector> companion;
+		std::vector<ShaderFingerprint::Selector> companions;
 		std::vector<ShaderFingerprint::Binding> bindings;
-		auto selector = ParseFingerprintSelector(id, i->second, &companion, &bindings);
+		auto selector = ParseFingerprintSelector(id, i->second, &companions, &bindings);
 		if (!selector) {
 			IniWarningW(L"Invalid or unsupported fingerprint selector in [%ls]\n", id);
 			continue;
 		}
 		auto &callback = fingerprint_callbacks.emplace_back();
-		if (companion) {
-			callback.companion = RunLinkedCommandList::Companion{unsigned(companion->references.front().stage), patterns.size()};
-			patterns.push_back(std::move(*companion));
+		for (auto &companion : companions) {
+			callback.companions.emplace_back(unsigned(companion.references.front().stage), patterns.size());
+			patterns.push_back(std::move(companion));
 		}
 		callback.mode = selector->mode;
 		callback.stage = selector->references.front().stage;
@@ -3112,11 +3119,11 @@ void ShaderRecords::LinkCommands()
 				if (source.noop())
 					return;
 				link = std::make_shared<RunLinkedCommandList>(&source, Source::FingerprintOverride);
-				link->companion = callback.companion;
+				link->companions = callback.companions;
 				if (mappings.empty())
 					cached = link;
 				else {
-					link->mapped_stage = callback.stage == ShaderFingerprint::Stage::Pixel ? L'p' : L'v';
+					link->mapped_stage = ShaderFingerprint::StageNames[size_t(callback.stage)].front();
 					link->mappings = mappings;
 				}
 				link->ini_line = L"[" + source.ini_section + L"] run = linked command list";
@@ -3133,7 +3140,7 @@ void ShaderRecords::LinkCommands()
 					continue;
 				std::vector<ShaderFingerprint::SlotMapping> mappings;
 				if (!callback.bindings.empty()) {
-					auto record = Find(hash, callback.stage == ShaderFingerprint::Stage::Pixel ? "ps" : "vs");
+					auto record = Find(hash, ShaderFingerprint::StageNames[size_t(callback.stage)]);
 					if (!record)
 						continue;
 					auto resolved_slots = ShaderFingerprint::MapBindings(callback.bindings, record->features);

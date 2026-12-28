@@ -93,6 +93,9 @@ struct SpirvBufferAccess {
 };
 
 struct SpirvEntry {
+	bool stage_interface = false;
+	uint32_t workgroup_size = 0;
+	uint32_t local_size_ids[3]{};
 	std::unordered_set<uint32_t> functions, variables;
 };
 
@@ -104,10 +107,12 @@ struct SpirvEntryBinding : SpirvBinding {
 	bool multisampled;
 	SpirvVarying::Scalar sampled_type;
 	bool depth, comparison;
+	uint32_t image_format;
 	SpirvUniformLayout uniforms;
 };
 
 struct SpirvEntryInfo {
+	uint32_t local_size[3];
 	bool valid, incomplete_bindings;
 	uint32_t discard_count;
 	std::vector<SpirvEntryBinding> bindings;

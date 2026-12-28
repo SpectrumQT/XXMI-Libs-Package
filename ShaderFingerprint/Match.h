@@ -40,7 +40,7 @@ struct Result {
 	bool accepted() const { return decision == Decision::Native || decision == Decision::Common; }
 };
 
-constexpr size_t MaxTokenChars = 5 + (24 + Binding::limit * 5 + MaxInstructions) * 8;
+constexpr size_t MaxTokenChars = 5 + (24 + Binding::limit * 5 + MaxComputeInstructions) * 8;
 std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> requested, const Features &target);
 std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference, std::string_view slots);
 std::optional<Fingerprint> Summarize(const Features &features);

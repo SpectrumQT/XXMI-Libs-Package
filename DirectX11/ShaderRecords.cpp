@@ -12,7 +12,8 @@
 namespace ShaderRecords {
 using namespace ShaderFingerprint;
 
-std::atomic<bool> enabled, capture, pending, fixes;
+std::atomic<bool> enabled, capture, pending;
+std::atomic<unsigned> fixes;
 
 namespace {
 struct Original {
@@ -25,7 +26,6 @@ struct Original {
 	bool ready = false;
 };
 
-constexpr std::string_view names[] = {"vs", "hs", "ds", "gs", "ps", "cs"};
 std::mutex registry;
 std::unordered_multimap<uint64_t, Original> originals;
 std::unordered_set<uint64_t> ambiguous;
@@ -82,7 +82,7 @@ bool compatible(const Record &original, const Replacement &replacement)
 	const auto &b = replacement.features;
 	return a.stage == b.stage && a.format == b.format && original.entry == replacement.entry &&
 		a.resources_known && b.resources_known && !a.specialized && !b.specialized &&
-		a.inputs == b.inputs && a.outputs == b.outputs && a.resources == b.resources;
+		a.execution == b.execution && a.inputs == b.inputs && a.outputs == b.outputs && a.resources == b.resources;
 }
 
 void evaluate(uint64_t hash, const Original &source, const std::shared_ptr<const Configuration> &snapshot)
@@ -207,13 +207,18 @@ std::shared_ptr<const Replacement> LookupFix(uint64_t hash, std::string_view ent
 
 void Configure(std::shared_ptr<const Rules> selectors, size_t command_count, std::vector<Fix> replacements)
 {
+	unsigned stages = 0;
+	for (const auto &fix : replacements)
+		for (const auto &binary : fix.binaries)
+			if (binary)
+				stages |= 1u << unsigned(binary->features.stage);
 	auto snapshot = selectors ? std::make_shared<const Configuration>(std::move(selectors), command_count,
 		std::move(replacements)) : nullptr;
 	std::vector<std::pair<uint64_t, const Original *>> known;
 	{
 		std::lock_guard guard(registry);
 		rules = snapshot;
-		fixes = snapshot && !snapshot->replacements.empty();
+		fixes = snapshot ? stages : 0;
 		selected.clear();
 		matched_patterns.clear();
 		// Reload rebuilds callback lists but may reuse cached patches before the next draw.
@@ -250,9 +255,9 @@ void Observe(uint64_t hash, const void *code, size_t size)
 
 void Observe(uint64_t hash, std::span<const uint32_t> code, const char *stage, std::string_view entry)
 {
-	auto found = std::ranges::find(names, stage);
-	if (found != std::end(names))
-		observe(hash, {reinterpret_cast<const uint8_t *>(code.data()), code.size_bytes()}, Stage(found - names), entry);
+	auto found = std::ranges::find(StageNames, stage);
+	if (found != std::end(StageNames))
+		observe(hash, {reinterpret_cast<const uint8_t *>(code.data()), code.size_bytes()}, Stage(found - StageNames), entry);
 }
 
 static const Original *lookup(uint64_t hash, std::string_view stage, std::string_view entry)
@@ -264,11 +269,11 @@ static const Original *lookup(uint64_t hash, std::string_view stage, std::string
 	const Original *result = nullptr;
 	for (; first != last; ++first) {
 		auto &candidate = first->second;
-		if ((!entry.empty() && candidate.entry != entry) || (candidate.stage && names[size_t(*candidate.stage)] != stage))
+		if ((!entry.empty() && candidate.entry != entry) || (candidate.stage && StageNames[size_t(*candidate.stage)] != stage))
 			continue;
 		if (!candidate.ready || !candidate.record)
 			return nullptr;
-		if (stage != names[size_t(candidate.record->features.stage)])
+		if (stage != StageNames[size_t(candidate.record->features.stage)])
 			continue;
 		if (result)
 			return nullptr;

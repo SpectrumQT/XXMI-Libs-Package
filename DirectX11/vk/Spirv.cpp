@@ -21,6 +21,7 @@ enum {
 	OpTypeStruct = 30,
 	OpTypePointer = 32,
 	OpConstant = 43,
+	OpConstantComposite = 44,
 	OpVariable = 59,
 	OpFunctionCall = 57,
 	OpLoad = 61,
@@ -59,6 +60,7 @@ enum {
 	DecorationBuiltIn = 11,
 	DecorationNoPerspective = 13,
 	DecorationFlat = 14,
+	DecorationPatch = 15,
 	DecorationCentroid = 16,
 	DecorationSample = 17,
 	DecorationNonWritable = 24,
@@ -112,7 +114,7 @@ struct EntryId : Id {
 	uint32_t index = 0;
 	uint32_t builtin = NONE;
 	bool no_perspective = false, centroid = false, sample = false;
-	bool depth_image = false, comparison_sampler = false;
+	bool depth_image = false, comparison_sampler = false, patch = false;
 };
 
 static SpirvVarying::Scalar scalar_type(const Id &type, uint8_t *bits = nullptr)
@@ -316,8 +318,11 @@ static void describe_resource(const std::vector<T> &ids, T *variable, uint32_t s
 					}
 					binding.array_offset = type->offsets[0];
 					binding.element_type = buffer_element(ids, &ids[array.operands[0]], binding.element_bits, binding.element_components);
-					if (binding.element_type == SpirvVarying::Unknown)
-						info->incomplete_bindings = true;
+					if (binding.element_type == SpirvVarying::Unknown) {
+						auto bytes = type_bytes(ids, array.operands[0], {}, 0, &binding.uniforms);
+						if (!bytes || bytes > binding.stride)
+							info->incomplete_bindings = true;
+					}
 					if (array.op == OpTypeArray) {
 						const auto length = array.count >= 2 ? array.operands[1] : NONE;
 						if (length >= ids.size() || ids[length].op != OpConstant || ids[length].count != 3 || !ids[length].value)
@@ -368,6 +373,7 @@ static void describe_resource(const std::vector<T> &ids, T *variable, uint32_t s
 				binding.sampled_type = scalar_type(ids[image->operands[0]]);
 			binding.depth = image->operands[2] == 1 || variable->depth_image;
 			binding.multisampled = image->count >= 5 && image->operands[4];
+			binding.image_format = image->count >= 7 ? image->operands[6] : 0;
 		}
 	}
 
@@ -503,20 +509,21 @@ static void note_access(const auto &ids, const uint32_t *chain, uint32_t count, 
 }
 
 template<class T, class Varying>
-static void describe_varying(const std::vector<T> &ids, const T *variable, std::vector<Varying> *list)
+static void describe_varying(const std::vector<T> &ids, const T *variable, std::vector<Varying> *list, const Id *element = nullptr)
 {
 	Varying varying{};
 	varying.location = variable->location;
 	varying.flat = variable->flat;
 	varying.components = 4;
-	const Id *type;
-
-	if (variable->operands[0] >= ids.size())
-		return;
-	type = &ids[variable->operands[0]];
-	if (type->op != OpTypePointer || type->count < 2 || type->operands[1] >= ids.size())
-		return;
-	type = &ids[type->operands[1]];
+	const Id *type = element;
+	if (!type) {
+		if (variable->operands[0] >= ids.size())
+			return;
+		const auto &pointer = ids[variable->operands[0]];
+		if (pointer.op != OpTypePointer || pointer.count < 2 || pointer.operands[1] >= ids.size())
+			return;
+		type = &ids[pointer.operands[1]];
+	}
 	if constexpr (std::is_same_v<T, EntryId>) {
 		varying.component = variable->component;
 		varying.index = variable->index;
@@ -535,6 +542,55 @@ static void describe_varying(const std::vector<T> &ids, const T *variable, std::
 	if (varying.components < 1 || varying.components > 4)
 		varying.components = 4;
 	list->push_back(varying);
+}
+
+static bool stage_varyings(const std::vector<EntryId> &ids, const EntryId &variable,
+	const std::unordered_map<uint32_t, std::vector<uint32_t>> &members, std::vector<SpirvEntryVarying> &fields)
+{
+	if (variable.operands[0] >= ids.size())
+		return false;
+	const auto &pointer = ids[variable.operands[0]];
+	if (pointer.op != OpTypePointer || pointer.count != 2 || pointer.operands[1] >= ids.size())
+		return false;
+	auto unwrap = [&](uint32_t &type, uint32_t &count) {
+		if (type >= ids.size())
+			return false;
+		const auto &array = ids[type];
+		if (array.op != OpTypeArray)
+			return true;
+		if (array.count != 2 || array.operands[0] >= ids.size() || array.operands[1] >= ids.size())
+			return false;
+		const auto &length = ids[array.operands[1]];
+		if (length.op != OpConstant || length.count != 3 || !length.value)
+			return false;
+		count = length.value;
+		type = array.operands[0];
+		return true;
+	};
+	uint32_t type = pointer.operands[1], count = 0;
+	if (!unwrap(type, count))
+		return false;
+	auto block = members.find(type);
+	if (block == members.end()) {
+		describe_varying(ids, &variable, &fields, &ids[type]);
+		fields.back().array_count = count;
+		fields.back().patch = variable.patch;
+		return true;
+	}
+	// gl_PerVertex can itself be an array and contain clip/cull distance arrays.
+	if (ids[type].op != OpTypeStruct || ids[type].count != block->second.size())
+		return false;
+	for (size_t i = 0; i < block->second.size(); ++i) {
+		uint32_t member = ids[type].operands[i], elements = 0;
+		if (block->second[i] == NONE || !unwrap(member, elements))
+			return false;
+		describe_varying(ids, &variable, &fields, &ids[member]);
+		auto &field = fields.back();
+		field.builtin = block->second[i];
+		field.array_count = count;
+		field.member_count = elements;
+	}
+	return true;
 }
 
 static void resolve_samples(const std::vector<Id> &ids, const std::vector<uint32_t> &origins,
@@ -644,6 +700,8 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 				if (ins[2] == DecorationFlat)
 					ids[ins[1]].flat = true;
 				if constexpr (fingerprint) {
+					if (ins[2] == DecorationPatch)
+						ids[ins[1]].patch = true;
 					if (ins[2] == DecorationNoPerspective)
 						ids[ins[1]].no_perspective = true;
 					if (ins[2] == DecorationCentroid)
@@ -792,6 +850,10 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 					first = 0;
 				}
 				break;
+			case OpConstantComposite:
+				if (!fingerprint || count < 3 || ins[2] != entry->workgroup_size)
+					break;
+				[[fallthrough]];
 			case OpConstant:
 			case OpVariable:
 				// Type, result id, then the operands. The type is kept
@@ -815,6 +877,33 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 		}
 	}
 
+	if constexpr (fingerprint) {
+		const uint32_t *dimensions = entry->local_size_ids;
+		if (entry->workgroup_size) {
+			// WorkgroupSize overrides both LocalSize and LocalSizeId.
+			if (entry->workgroup_size >= ids.size())
+				return;
+			const auto &size = ids[entry->workgroup_size];
+			if (size.op != OpConstantComposite || size.count != 5 || size.operands[0] >= ids.size())
+				return;
+			const auto &type = ids[size.operands[0]];
+			if (type.op != OpTypeVector || type.count != 2 || type.operands[1] != 3)
+				return;
+			dimensions = size.operands + 2;
+		}
+		if (entry->workgroup_size || dimensions[0]) {
+			for (size_t i = 0; i < std::size(info->local_size); ++i) {
+				const auto id = dimensions[i];
+				if (id >= ids.size() || ids[id].op != OpConstant || ids[id].count != 3 || !ids[id].value)
+					return;
+				const auto type = ids[id].operands[0];
+				if (type >= ids.size() || ids[type].op != OpTypeInt || ids[type].count != 2 || ids[type].operands[0] != 32)
+					return;
+				info->local_size[i] = ids[id].value;
+			}
+		}
+	}
+
 	for (uint32_t variable : variables) {
 		auto *id = &ids[variable];
 		// Type, result id, storage class
@@ -823,6 +912,14 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 				!entry->variables.contains(variable))
 			continue;
 
+		if constexpr (fingerprint) {
+			if (entry->stage_interface && (storage == StorageInput || storage == StorageOutput)) {
+				auto &fields = storage == StorageInput ? info->in : info->out;
+				if (!stage_varyings(ids, *id, builtin_members, fields))
+					return;
+				continue;
+			}
+		}
 		switch (storage) {
 			case StorageInput:
 				if constexpr (!fingerprint) {

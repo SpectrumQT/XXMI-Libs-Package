@@ -8541,10 +8541,9 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, const 
 	InterlockedExchange(&filter->generation, (LONG)config_generation);
 }
 
-// shaders are those the engine is told of, which for a dispatch that skins
-// are not the pipeline's, see Dx12Dispatch
-static void work_out_filter(const Dx12PipelineInfo *pipeline, const Dx12ShaderInfo *const *shaders)
+static void work_out_filter(const Dx12PipelineInfo *pipeline)
 {
+	const auto &shaders = pipeline->shaders;
 	UINT64 hashes[DX12_STAGE_COUNT] = {}, textures[2];
 	const UINT64 *added;
 	bool patched_shader = false;
@@ -8552,7 +8551,7 @@ static void work_out_filter(const Dx12PipelineInfo *pipeline, const Dx12ShaderIn
 	pipeline->filter.dxil_patched_stages = 0;
 	for (Dx12ShaderStage stage : graphics_stages) {
 		hashes[stage] = shaders[stage] ? shaders[stage]->hash : 0;
-		if (pipeline->shaders[DX12_STAGE_CS] || !shader_regex_dxil_groups || !shaders[stage])
+		if (!shader_regex_dxil_groups || !shaders[stage])
 			continue;
 		const auto *patched = DxilGameShader(shaders[stage], DxilPatchUse::Draw, &added);
 		if (!patched)
@@ -8560,7 +8559,7 @@ static void work_out_filter(const Dx12PipelineInfo *pipeline, const Dx12ShaderIn
 		pipeline->filter.dxil_patched_stages |= 1u << stage;
 		patched_shader |= patched->optional_patch_textures || !patch_added_textures(added, textures);
 	}
-	work_out_filter(&pipeline->filter, hashes, pipeline->shaders[DX12_STAGE_CS] ? nullptr : pipeline, patched_shader);
+	work_out_filter(&pipeline->filter, hashes, pipeline, patched_shader);
 }
 
 void Dx12WorkOutFilter(Dx12DrawFilter *filter, const UINT64 *shader_hashes)
@@ -9387,7 +9386,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 
 	if (pipeline->filter.generation != (LONG)config_generation
 	    || pipeline->filter.override_generation != G->shader_override_generation)
-		work_out_filter(pipeline, pipeline->shaders);
+		work_out_filter(pipeline);
 
 	if (reason == SLOW_SKIN) {
 		// Whether the filter was right, to size it by
@@ -9546,10 +9545,10 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	return true;
 }
 
-bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
+bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z, const Dx12IndirectCommand *indirect)
 {
 	const Dx12PipelineInfo *pipeline = Dx12ListPipeline(list);
-	DispatchContext c(x, y, z);
+	DispatchContext c = indirect ? DispatchContext(nullptr, 0) : DispatchContext(x, y, z);
 	SkinDispatch skin;
 
 	bool skinning, unconfirmed = false, ran;
@@ -9564,7 +9563,7 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 	{
 		Profiling::Spike::Scope spike_filter(Profiling::Spike::DX12_FILTER);
 
-		skinning = is_skinning_shader(pipeline->shaders[DX12_STAGE_CS]);
+		skinning = !indirect && is_skinning_shader(pipeline->shaders[DX12_STAGE_CS]);
 		if (skinning && !resolve_skin(list, Dx12ListRootSignature(list, true), x, y, z, &skin)) {
 			skinning = false;
 			unconfirmed = true;
@@ -9596,10 +9595,35 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 		return false;
 	}
 	stats.skin_unconfirmed += unconfirmed;
+	const auto *compute = pipeline->shaders[DX12_STAGE_CS];
+	const UINT64 *added = nullptr;
+	const auto *replacement = G->fix_enabled && DxilMayPatchBase(compute)
+		? DxilGameShader(compute, DxilPatchUse::Draw, &added) : nullptr;
+	auto dispatch = [&](bool modified) {
+		ID3D12PipelineState *variant = nullptr;
+		if (replacement && !added[0] && !added[1]) {
+			Dx12PipelineVariantDesc wanted{};
+			wanted.shaders[DX12_STAGE_CS] = replacement;
+			bool retry = false;
+			variant = Dx12PipelineVariant(pipeline, dx12_shim->device, &wanted, nullptr, retry);
+			if (variant) {
+				list->mOrig->SetPipelineState(variant);
+				Dx12ShimPin(list, variant);
+			}
+		}
+		if (indirect)
+			indirect->Issue(list, modified || variant);
+		else if (list->mRays.TracksCommands())
+			list->mRays.Dispatch(list, x, y, z, modified || variant);
+		else
+			list->mOrig->Dispatch(x, y, z);
+		if (variant)
+			list->mOrig->SetPipelineState(list->mState.pipeline);
+		return modified || variant;
+	};
 
 	if (skinning) {
 		UINT64 hashes[DX12_STAGE_COUNT] = {};
-		const Dx12ShaderInfo *shaders[DX12_STAGE_COUNT] = {};
 		DrawContext draw(DrawCall::Draw, skin.count, 0, 0, 0, 0, 0, NULL, 0);
 
 		if (!skin_noted.empty())
@@ -9607,11 +9631,10 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 
 		// The shader that skins is what a mod's command lists for
 		// vertex shaders are run for
-		shaders[DX12_STAGE_VS] = pipeline->shaders[DX12_STAGE_CS];
-		hashes[DX12_STAGE_VS] = shaders[DX12_STAGE_VS]->hash;
+		hashes[DX12_STAGE_VS] = compute->hash;
 		if (pipeline->filter.generation != (LONG)config_generation
 		    || pipeline->filter.override_generation != G->shader_override_generation)
-			work_out_filter(pipeline, shaders);
+			work_out_filter(&pipeline->filter, hashes, nullptr, replacement != nullptr);
 
 		open_scope(&scope_storage, list, pipeline, true);
 		scope_storage.skin = &skin;
@@ -9653,10 +9676,7 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 		// output is still needed unless hunting explicitly suppresses its CS.
 		restore_list();
 		if (!skip_dispatch) {
-			if (list->mRays.TracksCommands())
-				list->mRays.Dispatch(list, x, y, z);
-			else
-				list->mOrig->Dispatch(x, y, z);
+			dispatch(false);
 			if (G->analyse_frame)
 				Dx12FrameDumpOutputs(list, pipeline);
 			if (dx12_standins_live)
@@ -9698,16 +9718,12 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 	if (G->analyse_frame) {
 		auto call = c.call_info;
 		call.skip = !ran;
-		Dx12FrameDumpDraw(list, pipeline, call);
+		Dx12FrameDumpDraw(list, pipeline, call, nullptr, indirect);
 	}
 	if (ran) {
 		std::optional<Dx12GameListResources> writes;
 		apply_overrides(false, writes);
-		modified = scope->heaps_changed || scope->variant || !scope->parameters.empty();
-		if (list->mRays.TracksCommands())
-			list->mRays.Dispatch(list, x, y, z, modified);
-		else
-			list->mOrig->Dispatch(x, y, z);
+		modified = dispatch(scope->heaps_changed || scope->variant || !scope->parameters.empty());
 		if (G->analyse_frame)
 			Dx12FrameDumpOutputs(list, pipeline);
 	}
@@ -9716,8 +9732,12 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z)
 	if (ran && x && y == 1 && z == 1 && !modified && !list->mRays.predicated &&
 			pipeline->shaders[DX12_STAGE_CS]->skin_cache && !standalone_skin_skips.empty())
 		cache_output = record_cache_producer(list, x, previous);
-	if (ran && x && y && z && Dx12TrackGameWrites())
-		game_wrote_buffers(list, scope_serial, cache_output);
+	if (ran && (indirect || (x && y && z)) && Dx12TrackGameWrites()) {
+		if (indirect && indirect->info.writes_uav)
+			forget_game_writes(list, scope_serial);
+		else
+			game_wrote_buffers(list, scope_serial, cache_output);
+	}
 
 	trace.Finish();
 	close_scope();

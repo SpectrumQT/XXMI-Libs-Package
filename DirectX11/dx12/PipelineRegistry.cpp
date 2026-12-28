@@ -1579,6 +1579,13 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_COMPUTE_PIPELINE_S
 	auto info = std::make_shared<Dx12PipelineInfo>();
 	info->recovery = recovery;
 	info->shaders[DX12_STAGE_CS] = shader_info(*info, DX12_STAGE_CS, &desc->CS);
+	auto saved = *desc;
+	saved.CS.pShaderBytecode = nullptr;
+	saved.CachedPSO = {};
+	info->creation.resize(sizeof(saved));
+	memcpy(info->creation.data(), &saved, sizeof(saved));
+	if ((info->root_signature = desc->pRootSignature))
+		info->root_signature->AddRef();
 
 	register_pipeline(ppPipelineState, info);
 }
@@ -1689,6 +1696,8 @@ static const T* stream_value(const BYTE *subobject)
 D3D12_DEPTH_STENCIL_DESC2 Dx12PipelineInfo::DepthStencil() const
 {
 	D3D12_DEPTH_STENCIL_DESC2 desc{};
+	if (shaders[DX12_STAGE_CS])
+		return desc;
 	if (!creation_stream && !creation.empty()) {
 		copy_depth_stencil(&desc, reinterpret_cast<const D3D12_GRAPHICS_PIPELINE_STATE_DESC*>(creation.data())->DepthStencilState);
 	} else if (depth_stencil_offset < creation.size()) {
@@ -1845,7 +1854,7 @@ void Dx12RegisterPipeline(void **ppPipelineState, const D3D12_PIPELINE_STATE_STR
 		info->stream_stopped_at = *(const UINT*)(stream + pos);
 		info->shaders_known = false;
 	}
-	if (!info->shaders_known || info->shaders[DX12_STAGE_CS])
+	if (!info->shaders_known)
 		info->creation.clear();
 	else {
 		info->creation.resize(pos);
@@ -2152,6 +2161,12 @@ static ID3D12PipelineState* make_variant(const Dx12PipelineInfo *info, ID3D12Dev
 	creation = info->creation;
 	if (creation.empty() || !info->shaders_known) {
 		failed = "what the game created it from is not known";
+	} else if (!info->creation_stream && info->shaders[DX12_STAGE_CS]) {
+		auto &desc = *reinterpret_cast<D3D12_COMPUTE_PIPELINE_STATE_DESC*>(creation.data());
+		if (!revive_shader(&desc.CS, shaders[DX12_STAGE_CS], true, false))
+			failed = "the compute shader was not kept";
+		else
+			hr = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline));
 	} else if (!info->creation_stream) {
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc = (D3D12_GRAPHICS_PIPELINE_STATE_DESC*)creation.data();
 		D3D12_SHADER_BYTECODE *const bytecodes[] = { &desc->VS, &desc->PS, &desc->GS, &desc->HS, &desc->DS };
@@ -2432,7 +2447,8 @@ ID3D12PipelineState* Dx12PipelineVariant(const Dx12PipelineInfo *info, ID3D12Dev
 	} else if (pipeline && retry)
 		ShaderStats::recovered.add();
 	if (RenderTrace::enabled() || ShaderStats::enabled) {
-		const auto stage = variant->shaders[DX12_STAGE_PS] ? DX12_STAGE_PS : DX12_STAGE_VS;
+		const auto stage = variant->shaders[DX12_STAGE_CS] ? DX12_STAGE_CS :
+			variant->shaders[DX12_STAGE_PS] ? DX12_STAGE_PS : DX12_STAGE_VS;
 		RenderTrace::shader({preparing ? "DX12.PreparePSO" : "DX12.DrawPSO", queue.frame.load(),
 			info->shaders[stage] ? info->shaders[stage]->hash : 0, variant->shaders[stage] ? variant->shaders[stage]->hash : 0,
 			key, hr, attempt, !pipeline && retry ? retry->due : 0, queue.pending()});

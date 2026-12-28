@@ -13,7 +13,7 @@ could leave its commands unconditional on older versions.
 ## Collect a reference
 
 1. In `[Hunting]`, set `marking_actions = fingerprint` before starting the game.
-   Mark the selected vertex or pixel shader to copy its `sfp1-` token.
+   Mark the selected VS, HS, DS, GS, PS or CS to copy its `sfp1-` token.
    This takes precedence over `clipboard` for shader marks. Keep any other
    desired marking actions on the same line.
 2. To collect a scene, set `capture_shader_fingerprints = 1` before shader
@@ -73,7 +73,7 @@ run = CommandListMap
 | Key | Meaning |
 | --- | --- |
 | `match_fingerprint` | Required. Up to 64 individual references of one stage, or one generated Family token. Duplicate individual tokens count once. |
-| `match_vs_fingerprint`, `match_ps_fingerprint` | Optional in `FingerprintOverride`. Require one token for the other stage on the same draw. Both stages use the same `match_mode`. |
+| `match_vs_fingerprint`, `match_hs_fingerprint`, `match_ds_fingerprint`, `match_gs_fingerprint`, `match_ps_fingerprint` | Optional in `FingerprintOverride`. Require one token per additional graphics stage on the same draw. All stages use the same `match_mode`. |
 | `match_mode` | `strict` by default. `family` allows more instruction changes. Both apply automatically. |
 | `hash`, `hash_dx12`, `hash_vulkan` | Optional exact alternative for the active API. A valid fingerprint selector and supported original are still required. |
 | `match_outputs` | Require the listed pixel outputs `o0` through `o7` with exact channel masks. Additional outputs are allowed by this constraint. |
@@ -132,7 +132,7 @@ literal commands for mapped slots. Dynamic slot expressions, sampler and
 UAV slots, shader code and replacement binary bindings are outside this
 mapping.
 
-### Match a vertex and pixel shader together
+### Match multiple graphics stages on the same draw
 
 If a vertex shader is shared by several passes, select the pixel shader
 that identifies the intended pass on the same draw in `shader-draws.tsv`.
@@ -151,6 +151,35 @@ prevents execution. The other layout constraints apply to the primary
 shader. Use one individual token or, in Family mode, one Family token
 for the partner. Paired conditions cannot set `filter_index` or be used
 in `FingerprintFix` or `FingerprintRegex` sections.
+
+For example, this rule skips a draw only when the hull, domain and geometry
+shaders all match. Each companion must name a different stage from the primary.
+
+```ini
+[FingerprintOverridePatch]
+match_fingerprint = <hull-token>
+match_ds_fingerprint = <domain-token>
+match_gs_fingerprint = <geometry-token>
+handling = skip
+```
+
+### Match a compute dispatch
+
+Use the compute token directly. A dispatch has no companion graphics stages.
+On DX12, pre and post commands run once per intercepted Dispatch or
+ExecuteIndirect call with a compute signature. The latter may submit a batch
+of dispatches. The GPU determines the actual count, group dimensions and any
+root arguments supplied by the argument buffer. These values are unavailable
+to the CPU-side selector. Skipping the call skips the entire batch.
+
+The following rule requires exactly one storage resource.
+
+```ini
+[FingerprintOverrideCompute]
+match_fingerprint = <compute-token>
+match_resources = storage=1
+handling = skip
+```
 
 ## Gate a pattern
 
@@ -207,11 +236,30 @@ Commands in other sections are independent and can run when a fix fails.
 | DX12 | DXBC and DXIL | WARP and hardware, pixel shader with a retained graphics pipeline and binary replacement, DXIL pattern callback |
 | Vulkan | SPIR-V | Native graphics pipeline, pixel shader pattern callback, vertex and pixel replacement and reload |
 
-Version 1 accepts typed vertex and pixel shaders with known resources and
-5 to 4096 normalized operations. A vertex replacement that translated a test
+Version 1 retains the existing VS and PS tokens and their range of 5 to
+4096 normalized operations. HS, DS and GS accept 3 to 4096 operations.
+CS accepts 3 to 8192 operations. These four stages require known resources
+and stage execution metadata. Recapture older records that
+lack this metadata. Mesh and amplification shaders are unsupported.
+
+The additional stages match within the original binary format. Include a
+reference for each target format when generating a Family. The execution
+data distinguishes compute workgroup sizes, geometry input and output
+primitives and limits, and tessellation modes and control points where
+declared. D3D patch constants and geometry stream signatures also participate
+in matching. A replacement must preserve the execution data.
+
+DX11 and DX12 WARP tests exercise HS, DS and GS together. DX12 tests also
+exercise compute callbacks and replacements in DXBC and DXIL. The Vulkan
+dispatch test covers compute callbacks. Vulkan compute replacements require
+a single entry point, a live pipeline layout and a pipeline with no extension
+chains, creation flags or specialization data. Compute callbacks do not
+provide Vulkan descriptor remapping.
+
+A vertex replacement that translated a test
 triangle matched direct rendering on DX11 DXBC and DX12 DXBC and DXIL with
 WARP and hardware. Validate vertex replacements on the target pipeline.
-Other stages, unresolved specialization, incomplete descriptor layouts and ambiguous public hashes
+Unresolved specialization, incomplete descriptor layouts and ambiguous public hashes
 cannot safely select automatic actions. A multi-entry Vulkan module may
 produce separate capture records. On SPIR-V 1.4 and later, declaration-only
 `FingerprintRegex` patterns use the selected entry's interface and resources

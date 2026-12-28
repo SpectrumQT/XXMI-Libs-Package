@@ -539,13 +539,20 @@ static void dump_textures(Dx12GraphicsCommandList *list, const Dx12PipelineInfo 
 }
 
 void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, DrawCallInfo &call,
-		const Dx12SkinCapture *skin)
+		const Dx12SkinCapture *skin, const Dx12IndirectCommand *indirect)
 {
 	UINT64 hashes[DX12_STAGE_COUNT]{};
 	for (UINT stage = 0; stage < DX12_STAGE_COUNT; ++stage)
 		if (pipeline->shaders[stage])
 			hashes[stage] = pipeline->shaders[stage]->hash;
 	auto &session = FrameCapture::Begin("D3D12", list, call, hashes);
+	if (indirect)
+		indirect->Log(session.log);
+	// The GPU supplies root values from the argument buffer after recording.
+	if (indirect && indirect->info.changes_root) {
+		Dx12RecordPass(list, pipeline, true);
+		return;
+	}
 	Dx12RecordPass(list, pipeline, false, skin);
 	if (skin && session.log) {
 		fprintf(session.log, "       skinning vertex_count=%u vertex_stride=%u", skin->vertex_count, skin->vertex_stride);

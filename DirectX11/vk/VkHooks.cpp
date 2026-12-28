@@ -1371,9 +1371,10 @@ static void VKAPI_CALL Hooked_vkCmdDispatch(VkCommandBuffer cmd, uint32_t x, uin
 	if (vk_dump_active)
 		VkDumpDraw(cmd, "dispatch", x, y, z, 0);
 	bool active = draw_path(cmd);
-	if (active && VkSkipDispatch(cmd))
+	auto issue = [&] { next_CmdDispatch(cmd)(cmd, x, y, z); };
+	if (active && VkDispatchWanted() && VkModsDispatch(cmd, x, y, z, false, std::ref(issue)))
 		return;
-	next_CmdDispatch(cmd)(cmd, x, y, z);
+	issue();
 	if (active && G->analyse_frame)
 		VkCaptureDispatch(cmd, x, y, z, false);
 }
@@ -1382,9 +1383,10 @@ static void VKAPI_CALL Hooked_vkCmdDispatchBase(VkCommandBuffer cmd, uint32_t bx
 		uint32_t x, uint32_t y, uint32_t z)
 {
 	bool active = draw_path(cmd);
-	if (active && VkSkipDispatch(cmd))
+	auto issue = [&] { next_CmdDispatchBase(cmd)(cmd, bx, by, bz, x, y, z); };
+	if (active && VkDispatchWanted() && VkModsDispatch(cmd, x, y, z, false, std::ref(issue)))
 		return;
-	next_CmdDispatchBase(cmd)(cmd, bx, by, bz, x, y, z);
+	issue();
 	if (active && G->analyse_frame)
 		VkCaptureDispatch(cmd, x, y, z, false);
 }
@@ -1392,9 +1394,10 @@ static void VKAPI_CALL Hooked_vkCmdDispatchBase(VkCommandBuffer cmd, uint32_t bx
 static void VKAPI_CALL Hooked_vkCmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset)
 {
 	bool active = draw_path(cmd);
-	if (active && VkSkipDispatch(cmd))
+	auto issue = [&] { next_CmdDispatchIndirect(cmd)(cmd, buffer, offset); };
+	if (active && VkDispatchWanted() && VkModsDispatch(cmd, 0, 0, 0, true, std::ref(issue)))
 		return;
-	next_CmdDispatchIndirect(cmd)(cmd, buffer, offset);
+	issue();
 	if (active && G->analyse_frame)
 		VkCaptureDispatch(cmd, 0, 0, 0, true);
 }
@@ -2044,6 +2047,7 @@ static void register_device(VkDevice device, VkPhysicalDevice physical_device, b
 		api.UnmapMemory = next.UnmapMemory;
 		api.FreeMemory = next.FreeMemory;
 		api.CreateGraphicsPipelines = next.CreateGraphicsPipelines;
+		api.CreateComputePipelines = next.CreateComputePipelines;
 		api.DestroyPipeline = next.DestroyPipeline;
 		api.CmdBindPipeline = next.CmdBindPipeline;
 		api.CmdSetBlendConstants = next.CmdSetBlendConstants;

@@ -273,6 +273,38 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::Dispatch(UINT ThreadGroupCountX,
 		Dx12GameDispatched(this);
 }
 
+void Dx12IndirectCommand::Issue(Dx12GraphicsCommandList *list, bool modified) const
+{
+	bool redirected = false;
+	if (list->mRays.TracksCommands()) {
+		if (modified)
+			list->mRays.Unsupported(list, "modified indirect dispatch");
+		else
+			redirected = list->mRays.Indirect(list, info, signature, maximum, arguments, offset, count, count_offset);
+	}
+	if (!redirected)
+		list->mOrig->ExecuteIndirect(signature, maximum, arguments, offset, count, count_offset);
+
+	// ExecuteIndirect resets every root argument supplied by the argument buffer.
+	if (info.constants || info.descriptors) {
+		const bool compute = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ||
+			info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
+		auto &root = compute ? list->mState.compute : list->mState.graphics;
+		root.constants_set |= info.constants;
+		for (auto mask = info.constants; mask; mask &= mask - 1)
+			root.constants[std::countr_zero(mask)] = 0;
+		root.set |= info.descriptors;
+		for (auto mask = info.descriptors; mask; mask &= mask - 1)
+			root.values[std::countr_zero(mask)] = 0;
+	}
+}
+
+void Dx12IndirectCommand::Log(FILE *file) const
+{
+	if (file)
+		fprintf(file, "       maximum commands=%u stride=%u argument offset=%llu\n", maximum, info.stride, offset);
+}
+
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset)
 {
 	if (dx12_dump_draws)
@@ -282,7 +314,11 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 	UINT size = sizeof(info);
 	if (FAILED(pCommandSignature->GetPrivateData(Dx12IndirectSignature::key, &size, &info)) || size != sizeof(info))
 		info = {};
-	if (G->analyse_frame && MaxCommandCount && info.arguments && (info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
+	const bool dispatch = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+	const Dx12IndirectCommand command{info, pCommandSignature, MaxCommandCount, pArgumentBuffer,
+		ArgumentBufferOffset, pCountBuffer, CountBufferOffset};
+	const bool handled = dispatch && MaxCommandCount && Dx12DrawWanted(this) && Dx12Dispatch(this, 0, 0, 0, &command);
+	if (!handled && G->analyse_frame && MaxCommandCount && info.arguments && (info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW ||
 			info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED || info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)) {
 		Dx12ShimLock();
 		DrawCallInfo call;
@@ -297,19 +333,15 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 		if (auto *session = FrameCapture::RecordIssued("D3D12", this, call, hashes)) {
 			if (pipeline)
 				Dx12RecordPass(this, pipeline, true);
-			if (session->log)
-				fprintf(session->log, "       maximum commands=%u stride=%u argument offset=%llu\n",
-					MaxCommandCount, info.stride, ArgumentBufferOffset);
+			command.Log(session->log);
 		}
 		Dx12ShimUnlock();
 	}
 	if (MaxCommandCount && info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)
 		mRays.RecordDXR();
-	if (!mRays.TracksCommands() || !mRays.Indirect(this, info, pCommandSignature, MaxCommandCount, pArgumentBuffer,
-			ArgumentBufferOffset, pCountBuffer, CountBufferOffset))
-		mOrig->ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset);
-	const bool dispatch = info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
-	if (MaxCommandCount && (dispatch || !info.arguments)) {
+	if (!handled)
+		command.Issue(this);
+	if (!handled && MaxCommandCount && (dispatch || !info.arguments)) {
 		const bool unknown = !info.arguments || info.writes_uav;
 		if (mBundle) {
 			if (unknown)
@@ -318,16 +350,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 				Dx12BundleDispatched(this);
 		} else if (Dx12TrackGameWrites())
 			Dx12GameDispatched(this, unknown);
-	}
-	// ExecuteIndirect resets every root argument supplied by the argument buffer.
-	if (info.constants || info.descriptors) {
-		auto &arguments = dispatch || info.action == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS ? mState.compute : mState.graphics;
-		arguments.constants_set |= info.constants;
-		for (auto mask = info.constants; mask; mask &= mask - 1)
-			arguments.constants[std::countr_zero(mask)] = 0;
-		arguments.set |= info.descriptors;
-		for (auto mask = info.descriptors; mask; mask &= mask - 1)
-			arguments.values[std::countr_zero(mask)] = 0;
 	}
 }
 

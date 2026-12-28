@@ -6,6 +6,8 @@
 #include "../DirectX11/dx12/DxilMetadata.h"
 #include "../DirectX11/vk/Spirv.h"
 
+#include "um/d3d11TokenizedProgramFormat.hpp"
+
 #include <algorithm>
 #include <unordered_map>
 
@@ -70,10 +72,24 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 		operations.early_depth_stencil || !read_interpolation(features, [&](auto reg) { return operations.interpolation[reg]; }))
 		return false;
 	features.operations = std::move(operations.instructions);
+	features.execution = operations.execution;
 	if (features.stage == Stage::Pixel)
 		features.access = operations.access;
 	add_coverage_inputs(features, operations.coverage, operations.inner_coverage);
 	features.resources_known = operations.resources_known;
+	for (auto uav : operations.uavs) {
+		auto &resource = features.resources.emplace_back(Kind::Storage, dimension(uav.dimension), 0, uav.slot, uav.stride);
+		resource.has_counter = uav.flags & D3D11_SB_UAV_HAS_ORDER_PRESERVING_COUNTER;
+		resource.globally_coherent = uav.flags & D3D11_SB_GLOBALLY_COHERENT_ACCESS;
+		resource.rasterizer_ordered = uav.flags & (1u << 17);
+		if (uav.return_type) {
+			resource.texture_type = uav.return_type == D3D_RETURN_TYPE_FLOAT ? Scalar::Float :
+				uav.return_type == D3D_RETURN_TYPE_UINT ? Scalar::Unsigned :
+				uav.return_type == D3D_RETURN_TYPE_SINT ? Scalar::Signed : Scalar::Unknown;
+			features.resources_known &= resource.texture_type != Scalar::Unknown;
+		}
+		features.resources_known &= requires_execution(features.stage);
+	}
 	features.discards = bindings.discard_count;
 	features.samples = operations.samples;
 	for (uint32_t i = 0; i < bindings.constant_buffers.size(); ++i) {
@@ -109,14 +125,28 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 bool dxil(std::span<const uint8_t> program, Features &features)
 {
 	Dx12DxilResources bindings;
+	DxilStageInfo stage;
 	bool fixed;
 	std::array<uint32_t, 128> texture_reads{};
 	IR::Graph graph;
-	if (!Dx12ReadDxilResources(program, &bindings, &fixed) || bindings.early_depth_stencil ||
+	if (!Dx12ReadDxilResources(program, &bindings, &fixed, false, nullptr,
+			requires_execution(features.stage) ? &stage : nullptr) || bindings.early_depth_stencil ||
 		!read_interpolation(features, [&](auto reg) { return bindings.input_rows[reg].interpolation; }) ||
 		!IR::read_dxil(program, features, texture_reads, graph))
 		return false;
 	features.resources_known = fixed && bindings.complete;
+	features.execution = stage.execution;
+	constexpr uint8_t I32 = 4, U32 = 5, F32 = 9;
+	for (auto uav : stage.uavs) {
+		auto &resource = features.resources.emplace_back(Kind::Storage, dimension(uav.dimension), uav.space, uav.reg);
+		resource.globally_coherent = uav.coherent;
+		resource.rasterizer_ordered = uav.ordered;
+		if (uav.component) {
+			resource.texture_type = uav.component == F32 ? Scalar::Float :
+				uav.component == I32 ? Scalar::Signed : uav.component == U32 ? Scalar::Unsigned : Scalar::Unknown;
+			features.resources_known &= resource.texture_type != Scalar::Unknown;
+		}
+	}
 	for (auto raw : bindings.raw_srvs)
 		features.resources.push_back({Kind::Raw, Dimension::Buffer, raw.space, raw.reg});
 	for (auto &cb : bindings.cbuffers) {
@@ -135,7 +165,6 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 		if (auto d = bindings.srv_dimensions[i]) {
 			if (texture_reads[i])
 				features.uses.push_back({Kind::Texture, 0, i, i, texture_reads[i]});
-			constexpr uint8_t I32 = 4, U32 = 5, F32 = 9;
 			const auto type = bindings.srv_component_types[i];
 			texture(features, dimension(d), 0, i, type == F32 ? Scalar::Float :
 				type == I32 ? Scalar::Signed : type == U32 ? Scalar::Unsigned : Scalar::Unknown, bindings.srv_sample_counts[i]);
@@ -219,6 +248,15 @@ std::optional<Features> AnalyzeD3D(std::span<const uint8_t> code)
 	}
 	if (!(modern ? dxil({part.data, part.size}, features) : dxbc(code, features)) || features.operations.empty())
 		return {};
+	if (features.stage == Stage::Hull || features.stage == Stage::Domain || features.stage == Stage::Geometry) {
+		// Patch constants and GS output streams aren't represented by the rasterized signature.
+		const bool geometry = features.stage == Stage::Geometry;
+		if (!ShaderContainer::find_part(container, geometry ? "OSG1" : "PSG1", &part) &&
+			!ShaderContainer::find_part(container, geometry ? "OSGN" : "PCSG", &part) &&
+			!(geometry && ShaderContainer::find_part(container, "OSG5", &part)))
+			return {};
+		features.execution = fnv_64_buf(part.data, part.size, features.execution);
+	}
 	canonicalize(features);
 	return features;
 }
@@ -230,6 +268,9 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 		return {};
 	Features features{Format::SPIRV, stage};
 	SpirvEntry selected;
+	selected.stage_interface = requires_execution(stage);
+	uint32_t local_size[3]{};
+	bool primitive = false, vertices = false, topology = false, domain = false;
 	std::unordered_map<uint32_t, std::span<const uint32_t>> functions;
 	uint32_t root = 0, function = 0, glsl = 0;
 	bool replaces_depth = false;
@@ -246,6 +287,11 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			glsl = words[1];
 		if (op == 71 && length == 3 && words[2] == 42) // NoContraction
 			precise.insert(words[1]);
+		if (stage == Stage::Compute && op == 71 && length == 4 && words[2] == 11 && words[3] == 25) { // BuiltIn WorkgroupSize
+			if (!words[1] || selected.workgroup_size)
+				return {};
+			selected.workgroup_size = words[1];
+		}
 		if (op == 15) { // OpEntryPoint
 			++entries;
 			if (length < 4)
@@ -262,6 +308,24 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 				for (auto id : words.subspan(4 + n / 4))
 					selected.variables.insert(id);
 			}
+		} else if ((op == 16 || op == 331) && length >= 3 && words[1] == root && selected.stage_interface) {
+			const auto mode = words[2];
+			if (op == 331 || mode == 17) { // LocalSizeId or LocalSize
+				if (stage != Stage::Compute || (op == 331 && mode != 38) || local_size[0] || selected.local_size_ids[0] ||
+						length != 6 || !words[3] || !words[4] || !words[5])
+					return {};
+				std::copy_n(words.data() + 3, 3, op == 331 ? selected.local_size_ids : local_size);
+			}
+			if (mode == 26) { // OutputVertices
+				if (vertices || length != 4 || !words[3])
+					return {};
+				vertices = true;
+			}
+			primitive |= mode >= 19 && mode <= 23;
+			domain |= mode == 22 || mode == 24 || mode == 25;
+			topology |= mode >= 27 && mode <= 29;
+			if (op == 16 && mode != 17)
+				features.execution = fnv_64_buf(words.data() + 2, (length - 2) * 4, features.execution);
 		} else if (op == 16 && length >= 3 && words[1] == root && stage == Stage::Pixel) {
 			switch (words[2]) {
 			case 9: // EarlyFragmentTests
@@ -290,7 +354,9 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 		}
 		pos += length;
 	}
-	if (!root || function)
+	if (!root || function || (stage == Stage::Compute && !selected.workgroup_size && !local_size[0] && !selected.local_size_ids[0]) ||
+		(stage == Stage::Geometry && (!primitive || !vertices || !topology)) ||
+		(stage == Stage::Hull && !vertices) || (stage == Stage::Domain && !domain))
 		return {};
 	std::vector<uint32_t> pending{root};
 	std::unordered_set<uint32_t> sampled;
@@ -332,6 +398,8 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	SpirvReflectEntry(code.data(), code.size(), selected, &info);
 	if (!info.valid || features.operations.empty())
 		return {};
+	if (stage == Stage::Compute)
+		features.execution = fnv_64_buf(info.local_size[0] ? info.local_size : local_size, sizeof(local_size), features.execution);
 	if (stage == Stage::Pixel) {
 		constexpr uint32_t FragDepth = 22;
 		if (replaces_depth) {
@@ -376,7 +444,13 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 				return {};
 			auto mask = ((1u << field.components) - 1) << field.component;
 			Interface slot{field.location, uint8_t(mask), Scalar(field.scalar), {}, field.index};
-			if (!output && field.location == UINT32_MAX) {
+			if (selected.stage_interface) {
+				if (field.location == UINT32_MAX && field.builtin == UINT32_MAX)
+					return {};
+				const uint32_t shape[] = {output, field.location, field.builtin, field.array_count, field.member_count, field.patch,
+					field.component, field.index, field.flat, field.no_perspective, field.centroid, field.sample};
+				features.execution = fnv_64_buf(shape, sizeof(shape), features.execution);
+			} else if (!output && field.location == UINT32_MAX) {
 				constexpr uint32_t VertexIndex = 42, InstanceIndex = 43, FragCoord = 15;
 				if (stage == Stage::Vertex && (field.builtin == VertexIndex || field.builtin == InstanceIndex) &&
 					field.components == 1 && field.scalar != SpirvVarying::Float)
@@ -401,7 +475,7 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	}
 	// Vulkan command slots follow module declaration order, not descriptor binding numbers.
 	uint32_t cb = 0, srv = 0;
-	const bool stable_views = stage == Stage::Pixel || std::ranges::none_of(info.bindings,
+	const bool stable_views = stage == Stage::Pixel || stage == Stage::Compute || std::ranges::none_of(info.bindings,
 		[](const auto &b) { return b.kind == SPIRV_SSBO && b.is_view(); });
 	for (auto &b : info.bindings) {
 		if (entries == 1 && b.kind == SPIRV_UBO)
@@ -417,6 +491,10 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 		case SPIRV_SSBO: {
 			auto &resource = features.resources.emplace_back(b.read_only ? Kind::Structured : Kind::Storage,
 				Dimension::Buffer, b.set, b.binding, b.stride);
+			if (!b.uniforms.members.empty() || !b.uniforms.matrices.empty()) {
+				features.resources_known &= selected.stage_interface;
+				resource.uniforms = std::move(b.uniforms);
+			}
 			resource.array_offset = b.array_offset;
 			resource.array_count = b.array_count;
 			resource.element_type = Scalar(b.element_type);
@@ -424,6 +502,16 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 			resource.element_components = b.element_components;
 			break;
 		}
+		case SPIRV_STORAGE_IMAGE:
+		case SPIRV_STORAGE_TEXEL_BUFFER:
+			if (!selected.stage_interface || b.multisampled || dimension(b) == Dimension::None || !b.sampled_type)
+				features.resources_known = false;
+			else {
+				auto &resource = features.resources.emplace_back(Kind::Storage, dimension(b), b.set, b.binding);
+				resource.texture_type = Scalar(b.sampled_type);
+				features.execution = fnv_64_buf(&b.image_format, sizeof(b.image_format), features.execution);
+			}
+			break;
 		case SPIRV_TEXTURE_SAMPLER:
 		case SPIRV_TEXTURE:
 		case SPIRV_TEXEL_BUFFER:

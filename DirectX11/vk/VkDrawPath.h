@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <string>
 
 #include "VkCommon.h"
@@ -93,6 +94,7 @@ struct VkModsApi {
 	PFN_vkDestroyBuffer DestroyBuffer;
 	PFN_vkBindBufferMemory BindBufferMemory;
 	PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines;
+	PFN_vkCreateComputePipelines CreateComputePipelines;
 	PFN_vkDestroyPipeline DestroyPipeline;
 	PFN_vkCmdBindPipeline CmdBindPipeline;
 	PFN_vkCmdSetBlendConstants CmdSetBlendConstants;
@@ -216,7 +218,8 @@ void VkModsDisablePassRestart(VkCommandBuffer cmd);
 void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandBuffer *cmds);
 void VkModsBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint bind_point, VkPipeline pipeline);
 void VkModsSetBlendConstants(VkCommandBuffer cmd, const float constants[4]);
-bool VkSkipDispatch(VkCommandBuffer cmd);
+bool VkDispatchWanted();
+bool VkModsDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirect, const std::function<void()> &issue);
 void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirect);
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets);
 void VkModsBindIndexBuffer(VkCommandBuffer cmd, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);

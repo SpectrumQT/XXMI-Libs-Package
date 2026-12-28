@@ -82,6 +82,44 @@ int wmain(int argc, wchar_t **argv) try
 	if (!ShaderRecords::IsAmbiguous(18) || ShaderRecords::Find(18, "ps"))
 		incompatible += " dropped original";
 	for (const std::string suffix : {".dxbc", ".dxil", ".spirv"}) {
+		if (suffix == ".spirv") {
+			const auto sync = analyze(root / "sync.spirv", Stage::Compute, "main");
+			for (uint32_t width : {8u, 16u}) {
+				// BuiltIn WorkgroupSize (width, 1, 1) takes precedence over LocalSize (8, 1, 1).
+				const uint32_t compute[] = {
+					0x07230203, 0x10000, 0, 12, 0,
+					0x20011, 1, 0x3000e, 0, 1, 0x5000f, 5, 1, 0x6e69616d, 0,
+					0x60010, 1, 17, 8, 1, 1, 0x40047, 2, 11, 25,
+					0x20013, 3, 0x30021, 4, 3, 0x40015, 5, 32, 0, 0x40017, 6, 5, 3,
+					0x4002b, 5, 7, width, 0x4002b, 5, 8, 1, 0x4002b, 5, 9, 2, 0x4002b, 5, 10, 264,
+					0x6002c, 6, 2, 7, 8, 8, 0x50036, 3, 1, 0, 4, 0x200f8, 11,
+					0x400e0, 9, 9, 10, 0x100fd, 0x10038,
+				};
+				auto shader = AnalyzeSpirv(compute, Stage::Compute, "main");
+				if (!shader || (shader->execution == sync.execution) != (width == 8))
+					throw std::runtime_error("wrong SPIR-V WorkgroupSize");
+			}
+		} else
+			analyze(root / ("dispatch" + suffix), Stage::Compute, "dispatchCS");
+		for (auto [stage, name, entry] : {std::tuple{Stage::Compute, "cs", "stageCS"},
+				{Stage::Geometry, "gs", "stageGS"}, {Stage::Hull, "hs", "stageHS"}, {Stage::Domain, "ds", "stageDS"}}) {
+			auto source = analyze(root / (name + suffix), stage, entry);
+			auto variant = analyze(root / (name + ("-variant" + suffix)), stage, entry);
+			if (stage == Stage::Compute && suffix == ".dxil") {
+				auto large = source;
+				large.operations.resize(MaxComputeInstructions, source.operations.back());
+				if (!ParseToken(Token(large)))
+					throw std::runtime_error("large compute token failed to round trip");
+				large.operations.push_back(0);
+				if (Summarize(large))
+					throw std::runtime_error("oversized compute shader was accepted");
+			}
+			auto token = Token(source);
+			auto selector = ParseSelector({&token, 1}, "family", {}, stage == Stage::Compute ? "storage=1" : "", {}, {}, {});
+			if (!selector || !selector->matches({1, 1, "", source}, fingerprint(source)) ||
+					selector->matches({2, 2, "", variant}, fingerprint(variant)))
+				incompatible += " stage execution mismatch " + (name + suffix);
+		}
 		for (const auto &[name, entry] : {std::pair{"quad", "quadVS"}, {"plain", "plainPS"},
 				{"plain-vertex", "plainVS"}, {"cut", "cutPS"}, {"split", "splitPS"}}) {
 			const auto stage = std::string_view(entry).ends_with("VS") ? Stage::Vertex : Stage::Pixel;

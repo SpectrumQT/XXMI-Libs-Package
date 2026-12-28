@@ -71,7 +71,9 @@ struct ConstantDispatches {
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> constants, unreadable, offsets;
 
-    void record(ID3D12Device *device, ID3D12GraphicsCommandList *list, const fs::path &shader, bool slices, bool indirect_write) {
+    void record(ID3D12Device *device, ID3D12GraphicsCommandList *list, const fs::path &shader, bool slices, std::wstring_view api, IDXGISwapChain *swap) {
+        const bool indirect_cb = api == L"dx12-cb-indirect";
+        const bool warmup = indirect_cb || api == L"dx12-dispatch" || api == L"dx12-dispatch-indirect" || api == L"dx12-cb-warm";
         D3D12_DESCRIPTOR_RANGE range = {};
         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         range.NumDescriptors = 1;
@@ -89,16 +91,14 @@ struct ConstantDispatches {
         pso.pRootSignature = root.Get();
         pso.CS = {cs.data(), cs.size()};
         check(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline)));
+        if (warmup)
+            check(swap->Present(0, 0));
 
         constexpr size_t stride = 1280 / sizeof(UINT);
         constexpr size_t base = 256 / sizeof(UINT);
         UINT words[base + 4 * stride] = {};
         words[0] = words[1] = words[2] = 1;
-        if (indirect_write) {
-            D3D12_INDIRECT_ARGUMENT_DESC arg = {D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
-            D3D12_COMMAND_SIGNATURE_DESC command = {sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &arg};
-            check(device->CreateCommandSignature(&command, nullptr, IID_PPV_ARGS(&indirect)));
-        }
+        words[3] = words[4] = words[5] = words[6] = 1;
         for (UINT i = 0; i < 4; i++) {
             UINT *cb = words + base + i * stride;
             cb[0] = 10;
@@ -109,6 +109,17 @@ struct ConstantDispatches {
             cb[65 * 4 + 1] = 701 + i;
         }
         constants = buffer(device, sizeof(words), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        if (indirect_cb || api == L"dx12-indirect" || api == L"dx12-dispatch-indirect") {
+            D3D12_INDIRECT_ARGUMENT_DESC args[] = {{D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW},
+                                                   {D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH}};
+            D3D12_COMMAND_SIGNATURE_DESC command = {sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &args[1]};
+            if (indirect_cb) {
+                const auto cb = constants->GetGPUVirtualAddress() + base * sizeof(UINT);
+                memcpy(words, &cb, sizeof(cb));
+                command = {sizeof(cb) + sizeof(D3D12_DISPATCH_ARGUMENTS), 2, args};
+            }
+            check(device->CreateCommandSignature(&command, indirect_cb ? root.Get() : nullptr, IID_PPV_ARGS(&indirect)));
+        }
         upload(constants.Get(), words, sizeof(words));
         unreadable = buffer(device, stride * sizeof(UINT), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         offsets = buffer(device, slices ? 192 : 64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -134,6 +145,13 @@ struct ConstantDispatches {
         list->SetDescriptorHeaps(1, heaps);
         list->SetPipelineState(pipeline.Get());
         list->SetComputeRootSignature(root.Get());
+        if (indirect_cb) {
+            list->SetComputeRootDescriptorTable(1, heap->GetGPUDescriptorHandleForHeapStart());
+            list->SetComputeRootConstantBufferView(0, constants->GetGPUVirtualAddress() + (base + stride) * sizeof(UINT));
+            list->ExecuteIndirect(indirect.Get(), 1, constants.Get(), 0, nullptr, 0);
+            list->Dispatch(1, 1, 1);
+            return;
+        }
         constexpr UINT targets[] = {1, 2, 1, 0};
         for (UINT i = 0; i < (slices ? 4u : 5u); i++) {
             auto gpu = heap->GetGPUDescriptorHandleForHeapStart();
@@ -142,7 +160,13 @@ struct ConstantDispatches {
             const auto address = i == 4 ? unreadable->GetGPUVirtualAddress()
                 : constants->GetGPUVirtualAddress() + (base + i * stride) * sizeof(UINT);
             list->SetComputeRootConstantBufferView(0, address);
-            if (indirect && i == 3)
+            if (indirect && warmup && i == 2) {
+                D3D12_RESOURCE_BARRIER barrier = {};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                barrier.UAV.pResource = offsets.Get();
+                list->ResourceBarrier(1, &barrier);
+                list->ExecuteIndirect(indirect.Get(), 2, constants.Get(), 16, constants.Get(), 12);
+            } else if (indirect && !warmup && i == 3)
                 list->ExecuteIndirect(indirect.Get(), 1, constants.Get(), 0, nullptr, 0);
             else
                 list->Dispatch(i + 1, 24, 1);
@@ -150,13 +174,15 @@ struct ConstantDispatches {
         if (slices) {
             transition(list, offsets.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
             const auto start = offsets->GetGPUVirtualAddress();
-            D3D12_VERTEX_BUFFER_VIEW streams[] = {{start + 64, 64, 32}, {start + 128, 64, 32}};
+            // The dispatch replacement test broadcasts the first result to all three vertices.
+            const UINT vertexStride = warmup ? 0 : 32;
+            D3D12_VERTEX_BUFFER_VIEW streams[] = {{start + 64, 64, vertexStride}, {start + 128, 64, vertexStride}};
             list->IASetVertexBuffers(0, 2, streams);
         }
     }
 };
 
-static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, bool indirect_write, std::wstring_view api) {
+static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, std::wstring_view api) {
     const bool early = api == L"dx12-early";
     ComPtr<IDXGIFactory4> f; check(CreateDXGIFactory2(0, IID_PPV_ARGS(&f)));
     ComPtr<IDXGIAdapter> a; check(f->EnumWarpAdapter(IID_PPV_ARGS(&a)));
@@ -180,8 +206,19 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, boo
     if (slices) pd.InputLayout = {streams, 2};
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
     pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL; pd.SampleMask = UINT_MAX; pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; pd.SampleDesc.Count = 1;
+    const bool tessellation = api == L"dx12-patch";
+    std::vector<char> hs, ds, gs;
+    if (tessellation) {
+        hs = read(dir / "hs.bin");
+        ds = read(dir / "ds.bin");
+        gs = read(dir / "gs.bin");
+        pd.HS = { hs.data(), hs.size() };
+        pd.DS = { ds.data(), ds.size() };
+        pd.GS = { gs.data(), gs.size() };
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    }
     ComPtr<ID3D12PipelineState> pso; check(d->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
-    const int warmup = early ? 2 : api == L"dx12-warm" ? 1 : 0;
+    const int warmup = early ? 2 : (api == L"dx12-warm" || tessellation) ? 1 : 0;
     for (int frame = 0; frame < warmup; ++frame) {
         check(swap->Present(0, 0));
         wait(q.Get(), fence.Get(), ++tick, event.get());
@@ -198,18 +235,18 @@ static Pixels dx12(HWND w, const fs::path &dir, bool constants, bool slices, boo
     ComPtr<ID3D12GraphicsCommandList> l; check(d->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), pso.Get(), IID_PPV_ARGS(&l)));
     ConstantDispatches dispatches;
     if (constants) {
-        dispatches.record(d.Get(), l.Get(), dir / "cb_cs.bin", slices, indirect_write);
+        dispatches.record(d.Get(), l.Get(), dir / "cb_cs.bin", slices, api, swap.Get());
         l->SetPipelineState(pso.Get());
     }
     l->CopyBufferRegion(ib.Get(), 0, up.Get(), 0, sizeof(original)); transition(l.Get(), ib.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     l->SetGraphicsRootSignature(root.Get()); D3D12_VIEWPORT vp = {0, 0, 16, 16, 0, 1}; D3D12_RECT sc = {0, 0, 16, 16}; l->RSSetViewports(1, &vp); l->RSSetScissorRects(1, &sc); l->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    float clear[] = {0, 0, 0, 1}; l->ClearRenderTargetView(rtv, clear, 0, nullptr); l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); D3D12_INDEX_BUFFER_VIEW iv = {ib->GetGPUVirtualAddress(), sizeof(original), DXGI_FORMAT_R32_UINT}; l->IASetIndexBuffer(&iv);
+    float clear[] = {0, 0, 0, 1}; l->ClearRenderTargetView(rtv, clear, 0, nullptr); l->IASetPrimitiveTopology(tessellation ? D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); D3D12_INDEX_BUFFER_VIEW iv = {ib->GetGPUVirtualAddress(), sizeof(original), DXGI_FORMAT_R32_UINT}; l->IASetIndexBuffer(&iv);
     if (slices) {
         D3D12_RECT left = {0, 0, 8, 16};
         l->RSSetScissorRects(1, &left);
         l->DrawIndexedInstanced(3, 1, 3, 0, 0);
         auto *offsets = dispatches.offsets.Get();
-        if (indirect_write) {
+        if (api == L"dx12-indirect") {
             transition(l.Get(), offsets, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             l->SetPipelineState(dispatches.pipeline.Get());
             auto gpu = dispatches.heap->GetGPUDescriptorHandleForHeapStart();
@@ -268,7 +305,20 @@ static Pixels dx11(HWND w, const fs::path &dir, DXGI_FORMAT secondary_format, st
     float clear[] = {0, 0, 0, 1}; c->ClearRenderTargetView(rtv.Get(), clear);
     if (mrt) c->ClearRenderTargetView(auxiliary.Get(), clear);
     c->VSSetShader(vs.Get(), nullptr, 0); c->PSSetShader(ps.Get(), nullptr, 0); c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST); c->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0);
-    if (early) check(swap->Present(0, 0));
+    if (api == L"dx11-patch") {
+        auto hs = read(dir / "hs.bin"), ds = read(dir / "ds.bin"), gs = read(dir / "gs.bin");
+        ComPtr<ID3D11HullShader> hull;
+        ComPtr<ID3D11DomainShader> domain;
+        ComPtr<ID3D11GeometryShader> geometry;
+        check(d->CreateHullShader(hs.data(), hs.size(), nullptr, &hull));
+        check(d->CreateDomainShader(ds.data(), ds.size(), nullptr, &domain));
+        check(d->CreateGeometryShader(gs.data(), gs.size(), nullptr, &geometry));
+        c->HSSetShader(hull.Get(), nullptr, 0);
+        c->DSSetShader(domain.Get(), nullptr, 0);
+        c->GSSetShader(geometry.Get(), nullptr, 0);
+        c->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    }
+    if (early || api == L"dx11-patch") check(swap->Present(0, 0));
     ComPtr<ID3D11ShaderResourceView> original_view;
     if (music) {
         D3D11_TEXTURE2D_DESC image = {};
@@ -514,19 +564,19 @@ float4 main(float2 uv:TEXCOORD0, out float4 o1:SV_Target1, out float4 o2:SV_Targ
         return 0;
     }
     const std::wstring_view api = argv[1];
-    const bool indirect = api == L"dx12-indirect";
-    const bool slices = indirect || api == L"dx12-slices";
-    const bool constants = slices || api == L"dx12-cb";
-    const bool d3d12 = constants || api == L"dx12" || api == L"dx12-warm" || api == L"dx12-early";
+    const bool indirect = api == L"dx12-indirect" || api == L"dx12-dispatch-indirect";
+    const bool slices = indirect || api == L"dx12-slices" || api == L"dx12-dispatch";
+    const bool constants = slices || api == L"dx12-cb" || api == L"dx12-cb-warm" || api == L"dx12-cb-indirect";
+    const bool d3d12 = constants || api == L"dx12-patch" || api == L"dx12" || api == L"dx12-warm" || api == L"dx12-early";
     DXGI_FORMAT secondary = DXGI_FORMAT_UNKNOWN;
     if (api == L"dx11-signal" || api == L"dx11-mrt") secondary = DXGI_FORMAT_R8G8B8A8_UNORM;
     else if (api == L"dx11-mrt-uint") secondary = DXGI_FORMAT_R8G8B8A8_UINT;
-    else if (!d3d12 && api != L"dx11" && api != L"dx11-early" && api != L"dx11-reload" && api != L"dx11-music" &&
+    else if (!d3d12 && api != L"dx11-patch" && api != L"dx11" && api != L"dx11-early" && api != L"dx11-reload" && api != L"dx11-music" &&
              api != L"dx11-sync" && api != L"dx11-cache" && api != L"dx11-collision" && api != L"dx11-collision-reload")
         throw std::runtime_error("API must be dx11 or dx12");
     if (wcscmp(argv[2], L"none") && !LoadLibraryExW(argv[2], nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) throw std::runtime_error("DLL load");
     HWND w = window();
-    Pixels p = d3d12 ? dx12(w, argv[3], constants, slices, indirect, api) : dx11(w, argv[3], secondary, api);
+    Pixels p = d3d12 ? dx12(w, argv[3], constants, slices, api) : dx11(w, argv[3], secondary, api);
     if (api == L"dx11-cache") {
         std::cout << "sync" << std::endl;
         std::cin.get();

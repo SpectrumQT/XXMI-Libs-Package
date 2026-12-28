@@ -1,4 +1,5 @@
 #include "SpirvPatch.h"
+#include "../../ShaderFingerprint/Features.h"
 #include "../ShaderPatch.h"
 #include "../ShaderControlFlow.h"
 #include "../DxbcAssembly.h"
@@ -2105,7 +2106,13 @@ SpirvPatchOutcome patch(std::span<const uint32_t> code, const char *stage, const
 		declarations.push_back({SpirvDeclarationKind::INI_PARAMS, 0});
 	std::ranges::sort(declarations, {}, [](const auto &d) { return SpirvPatchBinding(d); });
 
-	auto parsed = parse(code, entry, !strcmp(stage, "vs") ? EXECUTION_MODEL_VERTEX : EXECUTION_MODEL_FRAGMENT);
+	const auto &names = ShaderFingerprint::StageNames;
+	auto model = std::ranges::find(names, stage);
+	if (model == std::end(names)) {
+		*why = "unknown shader stage";
+		return SpirvPatchOutcome::FAILED;
+	}
+	auto parsed = parse(code, entry, uint32_t(model - names));
 	if (!parsed) {
 		*why = parsed.error();
 		return SpirvPatchOutcome::FAILED;

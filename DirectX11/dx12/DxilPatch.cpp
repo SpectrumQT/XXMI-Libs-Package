@@ -3594,8 +3594,13 @@ void DxilCompilePatchRules()
 				stages |= 1u << stage;
 		}
 	}
-	if (ShaderRecords::fixes)
-		stages |= (1u << DX12_STAGE_VS) | (1u << DX12_STAGE_PS);
+	const auto fixes = ShaderRecords::fixes.load();
+	for (unsigned stage = 0; stage < DX12_STAGE_COUNT; ++stage) {
+		const auto &names = ShaderFingerprint::StageNames;
+		auto name = std::ranges::find(names, dx12_stage_names[stage]);
+		if (name != std::end(names) && (fixes & (1u << (name - names))))
+			stages |= 1u << stage;
+	}
 	base_stages.store(stages);
 }
 

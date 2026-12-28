@@ -109,6 +109,15 @@ struct DxilVertexFetch {
 	std::optional<Masked> masked;
 };
 
+struct DxilStageInfo {
+	uint64_t execution = 0;
+	struct Uav {
+		UINT space, reg, dimension, component;
+		bool coherent, ordered;
+	};
+	std::vector<Uav> uavs;
+};
+
 struct Dx12DxilResources {
 	bool complete = true;
 	bool early_depth_stencil = false;
@@ -132,7 +141,7 @@ struct Dx12DxilResources {
 
 // Reads sizes and strides from the DXIL part of the container. PSV0 omits them.
 bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays = false,
-	DxilInputRows *output_rows = nullptr);
+	DxilInputRows *output_rows = nullptr, DxilStageInfo *stage = nullptr);
 
 struct DxilInstructionSink {
 	virtual void literal(uint64_t id, uint32_t bits) = 0;

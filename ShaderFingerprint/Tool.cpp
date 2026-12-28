@@ -2,6 +2,7 @@
 #include <map>
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -132,8 +133,10 @@ static std::string generate(Stage stage, std::span<const Example> examples)
 	if (!excluded)
 		std::cerr << "No same-stage exclusions. False positives are untested.\n";
 
-	std::string ini = std::format("[FingerprintOverrideFamily{}]\nmatch_mode = family\nmatch_fingerprint = {}\n",
-		stage == Stage::Vertex ? "VS" : "PS", token);
+	std::string name(StageNames[size_t(stage)]);
+	for (char &c : name)
+		c = char(std::toupper(c));
+	std::string ini = std::format("[FingerprintOverrideFamily{}]\nmatch_mode = family\nmatch_fingerprint = {}\n", name, token);
 	if (!fields.empty())
 		ini += "match_outputs = " + fields + "\n";
 	if (!resources.empty())
@@ -203,7 +206,9 @@ int wmain(int argc, wchar_t **argv) try
 		}
 	}
 	if (family) {
-		auto ini = generate(Stage::Vertex, examples) + generate(Stage::Pixel, examples);
+		std::string ini;
+		for (size_t i = 0; i < std::size(StageNames); ++i)
+			ini += generate(Stage(i), examples);
 		if (ini.empty())
 			throw std::runtime_error("missing supported inclusions");
 		std::ofstream output(argv[2], std::ios::out | std::ios::noreplace);

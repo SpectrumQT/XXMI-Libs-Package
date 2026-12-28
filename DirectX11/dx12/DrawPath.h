@@ -99,7 +99,20 @@ static inline bool Dx12DrawWanted(Dx12GraphicsCommandList *list)
 // it: the proxy then has nothing left to do.
 bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT instances, UINT start,
 		INT base_vertex, UINT start_instance);
-bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z);
+struct Dx12IndirectCommand {
+	const Dx12IndirectSignature &info;
+	ID3D12CommandSignature *signature;
+	UINT maximum;
+	ID3D12Resource *arguments;
+	UINT64 offset;
+	ID3D12Resource *count;
+	UINT64 count_offset;
+
+	void Issue(Dx12GraphicsCommandList *list, bool modified = false) const;
+	void Log(FILE *file) const;
+};
+
+bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z, const Dx12IndirectCommand *indirect = nullptr);
 // The draws and dispatches of the list that were not stopped for are counted
 // on it, and handed on here: before the engine is asked about one that is, and
 // when the list is closed

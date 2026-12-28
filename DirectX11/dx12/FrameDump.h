@@ -7,6 +7,7 @@ class Dx12GraphicsCommandList;
 class FrameCapture;
 struct DrawCallInfo;
 struct Dx12CaptureFence;
+struct Dx12IndirectCommand;
 
 struct Dx12SkinCapture {
 	UINT vertex_count, vertex_stride;
@@ -22,7 +23,7 @@ void Dx12DumpResource(FrameCapture &session, ID3D11Resource *resource, const std
 void Dx12RecordPass(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, bool targets_only,
 		const Dx12SkinCapture *skin = nullptr);
 void Dx12FrameDumpDraw(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline, DrawCallInfo &call,
-		const Dx12SkinCapture *skin = nullptr);
+		const Dx12SkinCapture *skin = nullptr, const Dx12IndirectCommand *indirect = nullptr);
 void Dx12FrameDumpOutputs(Dx12GraphicsCommandList *list, const Dx12PipelineInfo *pipeline);
 void Dx12CaptureSubmitted(ID3D12CommandQueue *queue, Dx12CaptureFence &capture);
 void Dx12FlushCapture(FrameCapture &session);

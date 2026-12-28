@@ -10,6 +10,7 @@
 #include "vkeys.h"
 #include "IniHandler.h"
 #include "desktop/Channel.h"
+#include "webui/Input.h"
 
 // Set a function pointer to the xinput get state call. By default, set it to
 // XInputGetState() in whichever xinput we are linked to (xinput9_1_0.dll). If
@@ -172,6 +173,8 @@ static SHORT GetPassKeyState(int vkey)
 
 	if (vkey_state_pass[vkey] != dispatch_pass) {
 		vkey_states[vkey] = GetAsyncKeyState(vkey);
+		if (vkey == VK_LBUTTON && vkey_states[vkey] < 0 && WebUI::OwnsLeftButton())
+			vkey_states[vkey] = 0;
 		vkey_state_pass[vkey] = dispatch_pass;
 	}
 

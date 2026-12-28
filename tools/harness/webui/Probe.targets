@@ -1,0 +1,8 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'DirectX11'">
+    <ClCompile Remove="webui\Host.cpp" Condition="'$(WebUIRealHost)' != 'true'" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)Probe.cpp">
+      <PreprocessorDefinitions Condition="'$(WebUIRealHost)' == 'true'">WEBUI_REAL_HOST;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemGroup>
+</Project>

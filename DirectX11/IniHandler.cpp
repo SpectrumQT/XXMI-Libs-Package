@@ -47,6 +47,7 @@
 #include "dx12/PipelineRegistry.h"
 #include "vk/VkDrawPath.h"
 #include "desktop/Channel.h"
+#include "webui/Config.h"
 #include <chrono>
 #include <mutex>
 #include <atomic>
@@ -100,6 +101,7 @@ static Section CommandListSections[] = {
 // list a section in both lists - put it above if it is a command list section,
 // and in this list if it is not:
 static Section RegularSections[] = {
+	{L"WebUI", true},
 	{L"TextureLayout", true},
 	{L"TexturePolicy", false},
 	{L"Material", true},
@@ -462,6 +464,7 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	std::pair<IniSections::iterator, bool> result = ini_sections.emplace(*section, IniSection{});
 
 	if (!result.second && !allow_duplicate_sections) {
+		WebUI::InvalidateDeclaration(*section);
 		IniWarningW(L"Duplicate section found\n - [%ls]\n", section->c_str());
 		section->clear();
 		return;
@@ -575,6 +578,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		if (first != wline->npos)
 			val = wline->substr(first);
 		else {
+			WebUI::InvalidateDeclaration(*section);
 			IniWarningW(L"No value found for: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
 			// Retain explicit empty settings for automatic material selection without overriding valid values.
 			if (!_wcsicmp(section->c_str(), L"Rendering"))
@@ -602,6 +606,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		// we will store it in the section vector structure for the
 		// profile parser to process.
 		if (warn_lines_without_equals) {
+			WebUI::InvalidateDeclaration(*section);
 			IniWarningW(L"Malformed line: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
 			return;
 		}
@@ -675,6 +680,7 @@ static void ParseIniStream(wistream *stream, const wstring *_ini_namespace, cons
 		if (wline[0] == L'[') {
 			if (preamble) {
 				preamble = false;
+				WebUI::NoteOwner(ini_namespace, ini_path);
 				// The namespace can only be renamed in the
 				// preamble, so the path override is final now:
 				if (ini_path != ini_namespace)
@@ -2567,6 +2573,7 @@ static void ParseCommandList(const wchar_t *id,
 		if (entry->ini_namespace == G->user_config && !G->user_config.empty())
 			continue;
 
+		WebUI::InvalidateDeclaration(id);
 		IniWarningW(L"Unrecognised entry: %ls\n - [%ls] @ [%ls]\n", raw_line->c_str(), id, entry->ini_namespace.c_str());
 	}
 
@@ -2708,6 +2715,7 @@ static void ParseConstantsSection()
 
 		CommandListVariable* var = RegisterGlobalVariable(name, &fval, flags);
 		if (!var) {
+			WebUI::InvalidateDeclaration(name);
 			IniWarningW(L"Redeclaration of %ls\n - [Constants] @ [%ls]\n", name.c_str(), ini_namespace->c_str());
 			continue;
 		}
@@ -6667,6 +6675,9 @@ void LoadConfigFile(bool parallel_shaders)
 
 	DesktopChannelBeginConfigLoad();
 	ParseIniFile(iniFile);
+	// Only the primary INI controls WebUI settings.
+	WebUI::BeginConfig(GetIniBool(L"System", L"enable_web_ui", true, nullptr),
+		GetIniInt(L"System", L"web_ui_idle_seconds", 30, nullptr));
 	InsertBuiltInIniSections();
 
 	// Unbuffered logging to remove need for fflush calls, and r/w access to make it easy
@@ -7153,6 +7164,10 @@ void LoadConfigFile(bool parallel_shaders)
 	// any failed and had their sections erased, but no longer matters.
 	ParseCustomShaderSections(parallel_shaders);
 	ParseExplicitCommandListSections();
+	for (auto it = ini_sections.lower_bound(L"WebUI"), end = prefix_upper_bound(ini_sections, L"WebUI"); it != end; ++it) {
+		IniSectionScope scope(*it);
+		WebUI::ParsePanel(it->first, it->second, ini_section_path(it->second));
+	}
 
 	ParseShaderOverrideSections();
 	std::vector<ShaderFingerprint::Selector> fingerprints;
@@ -7196,6 +7211,7 @@ void LoadConfigFile(bool parallel_shaders)
 	// Every command list is parsed now, so bind flags can be resolved
 	// through chains of custom resource references:
 	PropagateDeferredBindFlags();
+	WebUI::FinishConfig();
 	BuildTextureOverrideDrawMaps();
 
 	LogInfo("\n");

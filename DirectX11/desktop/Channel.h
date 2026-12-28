@@ -46,6 +46,7 @@ void DesktopChannelDetach(bool process_terminating);
 // Config load lifecycle, diagnostics, active mods/conflicts, and key bindings
 void DesktopChannelBeginConfigLoad();
 float DesktopValueBeforeTrial(CommandListVariable *var);
+bool DesktopTrialOwns(CommandListVariable *var);
 float DesktopPersistentValue(CommandListVariable *var);
 void DesktopChannelEndConfigLoad(uint32_t loaded_inis);
 void DesktopChannelSetParseFile(const wchar_t *ini_path);

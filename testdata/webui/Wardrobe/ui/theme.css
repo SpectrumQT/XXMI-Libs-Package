@@ -1,0 +1,39 @@
+:root {
+  color-scheme: dark;
+  --accent: #65e4ca;
+  font: 15px/1.4 "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: transparent; }
+main {
+  display: grid;
+  gap: 14px;
+  padding: 20px;
+  height: 100vh;
+  overflow: auto;
+  border: 1px solid #ffffff38;
+  border-radius: 16px;
+  background: rgb(16 25 41 / 94%);
+  color: #f6f8ff;
+}
+header, footer { display: flex; align-items: center; justify-content: space-between; }
+header { -webkit-app-region: drag; user-select: none; }
+header button { -webkit-app-region: no-drag; }
+h1 { font-size: 21px; margin: 0; }
+fieldset { display: grid; gap: 6px; border: 1px solid #ffffff38; }
+label:has(:checked), output { color: var(--accent); }
+input { accent-color: var(--accent); }
+input[type="range"] { width: 100%; margin: 0; }
+button {
+  border: 0;
+  border-radius: 8px;
+  padding: 9px 14px;
+  background: #304465;
+  color: inherit;
+  transition: background-color 120ms;
+}
+button:hover { background: #445f8f; }
+:disabled { opacity: 0.55; }
+@media (prefers-reduced-motion: reduce) {
+  button { transition: none; }
+}

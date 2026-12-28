@@ -26,6 +26,7 @@
 #include "../vk/VkDrawPath.h"
 #include "../vk/shim/VkShimBridge.h"
 #include "../desktop/Channel.h"
+#include "../webui/Runtime.h"
 
 // Frame actions are run for one swap chain at a time, the first one that
 // presents. Another only gets its turn when that one is gone.
@@ -70,6 +71,7 @@ void FramePresenterResized()
 void FramePresenterReleased(FramePresenter *presenter)
 {
 	if (presenting == presenter) {
+		presenter->window.retire();
 		FramePresenterResized();
 		CurrentTransition.deferred_commands.clear();
 		timeline = {};
@@ -81,6 +83,7 @@ void FramePresenterReleased(FramePresenter *presenter)
 void FramePresenterReplaced(FramePresenter *old, FramePresenter *replacement)
 {
 	if (presenting == old) {
+		old->window.retire();
 		FramePresenterResized();
 		presenting = replacement;
 	}
@@ -249,6 +252,7 @@ static bool frame_input_actions(HackerDevice *device)
 
 	CurrentTransition.UpdatePresets(device);
 	CurrentTransition.UpdateTransitions(device);
+	new_event |= WebUI::Frame(device, presenting->window, dx12_mods_disabled);
 	return new_event;
 }
 

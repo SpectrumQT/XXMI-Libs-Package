@@ -28,6 +28,8 @@ struct MouseRegion {
 
 struct PresentWindow {
 	HWND hwnd = nullptr;
+	struct IDXGISwapChain *swap_chain = nullptr;
+	void retire() const;
 	WheelDeltas take_wheel() const;
 	void publish(std::vector<MouseRegion> &regions) const;
 	void clear() const;

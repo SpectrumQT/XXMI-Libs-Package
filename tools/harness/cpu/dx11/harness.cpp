@@ -141,10 +141,17 @@ static FARPROC WINAPI user32_test_proc(HMODULE module, LPCSTR name)
 	return GetProcAddress(module, name);
 }
 static BOOL WINAPI my_GetCursorPos(POINT *p) { p->x = 200; p->y = 150; return TRUE; }
+enum class CursorState { Visible, Hidden, Confined };
+static std::atomic<CursorState> cursor_state{CursorState::Visible};
+static BOOL WINAPI my_GetClipCursor(RECT *clip)
+{
+	*clip = cursor_state == CursorState::Confined ? RECT{200, 150, 201, 151} : RECT{0, 0, 1920, 1080};
+	return TRUE;
+}
 static BOOL WINAPI my_GetCursorInfo(CURSORINFO *info)
 {
-	info->flags = CURSOR_SHOWING;
-	info->hCursor = NULL;
+	info->flags = cursor_state == CursorState::Hidden ? 0 : CURSOR_SHOWING;
+	info->hCursor = getenv("XH_VISIBLE") ? LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)) : nullptr;
 	info->ptScreenPos.x = 200;
 	info->ptScreenPos.y = 150;
 	return TRUE;
@@ -232,6 +239,7 @@ static void patch_imports(HMODULE module, bool clock, bool user32_test)
 		{ "GetTickCount64", my_GetTickCount64, true },
 		{ "GetCursorPos", my_GetCursorPos, true },
 		{ "GetCursorInfo", my_GetCursorInfo, true },
+		{ "GetClipCursor", my_GetClipCursor, true, true },
 		{ "GetAsyncKeyState", my_GetAsyncKeyState, false },
 		{ "GetForegroundWindow", my_GetForegroundWindow, false },
 		{ "GetProcAddress", user32_test ? user32_test_proc : nullptr, false },
@@ -1173,6 +1181,8 @@ static int check_contracts(ID3D11Device5 *device5, ID3D11DeviceContext4 *context
 
 static LRESULT CALLBACK window_proc(HWND w, UINT message, WPARAM wp, LPARAM lp)
 {
+	if (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST && getenv("XH_VISIBLE"))
+		return 0x188;
 	return DefWindowProcW(w, message, wp, lp);
 }
 
@@ -1421,12 +1431,48 @@ int main(int argc, char **argv)
 		CHECK(present(), "initial Present");
 		puts("Ready for input");
 		unsigned key, milliseconds;
-		while (scanf("%u %u", &key, &milliseconds) == 2) {
+		char line[4096];
+		while (fgets(line, sizeof(line), stdin)) {
+			if (!strncmp(line, "webui ", 6)) {
+				if (!strncmp(line + 6, "cursor ", 7)) {
+					if (!strcmp(line + 13, "hidden\n"))
+						cursor_state = CursorState::Hidden;
+					else if (!strcmp(line + 13, "confined\n"))
+						cursor_state = CursorState::Confined;
+					else if (!strcmp(line + 13, "visible\n"))
+						cursor_state = CursorState::Visible;
+					else
+						return 1;
+					continue;
+				}
+				UINT message, keys;
+				int x, y;
+				if (sscanf(line + 6, "pointer %u %d %d %u", &message, &x, &y, &keys) == 4) {
+					POINT p{x, y};
+					if (message == WM_MOUSEWHEEL)
+						ClientToScreen(window, &p);
+					auto result = SendMessageW(window, message, keys, MAKELPARAM(p.x, p.y));
+					printf("{\"passed\":%d}\n", result == 0x188);
+					continue;
+				}
+				auto query = reinterpret_cast<const char *(*)(const char *)>(GetProcAddress(lib, "WebUIProbe"));
+				if (!query)
+					return 1;
+				puts(query(line + 6));
+				continue;
+			}
+			if (sscanf(line, "%u %u", &key, &milliseconds) != 2)
+				break;
 			if (key >= std::size(key_down))
 				return 1;
 			std::fill(std::begin(key_down), std::end(key_down), false);
 			key_down[key] = key != 0;
 			virtual_us += uint64_t(milliseconds) * 1000;
+			MSG message;
+			while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+				TranslateMessage(&message);
+				DispatchMessageW(&message);
+			}
 			CHECK(present(), "input Present");
 			puts("Presented input");
 		}

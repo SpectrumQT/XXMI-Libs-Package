@@ -1,0 +1,25 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <WebViewSdk>$(SolutionDir)build\WebView2</WebViewSdk>
+    <WebViewVersion>1.0.4443.33</WebViewVersion>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <Link>
+      <AdditionalLibraryDirectories>$(WebViewSdk)\build\native\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+  </ItemDefinitionGroup>
+  <Target Name="RestoreWebView2" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'"
+          Inputs="$(MSBuildThisFileFullPath)"
+          Outputs="$(WebViewSdk)\$(WebViewVersion).stamp;$(WebViewSdk)\build\native\include\WebView2.h;$(WebViewSdk)\build\native\x64\WebView2LoaderStatic.lib;$(WebViewSdk)\LICENSE.txt;$(WebViewSdk)\NOTICE.txt">
+    <DownloadFile SourceUrl="https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$(WebViewVersion)/microsoft.web.webview2.$(WebViewVersion).nupkg"
+                  DestinationFolder="$(WebViewSdk)" DestinationFileName="$(WebViewVersion).zip" Retries="2" />
+    <GetFileHash Files="$(WebViewSdk)\$(WebViewVersion).zip" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="WebViewHash" />
+    </GetFileHash>
+    <Error Condition="'$(WebViewHash)' != 'A570CB0767DB31C525040C4F889AA32CEDBD71FF92D5FC2E0E98B85F9530D44B'"
+           Text="Unexpected Microsoft.Web.WebView2 SDK checksum" />
+    <Unzip SourceFiles="$(WebViewSdk)\$(WebViewVersion).zip" DestinationFolder="$(WebViewSdk)" />
+    <Touch Files="$(WebViewSdk)\build\native\include\WebView2.h;$(WebViewSdk)\build\native\x64\WebView2LoaderStatic.lib;$(WebViewSdk)\LICENSE.txt;$(WebViewSdk)\NOTICE.txt" />
+    <Touch Files="$(WebViewSdk)\$(WebViewVersion).stamp" AlwaysCreate="true" />
+  </Target>
+</Project>

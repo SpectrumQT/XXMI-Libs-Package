@@ -52,6 +52,10 @@ The first build requires internet access and takes longer while vcpkg downloads 
 
 Dependencies are installed locally in `vcpkg-installed/`, while the vcpkg checkout is stored in `.tools/vcpkg/`.
 
+The DirectX11 project restores the pinned Microsoft.Web.WebView2 SDK from NuGet into `build/WebView2/`. [WebView2.targets](../tools/msbuild/WebView2.targets) checks the archive's SHA-256 digest before extraction. This step is independent of vcpkg. The x64 loader is linked statically. The DLL embeds the package's `LICENSE.txt` and `NOTICE.txt` as the `WEBVIEW2_LICENSE` and `WEBVIEW2_NOTICE` RCDATA resources. Keep both notices with the loader when redistributing it.
+
+The SDK does not install a browser. The optional [web menus](webview2-mod-ui-preview-v1.md) require the Evergreen WebView2 Runtime on the game computer. Building the DLL and running the [engine harness](../tools/harness/webui/README.md) do not require the runtime.
+
 Subsequent builds check the dependency state and skip restoration when the pinned inputs and installed libraries are already up to date.
 
 ## Command-Line Build

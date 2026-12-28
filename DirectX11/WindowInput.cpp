@@ -7,6 +7,7 @@
 #include "desktop/DesktopOverlay.h"
 #include "log.h"
 #include "cursor.h"
+#include "webui/Input.h"
 
 using namespace DesktopProtocol;
 
@@ -36,6 +37,48 @@ std::atomic<uint32_t> hook_generation;
 
 struct WindowInput : MouseCapture {
 	const PresentWindow *owner = nullptr;
+	std::shared_ptr<WebUI::Document> web;
+	std::vector<WebUI::Pointer> pointers;
+	RECT bounds{};
+	bool hover = false;
+	bool web_down = false;
+	bool web_held = false;
+
+	bool interactive() const
+	{
+		return web && web->ready && !web->revoked && !IsRectEmpty(&bounds);
+	}
+
+	bool web_contains(POINT point) const
+	{
+		return interactive() && PtInRect(&bounds, point);
+	}
+
+	void cancel()
+	{
+		if (web)
+			web->revoked = true;
+		hover = web_down = false;
+		pointers.clear();
+	}
+
+	void send(UINT msg, WPARAM wp, POINT p, bool movable = false)
+	{
+		UINT keys = LOWORD(wp) & (MK_SHIFT | MK_CONTROL);
+		if (web_down)
+			keys |= MK_LBUTTON;
+		WebUI::Pointer event{msg, keys, msg == WM_MOUSEWHEEL ? GET_WHEEL_DELTA_WPARAM(wp) : 0, p, movable};
+		if (msg == WM_MOUSEMOVE && !pointers.empty() && pointers.back().message == msg &&
+				pointers.back().keys == keys && pointers.back().movable == movable) {
+			pointers.back() = event;
+			return;
+		}
+		if (pointers.size() == 512 || (pointers.empty() && !PostThreadMessageW(web->thread.load(), WM_NULL, 0, 0))) {
+			cancel();
+			return;
+		}
+		pointers.push_back(event);
+	}
 
 	void detach()
 	{
@@ -67,6 +110,15 @@ void release_mouse(HWND hwnd)
 	}
 }
 
+bool cursor_movable()
+{
+	CURSORINFO cursor{sizeof(cursor)};
+	RECT clip;
+	return CursorBypass_GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING) &&
+		!CursorIsHidden(cursor.hCursor) && GetClipCursor(&clip) &&
+		clip.right - clip.left > 1 && clip.bottom - clip.top > 1;
+}
+
 // Legacy and raw streams can arrive in either order, or independently.
 bool raw_mouse(HWND hwnd, LPARAM lp)
 {
@@ -92,22 +144,51 @@ bool raw_mouse(HWND hwnd, LPARAM lp)
 	if (it == windows.end())
 		return false;
 	auto &input = it->second;
-	if (!mouse.usButtonFlags && !input.move && !input.raw_drag.buttons)
+	if (!mouse.usButtonFlags && !input.move && !input.web && !input.raw_drag.buttons)
 		return false;
 	DWORD pos = GetMessagePos();
 	POINT point = {GET_X_LPARAM(pos), GET_Y_LPARAM(pos)};
 	MapWindowPoints(nullptr, hwnd, &point, 1);
 	RECT client = {};
 	CursorBypass_GetClientRect(hwnd, &client);
-	return input.raw(mouse, point, client, no_legacy);
+	bool web = input.web_contains(point) && cursor_movable();
+	if (web && (no_legacy || (mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP)) &&
+			(mouse.usButtonFlags & ~(RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_WHEEL)))) {
+		input.cancel();
+		web = false;
+	}
+	return input.raw(mouse, point, client, no_legacy, web);
 }
 
 bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
 {
+	if (msg == WM_KILLFOCUS && wp && IsChild(hwnd, HWND(wp))) {
+		DWORD process = 0;
+		DWORD thread = GetWindowThreadProcessId(HWND(wp), &process);
+		std::lock_guard lock(input_lock);
+		auto it = windows.find(hwnd);
+		if (it != windows.end() && it->second.interactive() &&
+				(thread == it->second.web->thread || (process && process == it->second.web->browser))) {
+			// A composition control can focus its hidden child while processing a click.
+			PostMessageW(hwnd, WM_NULL, wp, LPARAM(it->second.web->generation));
+			result = 0;
+			return true;
+		}
+	}
+	if (msg == WM_NULL && lp && wp && GetFocus() == HWND(wp) && IsChild(hwnd, HWND(wp))) {
+		std::unique_lock lock(input_lock);
+		auto it = windows.find(hwnd);
+		if (it != windows.end() && it->second.web && it->second.web->generation == uint64_t(lp)) {
+			lock.unlock();
+			SetFocus(hwnd);
+		}
+	}
 	if (msg == WM_KILLFOCUS || (msg == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE)
 			|| (msg == WM_ACTIVATEAPP && !wp) || msg == WM_NCDESTROY) {
 		{
 			std::lock_guard lock(input_lock);
+			if (auto it = windows.find(hwnd); it != windows.end())
+				it->second.cancel();
 			if (msg == WM_NCDESTROY) {
 				windows.erase(hwnd);
 				if (desktop_window == hwnd) {
@@ -121,7 +202,14 @@ bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
 		release_mouse(hwnd);
 		return false;
 	}
-	if (msg == WM_CAPTURECHANGED) {
+	if (msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) {
+		{
+			std::lock_guard lock(input_lock);
+			if (auto it = windows.find(hwnd); it != windows.end() && it->second.web_down)
+				it->second.cancel();
+		}
+		if (msg == WM_CANCELMODE)
+			release_mouse(hwnd);
 		if (mod_capture == hwnd)
 			mod_capture = nullptr;
 		if ((HWND)lp && (HWND)lp != hwnd) {
@@ -129,6 +217,21 @@ bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
 			if (auto it = windows.find(hwnd); it != windows.end()) {
 				it->second.drag = {};
 				it->second.raw_drag = {};
+			}
+		}
+	}
+	if (msg == WM_SIZE || msg == WM_DPICHANGED || msg == WM_MOUSELEAVE) {
+		std::lock_guard lock(input_lock);
+		if (auto it = windows.find(hwnd); it != windows.end() && it->second.web) {
+			auto &input = it->second;
+			if (input.hover && !input.web_down && input.interactive()) {
+				input.send(WM_MOUSELEAVE, 0, {});
+				input.hover = false;
+			}
+			if (msg != WM_MOUSELEAVE) {
+				input.bounds = {};
+				if (input.web_down || (msg == WM_SIZE && wp == SIZE_MINIMIZED))
+					input.cancel();
 			}
 		}
 	}
@@ -158,15 +261,40 @@ bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
 	// After losing capture another window may have received the release.
 	if (mod_capture != hwnd)
 		input.drag.buttons &= pressed;
+	bool over_panel = input.web_contains(point);
+	bool movable = (over_panel || input.web_down) && cursor_movable();
+	bool inside = over_panel && movable;
+	bool web_press = inside && button == BUTTON_LEFT && down;
+	bool web_release = input.web_down && button == BUTTON_LEFT && !down;
+	bool web_move = msg == WM_MOUSEMOVE && (input.web_down || (inside && !pressed && !input.drag.buttons));
+	bool web_wheel = inside && msg == WM_MOUSEWHEEL;
+	if (input.interactive()) {
+		if (web_press || web_release || web_move || web_wheel) {
+			if (!input.hover) {
+				TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd};
+				TrackMouseEvent(&track);
+				input.hover = true;
+			}
+			if (web_press || web_release)
+				input.web_down = web_press;
+			input.send(msg, wp, point, movable);
+		}
+		if (input.hover && !inside && !input.web_down) {
+			input.send(WM_MOUSELEAVE, 0, {});
+			input.hover = false;
+		}
+	}
 	bool consume = false;
 	if (button_message) {
 		unsigned i = button - BUTTON_LEFT;
 		UINT mask = MouseCapture::masks[i];
+		if (button == BUTTON_LEFT)
+			input.web_held = web_press;
 		if (down) {
 			if (!input.drag.buttons && (pressed & ~mask))
 				input.drag = { pressed & ~mask, false };
-			input.drag.press(mask, input.move && input.hit(MouseRegion::MOVE, point, client));
-			consume = input.hit(MouseCapture::buttons[i], point, client) != nullptr;
+			input.drag.press(mask, web_press || (input.move && input.hit(MouseRegion::MOVE, point, client)));
+			consume = web_press || input.hit(MouseCapture::buttons[i], point, client) != nullptr;
 		} else {
 			input.drag.buttons &= ~mask;
 			consume = (input.held & mask) != 0;
@@ -176,12 +304,14 @@ bool mod_input(HWND hwnd, UINT msg, WPARAM &wp, LPARAM lp, LRESULT &result)
 		else
 			input.held &= ~mask;
 	} else if (msg == WM_MOUSEMOVE) {
-		if (input.drag.buttons)
+		if (web_move)
+			consume = true;
+		else if (input.drag.buttons)
 			consume = input.drag.captured;
 		else if (input.move && !pressed && CursorBypass_GetClientRect(hwnd, &client))
 			consume = input.hit(MouseRegion::MOVE, point, client) != nullptr;
 	} else if (msg == WM_MOUSEWHEEL) {
-		consume = input.wheel(point, client, GET_WHEEL_DELTA_WPARAM(wp));
+		consume = web_wheel || input.wheel(point, client, GET_WHEEL_DELTA_WPARAM(wp));
 	}
 	if (mod_capture != hwnd)
 		input.held &= pressed;
@@ -262,7 +392,11 @@ static WindowInput *hook_window(HWND window)
 		if (previous != current)
 			SetPropW(window, PROP_ORIGINAL, (HANDLE)previous);
 	}
-	return &windows.try_emplace(window).first->second;
+	auto &input = windows.try_emplace(window).first->second;
+	for (unsigned i = 0; i < ARRAYSIZE(MouseCapture::buttons); ++i)
+		if (GetAsyncKeyState(MouseCapture::buttons[i]) < 0)
+			input.raw_drag.press(MouseCapture::masks[i], false);
+	return &input;
 }
 
 static void try_unhook(HWND hwnd)
@@ -279,7 +413,7 @@ static void try_unhook(HWND hwnd)
 	}
 	const auto &input = it->second;
 	// Raw motion has no held-button mask to recover a game drag when a region reopens.
-	if (valid && (input.owner || input.held || input.raw_held || input.raw_drag.buttons ||
+	if (valid && (input.web || input.owner || input.held || input.raw_held || input.raw_drag.buttons ||
 			(input.drag.buttons && input.drag.captured)))
 		return;
 	windows.erase(it);
@@ -296,6 +430,57 @@ static void try_unhook(HWND hwnd)
 HWND InputWindow()
 {
 	return desktop_window.load();
+}
+
+bool WebUI::Attach(const std::shared_ptr<Document> &document)
+{
+	for (auto &device : RegisteredRawDevices())
+		if (device.usUsagePage == 1 && device.usUsage == 2 && (device.dwFlags & RIDEV_NOLEGACY) == RIDEV_NOLEGACY)
+			return false;
+	std::lock_guard lock(input_lock);
+	auto input = hook_window(document->window);
+	if (!input || (input->web && !input->web->revoked))
+		return false;
+	input->cancel();
+	input->bounds = {};
+	input->web = document;
+	return true;
+}
+
+void WebUI::Detach(const Document &document)
+{
+	std::lock_guard lock(input_lock);
+	auto it = windows.find(document.window);
+	if (it != windows.end() && it->second.web.get() == &document) {
+		it->second.cancel();
+		it->second.web.reset();
+		try_unhook(document.window);
+	}
+}
+
+void WebUI::SetBounds(const Document &document, RECT rect)
+{
+	std::lock_guard lock(input_lock);
+	auto it = windows.find(document.window);
+	if (it != windows.end() && it->second.web.get() == &document)
+		it->second.bounds = rect;
+}
+
+void WebUI::TakePointers(const Document &document, std::vector<Pointer> &events)
+{
+	events.clear();
+	std::lock_guard lock(input_lock);
+	auto it = windows.find(document.window);
+	if (it != windows.end() && it->second.web.get() == &document)
+		events.swap(it->second.pointers);
+}
+
+bool WebUI::OwnsLeftButton()
+{
+	std::lock_guard lock(input_lock);
+	return std::ranges::any_of(windows, [](const auto &entry) {
+		return entry.second.web_held && (entry.second.held & MK_LBUTTON);
+	});
 }
 
 std::unique_lock<std::mutex> HookDesktopInputWindow(HWND window)
@@ -347,6 +532,15 @@ void PresentWindow::clear() const
 	if (it->second.owner == this)
 		it->second.detach();
 	try_unhook(hwnd);
+}
+
+void PresentWindow::retire() const
+{
+	clear();
+	std::lock_guard lock(input_lock);
+	auto it = windows.find(hwnd);
+	if (it != windows.end() && it->second.web && it->second.web->presenter == reinterpret_cast<uintptr_t>(this))
+		it->second.cancel();
 }
 
 void PresentWindow::publish(std::vector<MouseRegion> &next) const

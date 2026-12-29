@@ -80,6 +80,22 @@ The DLL filters window messages and foreground raw mouse input. It counts vertic
 
 Raw packets cannot be filtered in parts. A captured click or release also blocks movement in the same packet, even outside a `MOVE` region. If the game needs a button or wheel event, it receives the entire packet. Games that recenter the cursor, poll devices directly or read input through another window may still respond.
 
+## `store_async`
+
+Reads a buffer using the same variable, resource and 32-bit value index as [`store`](#store).
+
+```ini
+[Constants]
+global $power = 0
+
+[Present]
+store_async = $power, ResourceState, 2
+```
+
+A CPU cache hit updates the variable immediately. On the native DX11 immediate context, each command can queue up to four GPU copies. Call it repeatedly to collect the newest completed result. An unfinished read leaves the variable unchanged, including on the first call. A full queue skips the next copy. Changing the buffer, index or output variable discards pending results for the old target. A dynamic pool destination reserves a slot only when a value is ready. Changing the pool key discards earlier results even if both keys would use the same slot. Reloading clears the queue.
+
+DX12, Vulkan and deferred contexts use the synchronous `store` path and may wait for the GPU. Use this command for sampled state. Short transitions can occur entirely between samples.
+
 ## `store`
 
 Reads a 32-bit floating-point value from a GPU resource and stores it in an INI runtime variable or a [pool variable](../pools/variables.md).

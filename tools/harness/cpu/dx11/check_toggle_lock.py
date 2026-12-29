@@ -21,13 +21,15 @@ EVENT_TOGGLE_LOCK_BLOCKED = 3
 
 
 @contextmanager
-def process(args, directory):
-    with subprocess.Popen(args, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace") as proc:
+def process(args, directory, *, stderr_only=False):
+    with subprocess.Popen(args, cwd=directory, stdin=subprocess.PIPE,
+                          stdout=subprocess.DEVNULL if stderr_only else subprocess.PIPE,
+                          stderr=subprocess.PIPE if stderr_only else subprocess.STDOUT,
+                          text=True, encoding="utf-8", errors="replace") as proc:
         lines = Queue()
 
         def read_lines():
-            for line in proc.stdout:
+            for line in (proc.stderr if stderr_only else proc.stdout):
                 lines.put(line.rstrip())
 
         Thread(target=read_lines, daemon=True).start()

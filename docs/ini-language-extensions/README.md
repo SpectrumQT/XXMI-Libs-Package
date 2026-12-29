@@ -10,6 +10,7 @@
 * [Resources](resources/README.md) — resource metadata, buffer region and slot range support
 * [Materials](materials/README.md) — draw-scoped textures, cutout, emission and [DX11 shader compatibility](../unified-shader.md)
 * [Sampler States](resources/sampler-states.md) — sampler state resources and `ps-s0` style sampler slot bindings
+* [Sound Effects](sound-effects.md) — MP3 and WAV playback from commands and conditions
 * [Video Textures](resources/video-textures.md) — video files played into texture resources
 * [Filters](filters/README.md) — reusable resource-matching criteria, currently focused on dHash-based texture identification and filtering
 * [Pools](pools/README.md) — indexed storage for resources and variables

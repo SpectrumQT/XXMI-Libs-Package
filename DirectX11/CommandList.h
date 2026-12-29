@@ -71,12 +71,12 @@ struct CommandListFrame {
 	// max_copies_per_frame when not 0: each picture frame generation
 	// presents is a frame of its own for those
 	unsigned limit_frame = 0;
+	bool replay = false, first_picture = false;
 };
 
 // How [Present] runs when the game's frame and the pictures presented for it
-// are apart (dx12/PresentPass.cpp). The boundary pass, at the end of the
-// game's frame, runs only the commands that change nothing but variables, ini
-// params and references (CommandListCommand::frame_state). The presentation
+// are apart (dx12/PresentPass.cpp). The boundary pass runs frame state
+// commands and sound events that need no picture resources. The presentation
 // pass, for each picture, runs everything.
 enum class CommandListPass : uint8_t {
 	NORMAL,
@@ -208,9 +208,8 @@ public:
 	wchar_t bound_shader_type = L'\0';
 	unsigned bound_first_slot = 0;
 	unsigned bound_slot_count = 0;
-	// Set by the optimiser for a command whose own run() changes nothing
-	// but variables, ini params, pool slots and references between custom
-	// resources, and reads no contents of resources. The commands of
+	// Commands eligible for the frame boundary must not read GPU contents.
+	// Sound events emitted there are suppressed on replay. The commands of
 	// command lists it calls into are judged one by one.
 	bool frame_state = false;
 
@@ -2780,6 +2779,11 @@ public:
 
 class StoreCommand : public CommandListCommand {
 public:
+	explicit StoreCommand(bool asynchronous);
+	~StoreCommand() override;
+	struct Readback;
+	unique_ptr<Readback> async;
+
 	ResourceCopyTarget src;
 	CommandListVariable* var = nullptr;
 	ResourceCopyTarget pool_var;

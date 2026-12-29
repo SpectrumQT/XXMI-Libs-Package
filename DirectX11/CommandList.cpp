@@ -7,6 +7,8 @@
 
 #include "CommandList.h"
 #include "CommandSimd.h"
+#include "ModAudio.h"
+#include <mutex>
 #include "desktop/Channel.h"
 #include "desktop/Commands.h"
 #include "webui/Config.h"
@@ -1114,8 +1116,132 @@ static void note_frame_state_commands(CommandList *list);
 static void classify_present_readbacks();
 static void analyse_shim_custom_shaders();
 
+enum class ExpressionInputs { Globals, Draw, GraphicsCondition };
+static bool expression_is_stateless(CommandListEvaluatable *evaluatable, ExpressionInputs inputs = ExpressionInputs::Globals);
+
+namespace ModAudio {
+static std::unordered_map<wstring, unsigned> names;
+struct Condition {
+	unsigned index;
+	CommandListExpression expression;
+};
+static std::vector<Condition> conditions;
+
+struct Modulation {
+	CommandListExpression volume, rate;
+
+	Levels evaluate(HackerDevice *device)
+	{
+		return {volume.evaluatable ? volume.evaluate(nullptr, device) : 1,
+				rate.evaluatable ? rate.evaluate(nullptr, device) : 1};
+	}
+};
+static std::vector<std::shared_ptr<Modulation>> modulations;
+
+void ResetCommands()
+{
+	names.clear();
+	conditions.clear();
+	modulations.clear();
+}
+
+bool RegisterSound(const wstring &name, unsigned index, const wstring &condition, const wstring &ini_namespace,
+		const wstring &volume, const wstring &rate)
+{
+	auto parse = [&](CommandListExpression &expression, const wstring &input) {
+		return input.empty() || (expression.parse(&input, &ini_namespace, nullptr) &&
+				expression_is_stateless(expression.evaluatable.get()));
+	};
+	std::shared_ptr<Modulation> modulation;
+	if (!volume.empty() || !rate.empty()) {
+		modulation = std::make_shared<Modulation>();
+		if (!parse(modulation->volume, volume) || !parse(modulation->rate, rate))
+			return false;
+	}
+	if (!condition.empty()) {
+		CommandListExpression expression;
+		if (!parse(expression, condition))
+			return false;
+		conditions.push_back({index, std::move(expression)});
+	}
+	modulations.push_back(std::move(modulation));
+	auto id = name;
+	std::transform(id.begin(), id.end(), id.begin(), ::towlower);
+	names.emplace(std::move(id), index);
+	return true;
+}
+
+void Frame(HackerDevice *device)
+{
+	if (names.empty() || dx12_mods_disabled || !G->gConfigInitialized || G->gReloadConfigPending || !BeginFrame())
+		return;
+	for (auto &[index, expression] : conditions) {
+		float result = expression.evaluate(nullptr, device);
+		if (!std::isfinite(result))
+			continue;
+		bool value = result != 0;
+		if (ConditionFired(index, value))
+			UpdateCondition(index, value, modulations[index] ? modulations[index]->evaluate(device) : Levels{});
+	}
+	for (auto index : ActiveModulations())
+		UpdateLevels(index, modulations[index]->evaluate(device));
+}
+
+class SoundCommand final : public CommandListCommand {
+public:
+	enum class Action { Play, Stop, Trigger };
+	Command command;
+	Action action;
+	std::unique_ptr<CommandListExpression> argument, rate;
+	std::shared_ptr<Modulation> modulation;
+
+	explicit SoundCommand(unsigned index) : command(index), modulation(modulations[index]) { leaves_bindings_alone = true; }
+
+	bool optimise(HackerDevice *device) override
+	{
+		bool changed = argument && argument->optimise(device);
+		return (rate && rate->optimise(device)) || changed;
+	}
+
+	void run(CommandListState *state) override
+	{
+		if (dx12_mods_disabled)
+			return;
+		if (state->frame && state->frame->replay &&
+				(!state->frame->first_picture || !presentation_owned_depth))
+			return;
+		float value = argument ? argument->evaluate(state) : 1;
+		if (!std::isfinite(value))
+			return;
+		if (action == Action::Stop) {
+			if (!argument)
+				command.stop();
+			else if (value >= 0 && double(value) < UINT32_MAX)
+				command.stop(unsigned(value));
+			return;
+		}
+		auto levels = modulation ? modulation->evaluate(state->mHackerDevice) : Levels{};
+		unsigned frame = state->frame ? state->frame->number : G->frame_no.load(std::memory_order_relaxed);
+		if (action == Action::Trigger)
+			command.trigger(value != 0, state->call_info != nullptr, frame, levels);
+		else
+			command.play(value, state->call_info != nullptr, frame, rate ? rate->evaluate(state) : 1, levels);
+	}
+};
+}
+
 void optimise_command_lists(HackerDevice *device)
 {
+	for (auto &condition : ModAudio::conditions)
+		condition.expression.optimise(device);
+	for (auto &modulation : ModAudio::modulations) {
+		if (!modulation)
+			continue;
+		if (modulation->volume.evaluatable)
+			modulation->volume.optimise(device);
+		if (modulation->rate.evaluatable)
+			modulation->rate.optimise(device);
+	}
 	bool making_progress;
 	bool ignore_cto_pre, ignore_cto_post;
 	size_t i;
@@ -1902,13 +2028,12 @@ bool ParseStoreCommand(const wchar_t* section,
 	CommandList* pre_command_list, CommandList* post_command_list,
 	const wstring* ini_namespace)
 {
-	auto operation = std::make_unique<StoreCommand>();
-
-	CommandArgumentReader args(L"store", *val, section, ini_namespace, pre_command_list->scope);
+	auto operation = std::make_unique<StoreCommand>(!wcscmp(key, L"store_async"));
+	CommandArgumentReader args(key, *val, section, ini_namespace, pre_command_list->scope);
 
 	wstring dst_var_token;
 
-	if (!args.PeekToken(&dst_var_token, CommandArgumentReader::PeekMode::Argument))
+	if (!args.PeekToken(&dst_var_token, CommandArgumentReader::PeekMode::Argument) || dst_var_token.empty())
 		return args.Fail();
 
 	// TODO C++20: if (dst_var_token.ends_with(L']') && dst_var_token.starts_with(L"$pool")) 
@@ -1998,6 +2123,38 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 		CommandList *pre_command_list, CommandList *post_command_list,
 		const wstring *ini_namespace)
 {
+	if (!wcscmp(key, L"play_sound") || !wcscmp(key, L"stop_sound") || !wcscmp(key, L"trigger_sound")) {
+		using Action = ModAudio::SoundCommand::Action;
+		auto *list = explicit_command_list ? explicit_command_list : pre_command_list;
+		CommandArgumentReader args(key, *val, section, ini_namespace, list->scope);
+		wstring name, qualified;
+		if (!args.GetToken(&name, CommandArgumentReader::PeekMode::Argument))
+			return args.Fail();
+		auto &sounds = ModAudio::names;
+		auto it = sounds.end();
+		if (get_namespaced_section_name_lower(&name, ini_namespace, &qualified))
+			it = sounds.find(qualified);
+		if (it == sounds.end())
+			it = sounds.find(name);
+		if (it == sounds.end())
+			return false;
+		auto sound = std::make_unique<ModAudio::SoundCommand>(it->second);
+		sound->action = !wcscmp(key, L"stop_sound") ? Action::Stop :
+				!wcscmp(key, L"trigger_sound") ? Action::Trigger : Action::Play;
+		if (sound->action == Action::Trigger || !args.Finished()) {
+			if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetExpression(&sound->argument))
+				return args.Fail();
+		}
+		if (sound->action == Action::Play && !args.Finished()) {
+			if (!args.ConsumeSeparator(SeparatorMode::Comma) || !args.GetExpression(&sound->rate))
+				return args.Fail();
+		}
+		if (!args.Finished())
+			return args.Fail();
+		if (!sound->command.enabled())
+			return true;
+		return AddCommandToList(sound.release(), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
+	}
 	if (!wcscmp(key, L"capture_mouse")) {
 		CommandArgumentReader args(key, *val, section, ini_namespace, pre_command_list->scope);
 		wstring name;
@@ -2091,7 +2248,7 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 			return AddCommandToList(new Draw3DMigotoOverlayCommand(section), explicit_command_list, pre_command_list, NULL, NULL, section, key, val);
 	}
 
-	if (!wcscmp(key, L"store")) {
+	if (!wcscmp(key, L"store") || !wcscmp(key, L"store_async")) {
 		return ParseStoreCommand(section, key, val, explicit_command_list, pre_command_list, post_command_list, ini_namespace);
 	}
 
@@ -2477,8 +2634,6 @@ static bool note_checked_slot(CheckTextureOverrideCommand *check, CommandListChe
 	}
 }
 
-enum class ExpressionInputs { Globals, Draw, GraphicsCondition };
-static bool expression_is_stateless(CommandListEvaluatable *evaluatable, ExpressionInputs inputs = ExpressionInputs::Globals);
 static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value, bool dx12_graphics = false);
 static const std::shared_ptr<CommandListEvaluatable>& guard_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable, bool nonzero);
 
@@ -2990,10 +3145,126 @@ void DrawCommand::run(CommandListState *state)
 	}
 }
 
+static bool is_shim_device(ID3D11Device *device);
+
+struct StoreCommand::Readback {
+	struct Slot {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+		UINT capacity = 0;
+	};
+	struct Target {
+		CustomResourcePool *pool = nullptr;
+		uint32_t key = 0;
+		bool operator==(const Target &) const = default;
+	};
+	std::mutex mutex;
+	std::atomic<bool> invalidated{false};
+	std::array<Slot, 4> slots;
+	unsigned head = 0, count = 0, discard = 0;
+	ID3D11Device *device = nullptr;
+	Microsoft::WRL::ComPtr<ID3D11Resource> source;
+	UINT64 offset = 0;
+	Target destination;
+
+	void invalidate()
+	{
+		std::unique_lock lock(mutex, std::try_to_lock);
+		if (lock) {
+			discard = count;
+			source.Reset();
+		} else {
+			invalidated = true;
+		}
+	}
+
+	bool poll(CommandListState *state, ID3D11Resource *resource, Target output,
+			UINT copy_offset, UINT copy_size, UINT value_offset, float &value);
+};
+
+StoreCommand::StoreCommand(bool asynchronous)
+{
+	if (asynchronous)
+		async = std::make_unique<Readback>();
+}
+
+StoreCommand::~StoreCommand() = default;
+
+bool StoreCommand::Readback::poll(CommandListState *state, ID3D11Resource *resource, Target output,
+		UINT copy_offset, UINT copy_size, UINT value_offset, float &value)
+{
+	// One parsed command can run on different devices. Never stall a draw behind another context.
+	std::unique_lock lock(mutex, std::try_to_lock);
+	if (!lock) {
+		invalidated = true;
+		return false;
+	}
+	auto *context = state->mOrigContext1;
+	if (device != state->mOrigDevice1) {
+		slots = {};
+		head = count = discard = 0;
+		device = state->mOrigDevice1;
+	}
+	if (invalidated.exchange(false) || source.Get() != resource || offset != copy_offset + value_offset || destination != output) {
+		// Keep obsolete copies in flight so changing offsets cannot grow the queue.
+		discard = count;
+		source = resource;
+		offset = copy_offset + value_offset;
+		destination = output;
+	}
+
+	bool ready = false;
+	while (count) {
+		auto *buffer = slots[head].buffer.Get();
+		D3D11_MAPPED_SUBRESOURCE mapped{};
+		HRESULT hr = context->Map(buffer, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+		if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+			break;
+		if (SUCCEEDED(hr)) {
+			if (!discard) {
+				memcpy(&value, static_cast<const uint8_t*>(mapped.pData) + value_offset, sizeof(value));
+				ready = true;
+			}
+			context->Unmap(buffer, 0);
+		}
+		if (discard)
+			--discard;
+		head = (head + 1) % slots.size();
+		--count;
+	}
+	if (count == slots.size())
+		return ready;
+	auto &slot = slots[(head + count) % slots.size()];
+	if (slot.capacity < copy_size) {
+		D3D11_BUFFER_DESC desc{};
+		desc.ByteWidth = copy_size;
+		desc.Usage = D3D11_USAGE_STAGING;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+		LockResourceCreationMode();
+		HRESULT hr = device->CreateBuffer(&desc, nullptr, &buffer);
+		UnlockResourceCreationMode();
+		if (FAILED(hr))
+			return ready;
+		slot.buffer = std::move(buffer);
+		slot.capacity = copy_size;
+	}
+	D3D11_BOX box{copy_offset, 0, 0, copy_offset + copy_size, 1, 1};
+	context->CopySubresourceRegion(slot.buffer.Get(), 0, 0, 0, 0, resource, 0, &box);
+	++count;
+	return ready;
+}
+
 void StoreCommand::run(CommandListState* state)
 {
 	HackerContext* hacker_context = state->mHackerContext;
 	ID3D11DeviceContext* orig_context = state->mOrigContext1;
+	if (async && state->frame && state->frame->replay &&
+			(!state->frame->first_picture || !presentation_owned_depth))
+		return;
+	auto *queue = async && !state->shim && !is_shim_device(state->mOrigDevice1) &&
+			orig_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? async.get() : nullptr;
+	if (async && !queue)
+		async->invalidate();
 
 	Microsoft::WRL::ComPtr<ID3D11View> src_view;
 	Microsoft::WRL::ComPtr<ID3D11Resource> src_resource;
@@ -3003,14 +3274,25 @@ void StoreCommand::run(CommandListState* state)
 
 	if (!src_resource)
 	{
+		if (queue)
+			queue->invalidate();
 		LogInfo("StoreCommand: Failed to acquire source resource\n");
 		return;
 	}
 
+	D3D11_RESOURCE_DIMENSION dimension;
+	src_resource->GetType(&dimension);
+	float index = offset_expression->evaluate(state);
+	if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER || !(index >= 0 && double(index) <= UINT_MAX)) {
+		if (queue)
+			queue->invalidate();
+		SetOutputValue(state, 0);
+		return;
+	}
 	D3D11_BUFFER_DESC src_desc = {};
 	static_cast<ID3D11Buffer*>(src_resource.Get())->GetDesc(&src_desc);
 
-	const UINT value_index = (UINT)offset_expression->evaluate(state);
+	const UINT value_index = static_cast<UINT>(index);
 	const UINT value_size = sizeof(float);
 
 	// StoreCommand historically treats the source as a flat sequence of 4-byte values.
@@ -3022,6 +3304,8 @@ void StoreCommand::run(CommandListState* state)
 	// Prefer reading requested value from the CPU-side cache whenever it is available.
 	if (TryReadValueFromCache(src_resource.Get(), value_byte_offset, value))
 	{
+		if (queue)
+			queue->invalidate();
 		SetOutputValue(state, value);
 		return;
 	}
@@ -3031,16 +3315,30 @@ void StoreCommand::run(CommandListState* state)
 	UINT value_offset = 0;
 
 	// Calculate the GPU copy region required to retrieve the value.
-	if (!CalculateCopyRegion(src_desc, value_size, value_byte_offset, &copy_offset, &copy_size, &value_offset))
+	if (!CalculateCopyRegion(src_desc, value_size, value_byte_offset, &copy_offset, &copy_size, &value_offset) ||
+			copy_offset > src_desc.ByteWidth || copy_size > src_desc.ByteWidth - copy_offset)
 	{
+		if (queue)
+			queue->invalidate();
 		SetOutputValue(state, 0.0f);
 		return;
 	}
 
-	// Make sure the complete source copy region is inside the buffer.
-	if (copy_offset > src_desc.ByteWidth || copy_size > src_desc.ByteWidth - copy_offset)
-	{
-		SetOutputValue(state, 0.0f);
+	if (queue) {
+		// Resolving a pool variable for assignment can evict a different key before a result exists.
+		Readback::Target target;
+		if (pool_var.pool_dynamic_index_expression) {
+			target.pool = pool_var.custom_resource_pool->ResolvePool();
+			target.key = std::bit_cast<uint32_t>(pool_var.pool_dynamic_index_expression->evaluate(state));
+		}
+		if (!queue->poll(state, src_resource.Get(), target, UINT(copy_offset), UINT(copy_size), value_offset, value))
+			return;
+		if (!target.pool) {
+			SetOutputValue(state, value);
+		} else if (auto *output = target.pool->GetVariable(std::bit_cast<float>(target.key), false, false, true)) {
+			LogVariableWrite(&output->fval);
+			output->fval = value;
+		}
 		return;
 	}
 
@@ -3189,6 +3487,8 @@ bool StoreCommand::TryReadValueFromCache(ID3D11Resource* resource, UINT64 byte_o
 void StoreCommand::SetOutputValue(CommandListState* state, float value)
 {
 	CommandListVariable* dst_var = var ? var : pool_var.GetPoolVariable(state, true);
+	if (!dst_var)
+		return;
 	LogVariableWrite(&dst_var->fval);
 	dst_var->fval = value;
 }
@@ -18543,6 +18843,9 @@ static bool is_frame_state_expression(const CommandListEvaluatable *node)
 // post lists of a section, and those it calls into are judged on their own
 static bool command_is_frame_state(CommandListCommand *command)
 {
+	if (auto sound = dynamic_cast<ModAudio::SoundCommand *>(command))
+		return (!sound->argument || is_frame_state_expression(sound->argument->evaluatable.get())) &&
+				(!sound->rate || is_frame_state_expression(sound->rate->evaluatable.get()));
 	if (auto capture = dynamic_cast<CaptureMouseCommand *>(command))
 		return capture->output != nullptr;
 	if (auto branch = dynamic_cast<IfCommand *>(command))
@@ -18705,6 +19008,16 @@ static void classify_present_readbacks()
 					track(pool->dst.pool_dynamic_index_expression->evaluatable.get(), pool);
 			} else if (auto *branch = dynamic_cast<IfCommand*>(cmd.get()))
 				track(branch->expression.evaluatable.get(), branch);
+			else if (auto *sound = dynamic_cast<ModAudio::SoundCommand*>(cmd.get())) {
+				if (sound->argument)
+					track(sound->argument->evaluatable.get(), sound);
+				if (sound->rate)
+					track(sound->rate->evaluatable.get(), sound);
+				if (sound->modulation && sound->action != ModAudio::SoundCommand::Action::Stop) {
+					track(sound->modulation->volume.evaluatable.get(), sound);
+					track(sound->modulation->rate.evaluatable.get(), sound);
+				}
+			}
 		}
 	}
 

@@ -1,4 +1,4 @@
-"""Check reuse of complete compute passes and their input dependencies."""
+"""Check reuse of complete and partial compute passes and their input dependencies."""
 import configparser
 import re
 import shutil
@@ -41,12 +41,21 @@ def check(root, case, expected_values, expected_calls, shader=None):
     calls = sum(map(int, re.findall(r"injected draw calls (\d+)", log)))
     if calls != expected_calls:
         sys.exit(f"{label}: expected {expected_calls} dispatches, got {calls}")
+    if case == "shape-keys":
+        # Both animations share one snapshot buffer before the input is replaced.
+        animation = re.search(r"\] frame 6: (.*?)\] frame 12: ", log, re.S)
+        if not animation:
+            sys.exit(f"{label}: missing animation frames")
+        allocations = re.findall(r"D3D12: creating a resource for a mod \(driver\) \(x(\d+)\)", animation[1])
+        if sum(map(int, allocations)) > 1:
+            sys.exit(f"{label}: allocated another snapshot buffer after the weight changed")
     print(f"{label}: OK")
 
 
 with tempfile.TemporaryDirectory(dir=here / "bin") as folder:
+    # Five full runs plus two pairs of a full run to save the prefix and a tail-only run.
     check(Path(folder), "shape-keys",
-          dict(reused=2.5, changed=3, replaced=5, overwritten=1, restored=1, rebound=5), 10)
+          dict(reused=2.5, animated=2, changed=3, updated=2.5, replaced=5, overwritten=1, restored=1, rebound=5), 16)
 with tempfile.TemporaryDirectory(dir=here / "bin") as folder:
     check(Path(folder), "compute-reuse", dict(first=2.5, external=4, scaled=5.5, swapped=8.5), 4)
 with tempfile.TemporaryDirectory(dir=here / "bin") as folder:

@@ -235,11 +235,15 @@ void clear_command_list_profiling()
 	profiling_generation++;
 }
 
+static bool profiling_command_lists()
+{
+	return Profiling::mode == Profiling::Mode::SUMMARY || Profiling::mode == Profiling::Mode::TOP_COMMAND_LISTS;
+}
+
 static inline void profile_command_list_start(CommandList *command_list, CommandListState *state,
 		command_list_profiling_state *profiling_state)
 {
-	if ((Profiling::mode != Profiling::Mode::SUMMARY)
-	 && (Profiling::mode != Profiling::Mode::TOP_COMMAND_LISTS))
+	if (!profiling_command_lists())
 		return;
 
 	if (command_list->profiling_generation != profiling_generation) {
@@ -261,8 +265,7 @@ static inline void profile_command_list_end(CommandList *command_list, CommandLi
 {
 	LARGE_INTEGER list_end_time, duration;
 
-	if ((Profiling::mode != Profiling::Mode::SUMMARY)
-	 && (Profiling::mode != Profiling::Mode::TOP_COMMAND_LISTS))
+	if (!profiling_command_lists())
 		return;
 
 	QueryPerformanceCounter(&list_end_time);
@@ -3514,8 +3517,16 @@ struct Dx12ComputeCache {
 	};
 	struct Parameter {
 		ParamOverride *assignment;
-		bool initial;
+		UINT preceding_dispatches;
 		UINT last = 0;
+	};
+	struct Prefix {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+		CommandList resume;
+		UINT dispatches = 0;
+		UINT previous_candidate = 0;
+		bool reused = false;
+		UINT64 source, source_version;
 	};
 
 	ResourceCopyOperation *reset = nullptr;
@@ -3525,10 +3536,12 @@ struct Dx12ComputeCache {
 	std::vector<UINT> rows;
 	std::vector<DirectX::XMFLOAT4> previous;
 	CommandList replay;
+	std::unique_ptr<Prefix> prefix;
 	UINT dispatches = 0;
 	UINT64 output_id = 0, output_version = 0;
 
 	static std::unique_ptr<Dx12ComputeCache> Match(CommandList &list, const ShimShader &shader);
+	void RunAndSavePrefix(CommandList &list, CommandListState *state, UINT count, D3D11_BUFFER_DESC desc);
 	void Run(CommandList &list, CommandListState *state, const ShimShader &shader);
 };
 
@@ -4100,7 +4113,7 @@ std::unique_ptr<Dx12ComputeCache> Dx12ComputeCache::Match(CommandList &list, con
 		if (auto param = dynamic_cast<ParamOverride*>(command.get())) {
 			if (!compute_expression(param->expression.evaluatable.get()))
 				return nullptr;
-			plan->parameters.push_back({ param, !plan->dispatches });
+			plan->parameters.push_back({ param, plan->dispatches });
 		} else if (auto batch = dynamic_cast<ShaderResourceBindBatch*>(command.get())) {
 			for (auto &op : batch->operations)
 				if (!input(op.get()))
@@ -4154,7 +4167,8 @@ std::unique_ptr<Dx12ComputeCache> Dx12ComputeCache::Match(CommandList &list, con
 	return plan;
 }
 
-static const ShimBuffer *compute_buffer(ResourceCopyOperation *copy, UINT stride, size_t writes = 0)
+static ShimBuffer *compute_buffer(ResourceCopyOperation *copy, UINT stride, size_t writes = 0,
+		const Dx12ComputeCache::Prefix *prefix = nullptr)
 {
 	auto input = copy->src.StaticCustomResource();
 	if (input->override_type == CustomResourceType::VIDEO || input->is_null || !input->resource || !is_shim_device(input->device)
@@ -4174,14 +4188,72 @@ static const ShimBuffer *compute_buffer(ResourceCopyOperation *copy, UINT stride
 	auto dst = static_cast<ShimBuffer*>(copy->cached_resource);
 	if (dst->mDesc.StructureByteStride != stride)
 		return nullptr;
+	if (prefix && prefix->dispatches) {
+		auto saved = static_cast<ShimBuffer*>(prefix->buffer.Get());
+		if (prefix->source != src->id || prefix->source_version != src->r.version || ShimNotReady(&src->r)
+		    || Dx12ShimSubmissionDiscarded(saved->copied.fence))
+			return nullptr;
+		if (dst->HasCopyOf(saved, writes - prefix->dispatches))
+			return dst;
+	}
 	return dst->HasCopyOf(src, writes) ? dst : nullptr;
+}
+
+void Dx12ComputeCache::RunAndSavePrefix(CommandList &list, CommandListState *state, UINT count, D3D11_BUFFER_DESC desc)
+{
+	if (!prefix)
+		prefix = std::make_unique<Prefix>();
+	auto buffer = static_cast<ShimBuffer*>(prefix->buffer.Get());
+	if (!buffer || buffer->mDesc.ByteWidth != desc.ByteWidth) {
+		if (FAILED(ShimCreateBuffer(&desc, nullptr, prefix->buffer.ReleaseAndGetAddressOf(), false))) {
+			_RunCommandList(&list, state);
+			return;
+		}
+		buffer = static_cast<ShimBuffer*>(prefix->buffer.Get());
+	}
+
+	// Replay every binding and assignment: a later dispatch can still use an
+	// SRV or parameter set before the split.
+	CommandList first, rest;
+	first.ini_section = rest.ini_section = prefix->resume.ini_section = list.ini_section;
+	prefix->resume.commands.clear();
+	UINT seen = 0;
+	for (const auto &command : list.commands) {
+		if (seen < count) {
+			first.commands.push_back(command);
+			if (dynamic_cast<DrawCommand*>(command.get())) {
+				++seen;
+				continue;
+			}
+			if (command.get() == reset)
+				continue;
+		} else {
+			rest.commands.push_back(command);
+		}
+		prefix->resume.commands.push_back(command);
+	}
+	const UINT64 before = state->shim->mRecordedDispatches;
+	_RunCommandList(&first, state);
+	auto output = compute_buffer(reset, desc.StructureByteStride, count);
+	if (output && output->copied.fence == Dx12ShimPendingFence() && state->shim->mRecordedDispatches - before == count
+	    && output->mDesc.ByteWidth == desc.ByteWidth && !state->update_params) {
+		ShimContext::CopyBuffer(buffer, 0, output, 0, UINT64_MAX);
+		if (buffer->HasCopyOf(output)) {
+			prefix->source = output->copied.source;
+			prefix->source_version = output->copied.source_version;
+			prefix->dispatches = count;
+			prefix->reused = false;
+		}
+	}
+	_RunCommandList(&rest, state);
 }
 
 void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const ShimShader &shader)
 {
 	auto *context = state->shim;
 	const auto &cs = context->mState->stages[DX12_STAGE_CS];
-	auto output = compute_buffer(reset, shader.uav_buffer[reset->dst.slot], dispatches);
+	const UINT stride = shader.uav_buffer[reset->dst.slot];
+	auto output = compute_buffer(reset, stride, dispatches, prefix.get());
 	bool hit = output && output->id == output_id && output->r.version == output_version;
 	output_id = 0;
 	if (ShimShaderOf(cs.shader) != &shader || (!rows.empty() && (G->IniParamsReg >= SHIM_SRV_SLOTS
@@ -4208,9 +4280,11 @@ void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const Shi
 		input.id = buffer->id;
 		input.version = buffer->r.version;
 	}
+	UINT unchanged = dispatches;
 	for (auto &param : parameters) {
 		UINT value = std::bit_cast<UINT>(param.assignment->expression.evaluate(state));
-		hit &= value == param.last;
+		if (value != param.last)
+			unchanged = min(unchanged, param.preceding_dispatches);
 		param.last = value;
 	}
 	for (size_t i = 0; i < rows.size(); i++) {
@@ -4222,7 +4296,7 @@ void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const Shi
 		// The first dispatch cannot see incoming components overwritten
 		// by the list. Their expressions are compared separately above.
 		for (auto &param : parameters)
-			if (param.initial && param.assignment->param_idx == rows[i])
+			if (!param.preceding_dispatches && param.assignment->param_idx == rows[i])
 				value.*param.assignment->param_component = 0;
 		hit &= !memcmp(&value, &previous[i], sizeof(value));
 		previous[i] = value;
@@ -4240,17 +4314,46 @@ void Dx12ComputeCache::Run(CommandList &list, CommandListState *state, const Shi
 		}
 		return true;
 	};
-	if (hit && inputs_valid(false)) {
+	hit = hit && inputs_valid(false);
+	auto bind_output = [&] {
 		auto *view = static_cast<ID3D11UnorderedAccessView*>(reset->cached_view);
 		context->SetComputeUavs(reset->dst.slot, 1, &view);
+	};
+	if (hit && unchanged == dispatches) {
+		bind_output();
 		_RunCommandList(&replay, state);
 		CommandListFlushState(state);
 	} else {
 		const UINT64 before = context->mRecordedDispatches;
-		_RunCommandList(&list, state);
-		if (context->mRecordedDispatches - before != dispatches || state->update_params)
+		UINT skipped = 0;
+		// The profiler retains command list addresses until the end of its collection interval.
+		UINT candidate = hit && state->present && !profiling_command_lists() ? unchanged : 0;
+		if (prefix && prefix->dispatches && candidate >= prefix->dispatches) {
+			auto saved = static_cast<ShimBuffer*>(prefix->buffer.Get());
+			ShimContext::CopyBuffer(output, 0, saved, 0, UINT64_MAX);
+			if (output->HasCopyOf(saved)) {
+				bind_output();
+				skipped = prefix->dispatches;
+				prefix->reused = true;
+				_RunCommandList(&prefix->resume, state);
+			}
+		}
+		if (!skipped) {
+			if (prefix) {
+				// After an unused snapshot, wait for two changes sharing a stable prefix.
+				const UINT previous = std::exchange(prefix->previous_candidate, candidate);
+				if (!prefix->reused)
+					candidate = min(candidate, previous);
+				prefix->dispatches = 0;
+			}
+			if (candidate)
+				RunAndSavePrefix(list, state, candidate, output->mDesc);
+			else
+				_RunCommandList(&list, state);
+		}
+		if (context->mRecordedDispatches - before != dispatches - skipped || state->update_params)
 			return;
-		output = compute_buffer(reset, shader.uav_buffer[reset->dst.slot], dispatches);
+		output = compute_buffer(reset, stride, dispatches, prefix.get());
 		if (!output || output->copied.fence != Dx12ShimPendingFence() || !inputs_valid(true))
 			return;
 	}

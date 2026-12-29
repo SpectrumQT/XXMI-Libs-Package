@@ -2177,6 +2177,54 @@ bool CheckTextureOverrideCommand::RecallMatches(CommandListState *state, Texture
 	return true;
 }
 
+static bool can_infer_skin_blend(const CommandListState *state)
+{
+	if (state->post || !state->call_info || state->call_info->skip || G->skin_blend_by_texcoord.empty())
+		return false;
+	const auto type = state->call_info->type;
+	if (type == DrawCall::Draw)
+		return !state->mHackerContext->IsDx12ShimContext() && !state->call_info->FirstVertex;
+	return state->checked_texcoord && (type == DrawCall::DrawIndexed || type == DrawCall::DrawIndexedInstanced);
+}
+
+static const SkinBlendOverride *skin_blend_override(const CommandListState *state)
+{
+	auto *context = state->mOrigContext1;
+	const bool skinning = state->call_info->type == DrawCall::Draw;
+	uint32_t uv = state->checked_texcoord;
+	if (skinning) {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+		context->IAGetVertexBuffers(1, 1, &buffer, nullptr, nullptr);
+		if (!buffer)
+			return nullptr;
+		uv = GetResourceHash(buffer.Get());
+	}
+	const auto found = G->skin_blend_by_texcoord.find(uv);
+	if (found == G->skin_blend_by_texcoord.end() || !found->second.blend)
+		return nullptr;
+
+	const auto &match = found->second;
+	if (state->mHackerContext->IsDx12ShimContext()) {
+		if (!Dx12MatchesSkinOutput(match.output, match.blend))
+			return nullptr;
+	} else {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+		if (skinning)
+			context->SOGetTargets(1, &buffer);
+		else
+			context->IAGetVertexBuffers(0, 1, &buffer, nullptr, nullptr);
+		if (!buffer || GetResourceHash(buffer.Get()) != match.output)
+			return nullptr;
+	}
+	return &match;
+}
+
+static void match_skin_blend(CommandListState *state, TextureOverrideMatches &matches)
+{
+	if (const auto *match = skin_blend_override(state); match && !match->palette_only)
+		find_texture_override_for_hash(match->blend, &matches, state->call_info);
+}
+
 void CheckTextureOverrideCommand::run(CommandListState *state)
 {
 	Profiling::Spike::Scope override_timing(Profiling::Spike::OVERRIDE_CHECK);
@@ -2188,19 +2236,19 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	TextureOverrideMatches matches;
 	std::optional<ResourceCopyTarget> resolved;
 	auto *checked = &target;
-	if (state->shim && state->call_info && !state->post && target.type == ResourceCopyTargetType::VERTEX_BUFFER &&
-	    !target.slot_expression && !target.slot)
-		Dx12CheckSkinPosition();
-	const bool skin_vertex = target.type == ResourceCopyTargetType::VERTEX_BUFFER
-		&& dx12_shim && state->mOrigContext1 == dx12_shim->shim_context && Dx12InSkinDispatch();
-	if (skin_vertex && target.slot_expression && target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE) {
+	const bool vertex = target.type == ResourceCopyTargetType::VERTEX_BUFFER;
+	if (vertex && target.slot_expression && target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE) {
 		checked = &resolved.emplace();
 		checked->type = target.type;
 		checked->slot = target.ResolveSlot(state);
 		if (checked->slot == UINT_MAX)
 			return;
 	}
-	Dx12NativeSkinWeightCheck native_weights(skin_vertex && !checked->slot_expression ? checked->slot : UINT_MAX);
+	const UINT vertex_slot = vertex && !checked->slot_expression ? checked->slot : UINT_MAX;
+	if (state->shim && state->call_info && !state->post && vertex_slot == 0)
+		Dx12CheckSkinPosition();
+	const bool skin_vertex = vertex && dx12_shim && state->mOrigContext1 == dx12_shim->shim_context && Dx12InSkinDispatch();
+	Dx12NativeSkinWeightCheck native_weights(skin_vertex ? vertex_slot : UINT_MAX);
 
 	// This command usually sits in both the pre and post command lists of
 	// whatever runs it, which makes every draw call look up the same
@@ -2210,7 +2258,9 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	// call all being the same) cannot differ later in the same draw call
 	// unless something touched the binding in between, so only look it up
 	// the first time:
-	bool memoise = static_slot && !state->binding_scope && !native_weights.Active() &&
+	// A previous vb2 miss can become a match after checking vb1 without rebinding vb2.
+	const bool infer_blend = vertex_slot == 2 && can_infer_skin_blend(state);
+	const bool memoise = static_slot && !infer_blend && !state->binding_scope && !native_weights.Active() &&
 		(!state->pixel_slots || srv_stage_index < 0 || target.ResolveSlot(state) == target.slot);
 
 	if (!memoise || !RecallMatches(state, TextureCheckSlot(target), &matches)) {
@@ -2238,7 +2288,10 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 				view->Release();
 			}
 		} else {
-			checked->FindTextureOverrides(state, NULL, &matches);
+			bool bound = false;
+			checked->FindTextureOverrides(state, &bound, &matches);
+			if (infer_blend && bound && matches.empty())
+				match_skin_blend(state, matches);
 		}
 
 		// Before running the matches, see RecallMatches():
@@ -2303,6 +2356,8 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 	bool saved_post;
 
 	auto *checked_target = checked ? checked : &target;
+	if (checked_target->type == ResourceCopyTargetType::VERTEX_BUFFER && checked_target->slot == 1 && !checked_target->slot_expression)
+		state->checked_texcoord = matches.size() == 1 ? matches[0]->desktop_hash.value_or(0) : 0;
 	std::optional<ResourceCopyTarget> physical;
 	if (state->binding_scope && !checked_target->slot_expression &&
 			(checked_target->type == ResourceCopyTargetType::SHADER_RESOURCE ||
@@ -14434,11 +14489,27 @@ float ResourceCopyTarget::GetResourceId(CommandListState* state)
 {
 	ResolvedResourceRead resolved(*this, state);
 
+	// The skinning ABI maps the compute palette (cs-t2) to vs-t0. Native
+	// stream output may only have the vertex palette. Alias identity, not data.
+	if (!resolved->info.resource && type == ResourceCopyTargetType::SHADER_RESOURCE &&
+	    shader_type == L'c' && slot == 2 && !slot_expression && !G->skin_blend_by_texcoord.empty() &&
+	    state->call_info && state->call_info->type == DrawCall::Draw && !state->call_info->FirstVertex &&
+	    state->this_target && state->this_target->type == ResourceCopyTargetType::VERTEX_BUFFER &&
+	    state->this_target->slot == 2 && !state->mHackerContext->IsDx12ShimContext() && state->texture_override) {
+		const auto *match = skin_blend_override(state);
+		if (match && state->texture_override->desktop_hash == match->blend) {
+			ResourceCopyTarget palette;
+			palette.type = ResourceCopyTargetType::SHADER_RESOURCE;
+			palette.shader_type = L'v';
+			return palette.GetResourceId(state);
+		}
+	}
 	if (!resolved->info.resource)
 		return 0.0f;
 
 	// Stream output and vertex bindings can wrap the same game range with different sizes.
-	if (state->shim && !ShimNative() && ShimResourceOf(resolved->info.resource)->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+	if (state->mHackerContext->IsDx12ShimContext() && !ShimNative() &&
+	    ShimResourceOf(resolved->info.resource)->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
 		const auto &identity = static_cast<ShimBuffer*>(resolved->info.resource)->game_identity;
 		if (identity.serial)
 			return EncodeFloat30(crc32c_hw(0, &identity, sizeof(identity)));
@@ -19774,7 +19845,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 	// Material remapping and native skin weights can change which binding a check reads.
 	size_t first_check = 0;
 	if (!G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
-			&& !state->pixel_slots && !state->binding_scope && (!shim || !Dx12InSkinDispatch()))
+			&& !state->pixel_slots && !state->binding_scope && (!shim || !Dx12InSkinDispatch()) && !can_infer_skin_blend(state))
 		first_check = context->CountCachedTextureMisses(checks, state->call_info);
 	if (first_check == checks.size())
 		return;
@@ -19828,14 +19899,16 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		TextureOverrideMatches matches;
 
-		if (base == fetch.first_slot && (!none_noted || matched || check.repeated) && command->RecallMatches(state, check.slot, &matches)) {
+		const bool infer_blend = fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && command->target.slot == 2 && can_infer_skin_blend(state);
+		const bool memoise = base == fetch.first_slot && !infer_blend;
+		if (memoise && (!none_noted || matched || check.repeated) && command->RecallMatches(state, check.slot, &matches)) {
 			if (!matches.empty())
 				run_matches(command, matches);
 			continue;
 		}
 
 		COMMAND_LIST_LOG(state, "%S\n", command->ini_line.c_str());
-		if (use_game_bindings && game_binding_known_miss(context, fetch.type, fetch.srv_stage_index, fetch.first_slot + (b - fetch.first_binding))) {
+		if (use_game_bindings && !infer_blend && game_binding_known_miss(context, fetch.type, fetch.srv_stage_index, fetch.first_slot + (b - fetch.first_binding))) {
 			context->NoteCheckTextureOverrideResult(check.slot, state->call_info, matches);
 			continue;
 		}
@@ -19895,13 +19968,15 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 
 		if (resource) {
 			command->target.MatchTextureOverrides(state, ResourceCopyInfo(resource, nullptr, stride, offset, format), &matches);
+			if (infer_blend && matches.empty())
+				match_skin_blend(state, matches);
 			if (fetch.type == ResourceCopyTargetType::SHADER_RESOURCE) {
 				NoteTextureOverrideViewResource(bindings.views[b], resource);
 				resource->Release();
 			}
 		}
 
-		if (base == fetch.first_slot)
+		if (memoise)
 			context->NoteCheckTextureOverrideResult(check.slot, state->call_info, matches);
 		if (!matches.empty())
 			run_matches(command, matches);

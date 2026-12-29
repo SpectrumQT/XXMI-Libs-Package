@@ -574,6 +574,86 @@ post $result = $result * 10 + vs-t127->size / 4
         assert "$result = 113313" in settings.read_text().splitlines(), "F10 kept the old resource binding"
 
 
+def check_stream_output_identity(directory):
+    (directory / "scene.txt").write_text("""object Plain
+vb2 87654321 36
+so0 12345678 36
+object Skinned
+vb1 23456789 36
+vb2 87654322 36
+so0 12345678 36
+""")
+    (directory / "positions.buf").write_bytes(bytes(40 * 40))
+    (directory / "d3dx.ini").write_text("""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+[Rendering]
+extended_rendering = 1
+[ResourcePosition]
+type = Buffer
+stride = 40
+filename = positions.buf
+[ResourceResult]
+type = RWByteAddressBuffer
+stride = 40
+filename = positions.buf
+[ResourceSaved]
+[ResourceUV]
+type = Buffer
+stride = 20
+filename = positions.buf
+[ResourceWeights]
+type = Buffer
+stride = 32
+filename = positions.buf
+[TextureOverrideOutput]
+hash = 12345678
+override_byte_stride = 40
+override_vertex_count = 40
+[TextureOverrideUV]
+hash = 23456789
+vb1 = ResourceUV
+[ShaderRegexStreamOutput]
+shader_model = vs_5_0
+if DRAW_TYPE == 1 && VERTEX_COUNT == 36
+    vs-t0 = ref ps-t0
+    checktextureoverride = vb2
+endif
+[TextureOverrideWeights]
+hash = 87654321
+if @so0 && @vs-t0 && !@cs-t2
+    so0 = null
+    draw = 12, 0
+endif
+[TextureOverrideSkinned]
+hash = 87654322
+if DRAW_TYPE == 1
+    ResourceResult = copy ResourcePosition
+    if FRAME_NUMBER > 0
+        ResourceSaved = ref ResourcePosition
+    endif
+    vb0 = ref ResourcePosition
+    vb0 = ref ResourceResult unless_null
+    vb2 = ResourceWeights
+    if @so0 && @vs-t0 && @cs-t2 == @vs-t0
+        so0 = null
+        draw = 40, 0
+    endif
+else
+    vb1 = ResourceUV
+    vb2 = ResourceWeights
+    checktextureoverride = ib
+endif
+""")
+    subprocess.run([directory / "harness.exe", "warp", "check", "scene=scene.txt", "frames=2", "warmup=0",
+                    "scenery=0", "passes=1", "materials=1", "ui=0", "text=0-1"],
+                   cwd=directory, check=True, timeout=60)
+    draws = [line.split()[1] for line in (directory / "trace.txt").read_text().splitlines()
+             if line.lstrip().startswith("Draw ")]
+    assert "12" in draws, "an unbound cs-t2 must have zero identity outside a skin override"
+    assert "40" in draws, "the shape-key result must retain the stream-output palette identity"
+
+
 def check_resource_cache_reload(directory):
     settings = directory / "d3dx_user.ini"
     settings.write_text("[Constants]\n$result = 0\n")
@@ -712,6 +792,7 @@ if __name__ == "__main__":
         check_command_dependencies(directory)
         check_command_paths(directory)
         check_reference_bindings(directory)
+        check_stream_output_identity(directory)
         check_resource_cache_reload(directory)
         check_locked_user_config(directory)
     print("F10 cursor, window position, custom shader and persistent settings checks passed")

@@ -9,7 +9,7 @@ rm -rf run/Mods/skin run/ShaderCache/* run/d3d11_log.txt run/dx12_report.txt
 python make_mod.py run/Mods/skin $1 || exit 1
 if [ "$1" = 8 ]; then
 	grep -v "CheckTextureOverride = ib\|CheckTextureOverride = vb1" ../dx12/case/Mods/harness.ini > run/Mods/harness.ini
-elif [ "$1" = 57 ] || [ "$1" = 87 ]; then
+elif [[ $1 == 57 || $1 == 87 || $1 == 89 || $1 == 90 || $1 == 91 ]]; then
 	rm -f run/Mods/harness.ini
 else
 	cp ../dx12/case/Mods/harness.ini run/Mods/harness.ini

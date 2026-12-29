@@ -292,6 +292,7 @@ struct Object {
 	std::string name;
 	std::vector<Mesh> meshes;
 	std::vector<Hashed> vb[3], textures, cbs;
+	Hashed output;
 	std::vector<std::vector<int>> keys;
 	ID3D11Buffer *pool;
 	bool made;
@@ -381,6 +382,7 @@ static bool load_scene(const char *path)
 			if (!strcmp(word, "vb0")) objects.back().vb[0].push_back(h);
 			else if (!strcmp(word, "vb1")) objects.back().vb[1].push_back(h);
 			else if (!strcmp(word, "vb2") || !strcmp(word, "vb3")) objects.back().vb[2].push_back(h);
+			else if (!strcmp(word, "so0")) objects.back().output = h;
 			else if (!strcmp(word, "tex")) objects.back().textures.push_back(h);
 			else if (!strcmp(word, "cb")) objects.back().cbs.push_back(h);
 		}
@@ -485,6 +487,9 @@ static void make_object(Object &o)
 			// old size would not fill)
 			h.buffer = h.count ? forged_empty_buffer(h.hash, 1000 * strides[slot], D3D11_BIND_VERTEX_BUFFER) :
 				forged_buffer(h.hash, 1000 * strides[slot], D3D11_BIND_VERTEX_BUFFER);
+	if (o.output.hash)
+		o.output.buffer = forged_empty_buffer(o.output.hash, o.output.count * strides[0],
+			D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_SHADER_RESOURCE);
 	for (Hashed &h : o.textures)
 		h.view = forged_texture(h.hash);
 	for (Hashed &h : o.cbs)
@@ -501,6 +506,7 @@ static void release_object(Object &o)
 	for (Mesh &m : o.meshes)
 		if (m.buffer) { m.buffer->Release(); m.buffer = NULL; }
 	if (o.pool) { o.pool->Release(); o.pool = NULL; }
+	if (o.output.buffer) { o.output.buffer->Release(); o.output.buffer = NULL; }
 	for (int slot = 0; slot < 3; slot++)
 		for (Hashed &h : o.vb[slot])
 			if (h.buffer) { h.buffer->Release(); h.buffer = NULL; }
@@ -953,7 +959,13 @@ static void frame(const std::vector<int> &on_screen, int passes, int ui_draws)
 		Object &o = objects[index];
 		for (UINT v = 0; v < o.variants; v++) {
 			bind_object(o, v, frame_index + v, true);
+			if (o.output.buffer) {
+				UINT offset = 0;
+				ctx->SOSetTargets(1, &o.output.buffer, &offset);
+			}
 			draw_plain(36);
+			if (o.output.buffer)
+				ctx->SOSetTargets(0, nullptr, nullptr);
 		}
 	}
 

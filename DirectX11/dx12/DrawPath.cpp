@@ -4649,6 +4649,7 @@ struct SkinOutput {
 	UINT64 weights_va, weights_stamp;
 	UINT64 weights_serial;
 	UINT weights_count, weights_stride;
+	uint32_t override_hash;
 	// When it was last written or bound
 	UINT frame;
 	// The game's buffer it stands in for, to notice when the address has
@@ -5209,14 +5210,22 @@ static bool predicate_skin_draw(Dx12GraphicsCommandList *list, bool indexed)
 	return true;
 }
 
-static uint32_t skin_output_hash(const SkinDispatch *skin)
+static uint32_t skin_output_hash(UINT count, UINT stride)
 {
 	D3D11_BUFFER_DESC desc = {};
 
-	desc.ByteWidth = skin->count * skin->stride;
+	desc.ByteWidth = count * stride;
 	desc.Usage = D3D11_USAGE_DEFAULT;
 	desc.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_STREAM_OUTPUT;
 	return crc32c_hw(0, &desc, sizeof(desc));
+}
+
+bool Dx12MatchesSkinOutput(uint32_t output, uint32_t blend)
+{
+	if (!scope || scope->compute || dx12_shim->shim_context->mState->vbs[SKIN_BLEND_SLOT])
+		return false;
+	const auto *skin = find_skin_output(scope->list->mState.vertex_buffers[0].BufferLocation);
+	return skin && skin->override_hash == blend && skin_output_hash(skin->weights_count, skin->stride) == output;
 }
 
 static uint32_t published_hash(ID3D11Resource *resource)
@@ -5268,7 +5277,7 @@ static void forget_noted_other(const SkinDispatch *skin)
 	if (noted == skin_noted.end())
 		return;
 	if (noted->second.source_va == skin->source_va && noted->second.weights_va == skin->weights_va
-	    && noted->second.output_hash == skin_output_hash(skin)) {
+	    && noted->second.output_hash == skin_output_hash(skin->count, skin->stride)) {
 		noted->second.frame = G->frame_no;
 		return;
 	}
@@ -5307,7 +5316,7 @@ static void alias_skin_vertices(Published *vertices, const SkinDispatch *skin)
 		return;
 	}
 	weights_hash = published_hash(weights->resource);
-	const uint32_t output_hash = skin_output_hash(skin);
+	const uint32_t output_hash = skin_output_hash(skin->count, skin->stride);
 	const auto [first, end] = skin_aliases.equal_range(weights_hash);
 	for (auto alias = first; alias != end; ++alias) {
 		if (alias->second.position == weights_hash || (alias->second.output && alias->second.output != output_hash))
@@ -5381,7 +5390,7 @@ static void note_direct_skin_override(const SkinDispatch *skin)
 		*value = original;
 	}
 	scope->inferred_skin_variables.clear();
-	if (skin_learned.erase({ *override->desktop_hash, skin_output_hash(skin), skin->source_va, skin->weights_va })) {
+	if (skin_learned.erase({ *override->desktop_hash, skin_output_hash(skin->count, skin->stride), skin->source_va, skin->weights_va })) {
 		if (G->analyse_frame)
 			scope->skin_capture.position = scope->skin_capture.original_position;
 		auto *vertices = publish_buffer(skin->source_va, (UINT64)skin->count * skin->stride,
@@ -6081,6 +6090,7 @@ static void skin_draw(UINT vertices)
 	    Dx12GetResourceInfo(weights_resource, &weights_info) ? weights_info.serial : 0;
 	output->weights_count = skin->count;
 	output->weights_stride = skin->weight_stride;
+	output->override_hash = scope->skin_draw_override ? scope->skin_draw_override->desktop_hash.value_or(0) : 0;
 	output->frame = dx12_frame;
 	output->written_frame = G->frame_no;
 	output->game = skin->output;
@@ -9661,7 +9671,7 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z, const D
 		scope_storage.skin_draw_requested = false;
 		scope_storage.skin_capture.original_position = 0;
 		if (G->analyse_frame)
-			scope_storage.skin_capture = { skin.count, skin.stride, skin_output_hash(&skin) };
+			scope_storage.skin_capture = { skin.count, skin.stride, skin_output_hash(skin.count, skin.stride) };
 		scope_storage.skin_inputs_read = 0;
 		scope_storage.requested_texcoord = false;
 		scope_storage.texcoord_override = nullptr;

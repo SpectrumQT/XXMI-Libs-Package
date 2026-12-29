@@ -141,6 +141,7 @@ public:
 	// being cleared, etc.
 	ResourceCopyTarget *this_target;
 	const TextureOverride *texture_override = nullptr;
+	uint32_t checked_texcoord = 0;
 	ID3D11Resource **resource;
 	ID3D11View *view;
 	bool view_resource_pending = false;

@@ -220,6 +220,7 @@ class ResourceCopyOperation;
 void Dx12NoteSkinBinding(bool index, const TextureOverride *override, const ResourceCopyOperation *binding);
 const TextureOverride *Dx12SetSkinDrawOverride(const TextureOverride *override);
 bool Dx12InSkinDispatch();
+bool Dx12MatchesSkinOutput(uint32_t output, uint32_t blend);
 void Dx12SkipSkinPosition(const TextureOverride *override);
 void Dx12CheckSkinPosition();
 const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override);

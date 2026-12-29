@@ -106,7 +106,12 @@ cases="0||bar low
 84|second twopass|second||8
 85|uv splitskin sharedweights|low second||8
 86|second twopass|square second||8
-87|second twopass rs11|second||8"
+87|second twopass rs11|second||8
+88|uv second|moved second||8
+88|second|bar low second||8
+89|uv second|moved second||8
+90|uv second|moved second||8
+91|uv second|moved second||8"
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:

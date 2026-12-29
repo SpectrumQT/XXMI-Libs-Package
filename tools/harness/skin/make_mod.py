@@ -494,7 +494,14 @@ type = Buffer
 stride = 40
 ''')
 
-if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23, 82) or 27 <= mode <= 58:
+# A dynamic UV check separates the two fixed vb2 checks in mode 91 so they
+# exercise the single-command cache instead of mode 89's batch.
+blend_checks = {
+    89: ('vb2', 'vb1', 'vb2'),
+    90: ('vb[1]', 'vb[2]'),
+    91: ('vb2', 'vb[1]', 'vb2'),
+}
+if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23, 82, 88) or mode in blend_checks or 27 <= mode <= 58:
     def crc32c(b):
         c = 0xffffffff
         for x in b:
@@ -520,6 +527,69 @@ hash = 0badf00e
 
 [TextureOverrideSkinVertexLimitRaise]
 hash = {vlr:08x}
+
+[TextureOverrideSkinIB]''' + rest)
+
+if mode == 88 or mode in blend_checks:
+    uv_hash = crc32c(bytes(GAME_VERTICES * 4) + struct.pack('<6I', GAME_VERTICES * 4, 0, 1, 0, 0, 0))
+    with open(os.path.join(out, 'uv.buf'), 'wb') as f:
+        f.write(bytes(V * 4))
+    with open(os.path.join(out, 'shifted.buf'), 'wb') as f:
+        for vertex in struct.iter_unpack('<10f', pos):
+            f.write(struct.pack('<10f', vertex[0] + 0.4, *vertex[1:]))
+    with open(os.path.join(out, 'skin.ini'), 'w') as f:
+        if mode in blend_checks:
+            f.write('''[ShaderRegexSkin]
+shader_model = vs_5_0
+checktextureoverride = vb0
+if DRAW_TYPE == 2 || DRAW_TYPE == 4
+''')
+            for slot in blend_checks[mode]:
+                f.write(f'    checktextureoverride = {slot}\n')
+            f.write('''    checktextureoverride = ib
+else
+    checktextureoverride = vb2
+endif
+
+''')
+        f.write(f'''[Constants]
+global $output
+
+[TextureOverrideWeights]
+hash = 0badf00d
+handling = skip
+if DRAW_TYPE == 2 || DRAW_TYPE == 4
+    if @vb0 == $output
+        vb0 = ResourceShifted
+    endif
+    vb1 = ResourceSkinUV
+    vb2 = ResourceSkinBlend
+    checktextureoverride = ib
+elif DRAW_TYPE == 1
+    $output = @so0
+    vb0 = ResourceSkinPosition
+    vb2 = ResourceSkinBlend
+    draw = {V}, 0
+endif
+
+[TextureOverrideUV]
+hash = {uv_hash:08x}
+vb1 = ResourceSkinUV
+
+[TextureOverrideOutput]
+hash = {vlr:08x}
+override_byte_stride = 40
+override_vertex_count = {V}
+
+[ResourceSkinUV]
+type = Buffer
+stride = 4
+filename = uv.buf
+
+[ResourceShifted]
+type = Buffer
+stride = 40
+filename = shifted.buf
 
 [TextureOverrideSkinIB]''' + rest)
 

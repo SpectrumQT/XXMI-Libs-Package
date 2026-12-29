@@ -219,3 +219,5 @@ $RECYCLE.BIN/
 /.vcpkg-binary-cache/
 
 /docs/shader-pipeline-plan.ko.md
+
+/docs/plan-*.md

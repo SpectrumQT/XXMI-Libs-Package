@@ -86,6 +86,24 @@ const { options, plugins } = await resolveConfig(context, {
         ['@semantic-release/release-notes-generator', conventionalCommits],
     ],
 }, { buildPlugins: true });
+
+// Both migrations affected only development builds before the first shader fingerprint release.
+if (publishedTag === 'v4.3.0') {
+    const unreleasedMigrations = new Set([
+        'c60180ee2dbc3eced5eb719bd23ee6b2e5430214',
+        '42c054ea1a60013c1929874c8cb4276f50b7278b',
+    ]);
+    for (const step of ['analyzeCommits', 'generateNotes']) {
+        const runStep = plugins[step];
+        plugins[step] = input => runStep({
+            ...input,
+            commits: input.commits.map(commit => unreleasedMigrations.has(commit.hash)
+                ? { ...commit, message: commit.subject.replace('!:', ':') }
+                : commit),
+        });
+    }
+}
+
 const result = await semanticRelease({ context: { ...context, options }, plugins });
 requireCurrentMaster();
 // semantic-release can fetch tags that arrived after checkout.

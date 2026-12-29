@@ -261,6 +261,7 @@ namespace Profiling {
 		// In QueryPerformanceCounter ticks, 0 while disabled:
 		extern std::atomic<INT64> threshold;
 		extern std::atomic<bool> command_detail;
+		extern std::atomic<unsigned> depth_copies_reused;
 
 		// A frame is logged for taking threshold_ms, or relative times
 		// the recent average, whichever is given

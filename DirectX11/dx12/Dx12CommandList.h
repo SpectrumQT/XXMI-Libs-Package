@@ -86,6 +86,19 @@ public:
 	Dx12DescriptorSpan *mLastDescriptorSpan = nullptr;
 	// Pinned backing resources that may have been implicitly promoted for reads.
 	std::unordered_set<ID3D12Resource*> mShimReads;
+	// Both native resources are pinned by the copy until Reset. Only a
+	// non-null source denotes a snapshot still valid in this recording.
+	struct DepthCopy {
+		ID3D12Resource *source, *destination;
+		UINT64 serial, version;
+
+		void Invalidate(ID3D12Resource *resource)
+		{
+			if (source == resource)
+				source = nullptr;
+		}
+	} mDepthCopy{};
+	void CheckDepthWrite();
 	// Whether the list has been executed since it was last reset
 	bool mExecuted;
 	// The value of the shim's fence that says what the mods had done for

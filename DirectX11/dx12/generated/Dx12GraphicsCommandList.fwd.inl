@@ -26,24 +26,9 @@ D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE Dx12GraphicsCommandList::GetType()
 	return mOrig->GetType();
 }
 
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyTiles(ID3D12Resource *pTiledResource, const D3D12_TILED_RESOURCE_COORDINATE *pTileRegionStartCoordinate, const D3D12_TILE_REGION_SIZE *pTileRegionSize, ID3D12Resource *pBuffer, UINT64 BufferStartOffsetInBytes, D3D12_TILE_COPY_FLAGS Flags)
-{
-	mOrig->CopyTiles(pTiledResource, pTileRegionStartCoordinate, pTileRegionSize, pBuffer, BufferStartOffsetInBytes, Flags);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveSubresource(ID3D12Resource *pDstResource, UINT DstSubresource, ID3D12Resource *pSrcResource, UINT SrcSubresource, DXGI_FORMAT Format)
-{
-	mOrig->ResolveSubresource(pDstResource, DstSubresource, pSrcResource, SrcSubresource, Format);
-}
-
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SOSetTargets(UINT StartSlot, UINT NumViews, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *pViews)
 {
 	mOrig->SOSetTargets(StartSlot, NumViews, pViews);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE DepthStencilView, D3D12_CLEAR_FLAGS ClearFlags, FLOAT Depth, UINT8 Stencil, UINT NumRects, const D3D12_RECT *pRects)
-{
-	mOrig->ClearDepthStencilView(Dx12OrigCpuHandle(DepthStencilView), ClearFlags, Depth, Stencil, NumRects, pRects);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginQuery(ID3D12QueryHeap *pQueryHeap, D3D12_QUERY_TYPE Type, UINT Index)
@@ -96,11 +81,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetSamplePositions(UINT NumSampl
 	mOrig->SetSamplePositions(NumSamplesPerPixel, NumPixels, pSamplePositions);
 }
 
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveSubresourceRegion(ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource, UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode)
-{
-	mOrig->ResolveSubresourceRegion(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format, ResolveMode);
-}
-
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetViewInstanceMask(UINT Mask)
 {
 	mOrig->SetViewInstanceMask(Mask);
@@ -114,16 +94,6 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::WriteBufferImmediate(UINT Count,
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetProtectedResourceSession(ID3D12ProtectedResourceSession *pProtectedResourceSession)
 {
 	mOrig->SetProtectedResourceSession(pProtectedResourceSession);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::InitializeMetaCommand(ID3D12MetaCommand *pMetaCommand, const void *pInitializationParametersData, SIZE_T InitializationParametersDataSizeInBytes)
-{
-	mOrig->InitializeMetaCommand(pMetaCommand, pInitializationParametersData, InitializationParametersDataSizeInBytes);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteMetaCommand(ID3D12MetaCommand *pMetaCommand, const void *pExecutionParametersData, SIZE_T ExecutionParametersDataSizeInBytes)
-{
-	mOrig->ExecuteMetaCommand(pMetaCommand, pExecutionParametersData, ExecutionParametersDataSizeInBytes);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::EmitRaytracingAccelerationStructurePostbuildInfo(const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, UINT NumSourceAccelerationStructures, const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData)
@@ -149,9 +119,4 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::RSSetDepthBias(FLOAT DepthBias, 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::IASetIndexBufferStripCutValue(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE IBStripCutValue)
 {
 	mOrig->IASetIndexBufferStripCutValue(IBStripCutValue);
-}
-
-void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchGraph(const D3D12_DISPATCH_GRAPH_DESC *pDesc)
-{
-	mOrig->DispatchGraph(pDesc);
 }

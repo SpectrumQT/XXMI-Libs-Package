@@ -76,7 +76,9 @@ CLASSES = {
         'OMSetBlendFactor', 'OMSetStencilRef', 'OMSetFrontAndBackStencilRef',
         'ResourceBarrier', 'Barrier',
         'ClearRenderTargetView', 'ClearUnorderedAccessViewUint', 'ClearUnorderedAccessViewFloat', 'DiscardResource',
-        'CopyTextureRegion', 'CopyResource', 'CopyBufferRegion',
+        'CopyTextureRegion', 'CopyResource', 'CopyBufferRegion', 'CopyTiles',
+        'ClearDepthStencilView', 'ResolveSubresource', 'ResolveSubresourceRegion',
+        'InitializeMetaCommand', 'ExecuteMetaCommand', 'DispatchGraph',
     ]),
     'Dx12DescriptorHeap': ('ID3D12DescriptorHeap', [
         'GetDevice', 'GetCPUDescriptorHandleForHeapStart', 'GetDesc',

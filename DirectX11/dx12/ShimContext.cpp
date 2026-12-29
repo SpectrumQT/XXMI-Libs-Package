@@ -1681,6 +1681,14 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		const auto &a = src->desc;
 		const auto &b = dst->desc;
 		Dx12GameListResources resources(game);
+		const auto *depth = src->foreign && src->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D
+			&& (a.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !game->mRays.predicated
+			? static_cast<ShimTexture2D*>(pSrcResource) : nullptr;
+		if (depth && resources.ReuseDepthCopy(depth, dst)) {
+			if (Profiling::Spike::threshold.load(std::memory_order_relaxed))
+				Profiling::Spike::depth_copies_reused.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		ID3D12Resource *source = nullptr;
 		if (!dst->foreign && a.Dimension == b.Dimension && a.Width == b.Width && a.Height == b.Height &&
 		    a.MipLevels == b.MipLevels && a.DepthOrArraySize == b.DepthOrArraySize && a.SampleDesc.Count == b.SampleDesc.Count &&
@@ -1698,6 +1706,8 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		}
 		game->mOrig->CopyResource(dst->resource, source);
 		resources.CommitWrites();
+		if (depth && game->mState.has_depth_stencil && game->mState.depth_stencil.resource == source)
+			game->mDepthCopy = {source, dst->resource, depth->dhash_serial, dst->version};
 		dst->set_texture_incomplete(false);
 		return;
 	}

@@ -1801,6 +1801,16 @@ bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list
 	return true;
 }
 
+bool Dx12GameListResources::ReuseDepthCopy(const ShimTexture2D *source, const ShimResource *destination) const
+{
+	const auto &copy = list->mDepthCopy;
+	return copy.source && copy.source == source->dhash_source && copy.serial == source->dhash_serial
+		&& copy.destination == destination->resource && copy.version == destination->version
+		&& !destination->incomplete_count && !ShimNotReady(destination)
+		&& destination->game_write_frame == (UINT64)G->frame_no.load() + 1
+		&& !game_list_uses(copy.destination, list);
+}
+
 // A saved ref is a weak key. Only a binding or a transition on this recording
 // proves the game still needs the resource and establishes its state here.
 ID3D12Resource *Dx12GameListResources::TransitionGameTexture(ID3D11Resource *texture, D3D12_RESOURCE_STATES state)
@@ -1839,6 +1849,8 @@ ID3D12Resource *Dx12GameListResources::TransitionGameTexture(ID3D11Resource *tex
 		if (before[plane] < 0)
 			return nullptr;
 	}
+	if (state == D3D12_RESOURCE_STATE_DEPTH_WRITE)
+		list->mDepthCopy.Invalidate(native);
 	accesses.push_back({native, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state});
 	if (!resource->present_queue)
 		Dx12ShimPin(list, native);

@@ -1,5 +1,6 @@
 """Check rejected draws, depth-sorted capture and subsequent game rendering."""
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -161,6 +162,55 @@ draw = 3, 0
 """)
     pixels = render(root, "layers-pass", meshes=1)
     assert pixels == b"\x00\x00\x40\xff" * 640 * 360, "rejected offscreen draw suppressed the next draw in a render pass"
+    subprocess.run([sys.executable, here.parent / "common" / "make_ini.py", root / "d3dx.ini",
+                    "System.check_foreground_window=0", "Logging.spike_log_threshold=0.001"], check=True)
+    writer = "drawindexed = 6, 12, 0"
+    for setup, operation, expect_reuse in (
+        ("", writer, False),
+        (writer, "run = CustomShaderReadOnly", True),
+        (writer, "clear = ResourceDepth depth 1.0", False),
+    ):
+        target.write_text(skip + f"""{setup}
+ResourceDepth = copy oD
+{operation}
+ResourceDepth = copy oD
+ResourceTarget = ref o0
+ps-t0 = ResourceDepth
+run = CustomShaderShowDepth
+ps-t0 = null
+
+[ResourceDepth]
+bind_flags = depth_stencil shader_resource
+[ResourceTarget]
+
+[CustomShaderReadOnly]
+depth_stencil_state_merge = 1
+depth_enable = true
+depth_write_mask = zero
+drawindexed = 6, 0, 0
+
+[CustomShaderShowDepth]
+vs = game-targets.hlsl
+ps = game-targets.hlsl
+depth_enable = false
+cull = none
+topology = triangle_list
+run = BuiltInCommandListUnbindAllRenderTargets
+o0 = set_viewport ResourceTarget
+draw = 3, 0
+""")
+        pixels = render(root, "layers", meshes=1)
+        red = pixels[2::4]
+        for y in range(360):
+            row = red[y*640:(y+1)*640]
+            assert set(row[:320]) <= {127, 128} and not any(row[320:]), (operation, y, "stale depth")
+        log = (root / "d3d11_spike_log.txt").read_text(encoding="utf-8-sig")
+        reused = re.findall(r"D3D12 depth copies reused (\d+)", log)
+        # Eight presents give seven measured intervals. Zero counters are omitted.
+        expected = ["1"] * 7 if expect_reuse else []
+        assert reused == expected, (operation, "depth copies reused", reused)
+        print("depth copy after", operation, "OK")
+    shutil.copyfile(run / "d3dx.ini", root / "d3dx.ini")
     target.unlink()
     for name in ("layers.ini", "layer-mask.hlsl", "layer-composite.hlsl"):
         shutil.copyfile(here / "case" / name, mods / name)

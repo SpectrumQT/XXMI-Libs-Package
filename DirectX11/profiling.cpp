@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <unordered_map>
+#include <variant>
 
 void ShaderStats::report(unsigned frame)
 {
@@ -643,6 +644,7 @@ namespace Profiling {
 	namespace Spike {
 		std::atomic<INT64> threshold;
 		std::atomic<bool> command_detail;
+		std::atomic<unsigned> depth_copies_reused;
 		const wchar_t *reason_names[NUM_REASONS];
 		volatile LONG reason_counts[NUM_REASONS];
 		thread_local UINT32 sample_state;
@@ -781,11 +783,12 @@ static const wchar_t *spike_category_names[NUM_CATEGORIES] = {
 
 static const struct {
 	const wchar_t *name;
-	unsigned *counter;
+	std::variant<unsigned *, std::atomic<unsigned> *> counter;
 } spike_counters[] = {
 	{L"resources [re]created", &Profiling::resources_created},
 	{L"resources shared between files", &Profiling::resources_shared},
 	{L"full resource copies", &Profiling::resource_full_copies},
+	{L"D3D12 depth copies reused", &Profiling::Spike::depth_copies_reused},
 	{L"inter-device resource copies", &Profiling::inter_device_copies},
 	{L"MSAA resolves", &Profiling::msaa_resolutions},
 	{L"region buffer copies", &Profiling::buffer_region_copies},
@@ -1829,7 +1832,12 @@ void Profiling::Spike::frame(bool mods_disabled)
 	}
 
 	for (size_t i = 0; i < ARRAYSIZE(spike_counters); i++) {
-		unsigned current = *spike_counters[i].counter;
+		const auto &counter = spike_counters[i].counter;
+		if (auto interval = std::get_if<std::atomic<unsigned> *>(&counter)) {
+			counters[i] = (*interval)->exchange(0, std::memory_order_relaxed);
+			continue;
+		}
+		unsigned current = *std::get<unsigned *>(counter);
 		// The performance monitor zeroes these whenever it starts a new interval:
 		counters[i] = current >= spike_counters_prev[i] ? current - spike_counters_prev[i] : current;
 		spike_counters_prev[i] = current;

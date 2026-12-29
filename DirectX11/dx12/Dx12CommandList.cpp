@@ -193,6 +193,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	}
 	Dx12ResetCmdState(&mState, pInitialState);
 	mInRenderPass = false;
+	mDepthCopy.source = nullptr;
 	mShimReads.clear();
 	ForgetInfo();
 	mTransitions.clear();
@@ -219,11 +220,20 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearState(ID3D12PipelineState *pPipelineState)
 {
+	mDepthCopy.source = nullptr;
 	mRays.pipeline = nullptr;
 	mRays.predicated = false;
 	Dx12ResetCmdState(&mState, pPipelineState);
 	ForgetInfo();
 	mOrig->ClearState(pPipelineState);
+}
+
+void Dx12GraphicsCommandList::CheckDepthWrite()
+{
+	const auto *pipeline = Dx12ListPipeline(this);
+	if (!pipeline || pipeline->creation.empty() || !pipeline->shaders_known ||
+	    Dx12DepthStencilAccess::From(pipeline->DepthStencil()).writes)
+		mDepthCopy.source = nullptr;
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawInstanced(UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation, UINT StartInstanceLocation)
@@ -235,6 +245,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawInstanced(UINT VertexCountPe
 	mDraws++;
 	if (Dx12DrawWanted(this) && Dx12Draw(this, false, VertexCountPerInstance, InstanceCount, StartVertexLocation, 0, StartInstanceLocation))
 		return;
+	if (mDepthCopy.source)
+		CheckDepthWrite();
 	mOrig->DrawInstanced(VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation);
 }
 
@@ -247,6 +259,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DrawIndexedInstanced(UINT IndexC
 	mDraws++;
 	if (Dx12DrawWanted(this) && Dx12Draw(this, true, IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation))
 		return;
+	if (mDepthCopy.source)
+		CheckDepthWrite();
 	if (!mRays.TracksCommands() || !mRays.DrawRaster(this, IndexCountPerInstance, StartIndexLocation))
 		mOrig->DrawIndexedInstanced(IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation);
 	if (mRays.TracksCommands())
@@ -307,6 +321,7 @@ void Dx12IndirectCommand::Log(FILE *file) const
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset)
 {
+	mDepthCopy.source = nullptr;
 	if (dx12_dump_draws)
 		Dx12DumpDraw(this, "indirect", MaxCommandCount, 0, 0, 0);
 	mDraws++;
@@ -355,6 +370,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteIndirect(ID3D12CommandSig
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ)
 {
+	mDepthCopy.source = nullptr;
 	mDraws++;
 	mOrig->DispatchMesh(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 	if (mRays.TracksCommands())
@@ -363,6 +379,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchMesh(UINT ThreadGroupCou
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::SetPredication(ID3D12Resource *buffer, UINT64 offset, D3D12_PREDICATION_OP operation)
 {
+	mDepthCopy.source = nullptr;
 	mRays.predicated = buffer != nullptr;
 	mOrig->SetPredication(buffer, offset, operation);
 }
@@ -451,6 +468,7 @@ static void merge_bundle_state(Dx12CmdState *list, const Dx12CmdState *bundle)
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteBundle(ID3D12GraphicsCommandList *pCommandList)
 {
+	mDepthCopy.source = nullptr;
 	ID3D12GraphicsCommandList *orig = Dx12Unwrap<Dx12GraphicsCommandList>(pCommandList);
 
 	// What the bundle uses of the mods is used by this list's executions
@@ -559,6 +577,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::OMSetRenderTargets(UINT NumRende
 		pDepthStencilDescriptor = &depth_stencil;
 	}
 
+	if (!mState.has_depth_stencil || mState.depth_stencil.resource != mDepthCopy.source)
+		mDepthCopy.source = nullptr;
 	mOrig->OMSetRenderTargets(NumRenderTargetDescriptors, pRenderTargetDescriptors, RTsSingleHandleToDescriptorRange, pDepthStencilDescriptor);
 }
 
@@ -566,6 +586,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::BeginRenderPass(UINT NumRenderTa
 {
 	D3D12_RENDER_PASS_RENDER_TARGET_DESC targets[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
 	D3D12_RENDER_PASS_DEPTH_STENCIL_DESC depth_stencil;
+	mDepthCopy.source = nullptr;
 	UINT i;
 
 	mState.render_target_count = 0;
@@ -869,6 +890,7 @@ void Dx12GraphicsCommandList::RecordTextureOutput(ID3D12Resource *resource, UINT
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::DiscardResource(ID3D12Resource *resource, const D3D12_DISCARD_REGION *region)
 {
+	mDepthCopy.Invalidate(resource);
 	if (G->track_texture_subresources)
 		RecordTextureOutput(resource, region && region->NumSubresources == 1 ? region->FirstSubresource :
 			D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, false);
@@ -965,6 +987,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers
 		if (mRays.TracksCommands())
 			mRays.Barrier(this, barrier);
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+			mDepthCopy.source = nullptr;
 			if (mRays.Active())
 				mRays.TrackGeometry({});
 			mAfterAliasing = mTransitions.size();
@@ -974,6 +997,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers
 		}
 		if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
 			const auto &change = barrier.Transition;
+			mDepthCopy.Invalidate(change.pResource);
 			if (G->track_texture_subresources && !(barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) &&
 			    (change.StateAfter & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS |
 				D3D12_RESOURCE_STATE_RESOLVE_DEST)))
@@ -996,6 +1020,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers
 // Enhanced barriers work with layouts, which are not followed
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups)
 {
+	mDepthCopy.source = nullptr;
 	if (mRays.TracksCommands())
 		mRays.Unsupported(this, "enhanced_barriers");
 	UINT32 i, j;
@@ -1023,6 +1048,8 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::Barrier(UINT32 NumBarrierGroups,
 // so this is where they are hashed: see TextureHash.h and BufferHash.h.
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION *pDst, UINT DstX, UINT DstY, UINT DstZ, const D3D12_TEXTURE_COPY_LOCATION *pSrc, const D3D12_BOX *pSrcBox)
 {
+	if (pDst)
+		mDepthCopy.Invalidate(pDst->pResource);
 	if (G->track_texture_subresources && pDst && pSrc && pDst->pResource && pSrc->pResource &&
 	    pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
 		auto desc = pDst->pResource->GetDesc();
@@ -1062,6 +1089,7 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyTextureRegion(const D3D12_TE
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyResource(ID3D12Resource *pDstResource, ID3D12Resource *pSrcResource)
 {
+	mDepthCopy.Invalidate(pDstResource);
 	Dx12CopyBuffer(&mBufferWrites, pDstResource, pSrcResource, dx12_sample_rays && mRays.Active() && dx12_track_ray_meshes && !mRays.predicated);
 	if (G->track_texture_subresources && pDstResource->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
 		RecordTextureWrite({pDstResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, {}, pSrcResource});
@@ -1085,6 +1113,52 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyBufferRegion(ID3D12Resource 
 	mOrig->CopyBufferRegion(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, NumBytes);
 	if (Dx12TrackGameWrites() && NumBytes)
 		Dx12GameBufferWritten(this, pDstBuffer, DstOffset, NumBytes);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE handle,
+	D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT count, const D3D12_RECT *rects)
+{
+	mDepthCopy.source = nullptr;
+	mOrig->ClearDepthStencilView(Dx12OrigCpuHandle(handle), flags, depth, stencil, count, rects);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyTiles(ID3D12Resource *resource, const D3D12_TILED_RESOURCE_COORDINATE *start,
+	const D3D12_TILE_REGION_SIZE *size, ID3D12Resource *buffer, UINT64 offset, D3D12_TILE_COPY_FLAGS flags)
+{
+	mDepthCopy.Invalidate(resource);
+	mOrig->CopyTiles(resource, start, size, buffer, offset, flags);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveSubresource(ID3D12Resource *dst, UINT dstIndex,
+	ID3D12Resource *src, UINT srcIndex, DXGI_FORMAT format)
+{
+	mDepthCopy.Invalidate(dst);
+	mOrig->ResolveSubresource(dst, dstIndex, src, srcIndex, format);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResolveSubresourceRegion(ID3D12Resource *dst, UINT dstIndex, UINT x, UINT y,
+	ID3D12Resource *src, UINT srcIndex, D3D12_RECT *rect, DXGI_FORMAT format, D3D12_RESOLVE_MODE mode)
+{
+	mDepthCopy.Invalidate(dst);
+	mOrig->ResolveSubresourceRegion(dst, dstIndex, x, y, src, srcIndex, rect, format, mode);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::InitializeMetaCommand(ID3D12MetaCommand *command, const void *data, SIZE_T size)
+{
+	mDepthCopy.source = nullptr;
+	mOrig->InitializeMetaCommand(command, data, size);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::ExecuteMetaCommand(ID3D12MetaCommand *command, const void *data, SIZE_T size)
+{
+	mDepthCopy.source = nullptr;
+	mOrig->ExecuteMetaCommand(command, data, size);
+}
+
+void STDMETHODCALLTYPE Dx12GraphicsCommandList::DispatchGraph(const D3D12_DISPATCH_GRAPH_DESC *desc)
+{
+	mDepthCopy.source = nullptr;
+	mOrig->DispatchGraph(desc);
 }
 
 #include "generated/Dx12GraphicsCommandList.fwd.inl"

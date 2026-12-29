@@ -1963,6 +1963,7 @@ struct Dx12DrawScope {
 	// The game's pipeline made again with the input layout or the shaders
 	// of a mod, if that is what the list has set, see apply_pipeline
 	ID3D12PipelineState *variant;
+	std::optional<bool> depth_write_override;
 	// What the engine was given for the input layout of the game's
 	// pipeline, once it asked (Dx12PublishInputLayout). Not referenced.
 	ID3D11InputLayout *game_layout;
@@ -7170,6 +7171,9 @@ static void apply_pipeline(const ShimState *mod, bool mod_draw, PipelineMode mod
 	if (!variant && why)
 		scope->fallback = why;
 	scope->blend_overridden = variant && wanted.blend_override;
+	scope->depth_write_override.reset();
+	if (variant && wanted.depth_stencil_override)
+		scope->depth_write_override = Dx12DepthStencilAccess::From(wanted.depth_stencil).writes != 0;
 	scope->stencil_ref_overridden = variant && wanted.depth_stencil_override && depth && !depth->mInheritRef;
 	if (variant && extension)
 		scope->extension = *extension;
@@ -7987,6 +7991,16 @@ bool Dx12CanBatchDraws()
 	return true;
 }
 
+static void check_depth_write()
+{
+	if (!scope->list->mDepthCopy.source)
+		return;
+	if (!scope->variant || !scope->depth_write_override.has_value())
+		scope->list->CheckDepthWrite();
+	else if (*scope->depth_write_override)
+		scope->list->mDepthCopy.source = nullptr;
+}
+
 static bool record_mod_draw(bool indexed, const ModDraw &draw)
 {
 	auto *list = scope->list->mOrig;
@@ -8002,6 +8016,8 @@ static bool record_mod_draw(bool indexed, const ModDraw &draw)
 	trace_shader_draw();
 	const auto &mod = *dx12_shim->shim_context->mState;
 	const bool game_target = !has_draw_targets(mod);
+	if (game_target)
+		check_depth_write();
 	if (G->analyse_frame) {
 		UINT64 hashes[DX12_STAGE_COUNT]{};
 		for (auto stage : graphics_stages)
@@ -9436,6 +9452,7 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		times[2] = ticks();
 	stats.draws++;
 	const auto draw_game = [&] {
+		check_depth_write();
 		trace_shader_draw();
 		const auto native = [&] {
 			const bool predicate = !skip_draw && !tracked_skin_outputs.empty() && predicate_skin_draw(list, indexed);

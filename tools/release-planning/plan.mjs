@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { appendFile, writeFile } from 'node:fs/promises';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import process from 'node:process';
 import semanticRelease, { getLogger, resolveConfig, resolveEnvCi } from '@semantic-release/core';
@@ -27,8 +27,6 @@ function requireCompleteReleaseTags(publishedTag) {
             const version = valid(tag.slice(1));
             return version && !prerelease(version) && gt(version, publishedTag);
         });
-    if (!tags.length) return;
-
     const releases = new Map();
     const releaseRecords = run('gh', 'api', '--paginate', `repos/${repository}/releases?per_page=100`, '--jq',
         '.[] | {tag_name, draft, assets: [.assets[] | select(.state == "uploaded" and .size > 0) | .name]}');
@@ -37,6 +35,8 @@ function requireCompleteReleaseTags(publishedTag) {
         releases.set(release.tag_name, release);
     }
 
+    let protectedName = [...releases.values()].some(release =>
+        !release.draft && release.assets.includes('d3d11-nhd.dll'));
     const retry = 'Re-run the failed jobs or follow the release recovery procedure in docs/runtime-dependencies.md.';
     for (const tag of tags) {
         const release = releases.get(tag);
@@ -44,8 +44,18 @@ function requireCompleteReleaseTags(publishedTag) {
         if (!release.draft) continue;
 
         const manifest = JSON.parse(run('git', 'show', `${tag}:Dependencies/runtime-dependencies.json`));
+        const declared = gt(tag, '4.4.0');
+        if (declared) {
+            const compatibility = JSON.parse(run('git', 'show', `${tag}:compatibility.json`));
+            protectedName ||= compatibility.requires.length > 0 || release.assets.includes('d3d11-nhd.dll');
+        }
+        const dll = declared && protectedName ? 'd3d11-nhd.dll' : 'd3d11.dll';
+        if (release.assets.includes(dll === 'd3d11.dll' ? 'd3d11-nhd.dll' : 'd3d11.dll')) {
+            throw new Error(`Release draft ${tag} has a conflicting runtime asset. ${retry}`);
+        }
         const requiredAssets = [
-            'd3d11.dll', '3dmloader.dll', 'd3dcompiler_47.dll', 'd3dx.ini', 'runtime-dependencies.json',
+            dll, '3dmloader.dll', 'd3dcompiler_47.dll', 'd3dx.ini', 'runtime-dependencies.json',
+            ...(declared ? ['compatibility.json'] : []),
             ...manifest.files.map(file => file.name),
         ];
         const uploadedAssets = new Set(release.assets);
@@ -54,6 +64,7 @@ function requireCompleteReleaseTags(publishedTag) {
             throw new Error(`Release draft ${tag} has missing uploads for ${missing.join(', ')}. ${retry}`);
         }
     }
+    return protectedName;
 }
 
 requireCurrentMaster();
@@ -89,15 +100,21 @@ const { options, plugins } = await resolveConfig(context, {
 const result = await semanticRelease({ context: { ...context, options }, plugins });
 requireCurrentMaster();
 // semantic-release can fetch tags that arrived after checkout.
-requireCompleteReleaseTags(publishedTag);
+const protectedName = requireCompleteReleaseTags(publishedTag);
 
 if (result?.nextRelease) {
     const { gitHead, gitTag, notes } = result.nextRelease;
     if (gitHead !== commit) {
         throw new Error(`Release plan commit ${gitHead} differs from the selected commit ${commit}.`);
     }
-    const instructions = 'Use the original DX11 mod dependencies. Disable legacy NativeMaterials profiles. ' +
+    const declaration = join(env.RUNNER_TEMP, 'compatibility.json');
+    run('python3', '-I', 'scripts/release_compatibility.py', repository, gitTag.slice(1), declaration);
+    const compatibility = JSON.parse(await readFile(declaration, 'utf8'));
+    const dll = protectedName || compatibility.requires.length ? 'd3d11-nhd.dll' : 'd3d11.dll';
+    const instructions = (dll === 'd3d11.dll' ? '' :
+        'Install d3d11-nhd.dll as d3d11.dll using a compatibility-aware Nahida Desktop build.\n\n') +
+        'Use the original DX11 mod dependencies. Disable legacy NativeMaterials profiles. ' +
         `[Installation guide](https://github.com/${repository}/blob/${gitTag}/docs/INSTALLATION.md#dx11-mods-on-dx12-and-vulkan)`;
     await writeFile(join(env.RUNNER_TEMP, 'release-notes.md'), `${notes}\n\n${instructions}\n`, 'utf8');
-    await appendFile(env.GITHUB_OUTPUT, `tag=${gitTag}\n`, 'utf8');
+    await appendFile(env.GITHUB_OUTPUT, `tag=${gitTag}\ndll=${dll}\n`, 'utf8');
 }

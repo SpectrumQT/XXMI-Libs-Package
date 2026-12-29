@@ -12,6 +12,7 @@ jobs:
       contents: write
     outputs:
       tag: ${{ steps.plan.outputs.tag }}
+      dll: ${{ steps.plan.outputs.dll }}
       notes-artifact-id: ${{ steps.notes.outputs.artifact-id }}
 
     steps:
@@ -123,9 +124,12 @@ jobs:
     # Copied under their own names, which the attestation gives its subjects.
     - name: Stage release files
       shell: pwsh
+      env:
+        RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        DLL_ASSET: ${{ needs.plan.outputs.dll }}
       run: |
         $ErrorActionPreference = 'Stop'
-        $assets = @(./tools/release-assets.ps1) + 'x64/Release/ShaderFingerprintTool.exe'
+        $assets = @(./tools/release-assets.ps1 -ReleaseTag $env:RELEASE_TAG -AssetName $env:DLL_ASSET -OutputDirectory $env:RUNNER_TEMP) + 'x64/Release/ShaderFingerprintTool.exe'
         New-Item -ItemType Directory release | Out-Null
         Copy-Item -LiteralPath ($assets + @('x64/Release/d3d11.pdb', 'x64/Release/3dmloader.pdb', 'x64/Release/ShaderFingerprintTool.pdb')) -Destination release
 
@@ -172,17 +176,22 @@ jobs:
         GH_TOKEN: ${{ github.token }}
         RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         PROVENANCE_BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        DLL_ASSET: ${{ needs.plan.outputs.dll }}
       run: |
         $ErrorActionPreference = 'Stop'
         $PSNativeCommandUseErrorActionPreference = $true
         $identity = "https://github.com/$env:GITHUB_REPOSITORY/.github/workflows/release.yml@refs/heads/master"
-        $verified = gh attestation verify release/d3d11.dll --repo $env:GITHUB_REPOSITORY `
+        $verified = gh attestation verify "release/$env:DLL_ASSET" --repo $env:GITHUB_REPOSITORY `
           --bundle $env:PROVENANCE_BUNDLE --cert-identity $identity --source-ref refs/heads/master `
           --source-digest $env:GITHUB_SHA --predicate-type https://slsa.dev/provenance/v1 `
           --deny-self-hosted-runners --format json | ConvertFrom-Json
         $tagBytes = [Text.Encoding]::UTF8.GetBytes($env:RELEASE_TAG)
         $tagDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($tagBytes)).ToLowerInvariant()
         $subjects = $verified.verificationResult.statement.subject
+        $digest = (Get-FileHash -LiteralPath release/compatibility.json -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (-not ($subjects | Where-Object { $_.name -ceq 'compatibility.json' -and $_.digest.sha256 -ceq $digest })) {
+          throw 'The build provenance does not attest compatibility.json.'
+        }
         if (-not ($subjects | Where-Object { $_.name -ceq 'xxmi-release-tag' -and $_.digest.sha256 -ceq $tagDigest })) {
           throw "The build provenance does not attest the release tag $env:RELEASE_TAG as xxmi-release-tag."
         }
@@ -211,6 +220,7 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+        DLL_ASSET: ${{ needs.plan.outputs.dll }}
       run: |
         $ErrorActionPreference = 'Stop'
         $PSNativeCommandUseErrorActionPreference = $true
@@ -224,6 +234,10 @@ jobs:
             ForEach-Object { ConvertFrom-Json -InputObject $_ } | Where-Object tag_name -CEQ $env:RELEASE_TAG
         }
         $existing = Get-TaggedRelease
+        $conflict = if ($env:DLL_ASSET -ceq 'd3d11.dll') { 'd3d11-nhd.dll' } else { 'd3d11.dll' }
+        if ($existing.assets.name -contains $conflict -or (Test-Path -LiteralPath "release/$conflict")) {
+          throw "Conflicting DLL asset $conflict in $env:RELEASE_TAG."
+        }
         if ($existing | Where-Object { -not $_.draft }) {
           throw "$env:RELEASE_TAG is already published."
         }
@@ -240,6 +254,7 @@ jobs:
         }
 
         $uploaded = (Get-TaggedRelease).assets
+        if ($uploaded.name -contains $conflict) { throw "Conflicting DLL asset $conflict in $env:RELEASE_TAG." }
         foreach ($path in $assets) {
           $file = Get-Item -LiteralPath $path
           $digest = 'sha256:' + (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()

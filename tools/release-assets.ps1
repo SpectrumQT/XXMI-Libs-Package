@@ -1,12 +1,10 @@
-# Lists the files a release uploads as assets: d3d11.dll, 3dmloader.dll,
-# d3dcompiler_47.dll, d3dx.ini, runtime-dependencies.json and every library
-# that names, after checking it against the rules of
-# docs/runtime-dependencies.md. Fails if a file is missing.
-# .github/workflows/release.yml attests these with the build provenance and
-# uploads them to the draft release.
+# With a release tag, stage the generated files under their attested names.
 param(
 	[string]$Dll = 'x64/Release/d3d11.dll',
-	[string]$Loader = 'x64/Release/3dmloader.dll'
+	[string]$Loader = 'x64/Release/3dmloader.dll',
+	[string]$ReleaseTag,
+	[ValidateSet('d3d11.dll', 'd3d11-nhd.dll')][string]$AssetName = 'd3d11.dll',
+	[string]$OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,7 +16,7 @@ $manifestPath = Join-Path $dependencies 'runtime-dependencies.json'
 $maxFiles = 16
 $maxManifestBytes = 64KB
 $maxFileBytes = 64MB
-$reserved = @('d3d11.dll', '3dmloader.dll', 'd3dcompiler_47.dll')
+$reserved = @('d3d11.dll', 'd3d11-nhd.dll', '3dmloader.dll', 'd3dcompiler_47.dll')
 $apis = @('dx11', 'dx12', 'vulkan')
 
 if ((Get-Item $manifestPath).Length -gt $maxManifestBytes) { throw "runtime-dependencies.json is over $maxManifestBytes bytes" }
@@ -47,6 +45,21 @@ foreach ($file in $files) {
 	$path = Join-Path $dependencies $name
 	if ((Get-Item $path).Length -gt $maxFileBytes) { throw "$name is over $maxFileBytes bytes" }
 	$assets += $path
+}
+
+if ($ReleaseTag) {
+	if (-not $ReleaseTag.StartsWith('v') -or -not $OutputDirectory) { throw 'A v-prefixed tag and staging directory are required.' }
+	$declaration = Join-Path $OutputDirectory 'compatibility.json'
+	python -I (Join-Path $root 'scripts/release_compatibility.py') $env:GITHUB_REPOSITORY $ReleaseTag.Substring(1) $declaration
+	if ($LASTEXITCODE -ne 0) { throw 'Invalid compatibility declaration.' }
+	$assets += $declaration
+	if ($AssetName -ceq 'd3d11-nhd.dll') {
+		$target = Join-Path $OutputDirectory $AssetName
+		Copy-Item -LiteralPath $assets[0] -Destination $target
+		$assets[0] = $target
+	} elseif ((Get-Content -LiteralPath $declaration -Raw | ConvertFrom-Json).requires.Count) {
+		throw 'A runtime with requirements must use d3d11-nhd.dll.'
+	}
 }
 
 foreach ($asset in $assets) {

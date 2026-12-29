@@ -44,11 +44,14 @@ disabled for the old profile. See [the migration steps](INSTALLATION.md#dx11-mod
 
 ## Releasing
 
+The repository's `compatibility.json` declares the runtime's features and requirements. The release job adds the tag version without its leading `v` and attests the generated file alongside the DLL. The first release with requirements and subsequent releases use `d3d11-nhd.dll` as the download name to keep earlier launchers from installing it. Install it as `d3d11.dll`. A draft containing both names must not be published.
+
 Releases are numbered on their own from 2.0.0 and tagged `vMAJOR.MINOR.PATCH`. Releases before 2.0.0 were tagged `vMAJOR.MINOR.PATCH-nhd.N` after the upstream release they built on, and took `3dmloader.dll` and `d3dcompiler_47.dll` from it. From 2.0.0 every release carries the whole runtime.
 
 `tools/release-assets.ps1` checks the manifest against these rules and prints the paths of the assets to upload:
 
-* `d3d11.dll` and `3dmloader.dll`, the injector library, from the build
+* The runtime DLL and the injector library `3dmloader.dll` from the build
+* The versioned `compatibility.json` when the release workflow supplies a tag and staging directory
 * `d3dcompiler_47.dll`, `d3dx.ini`, `runtime-dependencies.json` and the listed libraries from `Dependencies`
 
 Run the **Release** workflow from `master`. The workflow checks that the latest published release is in `master` history and uses `semantic-release` to calculate the version and notes from Conventional Commits. When the commits warrant a release, the run tags the selected commit, builds and attests the assets, and creates a draft with the generated notes. Publish the draft after reviewing it.

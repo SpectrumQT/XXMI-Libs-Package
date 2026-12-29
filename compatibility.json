@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "component": "xxmi-libs",
+  "source": "myparsleycat",
+  "provides": [
+    "dx12",
+    "vulkan",
+    "sampler_slots",
+    "desktop_channel",
+    "video_textures"
+  ],
+  "requires": []
+}

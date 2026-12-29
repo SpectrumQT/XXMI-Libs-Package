@@ -83,8 +83,10 @@ if mode in (83, 84, 85, 86, 87):
             f.write('''
 [ShaderRegexSkinCount]
 shader_model = vs_5_0
-if DRAW_TYPE == 1 && vs-cb0->Uint(0) == 300 && cs-cb0->Uint(0) == 300 && vs-cb0->Uint(4) == -1
-    checktextureoverride = vb0
+if DRAW_TYPE == 1 && @so0
+    if vs-cb0->Uint(0) == 300 && cs-cb0->Uint(0) == 300 && vs-cb0->Uint(4) == -1
+        checktextureoverride = vb0
+    endif
 endif
 ''')
         if mode == 86:

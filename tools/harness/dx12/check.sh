@@ -563,6 +563,11 @@ $enabled = $step == 920
 
 [ShaderRegexChecks]
 shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+; The same callback can do additional work on a virtual skinning draw.
+local $kind = DRAW_TYPE
+if $kind == 1 && @so0
+    handling = skip
+endif
 if $enabled
     CheckTextureOverride = vb0
 endif
@@ -576,6 +581,41 @@ EOF
 		bad=1
 	else
 		echo "conditional index reach: OK (both hidden on activation, no engine draws after warmup)"
+	fi
+
+	# The first draw on activation reads the last disabled draw's local value.
+	cat > "$dir/Mods/harness.ini" <<'EOF'
+[Constants]
+global $step = 0
+global $enabled = 0
+
+[Present]
+$step = $step + 1
+$enabled = $step == 60
+
+[ShaderRegexChecks]
+shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+run = CommandListHistory
+
+[CommandListHistory]
+local $prev
+if @so0
+    handling = skip
+endif
+if $enabled
+    if $prev >= 58
+        handling = skip
+    endif
+endif
+$prev = $step
+EOF
+	out=$(cd "$dir" && timeout 60 ./harness.exe $args test frames=70 warmup=10 capture=59,60,61,62 2>&1)
+	got=$(echo "$out" | awk '/^  mesh *[0-9]+ [AB] / {print $NF}' | xargs)
+	if [ "$got" != "drawn drawn drawn drawn hidden hidden drawn drawn" ]; then
+		echo "local variable across draws: FAILED (A/B: $got)"
+		bad=1
+	else
+		echo "local variable across draws: OK"
 	fi
 	exit "$bad"
 )

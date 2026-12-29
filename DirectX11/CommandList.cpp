@@ -2422,8 +2422,9 @@ static bool note_checked_slot(CheckTextureOverrideCommand *check, CommandListChe
 	}
 }
 
-static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of_draw = false);
-static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value);
+enum class ExpressionInputs { Globals, Draw, GraphicsCondition };
+static bool expression_is_stateless(CommandListEvaluatable *evaluatable, ExpressionInputs inputs = ExpressionInputs::Globals);
+static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value, bool dx12_graphics = false);
 static const std::shared_ptr<CommandListEvaluatable>& guard_on_game_draw(const std::shared_ptr<CommandListEvaluatable> &evaluatable, bool nonzero);
 
 static bool note_assignment(CommandListVariable *var, int param_idx, float DirectX::XMFLOAT4::*param_component,
@@ -2432,9 +2433,8 @@ static bool note_assignment(CommandListVariable *var, int param_idx, float Direc
 	CommandListCheckedAssignment assignment = { var, param_idx, param_component, expression, val };
 	unsigned i;
 
-	// Nothing but the list itself reads a local variable of it
-	if (var && !(var->flags & VariableFlags::GLOBAL))
-		return !expression || expression_is_stateless(expression->evaluatable.get(), true);
+	if (var && (var->flags & VariableFlags::LOCAL_PRE_INITIALIZER))
+		return !expression || expression_is_stateless(expression->evaluatable.get(), ExpressionInputs::Draw);
 
 	if (expression && !expression_is_stateless(expression->evaluatable.get()))
 		return false;
@@ -2481,7 +2481,9 @@ static bool if_only_checks_texture_overrides(IfCommand *branch, CommandListCheck
 {
 	CommandListExpression *guard = &branch->expression;
 	float known;
-	if (known_on_game_draw(branch->expression.evaluatable.get(), &known)) {
+	auto *condition = guard->evaluatable.get();
+	const bool graphics = slots->dx12_graphics && expression_is_stateless(condition, ExpressionInputs::GraphicsCondition);
+	if (known_on_game_draw(condition, &known, graphics)) {
 		if (known)
 			return branch_only_checks_texture_overrides(branch->true_commands_pre.get(),
 					branch->true_commands_post.get(), slots, depth + 1);
@@ -7302,14 +7304,14 @@ static bool is_deterministic_operator(const CommandListOperator *op)
 
 // Whether the value depends on nothing but IniParams and global variables, see
 // CommandListCheckedSlots. A local variable is as the command list that has it
-// left it, which is not for anything outside of that list to go by. of_draw
-// lets in what the draw call was made with as well.
-static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of_draw)
+// left it. A graphics condition can discard a local read when another
+// operand determines the result, but a guard cannot watch its value.
+static bool expression_is_stateless(CommandListEvaluatable *evaluatable, ExpressionInputs inputs)
 {
 	if (CommandListOperator *op = dynamic_cast<CommandListOperator*>(evaluatable)) {
 		if (!is_deterministic_operator(op))
 			return false;
-		return (!op->lhs || expression_is_stateless(op->lhs.get(), of_draw)) && expression_is_stateless(op->rhs.get(), of_draw);
+		return (!op->lhs || expression_is_stateless(op->lhs.get(), inputs)) && expression_is_stateless(op->rhs.get(), inputs);
 	}
 	if (CommandListOperand *operand = dynamic_cast<CommandListOperand*>(evaluatable)) {
 		switch (operand->type) {
@@ -7322,7 +7324,14 @@ static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of
 				return true;
 			case ParamOverrideType::VARIABLE:
 				// var_ftarget is the fval of a CommandListVariable
-				return !!(CONTAINING_RECORD(operand->var_ftarget, CommandListVariable, fval)->flags & VariableFlags::GLOBAL);
+				return inputs == ExpressionInputs::GraphicsCondition ||
+					!!(CONTAINING_RECORD(operand->var_ftarget, CommandListVariable, fval)->flags & VariableFlags::GLOBAL);
+			case ParamOverrideType::TEXTURE: {
+				const auto &target = operand->texture_filter_target;
+				return inputs == ExpressionInputs::GraphicsCondition && target.type == ResourceCopyTargetType::STREAM_OUTPUT
+					&& target.evaluation_mode == ResourceCopyTargetEvaluationMode::RESOURCE_IDENTITY
+					&& !target.slot_filter && is_static_pipeline_slot(target);
+			}
 			case ParamOverrideType::VERTEX_COUNT:
 			case ParamOverrideType::INDEX_COUNT:
 			case ParamOverrideType::INSTANCE_COUNT:
@@ -7334,7 +7343,7 @@ static bool expression_is_stateless(CommandListEvaluatable *evaluatable, bool of
 			case ParamOverrideType::THREAD_GROUP_COUNT_Z:
 			case ParamOverrideType::INDIRECT_OFFSET:
 			case ParamOverrideType::DRAW_TYPE:
-				return of_draw;
+				return inputs != ExpressionInputs::Globals;
 			default:
 				return false;
 		}
@@ -7404,7 +7413,7 @@ DEFINE_OPERATOR(or_operator,            "||", (lhs || rhs));
 // What the expression evaluates to in a list of a game's draw before anything
 // is bound, where that does not depend on the draw or on variables, see
 // if_only_checks_texture_overrides
-static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value)
+static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value, bool dx12_graphics)
 {
 	float lhs_value = std::numeric_limits<float>::quiet_NaN(), rhs_value = 0;
 	bool lhs_known, rhs_known;
@@ -7422,6 +7431,11 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 				*value = operand->evaluate(NULL, dx12_shim->hacker_device);
 				return true;
 			case ParamOverrideType::TEXTURE:
+				// SOGetTargets exposes a virtual output only during skinning dispatches.
+				if (dx12_graphics && operand->texture_filter_target.type == ResourceCopyTargetType::STREAM_OUTPUT) {
+					*value = 0.0f;
+					return true;
+				}
 				if (operand->texture_filter_target.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE
 				    || operand->texture_filter_target.type != ResourceCopyTargetType::EMPTY)
 					return false;
@@ -7437,8 +7451,8 @@ static bool known_on_game_draw(CommandListEvaluatable *evaluatable, float *value
 	if (!op || !is_deterministic_operator(op))
 		return false;
 
-	rhs_known = known_on_game_draw(op->rhs.get(), &rhs_value);
-	lhs_known = op->lhs && known_on_game_draw(op->lhs.get(), &lhs_value);
+	rhs_known = known_on_game_draw(op->rhs.get(), &rhs_value, dx12_graphics);
+	lhs_known = op->lhs && known_on_game_draw(op->lhs.get(), &lhs_value, dx12_graphics);
 
 	if (dynamic_cast<and_operatorT*>(op) && ((lhs_known && !lhs_value) || (rhs_known && !rhs_value))) {
 		*value = 0;
@@ -8810,6 +8824,9 @@ bool ParseCommandListVariableAssignment(const wchar_t *section,
 
 	if (!command->expression.parse(val, ini_namespace, command_list->scope))
 		goto bail;
+
+	if (declare_local && command_list == pre_command_list)
+		var->flags |= VariableFlags::LOCAL_PRE_INITIALIZER;
 
 	command->ini_line = L"[" + wstring(section) + L"] " + line + L" = " + *val;
 	command_list->commands.push_back(std::shared_ptr<CommandListCommand>(command));
@@ -17234,7 +17251,7 @@ static bool inline_commands(CommandList &list, bool post, unsigned &remaining)
 	for (auto &entry : list.commands) {
 		auto *command = entry.get();
 		if (auto *branch = dynamic_cast<IfCommand*>(command)) {
-			if (!expression_is_stateless(branch->expression.evaluatable.get(), true) ||
+			if (!expression_is_stateless(branch->expression.evaluatable.get(), ExpressionInputs::Draw) ||
 					!inline_commands(*(post ? branch->true_commands_post : branch->true_commands_pre), post, remaining) ||
 					!inline_commands(*(post ? branch->false_commands_post : branch->false_commands_pre), post, remaining))
 				return false;
@@ -17245,7 +17262,7 @@ static bool inline_commands(CommandList &list, bool post, unsigned &remaining)
 				return false;
 		} else if (auto *assignment = dynamic_cast<AssignmentCommand*>(command)) {
 			if ((!dynamic_cast<VariableAssignment*>(assignment) && !dynamic_cast<ParamOverride*>(assignment)) ||
-					!expression_is_stateless(assignment->expression.evaluatable.get(), true))
+					!expression_is_stateless(assignment->expression.evaluatable.get(), ExpressionInputs::Draw))
 				return false;
 		} else if (!dynamic_cast<ConstantAssignmentBatch*>(command)) {
 			return false;
@@ -17362,7 +17379,7 @@ size_t CommandProgram::plan_path(uint32_t start)
 			}
 			++tests;
 		} else if (inst.op == Op::Assign || inst.op == Op::Parameter) {
-			if (!expression_is_stateless(values[inst.operand].expression->evaluatable.get(), true))
+			if (!expression_is_stateless(values[inst.operand].expression->evaluatable.get(), ExpressionInputs::Draw))
 				break;
 			if (inst.op == Op::Assign)
 				writes.push_back({ &static_cast<VariableAssignment*>(inst.command)->var->fval });
@@ -17630,7 +17647,7 @@ bool CommandProgram::DrawBatch::track(CommandListEvaluatable *node)
 		return is_deterministic_operator(op) && (!op->lhs || track(op->lhs.get())) && track(op->rhs.get());
 
 	auto *operand = node->as_operand;
-	if (!operand || !expression_is_stateless(operand, true))
+	if (!operand || !expression_is_stateless(operand, ExpressionInputs::Draw))
 		return false;
 	if (operand->type == ParamOverrideType::VALUE)
 		return true;

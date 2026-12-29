@@ -8401,9 +8401,10 @@ static bool register_guard(CommandListExpression *expression, const CommandListC
 // overrides together with the expressions referenced by the guards.
 static bool shader_draw_checks(ShaderOverride &shader, CommandListCheckedSlots &slots)
 {
-	if (!shader.draw_checks) {
+	if (!shader.draw_checks || shader.draw_checks->slots.dx12_graphics != slots.dx12_graphics) {
 		RenderTrace::Span analysis("Shader.DrawChecks", UINT64(&shader));
 		auto checks = std::make_unique<ShaderOverride::DrawChecks>();
+		checks->slots.dx12_graphics = slots.dx12_graphics;
 		checks->only_checks = CommandListOnlyChecksTextureOverrides(&shader.command_list, &checks->slots)
 			&& CommandListOnlyChecksTextureOverrides(&shader.post_command_list, &checks->slots);
 		shader.draw_checks = std::move(checks);
@@ -8456,6 +8457,7 @@ static void work_out_filter(Dx12DrawFilter *filter, const UINT64 *hashes, const 
 		bool patched_shader = false)
 {
 	CommandListCheckedSlots slots = {};
+	slots.dx12_graphics = graphics != nullptr;
 	bool only_checks = !patched_shader;
 	Dx12ShaderStage stage;
 	unsigned i, guard;

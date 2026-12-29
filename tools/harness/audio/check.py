@@ -1,6 +1,7 @@
 """Run with the probe build described in README.md. No output device is used."""
 
 from collections import Counter
+import os
 from pathlib import Path
 from queue import Empty
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from time import monotonic
+from unittest.mock import patch
 import wave
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -204,14 +206,23 @@ stop_sound = SoundSignal
 stop_sound = SoundFirst
 """)
     args = [directory / "harness.exe", "warp", "step-input", "materials=0", "scenery=0"]
-    with process(args, directory, stderr_only=True) as (proc, lines):
+    with patch.dict(os.environ, XXMI_AUDIO_TEST_RECOVERY="1"), process(args, directory, stderr_only=True) as (proc, lines):
         def event():
-            while True:
-                line = lines.get(timeout=10)
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                try:
+                    line = lines.get(timeout=0.25)
+                except Empty:
+                    # Advance the retry clock without changing the held condition.
+                    send(proc, "0 250")
+                    continue
                 if line.startswith(("voice ", "stop ", "pcm ")):
                     return line
+            raise AssertionError("timed out waiting for the next audio event")
 
         assert event() == "pcm 48000 1 8 255 128"
+        assert event() == "voice 1 1"
+        assert event() == "stop 1"
         assert event() == "voice 1 1"
         send(proc, f"{F1} 16")
         # Decoding the separate cue confirms the worker saw the new condition.
@@ -388,6 +399,9 @@ def check_frames(directory, backend):
 global $step = 0
 global $active = 0
 global $sample = 0
+global $ready = 0
+global $gain = 0
+global $rate = 1
 [ResourceState]
 type = Buffer
 format = R32_FLOAT
@@ -403,6 +417,13 @@ $active = ($step >= 15 && $step < 25) || $step >= 35
 if $step == 15
     play_sound = SoundDirect
     play_sound = ResourceHit, $sample, 1.5
+    $ready = rt_width != 0
+    $gain = $ready * 0.625
+    if rt_height != 0
+        $rate = 2
+    endif
+    play_sound = ResourceHit, $gain
+    play_sound = ResourceHit, 0.875, $rate
 endif
 [SoundDirect]
 filename = test.wav
@@ -429,10 +450,11 @@ loop = {int(trigger == 'while_true')}
                 args.append("--markers")
         run = subprocess.run([directory / "harness.exe", *args], cwd=directory, check=True,
                              capture_output=True, timeout=60, text=True, errors="replace")
-        events = Counter(line for line in run.stderr.splitlines() if line.startswith(("voice ", "stop ")))
+        events = Counter(line for line in run.stderr.splitlines() if line.startswith(("voice ", "stop ", "rate ")))
         print(backend, generated, markers, events)
         assert events == {"voice 0.75 0": 1, "voice 1 0": 1, "voice 0.125 0": 2, "voice 0.25 0": 1, "voice 0.375 0": 3,
-                          "voice 0.5 1": 2, "stop 0.5": 1}
+                          "voice 0.5 1": 2, "stop 0.5": 1, "voice 0.625 0": 1, "voice 0.875 0": 1,
+                          "rate 1.5": 1, "rate 2": 1}
 
 
 for level in ("info", "debug"):

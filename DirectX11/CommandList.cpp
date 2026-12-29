@@ -18953,32 +18953,61 @@ static void visit_command_lists(CommandList *list, unsigned depth, std::unordere
 	}
 }
 
-// A split [Present] skips store at the frame boundary. Its readers must also
-// run in the presentation pass only, or replay undoes their computed values.
+// Readers of presentation-only writes must run in the same pass. At the
+// frame boundary they would see the previous value, before the writer runs.
 static void classify_present_readbacks()
 {
 	// Dynamic indices can alias any element of the same pool.
 	using Input = std::variant<const float*, const CustomResourcePool*>;
 	std::vector<Input> pending;
-	std::unordered_set<CommandList*> lists;
-	auto find_stores = [&](CommandList *list) {
-		for (auto &cmd : list->commands) {
-			if (auto *store = dynamic_cast<StoreCommand*>(cmd.get())) {
-				if (store->var)
-					pending.emplace_back(&store->var->fval);
-				else
-					pending.emplace_back(store->pool_var.custom_resource_pool);
-			}
-		}
-	};
-	visit_command_lists(&G->present_command_list, 0, lists, find_stores);
-	visit_command_lists(&G->post_present_command_list, 0, lists, find_stores);
-	if (pending.empty())
-		return;
-
 	// Reload resizes the live params after optimisation. Use local identities
 	// for the individual components during this traversal.
 	std::vector<DirectX::XMFLOAT4> params(G->iniParamsReserved);
+	auto publish = [&](CommandListCommand *cmd) {
+		if (auto *store = dynamic_cast<StoreCommand*>(cmd)) {
+			if (store->var)
+				pending.emplace_back(&store->var->fval);
+			else
+				pending.emplace_back(store->pool_var.custom_resource_pool);
+		} else if (auto *assignment = dynamic_cast<VariableAssignment*>(cmd))
+			pending.emplace_back(&assignment->var->fval);
+		else if (auto *param = dynamic_cast<ParamOverride*>(cmd))
+			pending.emplace_back(&(params[param->param_idx].*param->param_component));
+		else if (auto *pool = dynamic_cast<PoolVariableOperation*>(cmd))
+			pending.emplace_back(pool->dst.custom_resource_pool);
+		else if (auto *batch = dynamic_cast<ConstantAssignmentBatch*>(cmd))
+			for (auto &item : batch->assignments)
+				pending.emplace_back(item.var ? &item.var->fval : &(params[item.param_idx].*item.param_component));
+	};
+	// A branch can select between constant writes, including in a called list.
+	std::unordered_set<CommandList*> conditional;
+	auto outputs = [&](CommandList *list) {
+		for (auto &cmd : list->commands)
+			publish(cmd.get());
+	};
+	auto propagate = [&](CommandListCommand *cmd) {
+		publish(cmd);
+		if (auto *branch = dynamic_cast<IfCommand*>(cmd)) {
+			visit_command_lists(branch->true_commands_pre.get(), 0, conditional, outputs);
+			visit_command_lists(branch->false_commands_pre.get(), 0, conditional, outputs);
+			visit_command_lists(branch->true_commands_post.get(), 0, conditional, outputs);
+			visit_command_lists(branch->false_commands_post.get(), 0, conditional, outputs);
+		} else if (auto *shader = dynamic_cast<RunCustomShaderCommand*>(cmd); shader && shader->custom_shader) {
+			visit_command_lists(&shader->custom_shader->command_list, 0, conditional, outputs);
+			visit_command_lists(&shader->custom_shader->post_command_list, 0, conditional, outputs);
+		}
+	};
+	std::unordered_set<CommandList*> lists;
+	auto find_producers = [&](CommandList *list) {
+		for (auto &cmd : list->commands)
+			if (!cmd->frame_state)
+				propagate(cmd.get());
+	};
+	visit_command_lists(&G->present_command_list, 0, lists, find_producers);
+	visit_command_lists(&G->post_present_command_list, 0, lists, find_producers);
+	if (pending.empty())
+		return;
+
 	std::unordered_map<Input, std::vector<CommandListCommand*>> readers;
 	auto track = [&](this auto &&self, CommandListEvaluatable *node, CommandListCommand *cmd) -> void {
 		if (!node)
@@ -18997,6 +19026,9 @@ static void classify_present_readbacks()
 					readers[target.custom_resource_pool].push_back(cmd);
 				if (target.pool_dynamic_index_expression)
 					self(target.pool_dynamic_index_expression->evaluatable.get(), cmd);
+				for (auto &arg : target.member_args)
+					if (arg.expression)
+						self(arg.expression->evaluatable.get(), cmd);
 			}
 		}
 	};
@@ -19021,36 +19053,15 @@ static void classify_present_readbacks()
 		}
 	}
 
-	auto publish = [&](CommandListCommand *cmd) {
-		if (auto *assignment = dynamic_cast<VariableAssignment*>(cmd))
-			pending.emplace_back(&assignment->var->fval);
-		else if (auto *param = dynamic_cast<ParamOverride*>(cmd))
-			pending.emplace_back(&(params[param->param_idx].*param->param_component));
-		else if (auto *pool = dynamic_cast<PoolVariableOperation*>(cmd))
-			pending.emplace_back(pool->dst.custom_resource_pool);
-		else if (auto *batch = dynamic_cast<ConstantAssignmentBatch*>(cmd))
-			for (auto &item : batch->assignments)
-				pending.emplace_back(item.var ? &item.var->fval : &(params[item.param_idx].*item.param_component));
-	};
-	// A branch can select between constant writes, including in a called list.
-	std::unordered_set<CommandList*> conditional;
-	auto outputs = [&](CommandList *list) {
-		for (auto &cmd : list->commands)
-			publish(cmd.get());
-	};
 	while (!pending.empty()) {
 		auto consumers = readers.extract(pending.back());
 		pending.pop_back();
 		if (consumers.empty())
 			continue;
 		for (auto *cmd : consumers.mapped()) {
-			cmd->frame_state = false;
-			publish(cmd);
-			if (auto *branch = dynamic_cast<IfCommand*>(cmd)) {
-				visit_command_lists(branch->true_commands_pre.get(), 0, conditional, outputs);
-				visit_command_lists(branch->false_commands_pre.get(), 0, conditional, outputs);
-				visit_command_lists(branch->true_commands_post.get(), 0, conditional, outputs);
-				visit_command_lists(branch->false_commands_post.get(), 0, conditional, outputs);
+			if (cmd->frame_state) {
+				cmd->frame_state = false;
+				propagate(cmd);
 			}
 		}
 	}

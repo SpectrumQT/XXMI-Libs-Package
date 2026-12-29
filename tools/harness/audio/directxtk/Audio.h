@@ -8,6 +8,7 @@ namespace ModAudio {
 struct IXAudio2SourceVoice {
 	float volume = 1, rate = 1, limit = 1;
 	bool loop = false, playing = false;
+	unsigned attempt = 0;
 
 	HRESULT SetVolume(float gain)
 	{
@@ -32,11 +33,13 @@ struct IXAudio2SourceVoice {
 	}
 	HRESULT Start()
 	{
+		if (attempt == 2)
+			return E_FAIL;
 		playing = true;
 		fprintf(stderr, "voice %g %u\n", volume, unsigned(loop));
 		return S_OK;
 	}
-	void GetState(XAUDIO2_VOICE_STATE *state, UINT32) const { state->BuffersQueued = loop && playing; }
+	void GetState(XAUDIO2_VOICE_STATE *state, UINT32) const { state->BuffersQueued = loop && playing && attempt != 3; }
 	void DestroyVoice()
 	{
 		if (playing && loop)
@@ -61,6 +64,8 @@ struct IVoiceNotify {
 };
 
 struct AudioEngine {
+	// Fail creation, fail Start, then lose the first playing voice's buffer.
+	unsigned attempt = GetEnvironmentVariableW(L"XXMI_AUDIO_TEST_RECOVERY", nullptr, 0) ? 1 : 0;
 	bool Update() { return true; }
 	bool Reset() { return true; }
 	void SetMasterVolume(float) {}
@@ -69,7 +74,13 @@ struct AudioEngine {
 	AudioEngine *GetInterface() { return this; }
 	HRESULT CreateSourceVoice(ModAudio::IXAudio2SourceVoice **source, const WAVEFORMATEX *, UINT32, float limit)
 	{
+		if (attempt == 1) {
+			++attempt;
+			return E_FAIL;
+		}
 		*source = new ModAudio::IXAudio2SourceVoice;
+		if (attempt)
+			(*source)->attempt = attempt++;
 		(*source)->limit = limit;
 		return S_OK;
 	}

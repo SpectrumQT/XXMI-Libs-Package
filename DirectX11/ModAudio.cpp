@@ -534,15 +534,20 @@ class Player final : private DirectX::IVoiceNotify {
 	Decoder decoder;
 	// Destroy voices before the decoder waits for an outstanding file read.
 	std::list<Voice> voices;
-	uint64_t retry = 0;
+	static constexpr DWORD loop_retry_ms = 100;
+	uint64_t retry = 0, loop_retry = 0;
 	bool blocked = false;
 
-	void defer_loop(const Request &request)
+	void defer_loop(const Request &request, bool startup_failed = false)
 	{
-		if (request.condition && session.sounds[request.index].loop) {
-			channels[request.index].condition = 0;
+		if (!request.condition || !session.sounds[request.index].loop || !session.valid(request))
+			return;
+		channels[request.index].condition = 0;
+		// A failed start may leave no voice to release and wake the loop scan.
+		if (!startup_failed)
 			blocked = true;
-		}
+		else if (!loop_retry)
+			loop_retry = GetTickCount64() + loop_retry_ms;
 	}
 
 	void schedule(Clip &clip, bool preload)
@@ -657,8 +662,10 @@ class Player final : private DirectX::IVoiceNotify {
 			IXAudio2SourceVoice *source = nullptr;
 			auto *output = engine.GetInterface();
 			if (!output || FAILED(output->CreateSourceVoice(&source, clip.effect->GetFormat(), 0,
-					pulse || (sound.loop && sound.dynamic) ? 8.f : (std::max)(1.f, initial.rate))))
+					pulse || (sound.loop && sound.dynamic) ? 8.f : (std::max)(1.f, initial.rate)))) {
+				defer_loop(request, true);
 				return;
+			}
 			std::unique_ptr<IXAudio2SourceVoice, DestroySource> owner(source);
 			XAUDIO2_BUFFER buffer{};
 			XAUDIO2_BUFFER_WMA wma{};
@@ -669,8 +676,10 @@ class Player final : private DirectX::IVoiceNotify {
 			if (FAILED(source->SetVolume(gain)) ||
 					FAILED(source->SetFrequencyRatio(initial.rate)) ||
 					FAILED(source->SubmitSourceBuffer(&buffer)) ||
-					!session.valid(request) || FAILED(source->Start()))
+					!session.valid(request) || FAILED(source->Start())) {
+				defer_loop(request, true);
 				return;
+			}
 			voices.emplace_back(session, request, clip.effect, std::move(owner), initial, GetTickCount64());
 			if (!request.condition || request.condition != channel.playing_loop)
 				channel.next_play = request.time + sound.cooldown;
@@ -802,7 +811,10 @@ public:
 				continue;
 			}
 			auto released = voices.remove_if([&](auto &voice) {
-				return !voice.update(now);
+				if (voice.update(now))
+					return false;
+				defer_loop(voice.request);
+				return true;
 			});
 			if (decoder.clip && decoder.done)
 				finish();
@@ -821,9 +833,9 @@ public:
 				return true;
 			});
 			drain(true);
-			if (session.changed.exchange(false) || retry ||
+			if (session.changed.exchange(false) || retry || (loop_retry && now >= loop_retry) ||
 					(blocked && (released || (full && waiting.size() < session.entries.size())))) {
-				retry = 0;
+				retry = loop_retry = 0;
 				blocked = false;
 				for (auto index : automatic) {
 					auto &channel = channels[index];
@@ -847,7 +859,8 @@ public:
 				decoder.done = false;
 				SubmitThreadpoolWork(decoder.work);
 			}
-			WaitForSingleObject(session.wake, voices.empty() ? 250 : 10);
+			DWORD idle_wait = loop_retry ? loop_retry_ms : 250;
+			WaitForSingleObject(session.wake, voices.empty() ? idle_wait : 10);
 		}
 	}
 };

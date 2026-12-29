@@ -111,7 +111,8 @@ inline void from_json(const nlohmann::json &document, ResourceUse &use)
 }
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Semantics, coordinates, branches, predicates, outputs, family_outputs, loads, input_channels, colors)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Features, format, stage, inputs, outputs, resources, operations,
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(TextureAccess, keys, unknown, reads_complete)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Features, format, stage, inputs, outputs, resources, operations, textures,
 	samples, discards, resources_known, specialized)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Record, id, hash, entry, features)
 
@@ -142,6 +143,8 @@ std::optional<Record> Decode(std::string_view text)
 			return {};
 		auto record = document.get<Record>();
 		auto &f = record.features;
+		if (!f.textures.valid())
+			return {};
 		f.execution = document.at("features").value("execution", uint64_t{});
 		if (f.execution && !requires_execution(f.stage))
 			return {};

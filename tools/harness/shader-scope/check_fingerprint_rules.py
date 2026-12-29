@@ -151,6 +151,12 @@ endif
         for key, data in captures.items():
             (shaders / (key + ".sfc")).write_bytes(data.encode())
         tool = dll.with_name("ShaderFingerprintTool.exe")
+        legacy = json.loads(captures["day.dxbc"])
+        legacy["features"].pop("textures")
+        (shaders / "legacy.sfc").write_text(json.dumps(legacy, separators=(",", ":")))
+        command = [tool, "family", "legacy.ini", "--include", "legacy.sfc"]
+        if subprocess.run(command, cwd=shaders, capture_output=True).returncode != 1:
+            raise AssertionError("accepted a capture without texture access data")
         stages = ("cs", "gs", "hs", "ds")
         subprocess.run([tool, "family", "stages.ini", "--include",
                         *(f"{stage}.{fmt}.sfc" for stage in stages for fmt in ("dxbc", "dxil", "spirv")),

@@ -1,4 +1,5 @@
 #pragma once
+#include "TextureAccess.h"
 
 #include "../DirectX11/ShaderDeclarations.h"
 #include "../DirectX11/vk/SpirvLayout.h"
@@ -103,6 +104,7 @@ struct Features {
 	bool specialized = false;
 	uint64_t execution = 0;
 	uint64_t access = 0;
+	TextureAccess textures;
 	uint64_t texel_addresses = 0;
 	std::vector<ResourceUse> uses;
 	Semantics semantics;

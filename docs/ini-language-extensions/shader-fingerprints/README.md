@@ -10,9 +10,13 @@ Use `FingerprintOverride` for commands, `FingerprintRegex` for a pattern gate an
 section prefixes. Putting a fingerprint key in a legacy `ShaderRegex` section
 could leave its commands unconditional on older versions.
 
-The tool reads version 1 `.sfc` records. The runtime rejects the entire
-selector if any reference has an unsupported version, even when the
-shader hash matches.
+**Regenerate references when upgrading to the texture access layout.**
+The prefixes `sfp1-` and `sff1-` and the `.sfc` version number 1 are unchanged.
+Update the DLL and `ShaderFingerprintTool` together. Capture the original
+shaders again, regenerate Family tokens and replace the references in your INI.
+Earlier captures lack the required access data. The runtime rejects the
+entire selector if any individual or Family member uses the old layout,
+even when the shader hash matches. Hash-only rules are unchanged.
 
 ## Collect a reference
 
@@ -336,6 +340,18 @@ constant buffer reads in DXBC, sample component selections and uniform
 offsets in SPIR-V, and selected resource reads in DXIL. DXIL also requires
 equal constant buffer read counts. Changing offsets or sample coordinate
 calculations can require another reference even in Family mode.
+
+Both modes compare known Gather channels, array slices, explicit sampling
+levels and constant texel offsets. A dynamic value can leave that field
+unknown. Static constant buffer reads in DXBC and uniform loads in SPIR-V
+are collected independently of the vertex and pixel expression graph.
+
+For multiple textures, matching compares the distribution of sample and
+direct load counts by texture shape. When both shaders have complete output
+dependencies, it also compares which output components each texture feeds.
+Swapping physical slots preserves these roles. An unresolved texture handle
+prevents automatic texture slot mapping. Reading a known UAV in DXIL does
+not add a read to the SRV with the same register number.
 
 Native references take precedence for their format. Strict requires equal
 instruction counts by operation and at least 90% overlap of consecutive

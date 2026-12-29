@@ -11,7 +11,8 @@
 namespace ShaderFingerprint {
 namespace {
 static_assert(std::endian::native == std::endian::little);
-constexpr size_t header = 6;
+constexpr size_t header = 7;
+constexpr uint32_t has_texture_access = 1u << 25;
 constexpr bool valid_operation_count(Stage stage, size_t count)
 {
 	// One complete triple is sufficient when the stage execution contract must also match.
@@ -32,13 +33,21 @@ std::vector<Binding> bindings(const Features &f)
 	std::vector<Binding> result;
 	if (f.resources.size() > 2 * Binding::limit)
 		return {};
+	auto key = [](const ResourceUse &u) { return std::tuple{u.kind, u.space, u.binding}; };
+	std::span<const ResourceUse> uses = f.uses;
+	std::vector<ResourceUse> sorted;
+	if (!std::ranges::is_sorted(uses, {}, key)) {
+		sorted = f.uses;
+		std::ranges::sort(sorted, {}, key);
+		uses = sorted;
+	}
 	for (auto &r : f.resources) {
 		if (r.kind == Kind::Sampler || r.kind == Kind::Storage)
 			continue;
-		auto use = std::ranges::find_if(f.uses, [&](auto &u) {
-			return u.kind == r.kind && u.space == r.space && u.binding == r.slot;
-		});
-		if (f.format == Format::SPIRV ? use == f.uses.end() : r.space != 0)
+		const auto descriptor = std::tuple{r.kind, r.space, r.slot};
+		auto use = std::ranges::lower_bound(uses, descriptor, {}, key);
+		const bool found = use != uses.end() && key(*use) == descriptor;
+		if (f.format == Format::SPIRV ? !found : r.space != 0)
 			continue;
 		uint32_t slot = f.format == Format::SPIRV ? use->slot : r.slot;
 		if (r.kind == Kind::Constants) {
@@ -48,14 +57,48 @@ std::vector<Binding> bindings(const Features &f)
 		} else if (slot < Binding::cb_base) {
 			uint32_t shape = uint32_t(r.kind) | (uint32_t(r.dimension) << 8) |
 				(uint32_t(r.texture_type) << 16) | (uint32_t(r.depth) << 20) | (uint32_t(r.sample_count) << 24);
-			uint32_t reads = r.kind == Kind::Structured ? r.bytes : use == f.uses.end() ? 0 : use->reads;
-			result.push_back({slot, shape, reads, use == f.uses.end() ? 0 : use->outputs});
+			uint32_t reads = r.kind == Kind::Structured ? r.bytes : found ? use->reads : 0;
+			result.push_back({slot, shape, reads, found ? use->outputs : 0});
 		}
 	}
 	std::ranges::sort(result, {}, &Binding::slot);
 	if (std::ranges::adjacent_find(result, {}, &Binding::slot) != result.end())
 		return {};
 	return result;
+}
+
+void index_roles(Fingerprint &fp)
+{
+	if (!fp.textures.reads_complete)
+		return;
+	auto texture = [](const Binding &b) {
+		return b.slot < Binding::cb_base && Kind(b.shape & 255) == Kind::Texture;
+	};
+	const auto count = std::ranges::count_if(fp.bindings, texture);
+	if (count < 2)
+		return;
+	fp.roles.reserve(count);
+	for (const auto &b : fp.bindings) {
+		if (!texture(b))
+			continue;
+		auto reads = b.reads;
+		// Compilers may coalesce repeated loads of the same 1D parameter.
+		if (fp.semantics.loads && Dimension((b.shape >> 8) & 255) == Dimension::D1)
+			reads = fp.semantics.loads << 16;
+		fp.roles.push_back({b.shape, reads, b.outputs});
+	}
+	std::ranges::sort(fp.roles);
+}
+
+bool conflicting_roles(const Fingerprint &a, const Fingerprint &b)
+{
+	if (a.roles.empty() || b.roles.empty())
+		return false;
+	const bool complete = std::ranges::all_of(a.roles, &TextureRole::outputs) &&
+		std::ranges::all_of(b.roles, &TextureRole::outputs);
+	return !std::ranges::equal(a.roles, b.roles, [complete](const auto &x, const auto &y) {
+		return x.shape == y.shape && x.reads == y.reads && (!complete || x.outputs == y.outputs);
+	});
 }
 
 bool same_profile(const Binding &a, const Binding &b)
@@ -318,6 +361,8 @@ std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference,
 		auto it = std::ranges::find(reference.bindings, slot, &Binding::slot);
 		if (it == reference.bindings.end() || std::ranges::contains(selected, slot, &Binding::slot))
 			return {};
+		if (!reference.textures.reads_complete && slot < Binding::cb_base && Kind(it->shape & 255) == Kind::Texture)
+			return {};
 		Binding role = *it;
 		for (const auto &other : reference.bindings) {
 			if (other.slot == slot || !same_profile(*it, other))
@@ -338,6 +383,8 @@ std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> req
 	auto candidates = bindings(target);
 	std::vector<SlotMapping> result;
 	for (auto &source : requested) {
+		if (!target.textures.reads_complete && source.slot < Binding::cb_base && Kind(source.shape & 255) == Kind::Texture)
+			return {};
 		const Binding *match = nullptr;
 		const Binding *role = nullptr;
 		unsigned profiles = 0, roles = 0;
@@ -370,6 +417,7 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		return {};
 	Fingerprint fp{f.format, f.stage};
 	fp.access = f.access;
+	fp.textures = f.textures;
 	fp.texel_addresses = f.texel_addresses;
 	auto mix = [](uint64_t &hash, auto value) {
 		hash = fnv_64_buf(&value, sizeof(value), hash);
@@ -496,6 +544,8 @@ std::optional<Fingerprint> Summarize(const Features &f)
 		fp.semantic_key = common_key(f, resources, color_only, fp.clamp, true);
 	}
 	index(fp, f.operations);
+	fp.bindings = bindings(f);
+	index_roles(fp);
 	return fp;
 }
 
@@ -505,7 +555,8 @@ std::string Token(const Features &f)
 	if (!fp)
 		return {};
 	std::vector<uint32_t> words(header);
-	words[0] = uint32_t(f.stage) | uint32_t(f.format) << 8 | unsigned(fp->portable) << 16 | unsigned(fp->clamp) << 17;
+	words[0] = has_texture_access | uint32_t(f.stage) | uint32_t(f.format) << 8 | unsigned(fp->portable) << 16 | unsigned(fp->clamp) << 17;
+	words[6] = fp->textures.unknown << 8 | unsigned(!fp->textures.reads_complete) << 16;
 	words[1] = uint32_t(f.operations.size());
 	memcpy(&words[2], &fp->layout, 8);
 	memcpy(&words[4], &fp->native, 8);
@@ -523,6 +574,11 @@ std::string Token(const Features &f)
 		words.push_back(uint32_t(value));
 		words.push_back(uint32_t(value >> 32));
 	};
+	for (unsigned i = 0; i < TextureAccess::Count; ++i)
+		if (fp->textures.keys[i]) {
+			words[6] |= 1u << i;
+			append(fp->textures.keys[i]);
+		}
 	if (fp->semantics != Semantics{}) {
 		words[0] |= has_semantics;
 		append(fp->semantic_key);
@@ -543,7 +599,7 @@ std::string Token(const Features &f)
 		words[0] |= has_texel_addresses;
 		append(fp->texel_addresses);
 	}
-	auto slots = bindings(f);
+	const auto &slots = fp->bindings;
 	if (std::ranges::any_of(slots, &Binding::outputs))
 		words[0] |= has_roles;
 	for (auto &b : slots) {
@@ -586,11 +642,14 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 		token.remove_prefix(2);
 	}
 	const size_t start = header + ((words[0] & has_access) ? 2 : 0);
-	const size_t semantic_start = start + ((words[0] & has_common) ? 2 : 0);
+	const size_t texture_start = start + ((words[0] & has_common) ? 2 : 0);
+	constexpr unsigned fields = (1u << TextureAccess::Count) - 1;
+	const size_t semantic_start = texture_start + 2 * std::popcount(words[6] & fields);
 	const size_t color_start = semantic_start + ((words[0] & has_semantics) ? semantic_words : 0);
 	const size_t address_start = color_start + ((words[0] & has_colors) ? 17 : 0);
 	const size_t binding_start = address_start + ((words[0] & has_texel_addresses) ? 2 : 0);
-	if (!valid_operation_count(Stage(words[0] & 255), words[1]) || (words[0] >> 25) ||
+	if (!valid_operation_count(Stage(words[0] & 255), words[1]) || (words[0] & ~(has_texture_access - 1)) != has_texture_access ||
+		(words[6] & ~(fields | fields << 8 | 1u << 16)) ||
 		binding_start + words[1] + 1 > words.size() ||
 		words.back() != uint32_t(fnv_64_buf(words.data(), (words.size() - 1) * 4)))
 		return {};
@@ -612,6 +671,18 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 			return {};
 	}
 	auto wide = [&](size_t i) { return words[i] | (uint64_t(words[i + 1]) << 32); };
+	fp.textures.unknown = (words[6] >> 8) & fields;
+	fp.textures.reads_complete = !(words[6] & (1u << 16));
+	size_t pos = texture_start;
+	for (unsigned i = 0; i < TextureAccess::Count; ++i)
+		if (words[6] & (1u << i)) {
+			fp.textures.keys[i] = wide(pos);
+			if (!fp.textures.keys[i])
+				return {};
+			pos += 2;
+		}
+	if (!fp.textures.valid())
+		return {};
 	if (words[0] & has_texel_addresses) {
 		fp.texel_addresses = wide(address_start);
 		if (!fp.texel_addresses)
@@ -649,6 +720,7 @@ std::optional<Fingerprint> ParseToken(std::string_view token)
 	if ((fp.portable && !fp.semantics.outputs && !fp.semantics.predicates) || fp.clamp != std::ranges::any_of(operations, [&](auto op) { return clamp(fp.format, op); }))
 		return {};
 	index(fp, operations);
+	index_roles(fp);
 	return fp;
 }
 
@@ -666,7 +738,8 @@ Result Compare(const Fingerprint &target, std::span<const Fingerprint> reference
 		const auto &a = ref.semantics, &b = target.semantics;
 		const bool tint = native && mode == Mode::Family && !a.input_channels && !b.input_channels &&
 			a.family_outputs && a.family_outputs == b.family_outputs;
-		if (ref.texel_addresses != target.texel_addresses || a.coordinates != b.coordinates ||
+		if (ref.textures.conflicts(target.textures) || conflicting_roles(ref, target) ||
+			ref.texel_addresses != target.texel_addresses || a.coordinates != b.coordinates ||
 			a.branches != b.branches || a.predicates != b.predicates || (!family_colors && !tint && a.outputs != b.outputs)) {
 			if (best.decision == Decision::Insufficient)
 				best.decision = Decision::Structure;

@@ -189,10 +189,10 @@ public:
 }
 
 bool read_dxil(std::span<const uint8_t> program, Features &features, const DxilSignature &signature,
-	const Dx12DxilResources &bindings, std::array<uint32_t, 128> &reads, Graph &graph)
+	const Dx12DxilResources &bindings, DxilTextureAccess &textures, Graph &graph)
 {
 	Reader reader(graph, signature, bindings);
-	return Dx12ReadDxilOperations(program, features.operations, features.access, reads,
+	return Dx12ReadDxilOperations(program, features.operations, features.access, bindings, textures,
 		features.stage == Stage::Vertex || features.stage == Stage::Pixel ? &reader : nullptr);
 }
 }

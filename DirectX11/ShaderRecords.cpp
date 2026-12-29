@@ -61,7 +61,9 @@ size_t analysis_bytes(const Original &source)
 			size += field.semantic.size();
 	}
 	if (const auto &fp = source.fingerprint)
-		size += fp->distribution.capacity() * sizeof(uint32_t) + fp->triples.capacity() * sizeof(uint64_t);
+		size += fp->distribution.capacity() * sizeof(uint32_t) + fp->triples.capacity() * sizeof(uint64_t)
+			+ fp->bindings.capacity() * sizeof(ShaderFingerprint::Binding)
+			+ fp->roles.capacity() * sizeof(ShaderFingerprint::TextureRole);
 	return size;
 }
 

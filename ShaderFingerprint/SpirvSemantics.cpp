@@ -1,5 +1,4 @@
 #include "Semantics.h"
-#include "Fnv.h"
 
 #include <algorithm>
 #include <unordered_map>
@@ -146,8 +145,6 @@ void read_spirv(std::span<const uint32_t> code, uint32_t entry, const std::unord
 			} else if (op == 61) { // OpLoad
 				auto &d = decorations[w[3]];
 				if (d.offset != UINT32_MAX && d.offset <= UINT32_MAX - 16) {
-					const uint32_t read[] = {op, d.offset, v.width};
-					f.access = fnv_64_buf(read, sizeof(read), f.access);
 					for (unsigned i = 0; i < v.width; ++i)
 						out[i] = graph.buffer(d.offset + 4 * i);
 				} else if (d.binding != UINT32_MAX) {
@@ -174,7 +171,10 @@ void read_spirv(std::span<const uint32_t> code, uint32_t entry, const std::unord
 					else if (values[w[4]].width == 2)
 						graph.texel_address(coord[0], coord[1], mip);
 				}
-				out = graph.texture(op == 95 ? Op::Load : Op::Sample, slot, coord[0], coord[1], op == 95 || (op == 87 && (w.size() == 5 || (w.size() == 6 && !w[5]))));
+				const bool zero_offset = w.size() == 7 && w[5] == 8 && f.textures.reads_complete &&
+					!f.textures.keys[TextureAccess::Offset] && !(f.textures.unknown & (1u << TextureAccess::Offset));
+				const bool simple = op == 87 && (w.size() == 5 || (w.size() == 6 && !w[5]) || zero_offset);
+				out = graph.texture(op == 95 ? Op::Load : Op::Sample, slot, coord[0], coord[1], op == 95 || simple);
 			} else if (op == 79 && w.size() == 5 + v.width) {
 				auto &a = values[w[3]], &b = values[w[4]];
 				for (unsigned i = 0; i < v.width; ++i) {

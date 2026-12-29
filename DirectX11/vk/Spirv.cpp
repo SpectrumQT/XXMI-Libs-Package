@@ -22,6 +22,8 @@ enum {
 	OpTypePointer = 32,
 	OpConstant = 43,
 	OpConstantComposite = 44,
+	OpConstantNull = 46,
+	OpCompositeConstruct = 80,
 	OpVariable = 59,
 	OpFunctionCall = 57,
 	OpLoad = 61,
@@ -36,6 +38,7 @@ enum {
 	OpImageSampleProjDrefImplicitLod = 93,
 	OpImageSampleProjDrefExplicitLod = 94,
 	OpImageFetch = 95,
+	OpImageGather = 96,
 	OpImageDrefGather = 97,
 	OpImage = 100,
 	OpDecorate = 71,
@@ -109,6 +112,7 @@ struct Id {
 };
 
 struct EntryId : Id {
+	uint32_t uniform_offset = NONE;
 	uint32_t texture_reads = 0;
 	uint32_t component = 0;
 	uint32_t index = 0;
@@ -406,7 +410,7 @@ static void describe_resource(const std::vector<T> &ids, T *variable, uint32_t s
 }
 
 // Base, then the indexes: how far into its ubo an access chain reaches
-static void note_access(const auto &ids, const uint32_t *chain, uint32_t count, auto *info,
+static void note_access(auto &ids, const uint32_t *chain, uint32_t count, auto *info,
 	uint32_t pointer, std::vector<SpirvBufferAccess> *accesses)
 {
 	const Id *variable, *type, *index;
@@ -484,6 +488,11 @@ static void note_access(const auto &ids, const uint32_t *chain, uint32_t count, 
 	end = offset + type_bytes(ids, type_id, matrix, 0);
 	if (end > binding->used)
 		binding->used = end;
+	if constexpr (std::is_same_v<decltype(info), SpirvEntryInfo *>) {
+		if (i == count && pointer < ids.size() && end >= offset && end <= binding->bytes)
+			ids[pointer].uniform_offset = offset + component * 4;
+		return;
+	}
 	if (accesses && i + 1 == count && type_id < ids.size() && ids[type_id].op == OpTypeMatrix &&
 	    !matrix.row_major && matrix.stride == 16 && ids[type_id].count == 2 &&
 	    index->op == OpConstant && index->value < ids[type_id].operands[1]) {
@@ -620,6 +629,66 @@ static void resolve_samples(const std::vector<Id> &ids, const std::vector<uint32
 	});
 }
 
+static void image_operands(const std::vector<EntryId> &ids, const uint32_t *ins,
+		const SpirvEntryBinding &binding, uint32_t read_index, ShaderFingerprint::TextureAccess &access)
+{
+	using Access = ShaderFingerprint::TextureAccess;
+	const unsigned count = ins[0] >> 16, op = ins[0] & 0xffff;
+	auto scalar = [&](uint32_t id) -> std::optional<uint32_t> {
+		if (id < ids.size()) {
+			if (ids[id].op == OpConstant && ids[id].count == 3)
+				return ids[id].value;
+			if (ids[id].op == OpConstantNull)
+				return 0;
+		}
+		return {};
+	};
+	const bool dref = op == OpImageSampleDrefImplicitLod || op == OpImageSampleDrefExplicitLod ||
+		op == OpImageSampleProjDrefImplicitLod || op == OpImageSampleProjDrefExplicitLod || op == OpImageDrefGather;
+	if (op == OpImageGather)
+		access.record(Access::Gather, count > 5 ? scalar(ins[5]) : std::nullopt);
+	else if (op == OpImageDrefGather)
+		access.record(Access::Gather, 0);
+	if (binding.arrayed && count >= 5 && ins[4] < ids.size()) {
+		const auto &coord = ids[ins[4]];
+		access.record(Access::Slice, (coord.op == OpCompositeConstruct || coord.op == OpConstantComposite) &&
+			coord.count >= 3 ? scalar(coord.operands[coord.count - 1]) : std::nullopt);
+	}
+	unsigned pos = 5 + (dref || op == OpImageGather);
+	if (pos >= count)
+		return;
+	const auto mask = ins[pos++];
+	pos += mask & 1;
+	if (mask & 2) {
+		if (op != OpImageFetch)
+			access.record(Access::Lod, pos < count ? scalar(ins[pos]) : std::nullopt);
+		++pos;
+	}
+	if (mask & 4)
+		pos += 2;
+	if (!(mask & 8)) {
+		if (mask & (16 | 32))
+			access.record(Access::Offset, {});
+		return;
+	}
+	if (pos >= count || ins[pos] >= ids.size())
+		return access.record(Access::Offset, {});
+	const auto &offset = ids[ins[pos]];
+	std::array<uint32_t, 3> values{};
+	if (auto value = scalar(ins[pos]))
+		values[0] = *value;
+	else if (offset.op == OpConstantComposite && offset.count >= 3 && offset.count <= 5) {
+		for (unsigned i = 2; i < offset.count; ++i) {
+			auto component = scalar(offset.operands[i]);
+			if (!component)
+				return access.record(Access::Offset, {});
+			values[i - 2] = *component;
+		}
+	} else
+		return access.record(Access::Offset, {});
+	access.offset(read_index, values);
+}
+
 template<class Info>
 static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<SpirvBufferAccess> *accesses,
 		const SpirvEntry *entry)
@@ -635,6 +704,8 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 	std::conditional_t<fingerprint, std::unordered_map<uint32_t, std::vector<uint32_t>>, std::nullptr_t> builtin_members{};
 	std::vector<uint32_t> variables;
 	std::vector<const uint32_t*> chains;
+	std::vector<const uint32_t*> loads;
+	std::vector<const uint32_t*> images;
 	// The variable an id was loaded from or made of
 	std::vector<uint32_t> origins;
 	std::vector<uint32_t> sampled;
@@ -781,6 +852,10 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 			case OpLoad:
 			case OpSampledImage:
 			case OpImage:
+				if constexpr (fingerprint) {
+					if (op == OpLoad && count >= 4 && ins[3] < ids.size() && ins[1] < ids.size())
+						loads.push_back(ins);
+				}
 				// Type, result id, what it is of
 				if (count >= 4 && ins[2] < ids.size() && ins[3] < ids.size())
 					origins[ins[2]] = ids[ins[3]].op == OpVariable ? ins[3] : origins[ins[3]];
@@ -831,9 +906,13 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 				[[fallthrough]];
 			default:
 				if constexpr (fingerprint) {
-					if (op >= OpImageSampleImplicitLod && op <= OpImageDrefGather && count >= 4 &&
-						ins[3] < origins.size() && origins[ins[3]] < ids.size())
-						ids[origins[ins[3]]].texture_reads += op == OpImageFetch ? 65536 : 1;
+					if (op >= OpImageSampleImplicitLod && op <= OpImageDrefGather) {
+						if (count >= 5 && ins[3] < origins.size() && origins[ins[3]] < ids.size()) {
+							ids[origins[ins[3]]].texture_reads += op == OpImageFetch ? 65536 : 1;
+							images.push_back(ins);
+						} else
+							info->textures.reads_complete = false;
+					}
 				} else {
 					// Type, result id, the image, the coordinate
 					if (op < OpImageSampleImplicitLod || op > OpImageDrefGather || count < 4 || ins[3] >= ids.size())
@@ -851,7 +930,9 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 				}
 				break;
 			case OpConstantComposite:
-				if (!fingerprint || count < 3 || ins[2] != entry->workgroup_size)
+			case OpConstantNull:
+			case OpCompositeConstruct:
+				if (!fingerprint || count < 3)
 					break;
 				[[fallthrough]];
 			case OpConstant:
@@ -969,7 +1050,21 @@ static void reflect(const uint32_t *code, size_t words, Info *info, std::vector<
 
 	for (const uint32_t *chain : chains)
 		note_access(ids, &chain[3], (chain[0] >> 16) - 3, info, chain[2], accesses);
-	if constexpr (!fingerprint)
+	if constexpr (fingerprint) {
+		for (uint32_t i = 0; i < images.size(); ++i) {
+			const auto *image = images[i];
+			const auto index = ids[origins[image[3]]].described;
+			if (index < info->bindings.size())
+				image_operands(ids, image, info->bindings[index], i, info->textures);
+			else
+				info->textures.reads_complete = false;
+		}
+		for (auto *load : loads) {
+			auto offset = ids[load[3]].uniform_offset;
+			if (offset != NONE)
+				info->uniform_reads.push_back({offset, type_bytes(ids, load[1], {}, 0)});
+		}
+	} else
 		resolve_samples(ids, origins, sampled, output_values, info);
 	info->valid = true;
 }

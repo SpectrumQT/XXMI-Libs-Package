@@ -75,6 +75,7 @@ bool dxbc(std::span<const uint8_t> code, Features &features)
 	features.operations = std::move(operations.instructions);
 	features.execution = operations.execution;
 	features.access = operations.access;
+	features.textures = operations.textures;
 	add_coverage_inputs(features, operations.coverage, operations.inner_coverage);
 	features.resources_known = operations.resources_known;
 	for (auto uav : operations.uavs) {
@@ -128,10 +129,10 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	DxilStageInfo stage;
 	DxilSignature signature;
 	bool fixed;
-	std::array<uint32_t, 128> texture_reads{};
+	DxilTextureAccess textures;
 	IR::Graph graph(features);
 	if (!Dx12ReadDxilResources(program, &bindings, &fixed, false, nullptr,
-			requires_execution(features.stage) ? &stage : nullptr, requires_execution(features.stage) ? nullptr : &signature) || bindings.early_depth_stencil ||
+			requires_execution(features.stage) ? &stage : nullptr, requires_execution(features.stage) ? nullptr : &signature, &textures) || bindings.early_depth_stencil ||
 		!read_interpolation(features, [&](const Interface &field) -> BYTE {
 			for (auto &[id, e] : signature.inputs)
 				if (field.location >= e.start && field.location - e.start < e.rows &&
@@ -139,9 +140,10 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 					return e.interpolation;
 			return 0;
 		}) ||
-		!IR::read_dxil(program, features, signature, bindings, texture_reads, graph))
+		!IR::read_dxil(program, features, signature, bindings, textures, graph))
 		return false;
 	features.resources_known = fixed && bindings.complete;
+	features.textures = textures.access;
 	features.execution = stage.execution;
 	constexpr uint8_t I32 = 4, U32 = 5, F32 = 9;
 	for (auto uav : stage.uavs) {
@@ -170,8 +172,8 @@ bool dxil(std::span<const uint8_t> program, Features &features)
 	}
 	for (uint32_t i = 0; i < bindings.srv_dimensions.size(); ++i) {
 		if (auto d = bindings.srv_dimensions[i]) {
-			if (texture_reads[i])
-				features.uses.push_back({Kind::Texture, 0, i, i, texture_reads[i]});
+			if (textures.access.reads_complete && textures.reads[i])
+				features.uses.push_back({Kind::Texture, 0, i, i, textures.reads[i]});
 			const auto type = bindings.srv_component_types[i];
 			texture(features, dimension(d), 0, i, type == F32 ? Scalar::Float :
 				type == I32 ? Scalar::Signed : type == U32 ? Scalar::Unsigned : Scalar::Unknown, bindings.srv_sample_counts[i]);
@@ -442,8 +444,13 @@ std::optional<Features> AnalyzeSpirv(std::span<const uint32_t> code, Stage stage
 	const bool incomplete = entries > 1 && code[1] < 0x10400;
 	SpirvEntryInfo info;
 	SpirvReflectEntry(code.data(), code.size(), selected, &info);
+	features.textures = info.textures;
 	if (!info.valid || features.operations.empty())
 		return {};
+	for (const auto &read : info.uniform_reads) {
+		const uint32_t fields[] = {61, read.offset, read.bytes};
+		features.access = fnv_64_buf(fields, sizeof(fields), features.access);
+	}
 	if (stage == Stage::Compute)
 		features.execution = fnv_64_buf(info.local_size[0] ? info.local_size : local_size, sizeof(local_size), features.execution);
 	if (stage == Stage::Pixel) {

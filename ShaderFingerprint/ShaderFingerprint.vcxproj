@@ -52,6 +52,7 @@
     <ClInclude Include="Selector.h" />
     <ClInclude Include="Match.h" />
     <ClInclude Include="Fnv.h" />
+    <ClInclude Include="TextureAccess.h" />
     <ClCompile Include="Record.cpp" />
     <ClInclude Include="Record.h" />
     <ClInclude Include="Features.h" />

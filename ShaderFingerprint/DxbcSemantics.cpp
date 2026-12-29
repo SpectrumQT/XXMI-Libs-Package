@@ -1,9 +1,7 @@
 #include "Semantics.h"
-#include "Fnv.h"
 #include "../DirectX11/ByteCodeReader.h"
 #include "um/d3d11TokenizedProgramFormat.hpp"
 
-#include <cstring>
 #include <unordered_map>
 
 namespace ShaderFingerprint::IR {
@@ -24,7 +22,6 @@ struct Operand {
 class Reader final : public DxbcInstructionSink {
 	Graph &graph;
 	const ShaderBindings &bindings;
-	uint64_t &access;
 	std::unordered_map<uint32_t, Vector> temps;
 	std::map<uint32_t, Cases> assignments;
 	std::optional<uint64_t> current;
@@ -32,29 +29,16 @@ class Reader final : public DxbcInstructionSink {
 	size_t instructions = 0;
 	bool in_switch = false;
 
-	bool operand(const uint8_t *&p, const uint8_t *end, Operand &out)
+	bool operand(std::span<const DxbcOperand> &operands, Operand &out)
 	{
-		auto word = [&] {
-			uint32_t n;
-			memcpy(&n, p, sizeof(n));
-			p += sizeof(n);
-			return n;
-		};
-		if (p == end)
+		if (operands.empty())
 			return false;
-		auto token = out.token = word();
-		auto modifier = D3D10_SB_OPERAND_MODIFIER_NONE;
-		if (DECODE_IS_D3D10_SB_OPERAND_EXTENDED(token)) {
-			if (p == end)
-				return false;
-			auto extra = word();
-			if (DECODE_D3D10_SB_EXTENDED_OPERAND_TYPE(extra) != D3D10_SB_EXTENDED_OPERAND_MODIFIER ||
-				(extra & ~(D3D10_SB_EXTENDED_OPERAND_TYPE_MASK | D3D10_SB_OPERAND_MODIFIER_MASK)))
-				return false;
-			modifier = DECODE_D3D10_SB_OPERAND_MODIFIER(extra);
-			if (modifier > D3D10_SB_OPERAND_MODIFIER_ABSNEG)
-				return false;
-		}
+		const auto &source = operands.front();
+		operands = operands.subspan(1);
+		const auto token = out.token = source.token;
+		const auto modifier = source.modifier;
+		if (source.unsupported_extension || modifier > D3D10_SB_OPERAND_MODIFIER_ABSNEG)
+			return false;
 		auto type = DECODE_D3D10_SB_OPERAND_TYPE(token);
 		if (type == D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK || unsigned(type) == 42) {
 			out.lanes.fill(graph.input(type == D3D11_SB_OPERAND_TYPE_INPUT_COVERAGE_MASK ?
@@ -67,31 +51,19 @@ class Reader final : public DxbcInstructionSink {
 		if (modifier && !cb && type != D3D10_SB_OPERAND_TYPE_TEMP && type != D3D10_SB_OPERAND_TYPE_INPUT)
 			return false;
 		if (type == D3D10_SB_OPERAND_TYPE_IMMEDIATE32) {
-			auto components = DECODE_D3D10_SB_OPERAND_NUM_COMPONENTS(token);
-			if (components == D3D10_SB_OPERAND_1_COMPONENT && p < end)
-				out.lanes.fill(graph.constant(word()));
-			else if (components == D3D10_SB_OPERAND_4_COMPONENT && end - p >= 16) {
-				for (auto &lane : out.lanes)
-					lane = graph.constant(word());
-			} else
-				return false;
+			if (source.words == 1)
+				out.lanes.fill(graph.constant(source.word(0)));
+			else
+				for (unsigned i = 0; i < 4; ++i)
+					out.lanes[i] = graph.constant(source.word(i));
 			return true;
 		}
-		if (p == end || DECODE_D3D10_SB_OPERAND_INDEX_DIMENSION(token) != (cb ? D3D10_SB_OPERAND_INDEX_2D : D3D10_SB_OPERAND_INDEX_1D) ||
-			DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(0, token) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32)
+		if (source.words != (cb ? 2u : 1u))
 			return false;
-		out.index = word();
-		if (out.index >= 4096)
+		out.index = source.word(0);
+		const auto row = cb ? source.word(1) : 0;
+		if (out.index >= 4096 || row >= 4096)
 			return false;
-		unsigned row = 0;
-		if (cb && (p == end || DECODE_D3D10_SB_OPERAND_INDEX_REPRESENTATION(1, token) != D3D10_SB_OPERAND_INDEX_IMMEDIATE32 ||
-				(row = word()) >= 4096))
-			return false;
-		if (cb || modifier) {
-			const auto components = type == D3D10_SB_OPERAND_TYPE_TEMP ? 0u : token & 0xfffu;
-			const uint32_t read[] = {uint32_t(type), row, components, uint32_t(modifier)};
-			access = fnv_64_buf(read, sizeof(read), access);
-		}
 		if (cb || type == D3D10_SB_OPERAND_TYPE_TEMP || type == D3D10_SB_OPERAND_TYPE_INPUT) {
 			for (unsigned i = 0; i < 4; ++i) {
 				unsigned c = out.component(i);
@@ -131,10 +103,10 @@ class Reader final : public DxbcInstructionSink {
 	}
 
 public:
-	Reader(Graph &graph, const ShaderBindings &bindings, uint64_t &access)
-		: graph(graph), bindings(bindings), access(access) {}
+	Reader(Graph &graph, const ShaderBindings &bindings)
+		: graph(graph), bindings(bindings) {}
 
-	void instruction(uint32_t token, bool offset, const uint8_t *p, const uint8_t *end) override
+	void instruction(uint32_t token, bool offset, std::span<const DxbcOperand> operands) override
 	{
 		if (++instructions > MaxInstructions || graph.limited())
 			return;
@@ -144,12 +116,12 @@ public:
 		case D3D10_SB_OPCODE_RET: return;
 		case D3D10_SB_OPCODE_SWITCH:
 			graph.branch();
-			if (in_switch || cases || !operand(p, end, a) || DECODE_D3D10_SB_OPERAND_TYPE(a.token) != D3D10_SB_OPERAND_TYPE_INPUT)
+			if (in_switch || cases || !operand(operands, a) || DECODE_D3D10_SB_OPERAND_TYPE(a.token) != D3D10_SB_OPERAND_TYPE_INPUT)
 				graph.ambiguous_switch();
 			in_switch = true;
 			return;
 		case D3D10_SB_OPCODE_CASE:
-			current = operand(p, end, a) ? graph.bits(a.lanes[0]) : std::nullopt;
+			current = operand(operands, a) ? graph.bits(a.lanes[0]) : std::nullopt;
 			++cases;
 			return;
 		case D3D10_SB_OPCODE_DEFAULT:
@@ -167,7 +139,7 @@ public:
 			in_switch = false;
 			return;
 		case D3D10_SB_OPCODE_DISCARD:
-			if (operand(p, end, a) && DECODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(token) == D3D10_SB_INSTRUCTION_TEST_NONZERO)
+			if (operand(operands, a) && DECODE_D3D10_SB_INSTRUCTION_TEST_BOOLEAN(token) == D3D10_SB_INSTRUCTION_TEST_NONZERO)
 				graph.discard(a.lanes[0]);
 			return;
 		case D3D10_SB_OPCODE_IF: case D3D10_SB_OPCODE_ELSE: case D3D10_SB_OPCODE_ENDIF:
@@ -180,10 +152,10 @@ public:
 		const bool unary = dependency || op == D3D10_SB_OPCODE_MOV || op == D3D10_SB_OPCODE_ROUND_NE ||
 			op == D3D10_SB_OPCODE_ROUND_NI || op == D3D10_SB_OPCODE_FRC ||
 			op == D3D10_SB_OPCODE_UTOF || op == D3D10_SB_OPCODE_FTOI;
-		if (!operand(p, end, dst))
+		if (!operand(operands, dst))
 			return unknown();
 		if (op == D3D10_SB_OPCODE_SINCOS) {
-			if (!operand(p, end, a))
+			if (!operand(operands, a))
 				return unknown();
 			invalidate(dst);
 			return invalidate(a);
@@ -193,8 +165,8 @@ public:
 			op == D3D10_1_SB_OPCODE_GATHER4 || op == D3D11_SB_OPCODE_GATHER4_C ||
 			op == D3D11_SB_OPCODE_GATHER4_PO || op == D3D11_SB_OPCODE_GATHER4_PO_C)
 			return invalidate(dst);
-		if (!operand(p, end, a) || (!unary && !operand(p, end, b)) ||
-			((op == D3D10_SB_OPCODE_MAD || op == D3D10_SB_OPCODE_MOVC) && !operand(p, end, c))) {
+		if (!operand(operands, a) || (!unary && !operand(operands, b)) ||
+			((op == D3D10_SB_OPCODE_MAD || op == D3D10_SB_OPCODE_MOVC) && !operand(operands, c))) {
 			if (unary || op == D3D10_SB_OPCODE_ADD || op == D3D10_SB_OPCODE_MUL ||
 				op == D3D10_SB_OPCODE_DIV || op == D3D10_SB_OPCODE_MAD || op == D3D10_SB_OPCODE_MOVC)
 				return invalidate(dst);
@@ -292,7 +264,7 @@ bool read_dxbc(std::span<const uint8_t> code, ShaderBindings &bindings, ShaderSa
 {
 	if (!graph)
 		return get_shader_bindings_from_bytecode(code.data(), code.size(), &bindings, &samplers, &operations);
-	Reader reader(*graph, bindings, operations.access);
+	Reader reader(*graph, bindings);
 	operations.sink = &reader;
 	bool ok = get_shader_bindings_from_bytecode(code.data(), code.size(), &bindings, &samplers, &operations);
 	operations.sink = nullptr;

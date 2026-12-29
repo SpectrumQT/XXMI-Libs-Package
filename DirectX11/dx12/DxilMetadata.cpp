@@ -465,10 +465,14 @@ struct PrimitiveAccess {
 
 struct FingerprintOperations {
 	std::vector<uint32_t> &instructions;
-	std::array<uint32_t, 128> &texture_reads;
+	const Dx12DxilResources &bindings;
+	DxilTextureAccess &textures;
 	DxilInstructionSink *sink;
-	std::unordered_map<UINT64, UINT> textures;
-	bool unresolved = false;
+	uint32_t texture_read = 0;
+	struct Handle {
+		UINT kind, space, reg;
+	};
+	std::unordered_map<UINT64, Handle> handles;
 	struct Type {
 		DxilNumber number = DxilNumber::Unknown;
 		UINT64 element = UINT64_MAX;
@@ -952,23 +956,68 @@ struct Reader {
 			auto literal = [&](size_t i) {
 				return args[i] <= result ? constant(result - args[i]).value_or(UINT_MAX) : UINT_MAX;
 			};
-			if (*op == DXIL_CREATE_HANDLE && args.size() == 5 && literal(1) == 0)
-				fp->textures.emplace(result, literal(3));
-			if (*op == DXIL_CREATE_HANDLE_FROM_BINDING && args.size() == 4)
-				fp->textures.emplace(result, literal(2));
+			if (*op == DXIL_CREATE_HANDLE && args.size() == 5 && literal(4) == 0) {
+				const auto kind = literal(1), index = literal(3);
+				auto range = fp->textures.ranges.find({kind, literal(2)});
+				if (range != fp->textures.ranges.end() && index >= range->second.first &&
+						index - range->second.first < range->second.count)
+					fp->handles.emplace(result, FingerprintOperations::Handle{kind, range->second.space, index});
+			}
+			if (*op == DXIL_CREATE_HANDLE_FROM_BINDING && args.size() == 4 && literal(3) == 0) {
+				const auto index = literal(2);
+				auto binding = res_bind(result - args[1]);
+				if (binding && index != UINT_MAX && index >= binding->lower && index <= binding->upper)
+					fp->handles.emplace(result, FingerprintOperations::Handle{binding->kind, binding->space, index});
+			}
 			if (*op == DXIL_ANNOTATE_HANDLE && args.size() == 3 && args[1] <= result) {
-				if (auto it = fp->textures.find(result - args[1]); it != fp->textures.end())
-					fp->textures.emplace(result, it->second);
+				if (auto it = fp->handles.find(result - args[1]); it != fp->handles.end())
+					fp->handles.emplace(result, it->second);
 			}
 			UINT texture = UINT_MAX;
 			if (((*op >= 60 && *op <= 66) || *op == 72 || *op == 73 || *op == 74) && args.size() > 1) {
-				auto it = fp->textures.find(result - args[1]);
-				if (it != fp->textures.end() && it->second < fp->texture_reads.size()) {
-					texture = it->second;
+				auto it = fp->handles.find(result - args[1]);
+				if (it != fp->handles.end() && it->second.kind == 0 && !it->second.space &&
+						it->second.reg < fp->textures.reads.size()) {
+					texture = it->second.reg;
 					if (*op != 72)
-						fp->texture_reads[it->second] += *op == 66 ? 65536 : 1;
-				} else if (*op != 72) // GetDimensions can query a UAV without reading any SRV.
-					fp->unresolved = true;
+						fp->textures.reads[texture] += *op == 66 ? 65536 : 1;
+				} else if (*op != 72 && (it == fp->handles.end() || it->second.kind != 1))
+					fp->textures.access.reads_complete = false;
+			}
+			if (texture != UINT_MAX && *op != 72) {
+				using Access = ShaderFingerprint::TextureAccess;
+				auto &access = fp->textures.access;
+				auto bits = [&](size_t i) -> std::optional<uint32_t> {
+					if (i >= args.size() || !args[i] || args[i] > result)
+						return {};
+					auto id = result - args[i];
+					if (id < values.size() && (value_known[id] || fp->source(result, args[i])))
+						return UINT(values[id]);
+					return {};
+				};
+				const auto dim = fp->bindings.srv_dimensions[texture];
+				const bool gather = *op == 73 || *op == 74;
+				if (gather)
+					access.record(Access::Gather, bits(9));
+				if (*op == 62)
+					access.record(Access::Lod, bits(10));
+				if (dim == D3D_SRV_DIMENSION_TEXTURE1DARRAY || dim == D3D_SRV_DIMENSION_TEXTURE2DARRAY ||
+						dim == D3D_SRV_DIMENSION_TEXTURE2DMSARRAY || dim == D3D_SRV_DIMENSION_TEXTURECUBEARRAY)
+					access.record(Access::Slice, bits(dim == D3D_SRV_DIMENSION_TEXTURE1DARRAY ? 4 :
+						dim == D3D_SRV_DIMENSION_TEXTURECUBEARRAY ? 6 : 5));
+				const unsigned axes = dim == D3D_SRV_DIMENSION_TEXTURE3D ? 3 :
+					dim == D3D_SRV_DIMENSION_TEXTURE1D || dim == D3D_SRV_DIMENSION_TEXTURE1DARRAY ? 1 :
+					dim == D3D_SRV_DIMENSION_TEXTURE2D || dim == D3D_SRV_DIMENSION_TEXTURE2DARRAY ||
+					dim == D3D_SRV_DIMENSION_TEXTURE2DMS || dim == D3D_SRV_DIMENSION_TEXTURE2DMSARRAY ? 2 : 0;
+				std::array<uint32_t, 3> offsets{};
+				for (unsigned i = 0; i < axes; ++i) {
+					auto value = bits((*op == 66 ? 6 : 7) + i);
+					if (!value)
+						access.record(Access::Offset, {});
+					else
+						offsets[i] = *value;
+				}
+				access.offset(fp->texture_read++, offsets);
 			}
 			if (fp->sink)
 				fp->sink->intrinsic(result, *op, args, texture);
@@ -1056,17 +1105,10 @@ struct Reader {
 				if (legacy) {
 					if (constant(arg(1)) != 0 || constant(arg(2)) != range.id)
 						continue;
-				} else if (constant(arg(1)) == 0) {
-					// DXC emits a zeroinitializer for the singleton t0 in space 0.
-					if (range.space || range.base || range.count != 1)
-						continue;
 				} else {
-					auto binding = scan.aggregates.find(arg(1));
-					if (binding == scan.aggregates.end())
-						continue;
-					const auto &[lower, upper, space, kind] = binding->second;
-					if (constant(kind) != 0 || constant(space) != range.space || constant(lower) != range.base ||
-							constant(upper) != range.base + range.count - 1)
+					auto binding = res_bind(arg(1));
+					if (!binding || binding->kind || binding->space != range.space || binding->lower != range.base ||
+							binding->upper != range.base + range.count - 1)
 						continue;
 				}
 				if (!scan.handles.emplace(result, DxilRayQuery::Binding{range.space, *index}).second)
@@ -1102,6 +1144,25 @@ struct Reader {
 		if (!std::ranges::contains(query.operations, *opcode))
 			query.operations.push_back(*opcode);
 		return true;
+	}
+
+	struct ResBind {
+		UINT lower, upper, space, kind;
+	};
+
+	std::optional<ResBind> res_bind(UINT64 id) const
+	{
+		// DXC emits a zeroinitializer for the singleton t0 in space 0.
+		if (constant(id) == 0)
+			return ResBind{};
+		auto it = rays->aggregates.find(id);
+		if (it == rays->aggregates.end())
+			return {};
+		auto &[a, b, c, d] = it->second;
+		auto lower = constant(a), upper = constant(b), space = constant(c), kind = constant(d);
+		if (!lower || !upper || !space || !kind)
+			return {};
+		return ResBind{*lower, *upper, *space, *kind};
 	}
 
 	bool read_section(unsigned id, RayCalls::Section section)
@@ -1545,10 +1606,10 @@ static bool read_module(std::span<const BYTE> data, Reader &reader)
 }
 
 bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access,
-	std::array<uint32_t, 128> &texture_reads, DxilInstructionSink *sink)
+	const Dx12DxilResources &bindings, DxilTextureAccess &textures, DxilInstructionSink *sink)
 {
 	RayCalls calls;
-	FingerprintOperations fingerprint{operations, texture_reads, sink};
+	FingerprintOperations fingerprint{operations, bindings, textures, sink};
 	calls.operations = &fingerprint;
 	Reader reader = {};
 	reader.rays = &calls;
@@ -1576,14 +1637,12 @@ bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t>
 			calls.results = 0;
 			fingerprint.sources = sources;
 			fingerprint.value_types.resize(globals, UINT64_MAX);
-			fingerprint.textures.clear();
+			fingerprint.handles.clear();
 			if (!reader.read_section(FUNCTION_BLOCK, hull->bodies[i]))
 				return false;
 		}
 	}
 	access = fingerprint.access;
-	if (fingerprint.unresolved)
-		texture_reads.fill(0);
 	return true;
 }
 
@@ -1669,7 +1728,7 @@ std::optional<DxilRayLibrary> Dx12ReadRayLibrary(std::span<const BYTE> program, 
 }
 
 bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays,
-	DxilInputRows *output_rows, DxilStageInfo *stage, DxilSignature *layout)
+	DxilInputRows *output_rows, DxilStageInfo *stage, DxilSignature *layout, DxilTextureAccess *textures)
 {
 	Dx12DxilResources found;
 	const MetadataEntry *resources, *list, *buffer;
@@ -1772,6 +1831,12 @@ bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result
 			    !reader.integer(buffer->operands[6], &kind)) {
 				found.complete = false;
 				continue;
+			}
+			if (textures) {
+				UINT id;
+				if (!reader.integer(buffer->operands[0], &id) ||
+					!textures->ranges.emplace(std::pair{i, id}, DxilTextureAccess::Range{binding.space, binding.reg, binding.count}).second)
+					textures->access.reads_complete = false;
 			}
 			const MetadataEntry *tags = buffer->operands.size() > tag_list ? reader.node(buffer->operands[tag_list]) : nullptr;
 			if (!i && kind == DXIL_RAW_BUFFER && binding.count == 1) {

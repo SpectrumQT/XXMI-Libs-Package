@@ -42,6 +42,19 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
     records = []
     for fmt in ("dxbc", "dxil", "spirv"):
         cases = list(CASES)
+        cases.append(("interleaved", "splitPS", "INTERLEAVE", "split", "compatibility"))
+        for name in ("gather", "slice", "lod", "offset", "offsetOrder", "reads"):
+            cases.extend((f"{name}-{i}", name + "PS", f"VARIANT={i}", name, "compatibility") for i in (0, 1))
+        if fmt == "dxbc":
+            cases.extend((f"precision-{i}", "precisionPS", f"INTERMEDIATE={typ}", "precision", "compatibility")
+                         for i, typ in enumerate(("float4", "min16float4")))
+        if fmt == "dxil":
+            cases.extend((f"cubeOffset-{i}", "cubeOffsetPS", f"VARIANT={i}", "cubeOffset", "compatibility")
+                         for i in (0, 1))
+        for row in (0, 1):
+            cases.append((f"row-{row}", "rowCS", f"ROW={row}", "row", "compatibility"))
+            if fmt == "dxbc":
+                cases.append((f"long-{row}", "longPS", f"ROW={row}", "long", "compatibility"))
         for stage in ("CS", "GS", "HS", "DS"):
             cases.append((stage.lower(), "stage" + stage, "COMPUTE" if stage == "CS" else None,
                           stage, "compatibility"))
@@ -78,6 +91,8 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
             cases.extend((f"msaa{n}", "msaaPS", f"MSAA={n}", "msaa", "compatibility") for n in (2, 4))
         if fmt == "dxil":
             cases.append(("dimensions", "dimensionsCS", "DIMENSIONS", "dimensions", "compatibility"))
+            cases.extend((name, "mixedCS", "DIMENSIONS", "mixed", "compatibility")
+                         for name in ("mixed", "mixed66"))
             cases.append(("lookup", "lookupPS", "LOOKUP", "lookup", "compatibility"))
             cases.append(("raw", "fetchVS", "RAW_VS", "raw", "compatibility"))
             cases.extend((name, "storagePS", f"STORAGE={mode}", "storage", "compatibility")
@@ -85,6 +100,8 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
         for name, entry, define, family, split in cases:
             stage = entry[-2:].lower()
             profile = stage + ("_5_0" if fmt == "dxbc" else "_6_0")
+            if name == "mixed66":
+                profile = "cs_6_6"
             args = [fxc if fmt == "dxbc" else dxc, "-nologo", "-O3", "-T", profile, "-E", entry]
             if define:
                 args += ["-D", define]

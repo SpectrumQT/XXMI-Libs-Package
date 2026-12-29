@@ -1,8 +1,10 @@
 #pragma once
+#include "../ShaderFingerprint/TextureAccess.h"
 
 #include <array>
 #include <cstdint>
 #include <vector>
+#include <span>
 #include <d3d11.h>
 
 enum class ShaderConstantBufferType : uint8_t
@@ -94,8 +96,16 @@ struct ShaderBindings
 	ShaderSlotRange resource_slots{};
 };
 
+struct DxbcOperand {
+	uint32_t token, modifier;
+	const uint8_t *data;
+	unsigned words;
+	bool unsupported_extension;
+	uint32_t word(unsigned index) const;
+};
+
 struct DxbcInstructionSink {
-	virtual void instruction(uint32_t token, bool offset, const uint8_t *operands, const uint8_t *end) = 0;
+	virtual void instruction(uint32_t token, bool offset, std::span<const DxbcOperand> operands) = 0;
 };
 
 struct DxbcOperations {
@@ -110,6 +120,7 @@ struct DxbcOperations {
 	std::array<uint32_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> texture_reads{};
 	std::vector<uint32_t> instructions;
 	uint64_t access = 0;
+	ShaderFingerprint::TextureAccess textures;
 	std::array<uint8_t, D3D11_PS_INPUT_REGISTER_COUNT> interpolation{};
 	std::array<uint8_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> return_types{};
 	std::array<uint8_t, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> sample_counts{};

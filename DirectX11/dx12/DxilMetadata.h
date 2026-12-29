@@ -1,4 +1,5 @@
 #pragma once
+#include "../../ShaderFingerprint/TextureAccess.h"
 
 #include <array>
 #include <map>
@@ -146,9 +147,19 @@ struct Dx12DxilResources {
 	DxilTargetIds target_ids;
 };
 
+struct DxilTextureAccess {
+	struct Range {
+		UINT space, first, count;
+	};
+	std::map<std::pair<UINT, UINT>, Range> ranges;
+	std::array<uint32_t, 128> reads{};
+	ShaderFingerprint::TextureAccess access;
+};
+
 // Reads sizes and strides from the DXIL part of the container. PSV0 omits them.
 bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays = false,
-	DxilInputRows *output_rows = nullptr, DxilStageInfo *stage = nullptr, DxilSignature *signature = nullptr);
+	DxilInputRows *output_rows = nullptr, DxilStageInfo *stage = nullptr, DxilSignature *signature = nullptr,
+	DxilTextureAccess *textures = nullptr);
 
 enum class DxilNumber { Unknown, Integer, Floating };
 
@@ -160,4 +171,4 @@ struct DxilInstructionSink {
 
 // LLVM instruction records below 256, floating-point binary operators from 256, DX intrinsics from 512.
 bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access,
-	std::array<uint32_t, 128> &texture_reads, DxilInstructionSink *sink);
+	const Dx12DxilResources &bindings, DxilTextureAccess &textures, DxilInstructionSink *sink);

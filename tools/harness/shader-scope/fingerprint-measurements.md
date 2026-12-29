@@ -7,8 +7,30 @@ and version 1 for `.sfc` records. An unsupported token version invalidates
 the whole selector, including mixed lists and rules with a hash.
 The stage limits are 5–4096 operations for VS and PS, 3–4096 for HS, DS
 and GS and 3–8192 for CS. A record has a 4 MiB limit. The individual
-token parser accepts at most 71,541 characters and a Family has at most
+token parser accepts at most 71,613 characters and a Family has at most
 64 references.
+
+### Required texture access data
+
+Regenerate all tokens and captures with the matching DLL and tool. Bit 25
+of header word 0 is mandatory. The header has seven 32-bit words. Word 6
+uses bits 0–3 for nonzero Gather, slice, explicit LOD and offset keys, bits
+8–11 for unknown fields in the same order and bit 16 for incomplete
+texture read counts. Each present key occupies two words after the optional
+access and common keys, before the semantic summary. Unknown fields cannot
+also have a key. The `.sfc` record requires `features.textures`.
+
+The offset key hashes each nonzero offset with the zero-based index of
+its texture read. An omitted offset and an explicit zero both advance
+the index without contributing a key. DXIL cube and cube-array samples
+ignore unused offset arguments.
+
+The matcher sorts texture roles by shape, packed reads and output mask.
+For a recognized 1D parameter texture, the comparison uses the distinct
+index count. Binding selection retains the physical load count. The role
+comparison runs before common or semantic acceptance and costs O(T) for T
+textures, with no per-comparison allocation. Measurements below predate
+this layout unless otherwise noted.
 
 The semantic summary includes a sixth 64-bit key, for native Family
 color scaling, immediately before the distinct load count.
@@ -19,6 +41,48 @@ that depends on an input. Zero color keys indicate absent outputs.
 Binding rows retain physical slots. Matching sorts resource properties
 independently of those slots. A known output dependency can separate
 texture roles even when the exact arithmetic cannot be reconstructed.
+
+### Texture access regression and cost
+
+The 260-shader regression suite includes ten inputs outside the timing
+run. They cover DXBC minimum precision, moving an offset between two
+samples in all three formats, and DXIL 2D offsets alongside cube and
+cube-array samples. Both Strict and Family check each pair in both directions.
+
+The 250-shader timing corpus retains all 207 earlier inputs. The 43 additional
+inputs cover mixed DXIL SRV and UAV reads, static buffer rows, texture
+operands, read distributions and output masks. The 2,302-operation DXBC
+pixel shader varies only the final constant buffer row. The two output
+mask sets are `{3, 12}` and `{5, 10}`. The same UV feeds both textures.
+
+The tables compare `c60180ee` with the required texture access layout.
+Both x64 builds used MSVC `/O2 /MT` and the same shader binaries. Nine
+runs per build alternated order. The first table uses the 199 filenames
+that both versions of `features.exe --measure` timed. Each sample averages
+100 extractions and summaries. Values are medians per filename, then
+medians across filenames in each format.
+
+| Format | Inputs | Before (µs) | After (µs) | Token characters before / after | Record bytes before / after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| DXBC | 66 | 3.87 | 3.41 | 301 / 309 | 917 / 981 |
+| DXIL | 73 | 43.29 | 38.56 | 469 / 477 | 910 / 974 |
+| SPIR-V | 60 | 7.94 | 7.23 | 321 / 329 | 781.5 / 845.5 |
+
+Each selection sample averages 50,000 calls to `Rules::match` on a
+prepared target. Each Strict rule has one identical reference, so every
+rule matches. The table gives median nanoseconds per call, before / after.
+
+| Target | 1 rule | 16 rules | 64 rules |
+| --- | ---: | ---: | ---: |
+| `split.dxbc` | 96.5 / 85 | 734 / 734.5 | 2,564.5 / 2,798.5 |
+| `layers.dxil` | 117 / 110 | 1,054 / 1,014 | 3,812 / 3,860 |
+| `split.spirv` | 101 / 95 | 941 / 923 | 3,518 / 3,730.5 |
+
+For these three targets the combined size of `Features`, `Fingerprint`
+and the allocated fingerprint vector capacities increased by 200 bytes
+per target. This estimate excludes allocator overhead and dynamic feature
+storage. Timings vary across runs. These synthetic workloads do not
+measure game frame time or the frequency of incorrect matches in games.
 
 ### Controlled comparison
 

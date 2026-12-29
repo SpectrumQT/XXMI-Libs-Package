@@ -18,18 +18,26 @@ struct SlotMapping {
 	uint32_t logical, physical;
 };
 
+struct TextureRole {
+	uint32_t shape, reads;
+	uint64_t outputs;
+	auto operator<=>(const TextureRole &) const = default;
+};
+
 struct Fingerprint {
 	Format format;
 	Stage stage;
 	bool portable, clamp;
 	uint64_t layout, native;
 	uint64_t access = 0;
+	TextureAccess textures;
 	uint64_t texel_addresses = 0;
 	uint32_t constant_reads = 0;
 	uint64_t common = 0;
 	Semantics semantics;
 	uint64_t semantic_key = 0;
 	std::vector<Binding> bindings;
+	std::vector<TextureRole> roles;
 	std::vector<uint32_t> distribution;
 	std::vector<uint64_t> triples;
 };
@@ -42,7 +50,7 @@ struct Result {
 };
 
 inline constexpr std::string_view TokenPrefix = "sfp1-";
-constexpr size_t MaxTokenChars = TokenPrefix.size() + (40 + Binding::limit * 5 + MaxComputeInstructions) * 8;
+constexpr size_t MaxTokenChars = TokenPrefix.size() + (41 + 2 * TextureAccess::Count + Binding::limit * 5 + MaxComputeInstructions) * 8;
 std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> requested, const Features &target);
 std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference, std::string_view slots);
 std::optional<Fingerprint> Summarize(const Features &features);

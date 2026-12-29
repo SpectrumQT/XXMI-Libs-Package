@@ -10,6 +10,7 @@ struct DxbcOperations;
 struct ShaderBindings;
 struct ShaderSamplers;
 struct DxilSignature;
+struct DxilTextureAccess;
 struct Dx12DxilResources;
 
 namespace ShaderFingerprint::IR {
@@ -82,7 +83,7 @@ public:
 bool read_dxbc(std::span<const uint8_t> code, ShaderBindings &bindings, ShaderSamplers &samplers,
 	DxbcOperations &operations, Graph *graph);
 bool read_dxil(std::span<const uint8_t> program, Features &features, const DxilSignature &signature,
-	const Dx12DxilResources &bindings, std::array<uint32_t, 128> &reads, Graph &graph);
+	const Dx12DxilResources &bindings, DxilTextureAccess &textures, Graph &graph);
 void read_spirv(std::span<const uint32_t> code, uint32_t entry, const std::unordered_set<uint32_t> &precise, Features &features);
 
 }

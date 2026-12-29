@@ -82,6 +82,24 @@ int wmain(int argc, wchar_t **argv) try
 	if (!ShaderRecords::IsAmbiguous(18) || ShaderRecords::Find(18, "ps"))
 		incompatible += " dropped original";
 	for (const std::string suffix : {".dxbc", ".dxil", ".spirv"}) {
+		auto distinguish = [&](std::string name, Stage stage, const char *entry) {
+			const auto a = analyze(root / (name + "-0" + suffix), stage, entry);
+			const auto b = analyze(root / (name + "-1" + suffix), stage, entry);
+			const auto left = fingerprint(a), right = fingerprint(b);
+			const auto target_a = Summarize(a).value(), target_b = Summarize(b).value();
+			for (auto mode : {Mode::Strict, Mode::Family})
+				if (Compare(target_a, {&right, 1}, mode).accepted() || Compare(target_b, {&left, 1}, mode).accepted())
+					incompatible += " " + name + suffix + (mode == Mode::Strict ? " (Strict)" : " (Family)");
+		};
+		distinguish("row", Stage::Compute, "rowCS");
+		for (std::string name : {"gather", "slice", "lod", "offset", "offsetOrder", "reads"})
+			distinguish(name, Stage::Pixel, (name + "PS").c_str());
+		if (suffix == ".dxbc") {
+			distinguish("long", Stage::Pixel, "longPS");
+			distinguish("precision", Stage::Pixel, "precisionPS");
+		}
+		if (suffix == ".dxil")
+			distinguish("cubeOffset", Stage::Pixel, "cubeOffsetPS");
 		if (suffix == ".spirv") {
 			const auto sync = analyze(root / "sync.spirv", Stage::Compute, "main");
 			for (uint32_t width : {8u, 16u}) {
@@ -99,8 +117,16 @@ int wmain(int argc, wchar_t **argv) try
 				if (!shader || (shader->execution == sync.execution) != (width == 8))
 					throw std::runtime_error("wrong SPIR-V WorkgroupSize");
 			}
-		} else
-			analyze(root / ("dispatch" + suffix), Stage::Compute, "dispatchCS");
+		} else {
+			auto dispatch = analyze(root / ("dispatch" + suffix), Stage::Compute, "dispatchCS");
+			// A valid dispatch.dxbc token from before the required texture access block.
+			const std::string old = "sfp1-050010000600000026acb6192d3f5dfa3701e912e3e1f48e8000000020040000"
+				"0000000020000000010000001f000400a4000000150000003e000000fdd91655";
+			const std::string members[] = {Token(dispatch), old};
+			const auto mixed = FamilyToken(members);
+			if (ParseToken(old) || ParseSelector({&mixed, 1}, "family", {}, {}, {}, {}, 17))
+				incompatible += " obsolete v1 reference";
+		}
 		for (auto [stage, name, entry] : {std::tuple{Stage::Compute, "cs", "stageCS"},
 				{Stage::Geometry, "gs", "stageGS"}, {Stage::Hull, "hs", "stageHS"}, {Stage::Domain, "ds", "stageDS"}}) {
 			auto source = analyze(root / (name + suffix), stage, entry);
@@ -142,6 +168,11 @@ int wmain(int argc, wchar_t **argv) try
 					continue;
 				auto variant = analyze(root / (std::string(name) + "-variant" + other), stage, entry);
 				if (std::string_view(name) == "split") {
+					const auto changed = analyze(root / ("interleaved" + other), Stage::Pixel, entry);
+					const auto candidate = Summarize(changed).value();
+					if (Compare(candidate, {&ref, 1}, Mode::Strict).accepted() ||
+							!Rules({rule}).match({1, 0, "", changed}, candidate).empty())
+						incompatible += " interleaved texture channels " + suffix + other;
 					const auto mixed = fingerprint(analyze(root / ("filtered" + other), Stage::Pixel, "layersPS"));
 					if (Compare(mixed, {&ref, 1}, Mode::Family).accepted())
 						incompatible += " different texture contributions " + suffix + other;
@@ -244,6 +275,11 @@ int wmain(int argc, wchar_t **argv) try
 				incompatible += " sampled channel" + suffix;
 			if (suffix == ".dxil") {
 				const auto dimensions = analyze(root / "dimensions.dxil", Stage::Compute, "dimensionsCS");
+				for (auto name : {"mixed.dxil", "mixed66.dxil"}) {
+					const auto mixed = analyze(root / name, Stage::Compute, "mixedCS");
+					if (mixed.uses.size() != 1 || mixed.uses.front().slot != 0 || mixed.uses.front().reads != (1u << 16))
+						incompatible += " SRV reads with UAV load " + std::string(name);
+				}
 				if (!SelectBindings(fingerprint(dimensions), "t1 t4"))
 					incompatible += " texture roles after UAV GetDimensions";
 				const auto lookup = analyze(root / "lookup.dxil", Stage::Pixel, "lookupPS");

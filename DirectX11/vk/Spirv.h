@@ -1,4 +1,5 @@
 #pragma once
+#include "../../ShaderFingerprint/TextureAccess.h"
 
 #include <string>
 #include <unordered_set>
@@ -112,6 +113,11 @@ struct SpirvEntryBinding : SpirvBinding {
 };
 
 struct SpirvEntryInfo {
+	ShaderFingerprint::TextureAccess textures;
+	struct UniformRead {
+		uint32_t offset, bytes;
+	};
+	std::vector<UniformRead> uniform_reads;
 	uint32_t local_size[3];
 	bool valid, incomplete_bindings;
 	uint32_t discard_count;

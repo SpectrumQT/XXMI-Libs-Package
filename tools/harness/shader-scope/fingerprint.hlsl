@@ -174,8 +174,69 @@ float4 cutPS(float2 uv : TEXCOORD0, float4 color : COLOR) : SV_Target {
 }
 
 Texture2D overlay : register(t4);
+#ifdef VARIANT
+float4 readsPS(float2 uv : TEXCOORD0) : SV_Target {
+    float4 a = image.Sample(linearSampler, uv), b = overlay.Sample(linearSampler, uv);
+    return a * b + image.Sample(linearSampler, uv + 0.25)
+#if VARIANT
+        + overlay.Sample(linearSampler, uv - 0.25);
+#else
+        + image.Sample(linearSampler, uv - 0.25);
+#endif
+}
+Texture2DArray layers : register(t0);
+float4 shade(float4 color, float2 uv) {
+    return saturate(color * uv.x + 0.125) * uv.y + sin(uv.x);
+}
+float4 gatherPS(float2 uv : TEXCOORD0) : SV_Target {
+#if VARIANT
+    return shade(image.GatherGreen(linearSampler, uv), uv);
+#else
+    return shade(image.GatherRed(linearSampler, uv), uv);
+#endif
+}
+float4 slicePS(float2 uv : TEXCOORD0) : SV_Target {
+    return shade(layers.Sample(linearSampler, float3(uv, VARIANT)), uv);
+}
+float4 lodPS(float2 uv : TEXCOORD0) : SV_Target {
+    return shade(image.SampleLevel(linearSampler, uv, 1 + VARIANT), uv);
+}
+float4 offsetPS(float2 uv : TEXCOORD0) : SV_Target {
+    return shade(image.Sample(linearSampler, uv, int2(VARIANT, 1 - VARIANT)), uv);
+}
+float4 offsetOrderPS(float2 uv : TEXCOORD0) : SV_Target {
+#if VARIANT
+    float4 a = image.Sample(linearSampler, uv, int2(1, 0));
+    float4 b = image.Sample(linearSampler, uv * 2);
+#else
+    float4 a = image.Sample(linearSampler, uv);
+    float4 b = image.Sample(linearSampler, uv * 2, int2(1, 0));
+#endif
+    return saturate(a * 0.5 + b * uv.x);
+}
+TextureCube environment : register(t2);
+TextureCubeArray probes : register(t3);
+float4 cubeOffsetPS(float2 uv : TEXCOORD0) : SV_Target {
+    float4 a = image.Sample(linearSampler, uv, int2(1 + VARIANT, 0));
+    return a + environment.Sample(linearSampler, float3(uv, 1))
+        + probes.Sample(linearSampler, float4(uv, 1, 0));
+}
+#endif
+#ifdef INTERMEDIATE
+float4 precisionPS(float4 uv : TEXCOORD0) : SV_Target {
+    INTERMEDIATE a = INTERMEDIATE(uv * uv.x + uv.y);
+    INTERMEDIATE b = INTERMEDIATE(a * a + a.z);
+    float4 c = float4(b) * uv.z + uv;
+    return saturate(c * c + c.x);
+}
+#endif
 #ifdef DIMENSIONS
 RWTexture2D<float4> destination : register(u0);
+Texture2D<float4> mixedInput : register(t0);
+[numthreads(8, 8, 1)]
+void mixedCS(uint3 id : SV_DispatchThreadID) {
+    destination[id.xy] = mixedInput.Load(int3(id.xy, 0)) + destination.Load(id.xy);
+}
 [numthreads(8, 8, 1)]
 void dimensionsCS(uint3 id : SV_DispatchThreadID) {
     uint w, h;
@@ -183,6 +244,21 @@ void dimensionsCS(uint3 id : SV_DispatchThreadID) {
     if (id.x < w && id.y < h)
         destination[id.xy] = image.Load(int3(id.xy, 0)) +
             overlay.Load(int3(id.xy, 0)) * overlay.Load(int3(id.xy + 1, 0));
+}
+#endif
+#ifdef ROW
+RWTexture2D<float4> rowResult : register(u0);
+[numthreads(8, 8, 1)]
+void rowCS(uint3 id : SV_DispatchThreadID) {
+    rowResult[id.xy] = rows[ROW] + rows[3] * id.x;
+}
+float4 longPS(float4 x : TEXCOORD0) : SV_Target {
+    float4 z = x;
+    [unroll] for (int i = 0; i < 460; ++i) {
+        [unroll] for (int j = 0; j < 5; ++j)
+            z = z * rows[3] + x;
+    }
+    return z + rows[ROW];
 }
 #endif
 float4 clipDistancePS(float4 dist : SV_ClipDistance0, float4 uv : TEXCOORD0) : SV_Target {
@@ -233,6 +309,8 @@ float4 splitPS(float2 uv : TEXCOORD0) : SV_Target {
 #endif
 #ifdef REVERSE
     return (float4(b.xy, a.zw) * 0.5 + 0.125) * uv.x;
+#elif defined(INTERLEAVE)
+    return (float4(a.x, b.y, a.z, b.w) * 0.5 + 0.125) * uv.x;
 #else
     return (float4(a.xy, b.zw) * 0.5 + 0.125) * uv.x;
 #endif

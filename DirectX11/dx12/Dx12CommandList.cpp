@@ -968,14 +968,21 @@ void Dx12GraphicsCommandList::DHashAliasingBarrier(const D3D12_RESOURCE_ALIASING
 	Dx12DHashBarrier barrier;
 	barrier.enhanced = !alias;
 	Dx12ResourceInfo before, after;
-	if (alias && Dx12GetResourceInfo(alias->pResourceBefore, &before) &&
-	    Dx12GetResourceInfo(alias->pResourceAfter, &after) && before.placement == after.placement)
+	const bool have_before = alias && Dx12GetResourceInfo(alias->pResourceBefore, &before);
+	const bool have_after = alias && Dx12GetResourceInfo(alias->pResourceAfter, &after);
+	if (have_before && have_after && before.placement == after.placement)
 		barrier.heap = before.placement;
 
 	// A global barrier covers all requests from earlier lists, but not later draws on this list.
 	if (mDHashBarriers.empty() || mDHashBarriers.back().heap)
 		mDHashBarriers.push_back(barrier);
 	std::erase_if(mDHashRequests, [&](const auto &request) { return request.cancelBarrier(barrier); });
+
+	// Independently mapped reserved resources can share heap pages without CopyTileMappings.
+	if (have_before && before.reserved)
+		RecordTextureOutput(alias->pResourceBefore, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, false);
+	if (have_after && after.reserved)
+		RecordTextureOutput(alias->pResourceAfter, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, false);
 }
 
 void STDMETHODCALLTYPE Dx12GraphicsCommandList::ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers)
@@ -1126,6 +1133,10 @@ void STDMETHODCALLTYPE Dx12GraphicsCommandList::CopyTiles(ID3D12Resource *resour
 	const D3D12_TILE_REGION_SIZE *size, ID3D12Resource *buffer, UINT64 offset, D3D12_TILE_COPY_FLAGS flags)
 {
 	mDepthCopy.Invalidate(resource);
+	if (G->track_texture_subresources && !(flags & D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER)) {
+		for (UINT mask = Dx12DHashTileMips(mDevice->mOrig, resource, *start, *size); mask; mask &= mask - 1)
+			RecordTextureOutput(resource, std::countr_zero(mask), false);
+	}
 	mOrig->CopyTiles(resource, start, size, buffer, offset, flags);
 }
 

@@ -55,7 +55,7 @@ CLASSES = {
         'SetEventOnMultipleFenceCompletion',
     ]),
     'Dx12CommandQueue': ('ID3D12CommandQueue', [
-        'GetDevice', 'ExecuteCommandLists', 'Signal', 'Wait',
+        'GetDevice', 'ExecuteCommandLists', 'Signal', 'Wait', 'UpdateTileMappings', 'CopyTileMappings',
     ]),
     'Dx12GraphicsCommandList': ('ID3D12GraphicsCommandList10', [
         'GetDevice', 'Close', 'Reset', 'ClearState',

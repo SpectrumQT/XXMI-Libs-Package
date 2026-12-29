@@ -264,7 +264,9 @@ static const UINT TEST_A = 30, TEST_B = 31, TEST_C = 32, TEST_CONTROL = 33, TEST
 // a texture without its top level. Mods/test.ini skips the draws with the
 // first, and with match_lower_mip_textures those with the second.
 static bool lowmip_test, bc5_fixture, bc_color_fixture, bc6h_fixture, refresh_fixture, overwrite_fixture, partial_fixture, copy_fixture, tiled_fixture, region_copy;
-static bool split_fixture, placed_fixture, alias_fixture, unrelated_alias, late_top;
+static bool split_fixture, placed_fixture, reserved_fixture, alias_fixture, unrelated_alias, late_top;
+enum class TileTest { None, Stream, Copy, Alias, SharedHeap };
+static TileTest tile_test;
 static bool array_copy;
 static ID3D12Resource *alias_pair[2];
 static bool clamp_fixture, streamed_fixture, other_mip_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
@@ -1630,6 +1632,79 @@ static void create_scene(UINT mesh_count)
 		D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
 		UINT *texels = (UINT*)(data + at);
 
+		if (tile_test != TileTest::None && i == TEST_TEXTURE_B) {
+			desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 128, 1, 2, DXGI_FORMAT_R8G8B8A8_UNORM,
+				{1, 0}, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE};
+			auto &texture = textures[i];
+			CHECK(device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
+			UINT tiles;
+			device->GetResourceTiling(texture, &tiles, nullptr, nullptr, nullptr, 0, nullptr);
+			D3D12_HEAP_DESC allocation{UINT64(tiles) * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+				{D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
+			CHECK(device->CreateHeap(&allocation, IID_PPV_ARGS(&fixture_heap)));
+			const UINT mip = tile_test == TileTest::Copy ? 1 : 0;
+			const bool shared = tile_test == TileTest::Alias || tile_test == TileTest::SharedHeap;
+			dst.pResource = texture;
+			dst.SubresourceIndex = mip;
+			src.pResource = upload;
+			src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+			src.PlacedFootprint = {at, {desc.Format, 128, 128u >> mip, 1, 512}};
+			std::fill_n(texels, 128 * 128, 0xff0000ffu);
+			at += 65536;
+			D3D12_TILED_RESOURCE_COORDINATE origin{};
+			D3D12_TILE_REGION_SIZE one{1};
+			if (tile_test == TileTest::Stream)
+				queue->UpdateTileMappings(texture, 1, &origin, nullptr, fixture_heap, 1, nullptr, nullptr, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+			else
+				queue->UpdateTileMappings(texture, 1, nullptr, nullptr, fixture_heap, 1, nullptr, nullptr, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+			list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+			if (tile_test == TileTest::Copy) {
+				list->CopyTiles(texture, &origin, &one, upload, 0, D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+			} else {
+				if (shared) {
+					list->CopyTextureRegion(&dst, 128, 0, 0, &src, nullptr);
+					transition(list, texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+				}
+				CHECK(list->Close());
+				queue->ExecuteCommandLists(1, (ID3D12CommandList**)&list);
+				wait_for(signal());
+				CHECK(allocator->Reset());
+				CHECK(list->Reset(allocator, nullptr));
+				if (tile_test == TileTest::Stream) {
+					D3D12_TILED_RESOURCE_COORDINATE right{1};
+					UINT offset = 1;
+					queue->UpdateTileMappings(texture, 1, &right, nullptr, fixture_heap, 1, nullptr, &offset, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+					list->CopyTextureRegion(&dst, 128, 0, 0, &src, nullptr);
+				} else {
+					CHECK(device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&copy_source)));
+					D3D12_RESOURCE_BARRIER alias{D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+					if (tile_test == TileTest::Alias) {
+						queue->CopyTileMappings(copy_source, &origin, texture, &origin, &one, D3D12_TILE_MAPPING_FLAG_NONE);
+						alias.Aliasing = {};
+					} else {
+						queue->UpdateTileMappings(copy_source, 1, &origin, &one, fixture_heap, 1, nullptr, nullptr, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+						alias.Aliasing = {texture, copy_source};
+					}
+					list->ResourceBarrier(1, &alias);
+					transition(list, copy_source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+					list->CopyTiles(copy_source, &origin, &one, upload, 0, D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+					transition(list, copy_source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+					std::swap(alias.Aliasing.pResourceBefore, alias.Aliasing.pResourceAfter);
+					list->ResourceBarrier(1, &alias);
+				}
+			}
+			transition(list, texture, shared ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
+				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+			D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+			view.Format = desc.Format;
+			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			view.Texture2D = {mip, 1};
+			device->CreateShaderResourceView(texture, &view, cpu);
+			cpu.ptr += view_size;
+			continue;
+		}
+
 		if ((bc5_fixture || bc_color_fixture) && i == TEST_TEXTURE_B) {
 			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 			desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -1638,13 +1713,24 @@ static void create_scene(UINT mesh_count)
 			desc.SampleDesc.Count = 1;
 			desc.MipLevels = 2;
 			desc.Format = bc6h_fixture ? DXGI_FORMAT_BC6H_UF16 : bc_color_fixture ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC5_UNORM;
-			if (placed_fixture) {
+			if (reserved_fixture || placed_fixture) {
 				D3D12_HEAP_DESC allocation{};
-				allocation.SizeInBytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+				if (reserved_fixture) {
+					desc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+					CHECK(device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&textures[i])));
+					UINT tiles = 0;
+					device->GetResourceTiling(textures[i], &tiles, nullptr, nullptr, nullptr, 0, nullptr);
+					allocation.SizeInBytes = 2ull * tiles * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+				} else {
+					allocation.SizeInBytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+				}
 				allocation.Properties = heap;
 				allocation.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 				CHECK(device->CreateHeap(&allocation, IID_PPV_ARGS(&fixture_heap)));
-				CHECK(device->CreatePlacedResource(fixture_heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
+				if (reserved_fixture)
+					queue->UpdateTileMappings(textures[i], 1, nullptr, nullptr, fixture_heap, 1, nullptr, nullptr, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+				else
+					CHECK(device->CreatePlacedResource(fixture_heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
 				if (unrelated_alias) {
 					ID3D12Heap *other;
 					CHECK(device->CreateHeap(&allocation, IID_PPV_ARGS(&other)));
@@ -2050,6 +2136,11 @@ int main(int argc, char **argv)
 			continue;
 		}
 		if (!strcmp(argv[a], "bc6h-mip")) { bc_color_fixture = bc6h_fixture = true; continue; }
+		if (!strcmp(argv[a], "bc5-reserved")) { bc5_fixture = reserved_fixture = true; continue; }
+		if (!strcmp(argv[a], "tile-stream")) { tile_test = TileTest::Stream; continue; }
+		if (!strcmp(argv[a], "tile-copy")) { tile_test = TileTest::Copy; continue; }
+		if (!strcmp(argv[a], "tile-alias")) { tile_test = TileTest::Alias; continue; }
+		if (!strcmp(argv[a], "tile-shared-heap")) { tile_test = TileTest::SharedHeap; continue; }
 		if (!strcmp(argv[a], "bc5-clamp")) { bc5_fixture = clamp_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-unrelated-alias")) { bc5_fixture = placed_fixture = unrelated_alias = true; continue; }
 		if (!strcmp(argv[a], "bc5-late-top")) { bc5_fixture = late_top = true; continue; }
@@ -2852,6 +2943,11 @@ int main(int argc, char **argv)
 			list->CopyTextureRegion(&dst, 0, 0, 0, &src, NULL);
 			transition(list, dst.pResource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 		};
+		if (reserved_fixture && f == 100) {
+			UINT offset = UINT(fixture_heap->GetDesc().SizeInBytes / (2 * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
+			queue->UpdateTileMappings(textures[TEST_TEXTURE_B], 1, nullptr, nullptr, fixture_heap, 1, nullptr, &offset, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+			write_bc5_mip(lists[0], 0);
+		}
 		if (refresh_fixture && f == 100)
 			write_bc5_mip(lists[0], 0);
 		if (other_mip_fixture)

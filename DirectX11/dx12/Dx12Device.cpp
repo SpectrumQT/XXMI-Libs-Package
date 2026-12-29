@@ -647,7 +647,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource(const D3D12_RESOURC
 	HRESULT hr = mOrig->CreateReservedResource(pDesc, InitialState, pOptimizedClearValue, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::none);
+		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::reserved);
 	return hr;
 }
 
@@ -656,7 +656,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource1(const D3D12_RESOUR
 	HRESULT hr = mOrig->CreateReservedResource1(pDesc, InitialState, pOptimizedClearValue, pProtectedSession, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::none);
+		Dx12TrackResource(riid, ppvResource, InitialState, Dx12DHashTracking::reserved);
 	return hr;
 }
 
@@ -665,7 +665,7 @@ HRESULT STDMETHODCALLTYPE Dx12Device::CreateReservedResource2(const D3D12_RESOUR
 	HRESULT hr = mOrig->CreateReservedResource2(pDesc, InitialLayout, pOptimizedClearValue, pProtectedSession, NumCastableFormats, pCastableFormats, riid, ppvResource);
 
 	if (SUCCEEDED(hr))
-		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::none);
+		Dx12TrackResource(riid, ppvResource, DX12_STATE_UNKNOWN, Dx12DHashTracking::reserved);
 	return hr;
 }
 

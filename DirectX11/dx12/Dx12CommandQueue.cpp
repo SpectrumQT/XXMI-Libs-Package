@@ -887,4 +887,27 @@ HRESULT STDMETHODCALLTYPE Dx12CommandQueue::Wait(ID3D12Fence *pFence, UINT64 Val
 	return hr;
 }
 
+void STDMETHODCALLTYPE Dx12CommandQueue::UpdateTileMappings(ID3D12Resource *resource, UINT regions,
+	const D3D12_TILED_RESOURCE_COORDINATE *starts, const D3D12_TILE_REGION_SIZE *sizes, ID3D12Heap *heap,
+	UINT ranges, const D3D12_TILE_RANGE_FLAGS *flags, const UINT *offsets, const UINT *counts, D3D12_TILE_MAPPING_FLAGS options)
+{
+	AcquireSRWLockExclusive(&mSubmissionLock);
+	mOrig->UpdateTileMappings(resource, regions, starts, sizes, heap, ranges, flags, offsets, counts, options);
+	Dx12DHashMapTiles(mDevice->mOrig, resource, regions, starts, sizes, ranges, flags, counts);
+	ReleaseSRWLockExclusive(&mSubmissionLock);
+}
+
+void STDMETHODCALLTYPE Dx12CommandQueue::CopyTileMappings(ID3D12Resource *dst, const D3D12_TILED_RESOURCE_COORDINATE *start,
+	ID3D12Resource *src, const D3D12_TILED_RESOURCE_COORDINATE *from, const D3D12_TILE_REGION_SIZE *size,
+	D3D12_TILE_MAPPING_FLAGS flags)
+{
+	AcquireSRWLockExclusive(&mSubmissionLock);
+	mOrig->CopyTileMappings(dst, start, src, from, size, flags);
+	// Either resource can write the shared pages until they are independently remapped.
+	const D3D12_TILE_RANGE_FLAGS unknown = D3D12_TILE_RANGE_FLAG_NULL;
+	Dx12DHashMapTiles(mDevice->mOrig, src, 1, from, size, 1, &unknown, nullptr);
+	Dx12DHashMapTiles(mDevice->mOrig, dst, 1, start, size, 1, &unknown, nullptr);
+	ReleaseSRWLockExclusive(&mSubmissionLock);
+}
+
 #include "generated/Dx12CommandQueue.fwd.inl"

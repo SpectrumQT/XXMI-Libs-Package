@@ -27,6 +27,7 @@ struct Dx12ResourceInfo {
 	D3D12_RESOURCE_DESC desc;
 	D3D12_HEAP_TYPE heap_type;
 	bool placed;
+	bool reserved;
 	bool dhash_output;
 	// Whether Map can be expected to work
 	bool cpu_accessible;
@@ -90,7 +91,7 @@ bool Dx12IsGone(const void *object);
 
 // For the device's Create*Resource methods, on success. ppvResource is what
 // the game asked for, which may be nothing at all.
-enum class Dx12DHashTracking { none, committed, placed };
+enum class Dx12DHashTracking { none, committed, placed, reserved };
 void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12DHashTracking tracking = Dx12DHashTracking::none,
 	Dx12Device *device = nullptr, ID3D12Heap *placement = nullptr);
 
@@ -175,6 +176,11 @@ const UINT DX12_VA_STAMP_COUNTERS = 3;
 void Dx12FindBufferStampCounters(UINT64 va, const volatile LONG64 *counters[DX12_VA_STAMP_COUNTERS]);
 
 struct DHashRect;
+UINT Dx12DHashTileMips(ID3D12Device *device, ID3D12Resource *resource,
+	const D3D12_TILED_RESOURCE_COORDINATE &start, const D3D12_TILE_REGION_SIZE &size);
+void Dx12DHashMapTiles(ID3D12Device *device, ID3D12Resource *resource, UINT regions,
+	const D3D12_TILED_RESOURCE_COORDINATE *starts, const D3D12_TILE_REGION_SIZE *sizes,
+	UINT ranges, const D3D12_TILE_RANGE_FLAGS *flags, const UINT *counts);
 void Dx12DHashWritten(ID3D12Resource *resource, UINT mip, DHashRect dst, ID3D12Resource *src, UINT src_mip, DHashRect src_area);
 void Dx12DHashCopied(ID3D12Resource *dst, ID3D12Resource *src);
 void Dx12DHashOutput(ID3D12Resource *resource, UINT mip, bool cleared);

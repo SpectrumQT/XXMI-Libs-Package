@@ -1118,7 +1118,7 @@ static Published* publish_resource(ID3D12Resource *resource)
 			auto *texture = static_cast<ShimTexture2D*>(entry->resource);
 			texture->dhash_source = resource;
 			texture->dhash_serial = info.serial;
-			texture->dhash_placed = info.placed;
+			texture->dhash_placed = info.placed || info.reserved;
 		}
 		entry->desc = info.desc;
 	}

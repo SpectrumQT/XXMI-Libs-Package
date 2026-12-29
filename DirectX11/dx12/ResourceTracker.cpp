@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
@@ -102,10 +103,25 @@ bool Dx12IsGone(const void *object)
 }
 
 struct ResourceShard {
+	struct TileMappings {
+		enum class Tile : uint8_t { Unmapped, Preserved, Remapped };
+		std::array<D3D12_SUBRESOURCE_TILING, 16> tiling{};
+		D3D12_TILE_SHAPE shape{};
+		UINT standard = 0;
+		std::vector<Tile> pages;
+		UINT complete = 0;
+
+		void init(ID3D12Device *device, ID3D12Resource *resource, UINT levels);
+		UINT overlapping(UINT levels, UINT start, UINT count) const;
+		void retain(DHashMipHistory &history, UINT mip, const D3D12_RESOURCE_DESC &desc) const;
+		bool update(DHashMipHistory &history, const D3D12_RESOURCE_DESC &desc, UINT regions, const D3D12_TILED_RESOURCE_COORDINATE *starts,
+			const D3D12_TILE_REGION_SIZE *sizes, UINT ranges, const D3D12_TILE_RANGE_FLAGS *flags, const UINT *counts);
+	};
 	struct DHashMipStates {
 		DHashMipHistory history;
 		std::array<LONG, 16> states;
 		std::optional<UINT> last_gpu_write;
+		std::unique_ptr<TileMappings> tiles;
 	};
 	std::unordered_map<ID3D12Resource*, DHashMipStates> mips;
 	using ArraySlices = std::unordered_map<UINT, DHashMipHistory>;
@@ -322,8 +338,8 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 	info.placement = placement;
 	info.placed = tracking == Dx12DHashTracking::placed;
 	info.serial = InterlockedIncrement64(&resource_serial);
-	// Fails for reserved resources, which have no heap of their own
-	if (SUCCEEDED(resource->GetHeapProperties(&heap, NULL))) {
+	info.reserved = tracking == Dx12DHashTracking::reserved;
+	if (!info.reserved && SUCCEEDED(resource->GetHeapProperties(&heap, NULL))) {
 		info.heap_type = heap.Type;
 		info.cpu_accessible = heap.Type == D3D12_HEAP_TYPE_UPLOAD
 			|| heap.Type == D3D12_HEAP_TYPE_READBACK
@@ -338,6 +354,7 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 
 	const bool writable = info.desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 	const bool track_mips = tracking != Dx12DHashTracking::none && info.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+	    && (!info.reserved || (!writable && info.desc.DepthOrArraySize == 1))
 	    && info.desc.SampleDesc.Count == 1
 	    && !(info.desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
 	info.dhash_output = track_mips && info.desc.DepthOrArraySize == 1 && writable &&
@@ -359,8 +376,12 @@ void Dx12TrackResource(REFIID riid, void **ppvResource, LONG initial_state, Dx12
 		shard->arrays.try_emplace(resource);
 	// Subresource transitions are applied before the first upload or clear.
 	// Only a single-mip output can recover its state from the resource alone.
-	if (track_mips && info.desc.DepthOrArraySize == 1 && (!writable || (info.dhash_output && info.desc.MipLevels > 1)))
-		shard->mips[resource].states.fill(info.state);
+	if (track_mips && info.desc.DepthOrArraySize == 1 && (!writable || (info.dhash_output && info.desc.MipLevels > 1))) {
+		auto &mips = shard->mips[resource];
+		mips.states.fill(info.state);
+		if (info.reserved)
+			mips.tiles = std::make_unique<ResourceShard::TileMappings>();
+	}
 	InterlockedIncrement64(texture_stamp(resource));
 	ReleaseSRWLockExclusive(&shard->lock);
 
@@ -724,6 +745,170 @@ void Dx12MarkCubeTexture(ID3D12Resource *resource)
 	ReleaseSRWLockExclusive(&shard->lock);
 }
 
+void ResourceShard::TileMappings::init(ID3D12Device *device, ID3D12Resource *resource, UINT levels)
+{
+	if (!pages.empty())
+		return;
+	UINT total = 0, count = levels;
+	D3D12_PACKED_MIP_INFO packed{};
+	device->GetResourceTiling(resource, &total, &packed, &shape, &count, 0, tiling.data());
+	pages.resize(total);
+	standard = packed.NumStandardMips;
+	for (UINT i = standard; i < standard + packed.NumPackedMips; ++i)
+		tiling[i] = {packed.NumTilesForPackedMips, 1, 1, packed.StartTileIndexInOverallResource};
+}
+
+UINT ResourceShard::TileMappings::overlapping(UINT levels, UINT start, UINT count) const
+{
+	UINT mask = 0;
+	for (UINT mip = 0; mip < levels; ++mip) {
+		const auto &t = tiling[mip];
+		const UINT first = t.StartTileIndexInOverallResource;
+		if (first < start + count && start < first + t.WidthInTiles * t.HeightInTiles)
+			mask |= 1u << mip;
+	}
+	return mask;
+}
+
+UINT Dx12DHashTileMips(ID3D12Device *device, ID3D12Resource *resource,
+	const D3D12_TILED_RESOURCE_COORDINATE &start, const D3D12_TILE_REGION_SIZE &size)
+{
+	auto *shard = shard_of(resource);
+	AcquireSRWLockExclusive(&shard->lock);
+	UINT mask = 0;
+	auto found = shard->mips.find(resource);
+	if (found != shard->mips.end() && found->second.tiles) {
+		auto &tiles = *found->second.tiles;
+		const UINT levels = shard->resources.at(resource).desc.MipLevels;
+		tiles.init(device, resource, levels);
+		if (start.Subresource < tiles.standard) {
+			const auto &t = tiles.tiling[start.Subresource];
+			UINT offset = t.StartTileIndexInOverallResource + start.Y * t.WidthInTiles + start.X;
+			mask = size.UseBox ? 1u << start.Subresource : tiles.overlapping(levels, offset, size.NumTiles);
+		}
+		if (!mask)
+			mask = (1u << levels) - 1;
+	}
+	ReleaseSRWLockExclusive(&shard->lock);
+	return mask;
+}
+
+// Keep only pixels backed by unchanged tiles. Packed mips have no per-tile pixel layout.
+void ResourceShard::TileMappings::retain(DHashMipHistory &history, UINT mip, const D3D12_RESOURCE_DESC &desc) const
+{
+	if (complete & (1u << mip))
+		return;
+	auto partial = history.partial.find(mip);
+	if (!history.written[mip] && partial == history.partial.end())
+		return;
+	std::vector<DHashRect> kept;
+	if (mip < standard && !pages.empty()) {
+		const auto &t = tiling[mip];
+		const UINT w = shape.WidthInTexels, h = shape.HeightInTexels;
+		auto clip = [&](DHashRect rect) {
+			for (UINT y = rect.top / h; y * h < rect.bottom; ++y) {
+				const UINT row = t.StartTileIndexInOverallResource + y * t.WidthInTiles;
+				for (UINT x = rect.left / w; x * w < rect.right;) {
+					if (pages[row + x] != Tile::Preserved) {
+						++x;
+						continue;
+					}
+					const UINT begin = x++;
+					while (x * w < rect.right && pages[row + x] == Tile::Preserved)
+						++x;
+					kept.push_back(rect.intersect({begin * w, y * h, x * w, (y + 1) * h}));
+				}
+			}
+		};
+		if (history.written[mip])
+			clip(DHashMipHistory::bounds(UINT(desc.Width), desc.Height, mip));
+		else
+			for (auto rect : partial->second)
+				clip(rect);
+	}
+	history.written[mip] = 0;
+	if (kept.empty())
+		history.partial.erase(mip);
+	else
+		history.partial[mip] = std::move(kept);
+}
+
+void Dx12DHashMapTiles(ID3D12Device *device, ID3D12Resource *resource, UINT regions,
+	const D3D12_TILED_RESOURCE_COORDINATE *starts, const D3D12_TILE_REGION_SIZE *sizes,
+	UINT ranges, const D3D12_TILE_RANGE_FLAGS *flags, const UINT *counts)
+{
+	auto *shard = shard_of(resource);
+	AcquireSRWLockExclusive(&shard->lock);
+	auto found = shard->mips.find(resource);
+	if (found == shard->mips.end() || !found->second.tiles) {
+		ReleaseSRWLockExclusive(&shard->lock);
+		return;
+	}
+	auto &tiles = *found->second.tiles;
+	auto &history = found->second.history;
+	const auto &desc = shard->resources.at(resource).desc;
+	tiles.init(device, resource, desc.MipLevels);
+	if (!tiles.update(history, desc, regions, starts, sizes, ranges, flags, counts)) {
+		tiles.pages.clear();
+		tiles.complete = 0;
+		history.partial.clear();
+		history.written.fill(0);
+		history.invalidated.fill(++history.generation);
+	}
+	ReleaseSRWLockExclusive(&shard->lock);
+}
+
+bool ResourceShard::TileMappings::update(DHashMipHistory &history, const D3D12_RESOURCE_DESC &desc, UINT regions,
+	const D3D12_TILED_RESOURCE_COORDINATE *starts, const D3D12_TILE_REGION_SIZE *sizes,
+	UINT ranges, const D3D12_TILE_RANGE_FLAGS *flags, const UINT *counts)
+{
+	// Resource regions and heap ranges partition the same tile stream independently.
+	UINT range = 0, remaining = 0, changed = 0;
+	for (UINT i = 0; i < regions; ++i) {
+		const auto start = starts ? starts[i] : D3D12_TILED_RESOURCE_COORDINATE{};
+		if (start.Subresource >= desc.MipLevels)
+			return false;
+		const auto &layout = tiling[start.Subresource];
+		UINT offset = layout.StartTileIndexInOverallResource + start.Y * layout.WidthInTiles + start.X;
+		const bool box = sizes && sizes[i].UseBox;
+		const UINT rows = box ? sizes[i].Height : 1;
+		const UINT width = sizes ? (box ? sizes[i].Width : sizes[i].NumTiles) : (starts ? 1 : UINT(pages.size()));
+		for (UINT row = 0; row < rows; ++row, offset += layout.WidthInTiles) {
+			if (offset > pages.size() || width > pages.size() - offset)
+				return false;
+			for (UINT at = offset; at < offset + width;) {
+				while (!remaining && range < ranges) {
+					remaining = counts ? counts[range] : UINT_MAX;
+					++range;
+				}
+				if (!remaining)
+					return false;
+				const auto flag = flags ? flags[range - 1] : D3D12_TILE_RANGE_FLAG_NONE;
+				const UINT length = (std::min)(remaining, offset + width - at);
+				if (flag != D3D12_TILE_RANGE_FLAG_SKIP) {
+					std::fill_n(pages.begin() + at, length, flag == D3D12_TILE_RANGE_FLAG_NONE ? Tile::Remapped : Tile::Unmapped);
+					changed |= overlapping(desc.MipLevels, at, length);
+				}
+				at += length;
+				remaining -= length;
+			}
+		}
+	}
+	complete &= ~changed;
+	for (; changed; changed &= changed - 1) {
+		const UINT mip = std::countr_zero(changed);
+		retain(history, mip, desc);
+		history.invalidated[mip] = ++history.generation;
+		const auto &t = tiling[mip];
+		auto first = pages.begin() + t.StartTileIndexInOverallResource;
+		auto last = first + t.WidthInTiles * t.HeightInTiles;
+		std::replace(first, last, Tile::Remapped, Tile::Preserved);
+		if (std::find(first, last, Tile::Unmapped) == last)
+			complete |= 1u << mip;
+	}
+	return true;
+}
+
 // The buffers found before, by the 64 KiB of address space asked about, for
 // the threads recording: they ask for the buffers of every draw that are not
 // the same from frame to frame, with the map behind a lock they all share.
@@ -866,6 +1051,8 @@ void Dx12DHashWritten(ID3D12Resource *resource, UINT mip, DHashRect dst, ID3D12R
 		const auto &desc = shard->resources.at(resource).desc;
 		history->update(mip, DHashMipHistory::bounds(UINT(desc.Width), desc.Height, mip), dst,
 			history->generation + 1, &source, src_mip, src ? &src_area : nullptr);
+		if (found != shard->mips.end() && found->second.tiles && mip < desc.MipLevels)
+			found->second.tiles->retain(*history, mip, desc);
 	}
 	ReleaseSRWLockExclusive(&shard->lock);
 }
@@ -879,7 +1066,8 @@ void Dx12DHashOutput(ID3D12Resource *resource, UINT mip, bool cleared)
 		auto &history = found->second.history;
 		const UINT levels = shard->resources.at(resource).desc.MipLevels;
 		++history.generation;
-		found->second.last_gpu_write = UINT(dx12_frame);
+		if (!found->second.tiles)
+			found->second.last_gpu_write = UINT(dx12_frame);
 		for (UINT i = 0; i < levels; ++i) {
 			if (mip != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && mip != i)
 				continue;
@@ -925,6 +1113,11 @@ void Dx12DHashCopied(ID3D12Resource *dst, ID3D12Resource *src)
 			if (history.written[mip] && !copied.written[mip])
 				history.invalidated[mip] = history.generation;
 			history.written[mip] = copied.written[mip] ? history.generation : 0;
+		}
+		if (found->second.tiles) {
+			const auto &desc = dest->resources.at(dst).desc;
+			for (UINT mip = 0; mip < desc.MipLevels; ++mip)
+				found->second.tiles->retain(history, mip, desc);
 		}
 	} else if (auto array = dest->arrays.find(dst); array != dest->arrays.end()) {
 		if (slices)

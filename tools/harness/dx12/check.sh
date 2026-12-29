@@ -1606,14 +1606,15 @@ match_distance = 0
 	done
 	local ini=run/d3dx.ini
 	cp "$ini" "$ini.dhash" || { ok=0; return; }
-	sed -i '/^\[Rendering\]/a dhash_allow_rehash = 1' "$ini"
-	for fixture in bc5-clamp bc5-streamed dhash-rt dhash-uav dhash-uav-mip bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
-		local digest=3c3c3c3c3c3c3c3c
+	for fixture in bc5-reserved bc5-clamp bc5-streamed dhash-rt dhash-uav dhash-uav-mip bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
+		local digest=3c3c3c3c3c3c3c3c rehash=1
 		case "$fixture" in
 			bc7-mip) digest=000700010000ffff ;;
 			bc5-tiles|bc5-refresh) digest=000000000000ffff ;;
+			bc5-reserved) digest=000000000000ffff; rehash=0 ;;
 			dhash-rt|dhash-uav|dhash-uav-mip) digest=ffff00000000ffff ;;
 		esac
+		sed '/^\[Rendering\]/a dhash_allow_rehash = '"$rehash" "$ini.dhash" > "$ini"
 		local matched=$(filter_picture "$fixture-match" "if ps-t1->HammingDistance(FilterExpected) == 0
     ps-t0 = ResourceFilterTex
 endif
@@ -1748,7 +1749,17 @@ for lines in capture("bc5-between-draws"):
         assert "dhash=000000000000ffff" in line, line
         assert "fingerprint=v1:" + "000000ff"*16 + " fp_mip=01" in line, line
 print("filter: OK (frame analysis across a texture overwrite without a texture dump)")
-for fixture, preferred in (("bc5-array-partial", 256), ("bc5-array", 256),
+for fixture, mip in (("tile-stream", 0), ("tile-copy", 1), ("tile-alias", None), ("tile-shared-heap", None)):
+    for lines in capture(fixture):
+        bindings = [line for line in lines if "256x128 format=28 " in line]
+        assert len(bindings) == 4, (fixture, bindings)
+        for line in bindings:
+            if mip is None:
+                assert "dhash_status=no_initialized_mip" in line and "fp_status=no_initialized_mip" in line, line
+            else:
+                assert "dhash=" in line and "fingerprint=v1:" + "ff0000ff"*16 + f" fp_mip={mip:02}" in line, line
+print("filter: OK (reserved texture streaming, tile writes and shared mappings)")
+for fixture, preferred in (("bc5-array-partial", 256), ("bc5-array", 256), ("bc5-reserved", 256),
                            ("bc5-alias", 256), ("bc5-unrelated-alias", 256),
                            ("bc5-late-top", 256), ("bc5-late-top", 4)):
     for lines in capture(fixture, preferred):

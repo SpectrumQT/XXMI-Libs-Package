@@ -37,6 +37,7 @@
     <ClCompile Include="..\util.cpp" />
     <ClCompile Include="WindowInput.cpp" />
     <ClCompile Include="cursor.cpp" />
+    <ClCompile Include="ModAudio.cpp" />
     <ClCompile Include="VideoTexture.cpp" />
     <ClCompile Include="D3D11Wrapper.cpp" />
     <ClCompile Include="TextureFingerprint.cpp" />
@@ -246,6 +247,8 @@
     <ClInclude Include="WindowInput.h" />
     <ClInclude Include="MouseCapture.h" />
     <ClInclude Include="cursor.h" />
+    <ClInclude Include="MediaFoundation.h" />
+    <ClInclude Include="ModAudio.h" />
     <ClInclude Include="VideoTexture.h" />
     <ClInclude Include="D3D11Wrapper.h" />
     <ClInclude Include="DHash64Gpu.h" />
@@ -584,6 +587,11 @@
       <Command>xcopy /Y /R /S "$(SolutionDir)Dependencies\*.*" "$(TargetDir)"</Command>
       <Message>Copy all Dependencies to target directory.</Message>
     </PostBuildEvent>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup>
+    <Link>
+      <DelayLoadDLLs>XAudio2_9.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+    </Link>
   </ItemDefinitionGroup>
   <Import Project="..\tools\msbuild\Cxx23.props" />
   <Import Project="..\tools\msbuild\SafetyHook.targets" />

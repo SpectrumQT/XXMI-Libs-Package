@@ -1,4 +1,5 @@
 #include "FrameDriver.h"
+#include "../ModAudio.h"
 #include "../ShaderRecovery.h"
 
 #include <time.h>
@@ -128,6 +129,7 @@ static bool frame_writes_open;
 // the same resources what they did, with nothing of it on the picture being
 // presented, and the repeat leaves them out.
 static bool present_left_buffers;
+static bool picture_pending;
 
 static void invalidate_replay()
 {
@@ -313,6 +315,7 @@ static void boundary_pass(uint64_t ticks)
 		custom_resource_undo_log = &snapshot.resources;
 		RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window,
 			snapshot.wheel, &snapshot.pre, CommandListPass::BOUNDARY);
+		ModAudio::Frame(dx12_shim->hacker_device);
 		if (!by_submission)
 			G->frame_no.fetch_add(1, std::memory_order_relaxed);
 		snapshot.post = command_list_frame();
@@ -386,6 +389,7 @@ static void run_present_list_for_frame()
 	pool_undo_epoch++;
 	params_seen = G->iniParams;
 	pre_frame = command_list_frame();
+	picture_pending = pending_pass == CommandListPass::BOUNDARY;
 	frame_wheel = presenting->window.take_wheel();
 	variable_write_log = &frame_writes;
 	pool_undo_log = &frame_pools;
@@ -441,14 +445,17 @@ static void repeat_present_list()
 	if (!++presentation_serial)
 		presentation_serial = 0x80000000u;
 	CommandListFrame pre = pre_frame, post = post_frame;
+	pre.replay = post.replay = true;
+	pre.first_picture = post.first_picture = std::exchange(picture_pending, false);
+	const auto pass = pre.first_picture ? CommandListPass::PRESENTATION : CommandListPass::NORMAL;
 	pre.limit_frame = post.limit_frame = presentation_serial;
 
 	// Post right away too: the draws of the game must not see the
 	// variables of the repeat, and the lock is let go of for the present.
 	// What it sets free of resources, such as references, is kept.
-	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, frame_wheel, &pre);
+	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, frame_wheel, &pre, pass);
 	G->bb_is_upscaling_bb = !!G->SCREEN_UPSCALING && G->upscaling_command_list_using_explicit_bb_flip;
-	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true, &post);
+	RunCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, &G->post_present_command_list, NULL, true, &post, pass);
 
 	variable_write_log = NULL;
 	pool_undo_log = NULL;
@@ -520,6 +527,8 @@ static void presentation_pass()
 	if (!++presentation_serial)
 		presentation_serial = 0x80000000u;
 	CommandListFrame pre = snapshot.pre, post = snapshot.post;
+	pre.replay = post.replay = true;
+	pre.first_picture = post.first_picture = first;
 	pre.limit_frame = post.limit_frame = presentation_serial;
 	variable_keep_log = first ? &keep : NULL;
 	param_keep_log = first ? &keep_params : nullptr;
@@ -626,6 +635,8 @@ static void frame_actions(bool frames_by_submission, bool external, uint64_t tic
 		CurrentTransition.defer_gpu_commands = pending_pass == CommandListPass::BOUNDARY;
 		new_event = frame_input_actions(device);
 		CurrentTransition.defer_gpu_commands = false;
+		if (!dx12_mods_disabled)
+			ModAudio::Frame(device);
 	}
 	last_frame_ticks = ticks;
 

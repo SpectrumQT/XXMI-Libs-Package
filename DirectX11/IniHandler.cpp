@@ -4,6 +4,7 @@
 #include "vk/Spirv.h"
 #include "vk/SpirvTools.h"
 #include "IniSections.h"
+#include "ModAudio.h"
 #include "ShaderStats.h"
 #include "RenderTrace.h"
 #include "ResourceLoading.h"
@@ -105,6 +106,8 @@ static Section RegularSections[] = {
 	{L"TextureLayout", true},
 	{L"TexturePolicy", false},
 	{L"Material", true},
+	{L"Sound", true},
+	{L"Audio", false},
 	{L"EmissionSource", true},
 	{L"Pool", true},
 	{L"Resource", true},
@@ -2303,7 +2306,118 @@ static CustomResourcePool* ParseResourcePoolSection(const wchar_t* section_name,
 	return pool;
 }
 
-static void ParseResourceSections(const std::unordered_set<wstring> &included_files)
+static ModAudio::Settings ParseAudioSettings()
+{
+	ModAudio::Settings settings;
+	settings.enabled = GetIniBool(L"Audio", L"enabled", true, nullptr);
+	settings.volume = GetIniFloat(L"Audio", L"master_volume", 1, nullptr);
+	if (!std::isfinite(settings.volume) || settings.volume < 0 || settings.volume > 1) {
+		IniWarningW(L"Invalid [Audio] master_volume\n");
+		settings.volume = 1;
+	}
+	settings.voices = std::clamp(GetIniInt(L"Audio", L"max_voices", 32, nullptr), 1, 256);
+	settings.cache_bytes = size_t(std::clamp(GetIniInt(L"Audio", L"cache_limit_mb", 64, nullptr), 1, 4096)) << 20;
+
+	return settings;
+}
+
+static void ParseSoundSections(ModAudio::Settings settings, const std::unordered_set<wstring> &included_files,
+		std::vector<IniSections::iterator> &sections)
+{
+	using namespace ModAudio;
+	std::vector<Sound> sounds;
+	for (auto it = ini_sections.lower_bound(L"Sound"), end = prefix_upper_bound(ini_sections, L"Sound"); it != end; ++it)
+		sections.push_back(it);
+	for (auto it : sections) {
+		IniSectionScope scope(it->first);
+		auto section = it->first.c_str();
+		const auto &values = it->second.kv_map;
+		auto value = [&](const wchar_t *key) {
+			auto pos = values.find(key);
+			return pos == values.end() ? wstring() : pos->second;
+		};
+		Sound sound;
+		auto file = value(L"filename");
+		auto extension = std::filesystem::path(file).extension().wstring();
+		if (file.empty() || file.find(L':') != wstring::npos || file.front() == L'\\' || file.front() == L'/' ||
+				(_wcsicmp(extension.c_str(), L".wav") && _wcsicmp(extension.c_str(), L".mp3")) ||
+				!ResolveConfigFilePath(ini_section_directory(&it->second), file.c_str(), &sound.path, &included_files)) {
+			IniWarningW(L"Expected a relative MP3 or WAV filename in [%ls]\n", section);
+			continue;
+		}
+		sound.loop = GetIniBool(section, L"loop", false, nullptr);
+		if (!_wcsnicmp(section, L"Resource", 8)) {
+			sound.compatible = true;
+			sound.preload = true;
+			sound.once_per_frame = false;
+			sound.fade_ms = GetIniFloat(section, L"fade_ms", 60, nullptr);
+			sound.retrigger = sound.loop ? Retrigger::Ignore : Retrigger::Overlap;
+			sound.instances = UINT_MAX;
+			if (!std::isfinite(sound.fade_ms) || sound.fade_ms < 0) {
+				IniWarningW(L"Invalid fade_ms in [%ls]\n", section);
+				continue;
+			}
+			RegisterSound(it->first, (unsigned)sounds.size(), {}, it->second.ini_namespace, {}, {});
+			sounds.push_back(std::move(sound));
+			continue;
+		}
+		static EnumName_t<const wchar_t *, Trigger> triggers[] = {
+			{L"rising", Trigger::Rising}, {L"falling", Trigger::Falling},
+			{L"change", Trigger::Change}, {L"while_true", Trigger::WhileTrue}, {}
+		};
+		static EnumName_t<const wchar_t *, Retrigger> policies[] = {
+			{L"ignore", Retrigger::Ignore}, {L"restart", Retrigger::Restart}, {L"overlap", Retrigger::Overlap}, {}
+		};
+		bool has_trigger, has_policy;
+		sound.trigger = GetIniEnumClass(section, L"trigger", Trigger::Rising, &has_trigger, triggers);
+		sound.retrigger = GetIniEnumClass(section, L"retrigger", Retrigger::Ignore, &has_policy, policies);
+		if ((!has_trigger && values.contains(L"trigger")) || (!has_policy && values.contains(L"retrigger")))
+			continue;
+		auto level = [&](const wchar_t *key, float &literal, wstring &expression) {
+			if (!values.contains(key))
+				return true;
+			expression = value(key);
+			float number;
+			if (TryParseFloatLiteral(expression, number)) {
+				literal = number;
+				expression.clear();
+				return std::isfinite(number);
+			}
+			std::transform(expression.begin(), expression.end(), expression.begin(), ::towlower);
+			return !expression.empty();
+		};
+		wstring volume, rate;
+		int fade_in = GetIniInt(section, L"fade_in_ms", 0, nullptr);
+		int fade_out = GetIniInt(section, L"fade_out_ms", 0, nullptr);
+		int smooth = GetIniInt(section, L"smooth_ms", 0, nullptr);
+		sound.preload = GetIniBool(section, L"preload", false, nullptr);
+		sound.once_per_frame = GetIniBool(section, L"once_per_frame", true, nullptr);
+		sound.play_on_load = GetIniBool(section, L"play_on_load", false, nullptr);
+		int instances = GetIniInt(section, L"max_instances", 4, nullptr);
+		int cooldown = GetIniInt(section, L"cooldown", 0, nullptr);
+		auto condition = value(L"condition");
+		std::transform(condition.begin(), condition.end(), condition.begin(), ::towlower);
+		if (!level(L"volume", sound.levels.volume, volume) || !level(L"rate", sound.levels.rate, rate) ||
+				sound.levels.volume < 0 || sound.levels.volume > 4 || fade_in < 0 || fade_out < 0 || smooth < 0 ||
+				instances <= 0 || cooldown < 0 ||
+				(sound.loop && sound.retrigger == Retrigger::Overlap) ||
+				(condition.empty() && (has_trigger || values.contains(L"condition"))) ||
+				!RegisterSound(it->first, (unsigned)sounds.size(), condition, it->second.ini_namespace, volume, rate)) {
+			IniWarningW(L"Invalid sound settings or condition in [%ls]\n", section);
+			continue;
+		}
+		sound.dynamic = !volume.empty() || !rate.empty();
+		sound.fade_in = fade_in;
+		sound.fade_out = fade_out;
+		sound.smooth = smooth;
+		sound.instances = instances;
+		sound.cooldown = cooldown;
+		sounds.push_back(std::move(sound));
+	}
+	Configure(settings, std::move(sounds));
+}
+
+static void ParseResourceSections(const std::unordered_set<wstring> &included_files, ModAudio::Settings audio_settings)
 {
 	// Edges point at entries of the maps cleared below:
 	ClearDeferredBindFlags();
@@ -2324,6 +2438,7 @@ static void ParseResourceSections(const std::unordered_set<wstring> &included_fi
 		ParseResourcePoolSection(section_name.c_str(), included_files);
 	}
 
+	std::vector<IniSections::iterator> sounds;
 	lower = ini_sections.lower_bound(wstring(L"Resource"));
 	upper = prefix_upper_bound(ini_sections, wstring(L"Resource"));
 
@@ -2333,8 +2448,13 @@ static void ParseResourceSections(const std::unordered_set<wstring> &included_fi
 
 		LogInfoW(L"[%s]\n", section_name.c_str());
 
-		ParseResourceSection(section_name.c_str(), nullptr, included_files);
+		auto type = i->second.kv_map.find(L"type");
+		if (type != i->second.kv_map.end() && !_wcsicmp(type->second.c_str(), L"sound"))
+			sounds.push_back(i);
+		else
+			ParseResourceSection(section_name.c_str(), nullptr, included_files);
 	}
+	ParseSoundSections(audio_settings, included_files, sounds);
 }
 
 static ResourceFilter* ParseFilterSection(const wchar_t* section_name)
@@ -6670,6 +6790,8 @@ void BuildTextureOverrideDrawMaps()
 void LoadConfigFile(bool parallel_shaders)
 {
 	CriticalSectionGuard(&G->mCriticalSection);
+	ModAudio::Cancel();
+	ModAudio::ResetCommands();
 	G->pending_dxil_access_stages = 0;
 	wchar_t iniFile[MAX_PATH], logFilename[MAX_PATH];
 	wchar_t setting[MAX_PATH];
@@ -6758,6 +6880,7 @@ void LoadConfigFile(bool parallel_shaders)
 
 	DesktopChannelBeginConfigLoad();
 	ParseIniFile(iniFile);
+	const auto audio_settings = ParseAudioSettings();
 	// Only the primary INI controls WebUI settings.
 	WebUI::BeginConfig(GetIniBool(L"System", L"enable_web_ui", true, nullptr),
 		GetIniInt(L"System", L"web_ui_idle_seconds", 30, nullptr));
@@ -7215,7 +7338,7 @@ void LoadConfigFile(bool parallel_shaders)
 	ParseFilterSections();
 	if (G->hunting != HUNTING_MODE_DISABLED)
 		G->track_texture_subresources = true;
-	ParseResourceSections(included_files);
+	ParseResourceSections(included_files, audio_settings);
 
 	ResetMaterials(ini_sections[L"TexturePolicy"].kv_map);
 	for (auto it = ini_sections.lower_bound(L"TextureLayout"), end = prefix_upper_bound(ini_sections, L"TextureLayout"); it != end; ++it) {

@@ -39,6 +39,7 @@
 #include "../globals.h"
 #include "../HackerContext.h"
 #include "../Hunting.h"
+#include "../ModAudio.h"
 #include "../FrameCapture.h"
 #include "../desktop/Commands.h"
 #include "../Overlay.h"
@@ -9781,6 +9782,8 @@ void Dx12ToggleMods()
 		return;
 	}
 	dx12_mods_disabled = !dx12_mods_disabled;
+	if (dx12_mods_disabled)
+		ModAudio::StopAll();
 	Dx12LogInfo("disable_dx12_mods pressed - mods %s\n", dx12_mods_disabled ? "disabled" : "enabled");
 }
 
@@ -9790,6 +9793,7 @@ void Dx12ModsFaulted(HRESULT hr)
 		return;
 	mods_faulted = true;
 	dx12_mods_disabled = true;
+	ModAudio::StopAll();
 	dx12_draw_path_active = false;
 
 	Dx12DumpNote("*** Frame %u: a command list of the mods failed to close (0x%x) and was not executed. "

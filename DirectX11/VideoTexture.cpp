@@ -4,10 +4,8 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_4.h>
-#include <mfapi.h>
+#include "MediaFoundation.h"
 #include <mferror.h>
-#include <mfidl.h>
-#include <mfreadwrite.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -46,38 +44,6 @@ constexpr int SLOTS = 3;
 constexpr INT64 TICKS_PER_SECOND = 10000000;
 constexpr auto frame_wait = std::chrono::seconds(3);
 using VideoClockTime = std::chrono::steady_clock;
-
-// Media Foundation is missing from the N editions of Windows without the
-// Media Feature Pack, so it is not imported
-struct MediaFoundation {
-	decltype(&MFStartup) Startup;
-	decltype(&MFShutdown) Shutdown;
-	decltype(&MFCreateAttributes) CreateAttributes;
-	decltype(&MFCreateMediaType) CreateMediaType;
-	decltype(&MFCreateDXGIDeviceManager) CreateDXGIDeviceManager;
-	decltype(&MFCreateSourceReaderFromURL) CreateSourceReaderFromURL;
-	bool loaded;
-};
-MediaFoundation mf;
-INIT_ONCE mf_once = INIT_ONCE_STATIC_INIT;
-
-BOOL CALLBACK load_media_foundation(PINIT_ONCE, PVOID, PVOID*)
-{
-	HMODULE plat = LoadLibraryExW(L"mfplat.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-	HMODULE readwrite = LoadLibraryExW(L"mfreadwrite.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-
-	if (!plat || !readwrite)
-		return TRUE;
-	mf.Startup = (decltype(mf.Startup))GetProcAddress(plat, "MFStartup");
-	mf.Shutdown = (decltype(mf.Shutdown))GetProcAddress(plat, "MFShutdown");
-	mf.CreateAttributes = (decltype(mf.CreateAttributes))GetProcAddress(plat, "MFCreateAttributes");
-	mf.CreateMediaType = (decltype(mf.CreateMediaType))GetProcAddress(plat, "MFCreateMediaType");
-	mf.CreateDXGIDeviceManager = (decltype(mf.CreateDXGIDeviceManager))GetProcAddress(plat, "MFCreateDXGIDeviceManager");
-	mf.CreateSourceReaderFromURL = (decltype(mf.CreateSourceReaderFromURL))GetProcAddress(readwrite, "MFCreateSourceReaderFromURL");
-	mf.loaded = mf.Startup && mf.Shutdown && mf.CreateAttributes && mf.CreateMediaType
-		&& mf.CreateDXGIDeviceManager && mf.CreateSourceReaderFromURL;
-	return TRUE;
-}
 
 const char conversion_shader[] = R"(
 Texture2D<float> luma : register(t0);
@@ -1335,7 +1301,7 @@ void Decoder::run()
 void run_stream(VideoStream *s)
 {
 	InitOnceExecuteOnce(&mf_once, load_media_foundation, NULL, NULL);
-	if (!mf.loaded) {
+	if (!mf.loaded || !mf.CreateAttributes || !mf.CreateDXGIDeviceManager) {
 		LogOverlay(LOG_WARNING, "Video textures need Media Foundation, which this system does not have\n");
 		return;
 	}

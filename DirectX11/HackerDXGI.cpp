@@ -61,6 +61,7 @@
 #include "ShaderStats.h"
 
 #include "HackerDXGI.h"
+#include "ModAudio.h"
 #include "HookedDXGI.h"
 
 #include "log.h"
@@ -322,6 +323,7 @@ void HackerSwapChain::RunFrameActions()
 		CurrentTransition.UpdatePresets(mHackerDevice);
 		CurrentTransition.UpdateTransitions(mHackerDevice);
 		newEvent |= WebUI::Frame(mHackerDevice, mPresentWindow);
+		ModAudio::Frame(mHackerDevice);
 
 		// The input handler only queues the reload because it replaces the key bindings.
 		if (G->gReloadConfigPending)

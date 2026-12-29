@@ -654,6 +654,78 @@ endif
     assert "40" in draws, "the shape-key result must retain the stream-output palette identity"
 
 
+def check_async_store(directory):
+    from check_toggle_lock import RELOAD, process, send, wait_for
+
+    (directory / "d3dx.ini").write_text("""[System]
+skip_early_includes_load = 0
+config_initialization_delay = -1
+settings_auto_save_interval = -1
+[Hunting]
+reload_config = no_modifiers VK_F10
+[Rendering]
+cache_resource_data = none
+[ResourceState]
+type = Buffer
+stride = 16
+bind_flags = shader_resource
+filename = state.buf
+[PoolSamples]
+pool_size = 1
+pool_index_type = fifo
+pool_variable_default_value = -9
+[Constants]
+global $key = 1
+global persist $retained = 0
+global persist $switched = 0
+global persist $result = 0
+global $frame = 0
+global $offset = 1
+global $sample = -1
+global persist $first = 0
+global persist $previous = 0
+global persist $changed = 0
+global persist $latest = 0
+[Present]
+$frame = $frame + 1
+if $frame == 20
+    $previous = $sample
+    $sample = -2
+    $offset = 2
+    $key = 2
+endif
+if $frame == 1
+    $PoolSamples[3] = 77
+endif
+store_async = $PoolSamples[$key], ResourceState, 2
+store_async = $sample, ResourceState, $offset
+if $frame == 1
+    $first = $sample
+    $retained = $PoolSamples[3]
+endif
+if $frame == 20
+    $changed = $sample
+    $switched = $PoolSamples[2]
+endif
+$latest = $sample
+$result = $PoolSamples[2]
+""")
+    (directory / "state.buf").write_bytes(struct.pack("<4f", 1, 23, 45, 6))
+    settings = directory / "d3dx_user.ini"
+    settings.write_text("[Constants]\n")
+    args = [directory / "harness.exe", "warp", "step-input", "materials=0", "scenery=0"]
+    with process(args, directory) as (proc, lines):
+        wait_for(lines, "Ready for input")
+        for key in [0] * 45 + [RELOAD]:
+            send(proc, f"{key} 16")
+            wait_for(lines, "Presented input")
+        saved = settings.read_text().splitlines()
+        assert {"$first = -1", "$previous = 23", "$changed = -2", "$latest = 45"} <= set(saved), saved
+        assert {"$retained = 77", "$switched = -9", "$result = 45"} <= set(saved), saved
+        send(proc, "quit")
+        assert proc.wait(timeout=10) == 0
+
+
 def check_resource_cache_reload(directory):
     settings = directory / "d3dx_user.ini"
     settings.write_text("[Constants]\n$result = 0\n")
@@ -793,6 +865,7 @@ if __name__ == "__main__":
         check_command_paths(directory)
         check_reference_bindings(directory)
         check_stream_output_identity(directory)
+        check_async_store(directory)
         check_resource_cache_reload(directory)
         check_locked_user_config(directory)
     print("F10 cursor, window position, custom shader and persistent settings checks passed")

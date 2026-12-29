@@ -2,6 +2,19 @@
 
 #include <cstdint>
 
+// A presentation layer can emit its own markers inside DXGI Present while
+// another thread is already reporting the game's next frame.
+class Dx12PresentScope {
+	inline static thread_local unsigned depth;
+public:
+	Dx12PresentScope() { ++depth; }
+	~Dx12PresentScope() { --depth; }
+	Dx12PresentScope(const Dx12PresentScope &) = delete;
+	Dx12PresentScope &operator=(const Dx12PresentScope &) = delete;
+
+	static bool active() { return depth != 0; }
+};
+
 // Where the end of a frame of the game is learnt from, apart from the DXGI
 // presents. With frame generation those are more than the frames of the game,
 // and come from a thread of the middleware as it gets to them.

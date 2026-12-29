@@ -7,9 +7,8 @@
 
 #include "../HookSupport.h"
 
-// Reflex latency markers, which DLSS Frame Generation requires the game to
-// set: PRESENT_START comes once per frame of the game, whatever number of
-// pictures frame generation presents for it. Streamline sets them through the
+// The game's PRESENT_START marks a rendered frame regardless of the number
+// of pictures frame generation presents for it. Streamline sets it through the
 // same NVAPI function, which is hooked where it is rather than where
 // nvapi_QueryInterface hands it out, so callers that looked it up before us
 // are seen too.
@@ -49,7 +48,7 @@ int __cdecl hooked_set_latency_marker(IUnknown *device, void *params)
 
 	// The low 16 bits of version are the size of the structure
 	if (status == 0 && marker && (marker->version & 0xffff) >= offsetof(LatencyMarkerParams, reserved)
-	    && marker->marker_type == PRESENT_START) {
+	    && marker->marker_type == PRESENT_START && !Dx12PresentScope::active()) {
 		Dx12ShimLock();
 		Dx12FrameBoundary(FrameBoundarySource::D3D_LATENCY_MARKER, marker->frame_id);
 		Dx12ShimUnlock();

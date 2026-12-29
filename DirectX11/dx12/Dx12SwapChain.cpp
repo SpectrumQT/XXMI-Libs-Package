@@ -8,6 +8,7 @@
 #include "Dx12Device.h"
 #include "Dx12GpuTiming.h"
 #include "DrawPath.h"
+#include "FrameBoundary.h"
 #include "PresentPass.h"
 #include "RayTrace.h"
 #include "../profiling.h"
@@ -180,6 +181,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::GetDevice(REFIID riid, void **ppDevice)
 
 HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 {
+	Dx12PresentScope present;
 	HRESULT hr;
 	uint64_t serial;
 
@@ -211,6 +213,7 @@ HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present(UINT SyncInterval, UINT Flags)
 
 HRESULT STDMETHODCALLTYPE Dx12SwapChain::Present1(UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS *pPresentParameters)
 {
+	Dx12PresentScope present;
 	HRESULT hr;
 	uint64_t serial;
 

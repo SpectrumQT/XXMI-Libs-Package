@@ -30,6 +30,7 @@
 #include <pcre2.h>
 
 #include "log.h"
+#include <wrl/client.h>
 #include "Globals.h"
 #include "GpuWatch.h"
 #include "Override.h"
@@ -3158,21 +3159,55 @@ static void ParseFingerprintSections(std::vector<ShaderFingerprint::Selector> pa
 	}
 	selectors.append_range(std::move(patterns) | std::views::as_rvalue);
 	const bool observe = !selectors.empty() || ShaderRecords::capture || (G->marking_actions & MarkingAction::FINGERPRINT);
-	const bool was_enabled = ShaderRecords::enabled.exchange(observe);
+	const bool was_enabled = ShaderRecords::SetConfigured(observe);
 	ShaderRecords::Configure(selectors.empty() ? nullptr : std::make_shared<ShaderFingerprint::Rules>(std::move(selectors)),
 		command_count, std::move(fixes));
-	if (observe && !was_enabled) {
-		// Deferred includes can introduce the first selector after shader creation.
-		for (const auto &[handle, shader] : G->mReloadedShaders)
-			if (auto *blob = shader.byteCode)
-				ShaderRecords::Observe(shader.hash, blob->GetBufferPointer(), blob->GetBufferSize());
-		std::vector<std::shared_ptr<const Dx12ShaderInfo>> shaders;
-		Dx12GetShaders(0, &shaders);
-		for (const auto &shader : shaders)
-			if (shader->bytecode)
-				ShaderRecords::Observe(shader->hash, shader->bytecode, shader->size);
-		VkObserveExistingShaders();
+	if (observe && !was_enabled)
+		ShaderRecords::ObserveExisting();
+}
+
+uint32_t ShaderRecords::ObserveExisting(std::stop_token stop)
+{
+	uint32_t missing = 0;
+	std::vector<UINT64> unretained;
+	std::vector<std::pair<UINT64, Microsoft::WRL::ComPtr<ID3DBlob>>> blobs;
+	{
+		CriticalSectionGuard(&G->mCriticalSection);
+		blobs.reserve(G->mReloadedShaders.size());
+		unretained.reserve(G->mShaders.size());
+		for (const auto &[handle, hash] : G->mShaders) {
+			if (stop.stop_requested())
+				return 0;
+			auto it = G->mReloadedShaders.find(handle);
+			if (it != G->mReloadedShaders.end() && it->second.hash == hash && it->second.byteCode)
+				blobs.emplace_back(hash, it->second.byteCode);
+			else
+				unretained.push_back(hash);
+		}
 	}
+	for (const auto &[hash, blob] : blobs) {
+		if (stop.stop_requested())
+			return missing;
+		Observe(hash, blob->GetBufferPointer(), blob->GetBufferSize());
+	}
+	std::ranges::sort(unretained);
+	unretained.erase(std::ranges::unique(unretained).begin(), unretained.end());
+	for (auto hash : unretained) {
+		if (stop.stop_requested())
+			return missing;
+		missing += LookupStatus(hash) == Status::Missing;
+	}
+	std::vector<std::shared_ptr<const Dx12ShaderInfo>> shaders;
+	Dx12GetShaders(0, &shaders);
+	for (const auto &shader : shaders) {
+		if (stop.stop_requested())
+			return missing;
+		if (shader->bytecode)
+			Observe(shader->hash, shader->bytecode, shader->size);
+		else
+			++missing;
+	}
+	return missing + VkObserveExistingShaders(stop);
 }
 
 static void RestoreDeferredShader(OriginalShaderInfo &shader)

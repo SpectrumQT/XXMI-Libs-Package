@@ -51,6 +51,8 @@ struct Result {
 
 inline constexpr std::string_view TokenPrefix = "sfp1-";
 constexpr size_t MaxTokenChars = TokenPrefix.size() + (41 + 2 * TextureAccess::Count + Binding::limit * 5 + MaxComputeInstructions) * 8;
+std::optional<std::vector<uint32_t>> ParseBindingSlots(std::string_view slots);
+std::optional<uint32_t> MapBinding(const Fingerprint &reference, const Fingerprint &target, uint32_t slot);
 std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> requested, const Features &target);
 std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference, std::string_view slots);
 std::optional<Fingerprint> Summarize(const Features &features);

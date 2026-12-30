@@ -71,6 +71,7 @@ enum AnalysisScene : LONG { NO_SCENE, TWO_SWAP_CHAINS, VOLUME_TEXTURE };
 static volatile LONG analysis_scene, analysis_frames;
 static HWND harness_window;
 static bool srgb_back_buffer;
+static uint64_t shader_hash;
 // In srgb mode the render loop presents with a geometry shader bound that
 // emits nothing, as a game may leave one bound after its last draw
 static ID3D11GeometryShader *present_gs;
@@ -1421,6 +1422,138 @@ static bool check_overlay_backlog(HANDLE h)
 	return ok;
 }
 
+static bool check_shader_analysis(HANDLE h)
+{
+	ShaderAnalysisState state;
+	if (!send(h, MessageType::ShaderAnalysis, 99, ShaderAnalysis{}) ||
+		!receive_as(h, MessageType::ShaderAnalysisState, 99, &state) || state.active || state.scan != SCAN_NOT_STARTED)
+		return false;
+	ShaderAnalysis begin{1, 42};
+	if (!send(h, MessageType::ShaderAnalysis, 100, begin) || !receive_as(h, MessageType::ShaderAnalysisState, 100, &state) || !state.active)
+		return false;
+	for (unsigned i = 0; state.scan == SCAN_COLLECTING && i < 500; ++i) {
+		Sleep(10);
+		ShaderAnalysis query{0, 42};
+		if (!send(h, MessageType::ShaderAnalysis, 101, query) || !receive_as(h, MessageType::ShaderAnalysisState, 101, &state))
+			return false;
+	}
+	if (state.scan != SCAN_COMPLETE || !state.ready || state.missing)
+		return false;
+	ShaderQuery inspect;
+	inspect.hash = shader_hash;
+	inspect.stage = "ps";
+	inspect.limit = 1;
+	inspect.inspect = true;
+	ShaderPage page;
+	if (!send(h, MessageType::ShaderQuery, 102, inspect) || !receive_as(h, MessageType::ShaderPage, 102, &page) ||
+		page.rows.size() != 1 || page.rows[0].status != "ready" || !page.artifact)
+		return false;
+	const uint64_t original = page.rows[0].id;
+	ShaderArtifact read{page.artifact, page.size}, record;
+	if (!send(h, MessageType::ShaderArtifact, 103, read) || !receive_as(h, MessageType::ShaderArtifact, 103, &record) ||
+		record.data.size() != page.size)
+		return false;
+	auto captured = nlohmann::json::parse(record.data);
+	captured["id"] = original + 100;
+	const auto text = captured.dump();
+	const uint32_t size = uint32_t(text.size());
+	ShaderArtifact upload{77, size + 4}, ack;
+	upload.data.resize(4);
+	memcpy(upload.data.data(), &size, 4);
+	if (!send(h, MessageType::ShaderArtifact, 104, upload) || !receive_as(h, MessageType::ShaderArtifact, 104, &ack) || ack.offset != 4)
+		return false;
+	upload.offset = 4;
+	upload.data.assign(text.begin(), text.end());
+	if (!send(h, MessageType::ShaderArtifact, 105, upload) || !receive_as(h, MessageType::ShaderArtifact, 105, &ack))
+		return false;
+	ShaderCompare compare{77, 1ull << 63, original, "t1 t0"};
+	if (!send(h, MessageType::ShaderCompare, 106, compare) || !receive_as(h, MessageType::ShaderPage, 106, &page) ||
+		page.rows.size() != 2 || !page.rows.back().strict || page.rows.back().operation_overlap != 1000)
+		return false;
+	expect("a missing texture does not hide another requested slot",
+		page.mappings.size() == 2 && page.mappings[0].logical == 1 && page.mappings[0].physical == UINT32_MAX &&
+		page.mappings[1].logical == 0 && page.mappings[1].physical == 0);
+	upload.offset = 0;
+	upload.data.insert(upload.data.begin(), 4, 0);
+	memcpy(upload.data.data(), &size, 4);
+	ShaderRule verify;
+	verify.include = {compare.reference};
+	verify.upload = upload.id;
+	verify.validate = true;
+	verify.limit = 10;
+	if (!send(h, MessageType::ShaderArtifact, 112, upload) || !receive_as(h, MessageType::ShaderArtifact, 112, &ack) ||
+		!send(h, MessageType::ShaderRule, 113, verify) || !receive_as(h, MessageType::ShaderPage, 113, &page))
+		return false;
+	expect("record IDs are local to each capture", page.expected == 1);
+	verify.scope = verify.include;
+	verify.generation = state.generation + 1;
+	expect("capture-only validation is independent of runtime generation",
+		send(h, MessageType::ShaderArtifact, 114, upload) && receive_as(h, MessageType::ShaderArtifact, 114, &ack) &&
+		send(h, MessageType::ShaderRule, 115, verify) && receive_as(h, MessageType::ShaderPage, 115, &page) &&
+		page.expected == 1 && !page.incomplete);
+	// Without traced outputs, the two formats have no cross-API comparison key.
+	upload.data.clear();
+	captured["features"].erase("semantics");
+	for (int format : {0, 1}) {
+		captured["features"]["format"] = format;
+		const auto bytes = captured.dump();
+		const uint32_t count = uint32_t(bytes.size());
+		const size_t start = upload.data.size();
+		upload.data.resize(start + 4);
+		memcpy(upload.data.data() + start, &count, 4);
+		upload.data.append_range(bytes);
+	}
+	upload.size = uint32_t(upload.data.size());
+	verify.generation = 0;
+	verify.scope = {compare.reference + 1};
+	expect("cross-format validation reports insufficient evidence",
+		send(h, MessageType::ShaderArtifact, 118, upload) && receive_as(h, MessageType::ShaderArtifact, 118, &ack) &&
+		send(h, MessageType::ShaderRule, 119, verify) && receive_as(h, MessageType::ShaderPage, 119, &page) &&
+		page.total == 0 && page.incomplete && page.inconclusive == 1);
+	ShaderQuery search;
+	search.upload = upload.id;
+	search.reference = compare.reference;
+	search.scope = verify.scope;
+	search.limit = 1;
+	expect("search distinguishes unavailable comparisons from rejections",
+		send(h, MessageType::ShaderArtifact, 123, upload) && receive_as(h, MessageType::ShaderArtifact, 123, &ack) &&
+		send(h, MessageType::ShaderQuery, 124, search) && receive_as(h, MessageType::ShaderPage, 124, &page) &&
+		!page.generation && page.total == 0 && page.incomplete && page.inconclusive == 1);
+	for (uint8_t mode : {0, 1}) {
+		ShaderRule rule;
+		rule.include = {original};
+		rule.mode = mode;
+		if (!send(h, MessageType::ShaderRule, 107, rule) || !receive_as(h, MessageType::ShaderPage, 107, &page))
+			return false;
+		ShaderArtifact draft{page.artifact, page.size};
+		if (!send(h, MessageType::ShaderArtifact, 108, draft) || !receive_as(h, MessageType::ShaderArtifact, 108, &record))
+			return false;
+		std::string text(record.data.begin(), record.data.end());
+		if (!text.contains(mode ? "match_fingerprint = sff1-" : "match_fingerprint = sfp1-"))
+			return false;
+		rule.validate = true;
+		rule.limit = 10;
+		if (!send(h, MessageType::ShaderRule, 109, rule) || !receive_as(h, MessageType::ShaderPage, 109, &page) || page.expected != 1)
+			return false;
+		rule.exclude = {original};
+		if (!send(h, MessageType::ShaderRule, 110, rule) || !error_reply(h, 110, "CONFLICTING_LABELS"))
+			return false;
+	}
+	ShaderAnalysis end{2, 42};
+	if (!send(h, MessageType::ShaderQuery, 116, inspect) || !receive_as(h, MessageType::ShaderPage, 116, &page) ||
+		!send(h, MessageType::ShaderAnalysis, 111, end) || !receive_as(h, MessageType::ShaderAnalysisState, 111, &state) || state.active)
+		return false;
+	read = {page.artifact, page.size};
+	expect("collection end preserves another request's artifact", send(h, MessageType::ShaderArtifact, 117, read) &&
+		receive_as(h, MessageType::ShaderArtifact, 117, &record) && record.data.size() == page.size);
+	ShaderAnalysis cancel{3, 42};
+	expect("cancelled collection cannot establish complete coverage",
+		send(h, MessageType::ShaderAnalysis, 120, begin) && receive_as(h, MessageType::ShaderAnalysisState, 120, &state) &&
+		send(h, MessageType::ShaderAnalysis, 121, cancel) && receive_as(h, MessageType::ShaderAnalysisState, 121, &state) &&
+		send(h, MessageType::ShaderQuery, 122, inspect) && receive_as(h, MessageType::ShaderPage, 122, &page) && page.incomplete);
+	return true;
+}
+
 static DWORD WINAPI client(LPVOID)
 {
 	HANDLE h = INVALID_HANDLE_VALUE;
@@ -1452,6 +1585,12 @@ static DWORD WINAPI client(LPVOID)
 		&& (info.capabilities & required) == required);
 	expect("HelloReply: the importer folder is the run folder", !_stricmp(info.importer_folder.c_str(), run_folder.c_str()));
 	printf("  DLL version %s, exe %s\n", info.dll_version.c_str(), info.exe_path.c_str());
+	if (shader_hash) {
+		expect("late collection, external record comparison and selector validation", (info.capabilities & CAPABILITY_SHADER_ANALYSIS) && check_shader_analysis(h));
+		CloseHandle(h);
+		client_done = true;
+		return 0;
+	}
 	if (srgb_back_buffer) {
 		hold_present = 0;
 		check_overlay_srgb(h);
@@ -1820,7 +1959,7 @@ static void write_mod_ini(const std::string &folder)
 int main(int argc, char **argv)
 {
 	if (argc < 2) {
-		printf("channel.exe <run folder> [idle <seconds> | srgb | mouse]\n");
+		printf("channel.exe <run folder> [idle <seconds> | srgb | mouse | shaders]\n");
 		return 1;
 	}
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -1893,6 +2032,15 @@ int main(int argc, char **argv)
 		blob->Release();
 	}
 
+	ID3D11PixelShader *original = nullptr;
+	if (argc > 2 && !strcmp(argv[2], "shaders")) {
+		const char source[] = "Texture2D t; SamplerState s; float4 main(float2 uv:TEXCOORD):SV_Target { float4 a=t.Sample(s,uv); float4 b=t.Sample(s,uv*2); return saturate(a*b+uv.x)*uv.y+sqrt(abs(a)); }";
+		ID3DBlob *blob;
+		CHECK(D3DCompile(source, sizeof(source) - 1, nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &blob, nullptr));
+		CHECK(dev->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &original));
+		shader_hash = fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize());
+		blob->Release();
+	}
 	if (mouse_test) {
 		check_raw_mouse();
 		check_mouse_regions(window, swap, create);
@@ -1969,6 +2117,7 @@ int main(int argc, char **argv)
 	}
 	if (predicate)
 		predicate->Release();
+	if (original) original->Release();
 	staging->Release();
 	rtv->Release();
 	ctx->Release();

@@ -91,6 +91,7 @@ All integers are little-endian. A frame is:
   - bit 14 `BINDING_RESULT` allows lookup of completed binding operations.
   - bit 15 is reserved for the unpaged development protocol.
   - bit 16 `RENDER_DIAGNOSTICS` enables paged D3D12 render failure and queue history.
+  - bit 17 `SHADER_ANALYSIS` supports live shader lookup, comparison and selector generation.
   - Other bits are reserved.
 - **Error** answers the request with the same `request_id`. Codes used in
   version 1:
@@ -261,6 +262,31 @@ For recognized D3D12 skinning dispatches, `log.txt` includes an indented `skinni
 On D3D11, only the swap chain driving the channel advances the recording. The capture includes draws from its immediate context, including draws for other swap chains sharing that context. Releasing the driving swap chain or transferring control to another chain cancels a recording. A capture already in the saving phase continues.
 
 During a Desktop capture, D3D11 copies mapped data and D3D12 and Vulkan resolve readbacks on the capture path. The runtime retains CPU copies up to the configured byte and resource limits and submits resource file writes to a worker after the log closes. Saving includes outstanding GPU reports and worker completion. Cancellation skips remaining writes. Completed files are retained. The byte limit does not cover staging overhead, logs or text expansion on disk.
+
+### Shader analysis
+
+Bit 17 is independent of hunting and frame capture. Only send the messages below when advertised. Status alone starts no worker. A bounded worker handles analysis outside Present. Replies use the original request ID. The client serializes an upload, its consuming request and any download as a single transaction per game.
+
+Fields use the v1 wire types in the order below. `ids` means `u64[u16]`, `str` is the ordinary UTF-8 string and `bytes` means `u8[u32]`.
+
+| Type | Direction | Payload |
+|---|---|---|
+| `0x78 ShaderAnalysis` | request | `u8 action, u64 id` |
+| `0x79 ShaderAnalysisState` | reply | `bool active, u8 scan, u64 generation, u32 registered, ready, pending, unsupported, insufficient, ambiguous, dropped, missing, u64 retained` |
+| `0x7a ShaderQuery` | request | `u64 upload, generation, reference, hash, str stage, format, u8 mode, bool near, inspect, str outputs, resources, cbBytes, u32 offset, u16 limit, ids scope` |
+| `0x7b ShaderCompare` | request | `u64 upload, reference, candidate, str slots` |
+| `0x7c ShaderRule` | request | `u64 upload, generation, u8 mode, bool validate, u32 offset, u16 limit, ids include, exclude, review, scope` |
+| `0x7d ShaderPage` | reply to query, compare or rule | `u64 generation, artifact, u32 size, evaluated, total, expected, inconclusive, bool incomplete, str stage, bool tested, str outputs, resources, u32 cbBytes, cbUsed, ShaderRow[u16] rows, ShaderSlot[u16] mappings` |
+| `0x7e ShaderArtifact` | request and reply | `u64 id, u32 size, offset, bytes data` |
+| `0x7f ShaderCancelRequest` | one-way | `u32 target` (request ID of a query, comparison or rule) |
+
+`ShaderRow` is `u64 id, hash, str stage, format, entry, status, u32 operations, bool portable, u32 textures, samplers, constants, bool resourcesKnown, u32 structured, raw, storage, str outputs, bool strict, family, str decision, u16 operationOverlap, tripleOverlap`. Overlaps are thousandths only for `native` and `operations`. A `common` match has no native score. Empty decision means no comparison. `ShaderSlot` is `u32 logical, physical`; slots 0–127 denote textures and 128–141 constant buffers. `slots` is a space-separated selection, empty for no mapping or `*` for all reference slots. Each requested slot resolves independently; `UINT32_MAX` means unresolved.
+
+- `ShaderAnalysis` actions: 0 status (ID zero allowed), 1 begin, 2 end, 3 cancel. Use a distinct nonzero ID on begin and retain it for control. One live collection per channel, up to five minutes. `scan` describes the retained-original scan: 0 not started, 1 collecting, 2 complete, 3 cancelled, 4 failed. A complete scan can have gaps. `missing` counts unavailable sources; DX11 counts distinct registered hashes without retained bytecode or an existing registry entry. Without active collection and a completed scan, runtime coverage is incomplete. Ending collection releases only the Desktop observer. A request cancellation targets only its queued or running job; a late cancellation is ignored. `retained` is registry memory in bytes. Unknown coverage must not be treated as a negative match.
+- `ShaderQuery` and rule validation use a zero-based offset and limit 1–200. Omit filters with zero or empty fields. Reuse a nonzero generation on subsequent pages; restart on `STALE_SNAPSHOT`. Requests using only imported records return zero and do not depend on the runtime registry. Empty scope selects the runtime. A nonempty scope restricts the candidate IDs. Formats are `dxbc`, `dxil`, `spirv`. Modes 0 and 1 are strict and family. `near` also includes operation rejections; it never changes the matcher. `inspect` requires a hash and returns a record artifact for a unique original. Compare returns reference and candidate in that order.
+- `ShaderRule` takes up to 64 inclusions and 512 exclusions plus review records of one stage. Conflicting labels, unsupported required references and unclassified exclusions fail. Generation returns an INI selector body without a section header and review rows. Validation reruns the generator with identical labels and evaluates the selector without activating it. `expected` counts included matches by hash, entry point and features, independent of process-local record IDs. `inconclusive` counts evaluated candidates with insufficient evidence or ambiguous identity. These are not confirmed rejections. `incomplete` also covers gaps outside the evaluated set.
+- `ShaderArtifact` transfers at most 256 KiB per chunk. Upload a concatenation of `u32 byteCount` and exact `.sfc` bytes for each record (up to 4 MiB each, 8192 records, 32 MiB overall). Start at offset zero with a new nonzero ID. Acknowledgements have empty data and the next offset. The next query, compare or rule consumes the complete upload by ID. Imported IDs have bit 63 set and the zero-based record index in the remaining bits. They are private to that request and never enter the live registry. Use zero upload ID when no external records are needed.
+- To read an artifact (up to 8 MiB), send the returned ID and size, current offset and empty data. Check all three echoed fields and exact chunk length before accepting the bytes. Read through the last chunk before issuing another request. Ending collection does not discard transfers. Replacing a transfer or disconnecting discards temporary data. No shader bytecode, file paths or commands are accepted by these messages.
 
 ### Profiling
 

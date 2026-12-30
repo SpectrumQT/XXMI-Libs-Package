@@ -18,6 +18,35 @@ Earlier captures lack the required access data. The runtime rejects the
 entire selector if any individual or Family member uses the old layout,
 even when the shader hash matches. Hash-only rules are unchanged.
 
+## Author a rule with Nahida Desktop MCP
+
+With `[Desktop] channel = 1`, check `xxmi_get_session` for `shader_analysis`.
+The MCP workflow does not run `ShaderFingerprintTool.exe`. Read and analysis
+access allow inspection of retained shaders. Control is also required to start
+collection, save a baseline or export a draft.
+
+1. Start `xxmi_shader_analysis` with `action=begin`. Keep the private `analysis`
+   ID. Poll `status` until `scan=complete` and check `source_unavailable`. Collection ends
+   after five minutes. If the original was discarded, recreate the shader or
+   restart with `capture_shader_fingerprints = 1` before shader creation.
+2. Request `fingerprint` in `xxmi_inspect_shader` for either a live shader
+   (`stage` and `hash`) or a completed capture (`capture`, `draw` and `stage`).
+   Use the returned `shader_id`, not a numeric record ID. Search related shaders
+   with `xxmi_search_shaders` and check slot changes with `xxmi_compare_shaders`.
+3. Supply same-stage `include`, `exclude` and optional `review` IDs to
+   `xxmi_generate_shader_rule`. Strict is the default. Validate its `rule_id`
+   with `xxmi_validate_shader_rule`. Review additional matches in other scenes.
+   Check `inconclusive` and `incomplete`. A partial scan or missing exclusions
+   cannot establish that the rule is unique.
+4. With approval, use `xxmi_export_shader_rule` with `confirm=true` and a unique
+   `FingerprintOverride` section name. It creates a new `.ini.disabled` draft
+   in Desktop application data. Add the desired commands and review the file
+   before installing it. Export never modifies a mod or reloads configuration.
+5. End collection with `xxmi_shader_analysis` and the saved ID. Temporary handles
+   expire; save a baseline before closing the game to compare across updates.
+
+See the [Desktop protocol](../../desktop-channel.md#shader-analysis) for limits.
+
 ## Collect a reference
 
 1. In `[Hunting]`, set `marking_actions = fingerprint` before starting the game.

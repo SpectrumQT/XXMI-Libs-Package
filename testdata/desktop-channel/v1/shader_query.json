@@ -1,0 +1,1 @@
+{"type":"ShaderQuery","requestId":122,"message":{"upload":1,"generation":2,"reference":3,"hash":4,"stage":"ps","format":"dxil","mode":7,"near":true,"inspect":true,"outputs":"o0.xy","resources":"cb=1","cbBytes":"32","offset":13,"limit":14,"scope":[71]}}

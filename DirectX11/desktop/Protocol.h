@@ -61,6 +61,14 @@ enum class MessageType : uint16_t {
 	ProfileState      = 0x0075,
 	RenderDiagnostics = 0x0076,
 	RenderDiagnosticState = 0x0077,
+	ShaderAnalysis = 0x0078,
+	ShaderAnalysisState = 0x0079,
+	ShaderQuery = 0x007A,
+	ShaderCompare = 0x007B,
+	ShaderRule = 0x007C,
+	ShaderPage = 0x007D,
+	ShaderArtifact = 0x007E,
+	ShaderCancelRequest = 0x007F,
 	PickArm     = 0x0100,
 	PickArmed   = 0x0101,
 	PickResult  = 0x0102,
@@ -97,6 +105,8 @@ const uint64_t CAPABILITY_SWEEP_BINDINGS = 1ull << 13;
 const uint64_t CAPABILITY_BINDING_RESULT = 1ull << 14;
 // Bit 15 was used by the development build that returned full snapshots.
 const uint64_t CAPABILITY_RENDER_DIAGNOSTICS = 1ull << 16;
+
+const uint64_t CAPABILITY_SHADER_ANALYSIS = 1ull << 17;
 
 enum BindingAction : uint8_t {
 	BINDING_PRESS = 1,
@@ -481,6 +491,123 @@ enum ProfileAction : uint8_t { PROFILE_QUERY, PROFILE_BEGIN, PROFILE_STOP, PROFI
 enum ProfilePhase : uint8_t { PROFILE_IDLE, PROFILE_WARMUP, PROFILE_RECORDING, PROFILE_DRAINING,
 	PROFILE_COMPLETE, PROFILE_CANCELLED, PROFILE_EXPIRED };
 enum ProfileOptions : uint8_t { PROFILE_THREAD_CPU = 1, PROFILE_DETAIL = 2 };
+
+struct ShaderRow {
+	uint64_t id = 0;
+	uint64_t hash = 0;
+	std::string stage;
+	std::string format;
+	std::string entry;
+	std::string status;
+	uint32_t operations = 0;
+	bool portable = false;
+	uint32_t textures = 0;
+	uint32_t samplers = 0;
+	uint32_t constants = 0;
+	bool resources_known = false;
+	uint32_t structured = 0, raw = 0, storage = 0;
+	std::string outputs;
+	bool strict = false;
+	bool family = false;
+	std::string decision;
+	uint16_t operation_overlap = 0;
+	uint16_t triple_overlap = 0;
+};
+
+struct ShaderSlot {
+	uint32_t logical = 0;
+	uint32_t physical = 0;
+};
+
+struct ShaderAnalysis {
+	uint8_t action = 0;
+	uint64_t id = 0;
+};
+
+struct ShaderCancelRequest {
+	uint32_t target = 0;
+};
+
+enum ShaderScan : uint8_t { SCAN_NOT_STARTED, SCAN_COLLECTING, SCAN_COMPLETE, SCAN_CANCELLED, SCAN_FAILED };
+
+struct ShaderAnalysisState {
+	bool active = false;
+	uint8_t scan = SCAN_NOT_STARTED;
+	uint64_t generation = 0;
+	uint32_t registered = 0;
+	uint32_t ready = 0;
+	uint32_t pending = 0;
+	uint32_t unsupported = 0;
+	uint32_t insufficient = 0;
+	uint32_t ambiguous = 0;
+	uint32_t dropped = 0;
+	uint32_t missing = 0;
+	uint64_t retained = 0;
+};
+
+struct ShaderQuery {
+	uint64_t upload = 0;
+	uint64_t generation = 0;
+	uint64_t reference = 0;
+	uint64_t hash = 0;
+	std::string stage;
+	std::string format;
+	uint8_t mode = 0;
+	bool near_matches = false;
+	bool inspect = false;
+	std::string outputs;
+	std::string resources;
+	std::string cb_bytes;
+	uint32_t offset = 0;
+	uint16_t limit = 0;
+	std::vector<uint64_t> scope;
+};
+
+struct ShaderCompare {
+	uint64_t upload = 0;
+	uint64_t reference = 0;
+	uint64_t candidate = 0;
+	std::string slots;
+};
+
+struct ShaderRule {
+	uint64_t upload = 0;
+	uint64_t generation = 0;
+	uint8_t mode = 0;
+	bool validate = false;
+	uint32_t offset = 0;
+	uint16_t limit = 0;
+	std::vector<uint64_t> include;
+	std::vector<uint64_t> exclude;
+	std::vector<uint64_t> review;
+	std::vector<uint64_t> scope;
+};
+
+struct ShaderPage {
+	uint64_t generation = 0;
+	uint64_t artifact = 0;
+	uint32_t size = 0;
+	uint32_t evaluated = 0;
+	uint32_t total = 0;
+	uint32_t expected = 0;
+	uint32_t inconclusive = 0;
+	bool incomplete = false;
+	std::string stage;
+	bool tested = false;
+	std::string outputs;
+	std::string resources;
+	uint32_t cb_bytes = 0;
+	uint32_t cb_used = 0;
+	std::vector<ShaderRow> rows;
+	std::vector<ShaderSlot> mappings;
+};
+
+struct ShaderArtifact {
+	uint64_t id = 0;
+	uint32_t size = 0;
+	uint32_t offset = 0;
+	std::vector<uint8_t> data;
+};
 
 enum RenderDiagnosticAction : uint8_t { DIAG_QUERY, DIAG_BEGIN, DIAG_END, DIAG_CANCEL };
 enum RenderDiagnosticMode : uint8_t { DIAG_FAILURES = 1, DIAG_DEPENDENCIES = 2 };
@@ -1084,6 +1211,143 @@ template <class S> void Serialize(S &s, AnalysisState &m)
 	s.u64("reservedBytes", m.reserved_bytes);
 	s.str("directory", m.directory);
 	s.str("detail", m.detail);
+}
+
+template <class S> void Serialize(S &s, ShaderAnalysis &m)
+{
+	s.u8("action", m.action);
+	s.u64("id", m.id);
+}
+
+template <class S> void Serialize(S &s, ShaderCancelRequest &m)
+{
+	s.u32("target", m.target);
+}
+
+template <class S> void Serialize(S &s, ShaderAnalysisState &m)
+{
+	s.boolean("active", m.active);
+	s.u8("scan", m.scan);
+	s.u64("generation", m.generation);
+	s.u32("registered", m.registered);
+	s.u32("ready", m.ready);
+	s.u32("pending", m.pending);
+	s.u32("unsupported", m.unsupported);
+	s.u32("insufficient", m.insufficient);
+	s.u32("ambiguous", m.ambiguous);
+	s.u32("dropped", m.dropped);
+	s.u32("missing", m.missing);
+	s.u64("retained", m.retained);
+}
+
+template <class S> void Serialize(S &s, ShaderQuery &m)
+{
+	s.u64("upload", m.upload);
+	s.u64("generation", m.generation);
+	s.u64("reference", m.reference);
+	s.u64("hash", m.hash);
+	s.str("stage", m.stage);
+	s.str("format", m.format);
+	s.u8("mode", m.mode);
+	s.boolean("near", m.near_matches);
+	s.boolean("inspect", m.inspect);
+	s.str("outputs", m.outputs);
+	s.str("resources", m.resources);
+	s.str("cbBytes", m.cb_bytes);
+	s.u32("offset", m.offset);
+	s.u16("limit", m.limit);
+	s.list("scope", 2, 8, m.scope, [&](uint64_t &item) {
+		s.u64(nullptr, item);
+	});
+}
+
+template <class S> void Serialize(S &s, ShaderCompare &m)
+{
+	s.u64("upload", m.upload);
+	s.u64("reference", m.reference);
+	s.u64("candidate", m.candidate);
+	s.str("slots", m.slots);
+}
+
+template <class S> void Serialize(S &s, ShaderRule &m)
+{
+	s.u64("upload", m.upload);
+	s.u64("generation", m.generation);
+	s.u8("mode", m.mode);
+	s.boolean("validate", m.validate);
+	s.u32("offset", m.offset);
+	s.u16("limit", m.limit);
+	s.list("include", 2, 8, m.include, [&](uint64_t &item) {
+		s.u64(nullptr, item);
+	});
+	s.list("exclude", 2, 8, m.exclude, [&](uint64_t &item) {
+		s.u64(nullptr, item);
+	});
+	s.list("review", 2, 8, m.review, [&](uint64_t &item) {
+		s.u64(nullptr, item);
+	});
+	s.list("scope", 2, 8, m.scope, [&](uint64_t &item) {
+		s.u64(nullptr, item);
+	});
+}
+
+template <class S> void Serialize(S &s, ShaderPage &m)
+{
+	s.u64("generation", m.generation);
+	s.u64("artifact", m.artifact);
+	s.u32("size", m.size);
+	s.u32("evaluated", m.evaluated);
+	s.u32("total", m.total);
+	s.u32("expected", m.expected);
+	s.u32("inconclusive", m.inconclusive);
+	s.boolean("incomplete", m.incomplete);
+	s.str("stage", m.stage);
+	s.boolean("tested", m.tested);
+	s.str("outputs", m.outputs);
+	s.str("resources", m.resources);
+	s.u32("cbBytes", m.cb_bytes);
+	s.u32("cbUsed", m.cb_used);
+	s.list("rows", 2, 64, m.rows, [&](ShaderRow &item) {
+		s.object(nullptr, [&] {
+			s.u64("id", item.id);
+			s.u64("hash", item.hash);
+			s.str("stage", item.stage);
+			s.str("format", item.format);
+			s.str("entry", item.entry);
+			s.str("status", item.status);
+			s.u32("operations", item.operations);
+			s.boolean("portable", item.portable);
+			s.u32("textures", item.textures);
+			s.u32("samplers", item.samplers);
+			s.u32("constants", item.constants);
+			s.boolean("resourcesKnown", item.resources_known);
+			s.u32("structured", item.structured);
+			s.u32("raw", item.raw);
+			s.u32("storage", item.storage);
+			s.str("outputs", item.outputs);
+			s.boolean("strict", item.strict);
+			s.boolean("family", item.family);
+			s.str("decision", item.decision);
+			s.u16("operationOverlap", item.operation_overlap);
+			s.u16("tripleOverlap", item.triple_overlap);
+		});
+	});
+	s.list("mappings", 2, 8, m.mappings, [&](ShaderSlot &item) {
+		s.object(nullptr, [&] {
+			s.u32("logical", item.logical);
+			s.u32("physical", item.physical);
+		});
+	});
+}
+
+template <class S> void Serialize(S &s, ShaderArtifact &m)
+{
+	s.u64("id", m.id);
+	s.u32("size", m.size);
+	s.u32("offset", m.offset);
+	s.list("data", 4, 1, m.data, [&](uint8_t &item) {
+		s.u8(nullptr, item);
+	});
 }
 
 template <class S> void Serialize(S &s, RenderDiagnostics &m)

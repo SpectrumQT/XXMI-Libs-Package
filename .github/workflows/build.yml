@@ -49,6 +49,15 @@ jobs:
         python tools/harness/cpu/dx11/check_toggle_lock.py
         & ./tools/harness/shader-scope/check_fingerprints.bat "$env:RUNNER_TEMP/shader-fingerprints"
         python tools/harness/cpu/dx11/desktop/vectors.py tools/harness/cpu/dx11/bin/vectors.exe testdata/desktop-channel/v1
+        $shaderRun = Join-Path $env:RUNNER_TEMP "shader-channel-$([guid]::NewGuid())"
+        New-Item -ItemType Directory $shaderRun | Out-Null
+        try {
+          Copy-Item x64/Release/*.dll $shaderRun
+          python tools/harness/common/make_ini.py "$shaderRun/d3dx.ini" Loader.target=channel.exe Desktop.channel=1 System.config_initialization_delay=-1 Hunting.hunting=1
+          & ./tools/harness/cpu/dx11/bin/channel.exe $shaderRun shaders
+        } finally {
+          Remove-Item -LiteralPath $shaderRun -Recurse -Force
+        }
         & ./tools/harness/cache/build.bat
         & ./tools/harness/cache/bin/cache.exe --bounded
         & ./tools/harness/vk/build_bindings.bat

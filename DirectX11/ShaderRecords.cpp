@@ -23,13 +23,15 @@ struct Original {
 	std::once_flag once;
 	std::optional<Record> record;
 	std::optional<Fingerprint> fingerprint;
-	bool ready = false;
+	bool ready = false, dropped = false;
 };
 
 std::mutex registry;
 std::unordered_multimap<uint64_t, Original> originals;
 std::unordered_set<uint64_t> ambiguous;
 size_t retained = 0;
+bool configured = false, desktop = false;
+uint64_t generation = 1;
 
 bool reserve(size_t bytes)
 {
@@ -155,9 +157,11 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 			if (!reserve(sizeof(Original) + code.size() + entry.size())) {
 				// A later, smaller binary can share this public hash.
 				ambiguous.insert(hash);
+				++generation;
 				return;
 			}
 			source = &originals.emplace(std::piecewise_construct, std::forward_as_tuple(hash), std::tuple{})->second;
+			++generation;
 			source->stage = stage;
 			source->entry = entry;
 			source->code.assign(code.begin(), code.end());
@@ -176,16 +180,87 @@ void observe(uint64_t hash, std::span<const uint8_t> code, std::optional<Stage> 
 		{
 			std::lock_guard guard(registry);
 			if (bytes && !reserve(bytes)) {
+				source->dropped = true;
 				source->record.reset();
 				source->fingerprint.reset();
 			}
 			source->ready = true;
+			++generation;
 			snapshot = rules;
 		}
 		if (snapshot)
 			evaluate(hash, *source, snapshot);
 	});
 }
+}
+
+bool SetConfigured(bool active)
+{
+	std::lock_guard guard(registry);
+	const bool previous = std::exchange(configured, active);
+	enabled = configured || desktop;
+	return previous;
+}
+
+void SetDesktop(bool active)
+{
+	std::lock_guard guard(registry);
+	desktop = active;
+	enabled = configured || desktop;
+}
+
+uint64_t Generation()
+{
+	std::lock_guard guard(registry);
+	return generation;
+}
+
+Status LookupStatus(uint64_t hash)
+{
+	std::lock_guard guard(registry);
+	if (ambiguous.contains(hash))
+		return Status::Dropped;
+	auto [i, last] = originals.equal_range(hash);
+	if (i == last)
+		return Status::Missing;
+	if (std::next(i) != last)
+		return Status::Ambiguous;
+	const auto &source = i->second;
+	if (!source.ready)
+		return Status::Pending;
+	if (source.dropped)
+		return Status::Dropped;
+	return source.record ? Status::Ready : Status::Unsupported;
+}
+
+Statistics Snapshot(std::vector<Entry> *entries)
+{
+	std::lock_guard guard(registry);
+	Statistics stats{generation, retained};
+	stats.dropped = uint32_t(ambiguous.size());
+	stats.registered = uint32_t(originals.size());
+	if (entries)
+		entries->reserve(originals.size());
+	for (auto i = originals.begin(); i != originals.end();) {
+		auto last = originals.equal_range(i->first).second;
+		const bool collision = ambiguous.contains(i->first) || std::next(i) != last;
+		for (; i != last; ++i) {
+			const auto &source = i->second;
+			if (!source.ready) {
+				++stats.pending;
+				continue;
+			}
+			if (collision) ++stats.ambiguous;
+			else if (source.dropped) ++stats.dropped;
+			else if (!source.record) ++stats.unsupported;
+			else if (!source.fingerprint) ++stats.insufficient;
+			else ++stats.ready;
+			// Published records are immutable and retained until process exit.
+			if (entries && source.record)
+				entries->push_back({&*source.record, source.fingerprint ? &*source.fingerprint : nullptr, collision});
+		}
+	}
+	return stats;
 }
 
 std::vector<uint64_t> FixHashes()

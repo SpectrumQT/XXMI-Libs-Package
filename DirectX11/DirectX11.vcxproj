@@ -230,6 +230,8 @@
     <ClCompile Include="ShaderPatch.cpp" />
     <ClCompile Include="ShaderRegex.cpp" />
     <ClCompile Include="ShaderRecords.cpp" />
+    <ClCompile Include="desktop\ShaderAnalysis.cpp" />
+    <ClInclude Include="desktop\ShaderAnalysis.h" />
     <ClInclude Include="ShaderRecords.h" />
   </ItemGroup>
   <ItemGroup>

@@ -119,6 +119,14 @@ int main(int argc, char **argv)
 			CASE(AnalysisState, "AnalysisState");
 			CASE(Profile, "Profile");
 			CASE(ProfileState, "ProfileState");
+			CASE(ShaderAnalysis, "ShaderAnalysis");
+			CASE(ShaderAnalysisState, "ShaderAnalysisState");
+			CASE(ShaderQuery, "ShaderQuery");
+			CASE(ShaderCompare, "ShaderCompare");
+			CASE(ShaderRule, "ShaderRule");
+			CASE(ShaderPage, "ShaderPage");
+			CASE(ShaderArtifact, "ShaderArtifact");
+			CASE(ShaderCancelRequest, "ShaderCancelRequest");
 			CASE(RenderDiagnostics, "RenderDiagnostics");
 			CASE(RenderDiagnosticState, "RenderDiagnosticState");
 			CASE(PickArm, "PickArm");

@@ -48,6 +48,8 @@
     <ClCompile Include="DxilSemantics.cpp" />
     <ClCompile Include="SpirvSemantics.cpp" />
     <ClCompile Include="Match.cpp" />
+    <ClCompile Include="RuleGeneration.cpp" />
+    <ClInclude Include="RuleGeneration.h" />
     <ClCompile Include="Selector.cpp" />
     <ClInclude Include="Selector.h" />
     <ClInclude Include="Match.h" />

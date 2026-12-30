@@ -3,6 +3,7 @@
 #include "Analysis.h"
 #include "Profile.h"
 #include "RenderDiagnostics.h"
+#include "ShaderAnalysis.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -1006,6 +1007,38 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 	in.request_id = h.request_id;
 
 	switch (type) {
+	case MessageType::ShaderCancelRequest: {
+		ShaderCancelRequest cancel;
+		if (!decode(h, payload, &cancel) || !cancel.target)
+			return write_error(h.request_id, "MALFORMED", "ShaderCancelRequest");
+		DesktopShaders::CancelRequest(cancel.target);
+		return true;
+	}
+	case MessageType::ShaderAnalysis:
+	case MessageType::ShaderQuery:
+	case MessageType::ShaderCompare:
+	case MessageType::ShaderRule:
+	case MessageType::ShaderArtifact: {
+		AcquireSRWLockExclusive(&queue_lock);
+		const bool accepted = reserved_replies < MAX_REPLIES;
+		if (accepted)
+			++reserved_replies;
+		ReleaseSRWLockExclusive(&queue_lock);
+		if (accepted) {
+			if (DesktopShaders::Submit(connection, h, payload, [](uint32_t id, std::vector<uint8_t> frame) {
+				AcquireSRWLockExclusive(&queue_lock);
+				if (id == queue_connection)
+					out_queue.push_back({DesktopSend::REPLY, std::move(frame), RANK_NONE});
+				ReleaseSRWLockExclusive(&queue_lock);
+				SetEvent(wake_event);
+			}))
+				return true;
+			AcquireSRWLockExclusive(&queue_lock);
+			--reserved_replies;
+			ReleaseSRWLockExclusive(&queue_lock);
+		}
+		return write_error(h.request_id, "BUSY", "ShaderAnalysis");
+	}
 	case MessageType::Ping: {
 		Ping ping;
 		if (!decode(h, payload, &ping)) {
@@ -1269,6 +1302,7 @@ void serve_connection(uint32_t connection)
 
 	connection_id = 0;
 	DesktopDiagnostics::Disconnect();
+	DesktopShaders::Disconnect();
 	// DisconnectNamedPipe drops what the client has not read yet, so the
 	// Error that closed the connection waits up to a second for the client
 	// to read it and close its end
@@ -1379,7 +1413,7 @@ void start(uint8_t render_api)
 	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
 		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | CAPABILITY_TRIAL | CAPABILITY_SHARED_WATCH
 		| CAPABILITY_TRIGGER_BINDING | CAPABILITY_SWEEP_BINDINGS | CAPABILITY_BINDING_RESULT
-		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE
+		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE | CAPABILITY_SHADER_ANALYSIS
 		| (render_api == RENDER_D3D12 ? CAPABILITY_RENDER_DIAGNOSTICS : 0)
 		| (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 

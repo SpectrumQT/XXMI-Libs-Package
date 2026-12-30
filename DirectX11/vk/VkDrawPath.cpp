@@ -990,7 +990,7 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
-void VkObserveExistingShaders()
+uint32_t VkObserveExistingShaders(std::stop_token stop)
 {
 	std::set<std::tuple<UINT64, int, std::string>> entries;
 	AcquireSRWLockShared(&registry_lock);
@@ -1002,9 +1002,16 @@ void VkObserveExistingShaders()
 		if (shader.hash && !shader.entry.empty())
 			entries.emplace(shader.hash, DX12_STAGE_CS, shader.entry);
 	ReleaseSRWLockShared(&registry_lock);
-	for (const auto &[hash, stage, entry] : entries)
+	uint32_t missing = 0;
+	for (const auto &[hash, stage, entry] : entries) {
+		if (stop.stop_requested())
+			break;
 		if (auto code = VkShaderCode(hash))
 			ShaderRecords::Observe(hash, *code, dx12_stage_names[stage], entry);
+		else
+			++missing;
+	}
+	return missing;
 }
 
 void VkModsForgetPipeline(VkPipeline pipeline)

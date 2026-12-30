@@ -75,6 +75,14 @@ std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::
 	}
 	if (!outputs.empty() && rule.references.front().stage != Stage::Pixel)
 		return {};
+	if (!ParseConstraints(rule, outputs, resources, declared, used))
+		return {};
+	return rule;
+}
+
+bool ParseConstraints(Layout &rule, std::string_view outputs, std::string_view resources,
+	std::string_view declared, std::string_view used)
+{
 	std::string word;
 	std::istringstream fields{std::string(outputs)};
 	while (fields >> word) {
@@ -102,13 +110,16 @@ std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::
 	if ((!declared.empty() && !number(declared, rule.declared)) || (!used.empty() && !number(used, rule.used)) ||
 		(rule.declared && rule.used && *rule.used > *rule.declared))
 		return {};
-	return rule;
+	return true;
 }
 
 bool Selector::matches_layout(const Features &f) const
 {
-	if (references.front().stage != f.stage)
-		return false;
+	return references.front().stage == f.stage && Layout::matches_layout(f);
+}
+
+bool Layout::matches_layout(const Features &f) const
+{
 	for (size_t i = 0; i < outputs.size(); ++i) {
 		if (outputs[i] && !std::ranges::any_of(f.outputs, [&](const auto &field) {
 			return field.location == i && field.mask == outputs[i];

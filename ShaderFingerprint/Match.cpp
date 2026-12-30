@@ -341,10 +341,10 @@ uint16_t overlap(const auto &a, const auto &b)
 }
 }
 
-std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference, std::string_view slots)
+std::optional<std::vector<uint32_t>> ParseBindingSlots(std::string_view slots)
 {
 	std::istringstream stream{std::string(slots)};
-	std::vector<Binding> selected;
+	std::vector<uint32_t> selected;
 	for (std::string word; stream >> word;) {
 		std::string_view number = word;
 		bool cb = number.starts_with("cb");
@@ -358,24 +358,80 @@ std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference,
 			return {};
 		if (cb)
 			slot += Binding::cb_base;
-		auto it = std::ranges::find(reference.bindings, slot, &Binding::slot);
-		if (it == reference.bindings.end() || std::ranges::contains(selected, slot, &Binding::slot))
+		if (std::ranges::contains(selected, slot))
 			return {};
-		if (!reference.textures.reads_complete && slot < Binding::cb_base && Kind(it->shape & 255) == Kind::Texture)
-			return {};
-		Binding role = *it;
-		for (const auto &other : reference.bindings) {
-			if (other.slot == slot || !same_profile(*it, other))
-				continue;
-			if (!it->outputs || !other.outputs || it->outputs == other.outputs)
-				return {};
-			role.requires_outputs = true;
-		}
-		selected.push_back(role);
+		selected.push_back(slot);
 	}
 	if (selected.empty())
 		return {};
 	return selected;
+}
+
+static std::optional<Binding> select_binding(const Fingerprint &reference, uint32_t slot)
+{
+	auto it = std::ranges::find(reference.bindings, slot, &Binding::slot);
+	if (it == reference.bindings.end())
+		return {};
+	if (!reference.textures.reads_complete && slot < Binding::cb_base && Kind(it->shape & 255) == Kind::Texture)
+		return {};
+	Binding role = *it;
+	for (const auto &other : reference.bindings) {
+		if (other.slot == slot || !same_profile(*it, other))
+			continue;
+		if (!it->outputs || !other.outputs || it->outputs == other.outputs)
+			return {};
+		role.requires_outputs = true;
+	}
+	return role;
+}
+
+std::optional<std::vector<Binding>> SelectBindings(const Fingerprint &reference, std::string_view slots)
+{
+	auto requested = ParseBindingSlots(slots);
+	if (!requested)
+		return {};
+	std::vector<Binding> selected;
+	selected.reserve(requested->size());
+	for (auto slot : *requested) {
+		auto role = select_binding(reference, slot);
+		if (!role)
+			return {};
+		selected.push_back(*role);
+	}
+	return selected;
+}
+
+static std::optional<uint32_t> map_binding(const Binding &source, std::span<const Binding> candidates, const TextureAccess &textures)
+{
+	if (!textures.reads_complete && source.slot < Binding::cb_base && Kind(source.shape & 255) == Kind::Texture)
+		return {};
+	const Binding *match = nullptr;
+	const Binding *role = nullptr;
+	unsigned profiles = 0, roles = 0;
+	bool complete = true;
+	for (const auto &candidate : candidates) {
+		if (!same_profile(source, candidate))
+			continue;
+		++profiles;
+		match = &candidate;
+		complete &= candidate.outputs != 0;
+		if (source.outputs && candidate.outputs == source.outputs) {
+			role = &candidate;
+			++roles;
+		}
+	}
+	if (profiles != 1 || source.requires_outputs) {
+		if (!complete || roles != 1)
+			return {};
+		match = role;
+	}
+	return match->slot;
+}
+
+std::optional<uint32_t> MapBinding(const Fingerprint &reference, const Fingerprint &target, uint32_t slot)
+{
+	auto role = select_binding(reference, slot);
+	return role ? map_binding(*role, target.bindings, target.textures) : std::nullopt;
 }
 
 std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> requested, const Features &target)
@@ -383,29 +439,10 @@ std::optional<std::vector<SlotMapping>> MapBindings(std::span<const Binding> req
 	auto candidates = bindings(target);
 	std::vector<SlotMapping> result;
 	for (auto &source : requested) {
-		if (!target.textures.reads_complete && source.slot < Binding::cb_base && Kind(source.shape & 255) == Kind::Texture)
+		auto physical = map_binding(source, candidates, target.textures);
+		if (!physical)
 			return {};
-		const Binding *match = nullptr;
-		const Binding *role = nullptr;
-		unsigned profiles = 0, roles = 0;
-		bool complete = true;
-		for (const auto &candidate : candidates) {
-			if (!same_profile(source, candidate))
-				continue;
-			++profiles;
-			match = &candidate;
-			complete &= candidate.outputs != 0;
-			if (source.outputs && candidate.outputs == source.outputs) {
-				role = &candidate;
-				++roles;
-			}
-		}
-		if (profiles != 1 || source.requires_outputs) {
-			if (!complete || roles != 1)
-				return {};
-			match = role;
-		}
-		result.push_back({source.slot, match->slot});
+		result.push_back({source.slot, *physical});
 	}
 	return result;
 }

@@ -7,13 +7,20 @@
 
 namespace ShaderFingerprint {
 
-struct Selector {
-	Mode mode = Mode::Strict;
-	std::optional<uint64_t> hash;
-	std::vector<Fingerprint> references;
+struct Layout {
 	std::array<uint8_t, 8> outputs{};
 	std::array<std::optional<uint32_t>, 6> counts;
 	std::optional<uint32_t> declared, used;
+	bool matches_layout(const Features &features) const;
+};
+
+bool ParseConstraints(Layout &layout, std::string_view outputs, std::string_view resources,
+	std::string_view declared, std::string_view used);
+
+struct Selector : Layout {
+	Mode mode = Mode::Strict;
+	std::optional<uint64_t> hash;
+	std::vector<Fingerprint> references;
 	bool matches_layout(const Features &features) const;
 	bool matches(const Record &record, const Fingerprint &target) const;
 };

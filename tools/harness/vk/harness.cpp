@@ -5,7 +5,7 @@
 // d3d11.dll without a game.
 //
 //   harness.exe [seconds] [--instance] [--immediate] [--pool] [--nodll] [--noext] [--draws N]
-//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer | --pool-no-transfer] [--unmapped | --map2 | --gpufilled] [--compute]
+//               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer | --pool-no-transfer] [--unmap-pool] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
 //               [--markers] [--aux-queue | --aux-queue2 | --split-present | --extra-signal | --relay-signal] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
@@ -261,7 +261,7 @@ int main(int argc, char **argv)
 	// The red and green channels on separate pages identify the frame each SRV read.
 	bool bonetick = false;
 	bool immediate = false;
-	bool pool_transfer = false, pool_no_transfer = false;
+	bool pool_transfer = false, pool_no_transfer = false, unmap_pool = false;
 	// --cbring N: the constants move to another of N places every frame, as
 	// in the ring buffer of a game, and the place before is zeroed
 	int cbring = 0;
@@ -322,6 +322,8 @@ int main(int argc, char **argv)
 			pool_transfer = true;
 		else if (!strcmp(argv[i], "--pool-no-transfer"))
 			pool_no_transfer = true;
+		else if (!strcmp(argv[i], "--unmap-pool"))
+			unmap_pool = true;
 		else if (!strcmp(argv[i], "--reset-sets") && i + 1 < argc)
 			reset_sets = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--cbring") && i + 1 < argc)
@@ -501,6 +503,10 @@ int main(int argc, char **argv)
 	}
 	if (cbring < 0 || cbring > 32) {
 		printf("--cbring takes 0 to 32 places\n");
+		return 1;
+	}
+	if (unmap_pool && (rewrite || bonetick || aux_queue || cbring)) {
+		printf("--unmap-pool requires static buffer contents\n");
 		return 1;
 	}
 	if (pool_transfer && pool_no_transfer) {
@@ -1479,6 +1485,8 @@ int main(int argc, char **argv)
 	range_bone[1] = 0.75f;
 	range_bone[2] = 0;
 	range_bone[3] = 1;
+	if (unmap_pool)
+		vk.UnmapMemory(device, pool_memory);
 	bones_write.dstSet = descriptor_set;
 	bones_write.dstBinding = 2;
 	bones_write.descriptorCount = 1;

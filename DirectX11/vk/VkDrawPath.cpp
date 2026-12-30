@@ -1547,10 +1547,20 @@ static void register_buffer(ShimBuffer *object, uint32_t hash)
 	ForgetTextureOverrideMiss(object);
 }
 
+static ShimBuffer* new_game_buffer(VkDeviceSize size, const D3D11_BUFFER_DESC &desc)
+{
+	auto *object = new ShimBuffer();
+	object->r.dimension = D3D11_RESOURCE_DIMENSION_BUFFER;
+	object->r.desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	object->r.desc.Width = size;
+	object->r.foreign = true;
+	object->mDesc = desc;
+	return object;
+}
+
 static PublishedBuffer* publish_buffer(VkBuffer buffer, UINT slot)
 {
 	VkDeviceSize size = 0;
-	ShimBuffer *object;
 
 	auto found = published.find(buffer);
 	if (found != published.end()) {
@@ -1568,15 +1578,10 @@ static PublishedBuffer* publish_buffer(VkBuffer buffer, UINT slot)
 	if (!size)
 		return NULL;
 
-	object = new ShimBuffer();
-	// No resource: there is no D3D12 one, and nothing to read it by
-	object->r.dimension = D3D11_RESOURCE_DIMENSION_BUFFER;
-	object->r.desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-	object->r.desc.Width = size;
-	object->r.foreign = true;
-	object->mDesc = {};
-	object->mDesc.ByteWidth = (UINT)min(size, (VkDeviceSize)UINT_MAX);
-	object->mDesc.BindFlags = slot == MAX_VBS ? D3D11_BIND_INDEX_BUFFER : D3D11_BIND_VERTEX_BUFFER;
+	D3D11_BUFFER_DESC desc = {};
+	desc.ByteWidth = (UINT)min(size, (VkDeviceSize)UINT_MAX);
+	desc.BindFlags = slot == MAX_VBS ? D3D11_BIND_INDEX_BUFFER : D3D11_BIND_VERTEX_BUFFER;
+	auto *object = new_game_buffer(size, desc);
 	register_buffer(object, 0);
 
 	PublishedBuffer *entry = &published[buffer][slot];
@@ -1677,7 +1682,7 @@ static void forget_constants(std::map<ConstantsKey, PublishedConstants>::iterato
 	// An incomplete upload can be retried from the retained, fully populated shadow.
 	object->r.upload_pending = object->r.upload_pending && !source->second.binding.expired();
 	constants_sources.erase(source);
-	if (keep && held_here_alone(object, srv)) {
+	if (keep && !object->r.foreign && held_here_alone(object, srv)) {
 		constants_pool[std::make_pair(std::get<2>(key), std::get<3>(key))].push_back({ object, srv, mods_frame });
 	} else {
 		if (srv)
@@ -2382,10 +2387,16 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 	}
 	if (!mapped) {
 		stats.constants_unmapped++;
-		return NULL;
+		if (stride)
+			return NULL;
 	}
 
-	if (found == published_constants.end()) {
+	const bool descriptor_only = !mapped;
+	if (found != published_constants.end() && found->second.object->r.foreign != descriptor_only) {
+		forget_constants(&found, true);
+		found = published_constants.end();
+	}
+	if (mapped && found == published_constants.end()) {
 		Profiling::Spike::SelfTime create_time(Profiling::Spike::CL_PUBLISH_CREATE);
 		auto pool = constants_pool.find(std::make_pair(bytes, stride));
 
@@ -2410,9 +2421,14 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 			desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
 			desc.StructureByteStride = stride;
 		}
-		if (FAILED(ShimCreateBuffer(&desc, NULL, &created, stride && bytes >= COPY_THREAD_BYTES * 2)))
-			return NULL;
-		object = static_cast<ShimBuffer*>(created);
+		if (mapped) {
+			if (FAILED(ShimCreateBuffer(&desc, NULL, &created, stride && bytes >= COPY_THREAD_BYTES * 2)))
+				return NULL;
+			object = static_cast<ShimBuffer*>(created);
+		} else {
+			// Saving and rebinding a uniform buffer needs its descriptor range, not a CPU mapping.
+			object = new_game_buffer(bytes, desc);
+		}
 		if (stride) {
 			view_desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
 			view_desc.Buffer.NumElements = bytes / stride;
@@ -2431,6 +2447,8 @@ static PublishedConstants* publish_constants(VkBuffer buffer, VkDeviceSize offse
 	found->second.used_frame = mods_frame;
 	found->second.shown = true;
 	stats.constants_shown++;
+	if (!mapped)
+		return &found->second;
 
 	// Other contents than the frame before, as far as anyone knows
 	{
@@ -2983,8 +3001,9 @@ struct Transient {
 };
 
 static std::vector<Transient> transients;
+static VkBuffer zero_constants;
 
-static Transient* new_transient(VkDeviceSize size)
+static Transient create_mapped_buffer(VkDeviceSize size)
 {
 	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
 	VkMemoryRequirements needed;
@@ -2992,22 +3011,22 @@ static Transient* new_transient(VkDeviceSize size)
 	VkDeviceSize offset;
 	Mirror placed = {};
 
-	info.size = max(size, TRANSIENT_BYTES);
+	info.size = size;
 	info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
 		| VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	if (api.CreateBuffer(mods_device, &info, NULL, &transient.buffer) != VK_SUCCESS)
-		return NULL;
+		return {};
 
 	api.GetBufferMemoryRequirements(mods_device, transient.buffer, &needed);
 	if (!place_mirror(&placed, &needed, &offset)) {
 		api.DestroyBuffer(mods_device, transient.buffer, NULL);
-		return NULL;
+		return {};
 	}
 	if (api.BindBufferMemory(mods_device, transient.buffer, placed.block->memory, offset) != VK_SUCCESS) {
 		unplace(placed.block, placed.block_offset, placed.block_bytes);
 		api.DestroyBuffer(mods_device, transient.buffer, NULL);
-		return NULL;
+		return {};
 	}
 
 	transient.block = placed.block;
@@ -3016,8 +3035,7 @@ static Transient* new_transient(VkDeviceSize size)
 	transient.data = placed.block->data + offset;
 	transient.size = info.size;
 	transient.frame = mods_frame;
-	transients.push_back(transient);
-	return &transients.back();
+	return transient;
 }
 
 // Memory of a buffer for what the draws recorded this frame read. reach is
@@ -3045,11 +3063,12 @@ static BYTE* transient_bytes(VkDeviceSize bytes, VkDeviceSize reach, VkBuffer *b
 	if (!found && update_done_frame())
 		return transient_bytes(bytes, reach, buffer, offset);
 	if (!found) {
-		found = new_transient(reach);
+		auto transient = create_mapped_buffer(max(reach, TRANSIENT_BYTES));
+		if (!transient.buffer)
+			return NULL;
+		found = &transients.emplace_back(transient);
 		start = 0;
 	}
-	if (!found)
-		return NULL;
 
 	found->used = start + bytes;
 	*buffer = found->buffer;
@@ -3769,6 +3788,8 @@ static bool bring_buffer(ShimResource *resource, UINT64 offset, UINT64 bytes, UI
 {
 	// A retained SRV can outlive both the draw and its entry in constants_sources.
 	auto source = constants_sources.find(resource);
+	if (resource->foreign && source == constants_sources.end())
+		return false;
 	if (source == constants_sources.end() || (std::get<3>(source->second.key) && !published_this_frame(source->second.key)))
 		return bring_buffer_copy(resource, offset, bytes, reach, buffer, copy_source);
 	const ConstantsKey &game = source->second.key;
@@ -4551,6 +4572,10 @@ void VkModsForgetDevice(VkDevice device)
 		for (Transient &transient : transients)
 			api.DestroyBuffer(mods_device, transient.buffer, NULL);
 		transients.clear();
+		if (zero_constants) {
+			api.DestroyBuffer(mods_device, zero_constants, NULL);
+			zero_constants = VK_NULL_HANDLE;
+		}
 		for (MirrorBlock *block : mirror_blocks) {
 			api.FreeMemory(mods_device, block->memory, NULL);
 			delete block;
@@ -7543,7 +7568,7 @@ ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot)
 
 	published = publish_constants(bound.buffer, bound.offset, bytes, 0);
 	scope->cbs[stage][slot] = published ? published->object : NULL;
-	note_constants(stage, slot, block, published ? NULL : "the game does not have the memory of the buffer mapped");
+	note_constants(stage, slot, block, published ? NULL : "could not publish the constant buffer");
 	return scope->cbs[stage][slot];
 }
 
@@ -8704,12 +8729,12 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 		if (stage == DX12_STAGE_CS)
 			continue;
 
-		for (cbs = state->cb_mask; _BitScanForward(&slot, cbs); cbs &= cbs - 1) {
+		for (cbs = state->cb_mask | state->cb_unbound; _BitScanForward(&slot, cbs); cbs &= cbs - 1) {
 			ShimBuffer *buffer = static_cast<ShimBuffer*>(state->cbs[slot]);
 			bool taken = false;
 
 			// The game's own, set again by the mod
-			if ((scope->cbs_asked[stage] & 1u << slot) && state->cbs[slot] == scope->cbs[stage][slot]
+			if (buffer && (scope->cbs_asked[stage] & 1u << slot) && buffer == scope->cbs[stage][slot]
 			    && !state->cb_first[slot] && !state->cb_count[slot])
 				continue;
 			// Nothing reads it
@@ -8720,6 +8745,28 @@ static bool collect_replaced(const ShimState *mod, Replaced *replaced, UINT *cou
 				taken |= replaced[i].slot->set == shader->cbs[slot].set && replaced[i].slot->binding == shader->cbs[slot].binding;
 			if (taken)
 				continue;
+
+			if (!buffer) {
+				// An omitted replacement inherits the game's descriptor, even after an explicit unbind.
+				constexpr UINT capacity = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
+				bytes = shader->cbs[slot].bytes;
+				if (*count == MAX_REPLACED || bytes > capacity) {
+					mod_draw_failed("the unbound constant buffer exceeds the replacement limits");
+					return false;
+				}
+				if (!zero_constants) {
+					auto storage = create_mapped_buffer(capacity);
+					if (!storage.buffer) {
+						mod_draw_failed("could not allocate a zero constant buffer");
+						return false;
+					}
+					memset(storage.data, 0, capacity);
+					zero_constants = storage.buffer;
+				}
+				replaced[*count].buffer = { zero_constants, 0, bytes };
+				replaced[(*count)++].slot = &shader->cbs[slot];
+				continue;
+			}
 
 			offset = (UINT64)state->cb_first[slot] * 16;
 			bytes = state->cb_count[slot] ? (UINT64)state->cb_count[slot] * 16 : buffer->mDesc.ByteWidth;

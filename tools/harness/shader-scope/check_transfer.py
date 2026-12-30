@@ -40,7 +40,7 @@ mov\h+o\d+\.xyzw,\h+l\(0,\h*0,\h*0,\h*0\)\nret
 """
 
 
-def render(root, dll, api, mode, case, rule, pixel=None, occlusion=False):
+def render(root, dll, api, mode, case, rule, pixel=None, occlusion=False, unmap_pool=False):
     scope = Path(__file__).resolve().parent
     harness = scope.parent
     directory = root / f"{api}-{mode}-{case}"
@@ -71,6 +71,8 @@ def render(root, dll, api, mode, case, rule, pixel=None, occlusion=False):
                         "-E", stage, "-T", stage + "_6_0", "-D", f"TRANSFER={variant}",
                         source, "-Fo", directory / f"{stage}.spv"], check=True)
     options = ["--transfer", "--pool", "--immediate", "--frames", "30", "--min-seconds", "0.3"]
+    if unmap_pool:
+        options.append("--unmap-pool")
     result = execute(exe, options + (["--occlusion"] if occlusion else ["--tail"]), directory)
     prefix = b"occlusion samples" if occlusion else b"picture checksum"
     return next(line for line in result.splitlines() if line.startswith(prefix))
@@ -114,6 +116,66 @@ endif
 """
                 if render(root, args.dll, api, mode, "constants", constants) != expected:
                     raise AssertionError(f"{api}: constant reads, spatial cells or explicit unbinding differed")
+                redraw = f"""[ShaderRegexRedraw]
+shader_model = vs_4_0
+if index_count == {count}
+    handling = skip
+    {{binding}}
+    drawindexed = auto
+endif
+"""
+                if render(root, args.dll, api, mode, "inherited", redraw.format(binding="")) != original:
+                    raise AssertionError(f"{api}: redraw did not inherit the scene transform")
+                if render(root, args.dll, api, mode, "unbound", redraw.format(binding="vs-cb0 = null"),
+                          unmap_pool=api == "vk") != expected:
+                    raise AssertionError(f"{api}: redraw still used the unbound scene transform")
+                if api == "dxil":
+                    if render(root, args.dll, api, mode, "root-unbound", redraw.format(binding="vs-cb1 = null")) != expected:
+                        raise AssertionError("dxil: redraw still used the unbound root constants")
+                    # The harness sets the root constants once for all meshes on the list.
+                    alternate = """[Constants]
+global $hide = 0
+[ShaderRegexAlternate]
+shader_model = vs_4_0
+$hide = 1 - $hide
+if $hide
+    handling = skip
+    {binding}
+endif
+"""
+                    visible = render(root, args.dll, api, mode, "alternate", alternate.format(binding=""))
+                    if visible in (original, expected):
+                        raise AssertionError("dxil: alternating draws did not produce a partial scene")
+                    cleared = alternate.format(binding="vs-cb1 = null\n    drawindexed = auto")
+                    if render(root, args.dll, api, mode, "root-restored", cleared) != visible:
+                        raise AssertionError("dxil: clearing root constants affected the next mesh")
+                else:
+                    copied = "[ResourceScene]\n" + redraw.format(binding="ResourceScene = copy vs-cb0\n    vs-cb0 = ref ResourceScene")
+                    if render(root, args.dll, api, mode, "mapped-copy", copied) != original:
+                        raise AssertionError("vk: mapped scene copy lost the transform")
+                    unavailable = "[ResourceScene]\n" + redraw.format(binding="""ResourceScene = copy vs-cb0
+    if ResourceScene->Size > 0
+        vs-cb0 = null
+    endif""")
+                    if render(root, args.dll, api, mode, "unmapped-copy", unavailable, unmap_pool=True) != original:
+                        raise AssertionError("vk: copying an unmapped scene published an invalid buffer")
+                    preserve = "[ResourceScene]\n" + redraw.format(binding="""ResourceScene = ref vs-cb0
+    ResourceScene = copy vs-cb0 unless_null
+    vs-cb0 = ref ResourceScene""")
+                    if render(root, args.dll, api, mode, "unless-null", preserve, unmap_pool=True) != original:
+                        raise AssertionError("vk: unavailable copy replaced a saved scene despite unless_null")
+                restore = """ResourceScene = ref vs-cb{slot}
+    local $offset = vs-cb{slot}->Offset
+    local $size = vs-cb{slot}->Size
+    vs-cb{slot} = null
+    drawindexed = auto
+    if $size > 0 && vs-cb{slot}->Size != $size
+        vs-cb{slot} = ref ResourceScene->Region($offset, $size)
+    endif"""
+                for slot in ((0, 1) if api == "dxil" else (0,)):
+                    restored = "[ResourceScene]\n" + redraw.format(binding=restore.format(slot=slot))
+                    if render(root, args.dll, api, mode, f"restored-b{slot}", restored, unmap_pool=api == "vk") != original:
+                        raise AssertionError(f"{api}: the second draw did not restore vs-cb{slot}")
                 fixed = rule.replace(r"(?<a>r\d+)", "(?<a>r0)")
                 if render(root, args.dll, api, mode, "fixed", fixed) != original:
                     raise AssertionError(f"{api}: selector depended on a synthetic temporary register")

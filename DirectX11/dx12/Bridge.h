@@ -324,17 +324,15 @@ public:
 // from the address, which for a buffer without a resource is its size rounded
 // up to what a constant buffer view takes.
 UINT64 Dx12ShimGameBufferAddress(ID3D11Buffer *buffer, Dx12GraphicsCommandList *list, UINT *size);
+UINT64 Dx12ShimZeroConstantBufferAddress();
 // The same for a view of elements of stride bytes, which needs the resource
 // and has to start at a whole number of them: size bytes of the buffer's
 // contents are at offset in *resource.
 bool Dx12ShimGameBufferView(ID3D11Buffer *buffer, Dx12GraphicsCommandList *list, UINT stride, ID3D12Resource **resource,
 		UINT64 *offset, UINT *size);
 
-// Whether the resource is a constant buffer of the game. There is one object
-// for all of those of a stage, register and size, which stands for the one the
-// draw in the scope has there (DrawPath): a reference to it kept for another
-// draw is to that draw's buffer by then.
-bool Dx12ShimIsGameConstants(ID3D11Resource *resource);
+enum class ShimGameConstants { None, Upload, DescriptorOnly };
+ShimGameConstants Dx12ShimGameConstants(ID3D11Resource *resource);
 
 // Once per present, with the lock held
 void Dx12ShimFramePresented();

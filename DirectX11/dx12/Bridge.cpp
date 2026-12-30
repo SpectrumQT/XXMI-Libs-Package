@@ -435,6 +435,22 @@ static bool create_upload_buffer(UINT64 size, UploadPage *page, bool not_zeroed 
 	return true;
 }
 
+UINT64 Dx12ShimZeroConstantBufferAddress()
+{
+	// Root CBVs require a valid GPU address even when the D3D11 slot is unbound.
+	static Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+	if (!buffer) {
+		constexpr UINT size = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
+		UploadPage page;
+		if (!create_upload_buffer(size, &page))
+			return 0;
+		memset(page.cpu, 0, size);
+		page.buffer->Unmap(0, nullptr);
+		buffer.Attach(page.buffer);
+	}
+	return buffer->GetGPUVirtualAddress();
+}
+
 BYTE* Dx12ShimUpload(UINT64 size, UINT64 alignment, ID3D12Resource **buffer, UINT64 *offset, UINT64 *va)
 {
 	const bool big = size > UPLOAD_PAGE_SIZE / 4;

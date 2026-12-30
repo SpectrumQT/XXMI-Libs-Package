@@ -2463,7 +2463,17 @@ ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot)
 	bytes = constant_buffer_bytes(scope->pipeline->shaders[stage], slot);
 	if (!bytes)
 		return NULL;
-	if (!scope->signature || !Dx12ResolveRegister(&scope->list->mState, scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view) || !view.offset)
+	if (!scope->signature)
+		return NULL;
+	const auto &state = scope->list->mState;
+	if (!Dx12ResolveRegister(&state, scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view)) {
+		// Root constants have no GPU address. A reference to the original slot
+		// still lets a mod restore them after an explicit unbind.
+		UINT index;
+		if (!Dx12ResolveRootConstants(state, *scope->signature, stage, slot, &index))
+			return NULL;
+		view.offset = 0;
+	} else if (!view.offset)
 		return NULL;
 
 	PublishedConstants *entry = publish_constants(stage, slot, bytes);
@@ -2473,7 +2483,7 @@ ID3D11Buffer* Dx12ScopeConstantBuffer(Dx12ShaderStage stage, UINT slot)
 	// Upload memory is all a list of ours can count on being able to
 	// read, and on having been written already
 	buffer->r.foreign_va = 0;
-	if (Dx12FindBuffer(view.offset, &resource, &offset) && Dx12GetResourceInfo(resource, &info)
+	if (view.offset && Dx12FindBuffer(view.offset, &resource, &offset) && Dx12GetResourceInfo(resource, &info)
 	    && info.heap_type == D3D12_HEAP_TYPE_UPLOAD && info.desc.Width - offset >= ((buffer->mDesc.ByteWidth + 255) & ~255u))
 		buffer->r.foreign_va = view.offset;
 	return buffer;
@@ -2507,7 +2517,7 @@ bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, I
 	if (!scope->signature)
 		return false;
 	if (!Dx12ResolveRegister(&scope->list->mState, scope->signature, stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &view))
-		return !bound && Dx12ReadRootConstants(scope->list->mState, *scope->signature, stage, slot, byte_offset, data, bytes);
+		return Dx12ReadRootConstants(scope->list->mState, *scope->signature, stage, slot, byte_offset, data, bytes);
 	if (view.kind != DX12_VIEW_CBV || !view.offset || (view.size && view.size < end)
 	    || !Dx12FindBuffer(view.offset, &resource, &offset) || !Dx12GetResourceInfo(resource, &info)
 	    || info.heap_type != D3D12_HEAP_TYPE_UPLOAD || !info.cpu_accessible
@@ -3339,6 +3349,8 @@ static void set_root_argument(ID3D12GraphicsCommandList *list, bool compute, D3D
 static bool is_sampler_table(const Dx12RootSignatureInfo *signature, size_t parameter);
 static bool prepare_side_tables();
 static void use_root_signature(ID3D12RootSignature *signature);
+static void restore_root_constants(ID3D12GraphicsCommandList *list, const Dx12RootArguments &arguments,
+		const Dx12RootParameter &parameter, UINT index, bool compute);
 
 // Whether a table the game set can be set again as it was: not with no heap
 // of its type set, which D3D12 refuses, nor outside a heap we know, which the
@@ -3370,7 +3382,9 @@ static void restore_overrides()
 	unsigned long first;
 
 	for (const ChangedParameter &changed : scope->parameters) {
-		if (changed.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && scope->heaps_changed)
+		if (changed.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+			restore_root_constants(list, *arguments, scope->signature->parameters[changed.parameter], changed.parameter, scope->compute);
+		else if (changed.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE && scope->heaps_changed)
 			set_root_argument(list, scope->compute, changed.type, changed.parameter, scope->side_base[changed.parameter].ptr);
 		else
 			set_root_argument(list, scope->compute, changed.type, changed.parameter, arguments->values[changed.parameter]);
@@ -4111,19 +4125,16 @@ static void use_root_signature(ID3D12RootSignature *signature)
 	}
 }
 
+static void remember_root_parameter(UINT index, D3D12_ROOT_PARAMETER_TYPE type)
+{
+	if (!std::ranges::contains(scope->parameters, index, &ChangedParameter::parameter))
+		scope->parameters.push_back({index, type});
+}
+
 static void root_descriptor(const Dx12RegisterLocation *location, D3D12_ROOT_PARAMETER_TYPE type, UINT64 va)
 {
-	ChangedParameter changed = {};
-
 	set_root_argument(scope->list->mOrig, scope->compute, type, location->parameter, va);
-
-	for (const ChangedParameter &existing : scope->parameters) {
-		if (existing.parameter == location->parameter)
-			return;
-	}
-	changed.parameter = location->parameter;
-	changed.type = type;
-	scope->parameters.push_back(changed);
+	remember_root_parameter(location->parameter, type);
 }
 
 static bool locate(Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type, UINT slot, Dx12RegisterLocation *location)
@@ -4530,23 +4541,57 @@ static bool game_constant_buffer_view(UINT slot, const ShimStageState *bound, D3
 	return desc->SizeInBytes != 0;
 }
 
-static void apply_constant_buffer(Dx12ShaderStage stage, UINT slot, const ShimStageState *bound)
+static void clear_root_constants(Dx12ShaderStage stage, UINT slot)
+{
+	const auto *shader = scope->shaders[stage];
+	if (!scope->signature || !shader || (shader->reflected && !(shader->cbv & (1ull << slot))))
+		return;
+
+	UINT index;
+	if (!Dx12ResolveRootConstants(scope->list->mState, *scope->signature, stage, slot, &index))
+		return;
+	static constexpr UINT zeros[D3D12_MAX_ROOT_COST] = {};
+	const auto &parameter = scope->signature->parameters[index];
+	if (scope->compute)
+		scope->list->mOrig->SetComputeRoot32BitConstants(index, parameter.constant_count, zeros, 0);
+	else
+		scope->list->mOrig->SetGraphicsRoot32BitConstants(index, parameter.constant_count, zeros, 0);
+	remember_root_parameter(index, parameter.type);
+}
+
+static bool apply_constant_buffer(Dx12ShaderStage stage, UINT slot, const ShimStageState *bound)
 {
 	D3D12_CONSTANT_BUFFER_VIEW_DESC desc;
 	D3D12_CPU_DESCRIPTOR_HANDLE descriptor;
 	Dx12RegisterLocation location;
 
-	if (ShimResourceOf(bound->cbs[slot])->foreign)
-		return;
-	if (!locate(stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &location))
-		return;
+	const bool unbound = bound->cb_unbound & (1u << slot);
+	if (!locate(stage, D3D12_DESCRIPTOR_RANGE_TYPE_CBV, slot, &location)) {
+		if (unbound)
+			clear_root_constants(stage, slot);
+		return true;
+	}
+	if (unbound) {
+		if (location.table) {
+			if (!table_descriptor(&location, &descriptor))
+				return false;
+			dx12_shim->device->CreateConstantBufferView(nullptr, descriptor);
+		} else {
+			const auto address = Dx12ShimZeroConstantBufferAddress();
+			if (!address)
+				return false;
+			root_descriptor(&location, D3D12_ROOT_PARAMETER_TYPE_CBV, address);
+		}
+		return true;
+	}
 	if (!constant_buffer_view(slot, bound, &desc))
-		return;
+		return true;
 
 	if (!location.table)
 		root_descriptor(&location, D3D12_ROOT_PARAMETER_TYPE_CBV, desc.BufferLocation);
 	else if (table_descriptor(&location, &descriptor))
 		dx12_shim->device->CreateConstantBufferView(&desc, descriptor);
+	return true;
 }
 
 // Writes the tables the extended root signature of the draw has for the
@@ -7257,8 +7302,10 @@ static bool apply_bound_resources(const ShimState *mod, std::optional<Dx12GameLi
 				apply_shader_resource(stage, slot, bound.srvs[slot]);
 			}
 		}
-		for (auto mask = bound.cb_mask; mask; mask &= mask - 1)
-			apply_constant_buffer(stage, std::countr_zero(mask), &bound);
+		for (auto mask = bound.cb_mask | bound.cb_unbound; mask; mask &= mask - 1) {
+			if (!apply_constant_buffer(stage, std::countr_zero(mask), &bound))
+				return false;
+		}
 	}
 	return true;
 }

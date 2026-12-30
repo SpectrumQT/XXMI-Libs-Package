@@ -16929,6 +16929,10 @@ bool ResourceCopyOperation::CopyResourceToResource(CommandListState* state, cons
 
 bool ResourceCopyOperation::CopyResourceToTarget(CommandListState* state, ResourceCopyTarget& dst_target, ResourceCopyInfo src_info, DeferredBinding *deferred)
 {
+	// A descriptor can be rebound, but has no contents the shim can copy.
+	if (src_info.resource && (options & ResourceCopyOptions::COPY) && is_shim_device(state->mOrigDevice1)
+	    && Dx12ShimGameConstants(src_info.resource) == ShimGameConstants::DescriptorOnly)
+		src_info = {};
 	if (!src_info.resource) {
 		COMMAND_LIST_LOG(state, "  Copy source was NULL\n");
 		if (!(options & ResourceCopyOptions::UNLESS_NULL)) {
@@ -18358,14 +18362,14 @@ void ResourceCopyOperation::RunWithBinding(CommandListState *state, DeferredBind
 
 void ResourceCopyOperation::CopyResolvedSource(CommandListState *state, const ResourceCopyInfo &src_info, DeferredBinding *deferred)
 {
-	// A D3D12 constant buffer of the game does not keep its contents: a
-	// reference kept for later draws would be to whatever that draw has in
-	// the slot, so the contents are copied instead.
+	// The D3D12 upload buffer proxy follows the current draw. Snapshot its
+	// contents for later draws, but keep descriptor-only references intact
+	// so the mod can restore the original binding within this draw.
 	const ResourceCopyOptions ini_options = options;
 	const bool copy_constants = dx12_shim && src_info.resource && (options & ResourceCopyOptions::REFERENCE)
 		&& src.type == ResourceCopyTargetType::CONSTANT_BUFFER
 		&& (dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE || dst.type == ResourceCopyTargetType::POOL)
-		&& Dx12ShimIsGameConstants(src_info.resource);
+		&& Dx12ShimGameConstants(src_info.resource) == ShimGameConstants::Upload;
 	if (copy_constants)
 		options = (ResourceCopyOptions)(((int)options & ~(int)ResourceCopyOptions::REFERENCE) | (int)ResourceCopyOptions::COPY);
 

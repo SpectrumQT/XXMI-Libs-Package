@@ -486,12 +486,13 @@ ShimTexture2D* ShimWrapTexture2D(ID3D12Resource *resource, D3D12_RESOURCE_STATES
 	return texture;
 }
 
-bool Dx12ShimIsGameConstants(ID3D11Resource *resource)
+ShimGameConstants Dx12ShimGameConstants(ID3D11Resource *resource)
 {
-	ShimResource *r = ShimResourceOf(resource);
-
-	return r->foreign && r->dimension == D3D11_RESOURCE_DIMENSION_BUFFER
-		&& (static_cast<ShimBuffer*>(resource)->mDesc.BindFlags & D3D11_BIND_CONSTANT_BUFFER);
+	const auto *r = ShimResourceOf(resource);
+	if (!r->foreign || r->dimension != D3D11_RESOURCE_DIMENSION_BUFFER ||
+	    !(static_cast<ShimBuffer*>(resource)->mDesc.BindFlags & D3D11_BIND_CONSTANT_BUFFER))
+		return ShimGameConstants::None;
+	return r->foreign_va ? ShimGameConstants::Upload : ShimGameConstants::DescriptorOnly;
 }
 
 UINT64 Dx12ShimBufferAddress(ID3D11Buffer *buffer, D3D12_RESOURCE_STATES state, UINT64 offset, UINT64 size)

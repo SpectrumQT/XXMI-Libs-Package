@@ -92,6 +92,8 @@ bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage 
 		UINT reg, Dx12RegisterLocation *location);
 bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type,
 		UINT space, UINT reg, Dx12RegisterLocation *location);
+bool Dx12ResolveRootConstants(const Dx12CmdState &state, const Dx12RootSignatureInfo &signature, Dx12ShaderStage stage,
+		UINT reg, UINT *index);
 bool Dx12ReadRootConstants(const Dx12CmdState &state, const Dx12RootSignatureInfo &signature, Dx12ShaderStage stage,
 		UINT reg, UINT offset, void *data, UINT bytes);
 

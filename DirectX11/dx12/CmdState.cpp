@@ -16,28 +16,41 @@ static const D3D12_SHADER_VISIBILITY stage_visibility[DX12_STAGE_COUNT] = {
 	D3D12_SHADER_VISIBILITY_ALL,
 };
 
-bool Dx12ReadRootConstants(const Dx12CmdState &state, const Dx12RootSignatureInfo &signature, Dx12ShaderStage stage,
-		UINT reg, UINT offset, void *data, UINT bytes)
+bool Dx12ResolveRootConstants(const Dx12CmdState &state, const Dx12RootSignatureInfo &signature, Dx12ShaderStage stage,
+		UINT reg, UINT *index)
 {
 	const auto &arguments = stage == DX12_STAGE_CS ? state.compute : state.graphics;
-	if (!arguments.constants_set || !bytes)
+	if (!arguments.constants_set)
 		return false;
-	for (const auto &parameter : signature.parameters) {
+	for (UINT i = 0; i < signature.parameters.size(); ++i) {
+		const auto &parameter = signature.parameters[i];
 		if (parameter.type != D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS || parameter.space || parameter.reg != reg ||
 		    (parameter.visibility != D3D12_SHADER_VISIBILITY_ALL && parameter.visibility != stage_visibility[stage]))
 			continue;
-		const UINT size = parameter.constant_count * sizeof(UINT);
-		if (bytes > size || offset > size - bytes)
-			return false;
-		const UINT first = offset / sizeof(UINT);
-		const UINT last = (offset + bytes - 1) / sizeof(UINT);
-		const auto mask = parameter.constant_mask(first, last - first + 1);
-		if ((arguments.constants_set & mask) != mask)
-			return false;
-		memcpy(data, reinterpret_cast<const BYTE*>(arguments.constants + parameter.constant_offset) + offset, bytes);
-		return true;
+		*index = i;
+		return (arguments.constants_set & parameter.constant_mask(0, parameter.constant_count)) != 0;
 	}
 	return false;
+}
+
+bool Dx12ReadRootConstants(const Dx12CmdState &state, const Dx12RootSignatureInfo &signature, Dx12ShaderStage stage,
+		UINT reg, UINT offset, void *data, UINT bytes)
+{
+	UINT index;
+	if (!bytes || !Dx12ResolveRootConstants(state, signature, stage, reg, &index))
+		return false;
+	const auto &parameter = signature.parameters[index];
+	const UINT size = parameter.constant_count * sizeof(UINT);
+	if (bytes > size || offset > size - bytes)
+		return false;
+	const UINT first = offset / sizeof(UINT);
+	const UINT last = (offset + bytes - 1) / sizeof(UINT);
+	const auto mask = parameter.constant_mask(first, last - first + 1);
+	const auto &arguments = stage == DX12_STAGE_CS ? state.compute : state.graphics;
+	if ((arguments.constants_set & mask) != mask)
+		return false;
+	memcpy(data, reinterpret_cast<const BYTE*>(arguments.constants + parameter.constant_offset) + offset, bytes);
+	return true;
 }
 
 bool Dx12LocateRegister(const Dx12RootSignatureInfo *signature, Dx12ShaderStage stage, D3D12_DESCRIPTOR_RANGE_TYPE type,

@@ -59,6 +59,8 @@ enum class MessageType : uint16_t {
 	AnalysisState     = 0x0073,
 	Profile           = 0x0074,
 	ProfileState      = 0x0075,
+	RenderDiagnostics = 0x0076,
+	RenderDiagnosticState = 0x0077,
 	PickArm     = 0x0100,
 	PickArmed   = 0x0101,
 	PickResult  = 0x0102,
@@ -93,6 +95,8 @@ const uint64_t CAPABILITY_PROFILE      = 1ull << 11;
 const uint64_t CAPABILITY_TRIGGER_BINDING = 1ull << 12;
 const uint64_t CAPABILITY_SWEEP_BINDINGS = 1ull << 13;
 const uint64_t CAPABILITY_BINDING_RESULT = 1ull << 14;
+// Bit 15 was used by the development build that returned full snapshots.
+const uint64_t CAPABILITY_RENDER_DIAGNOSTICS = 1ull << 16;
 
 enum BindingAction : uint8_t {
 	BINDING_PRESS = 1,
@@ -477,6 +481,43 @@ enum ProfileAction : uint8_t { PROFILE_QUERY, PROFILE_BEGIN, PROFILE_STOP, PROFI
 enum ProfilePhase : uint8_t { PROFILE_IDLE, PROFILE_WARMUP, PROFILE_RECORDING, PROFILE_DRAINING,
 	PROFILE_COMPLETE, PROFILE_CANCELLED, PROFILE_EXPIRED };
 enum ProfileOptions : uint8_t { PROFILE_THREAD_CPU = 1, PROFILE_DETAIL = 2 };
+
+enum RenderDiagnosticAction : uint8_t { DIAG_QUERY, DIAG_BEGIN, DIAG_END, DIAG_CANCEL };
+enum RenderDiagnosticMode : uint8_t { DIAG_FAILURES = 1, DIAG_DEPENDENCIES = 2 };
+
+struct RenderDiagnostics {
+	uint8_t action = 0;
+	uint64_t id = 0;
+	uint8_t mode = 0;
+	uint32_t duration_ms = 0;
+	uint64_t after = 0;
+	uint16_t limit = 0;
+	bool queues = false;
+};
+
+struct RenderReason {
+	std::string stage, reason;
+	uint16_t count;
+};
+
+struct RenderEvent {
+	uint64_t sequence = 0, frame = 0;
+	uint32_t elapsed_ms = 0;
+	std::string stage, reason;
+	uint32_t list = 0, producer = 0, consumer = 0, fence = 0;
+	uint64_t required = 0, completed = 0;
+};
+
+struct RenderDiagnosticState {
+	uint8_t mode = 0;
+	bool recording = false;
+	uint32_t elapsed_ms = 0;
+	uint64_t failures = 0, dependencies = 0;
+	uint64_t next_after = 0;
+	bool more = false;
+	std::vector<RenderReason> reasons;
+	std::vector<RenderEvent> events;
+};
 
 struct Profile {
 	uint8_t action = 0;
@@ -1043,6 +1084,50 @@ template <class S> void Serialize(S &s, AnalysisState &m)
 	s.u64("reservedBytes", m.reserved_bytes);
 	s.str("directory", m.directory);
 	s.str("detail", m.detail);
+}
+
+template <class S> void Serialize(S &s, RenderDiagnostics &m)
+{
+	s.u8("action", m.action);
+	s.u64("id", m.id);
+	s.u8("mode", m.mode);
+	s.u32("durationMS", m.duration_ms);
+	s.u64("after", m.after);
+	s.u16("limit", m.limit);
+	s.boolean("queues", m.queues);
+}
+
+template <class S> void Serialize(S &s, RenderDiagnosticState &m)
+{
+	s.u8("mode", m.mode);
+	s.boolean("recording", m.recording);
+	s.u32("elapsedMS", m.elapsed_ms);
+	s.u64("failures", m.failures);
+	s.u64("dependencies", m.dependencies);
+	s.u64("nextAfter", m.next_after);
+	s.boolean("more", m.more);
+	s.list("reasons", 2, 6, m.reasons, [&](RenderReason &r) {
+		s.object(NULL, [&] {
+			s.str("stage", r.stage);
+			s.str("reason", r.reason);
+			s.u16("count", r.count);
+		});
+	});
+	s.list("events", 2, 56, m.events, [&](RenderEvent &e) {
+		s.object(NULL, [&] {
+			s.u64("sequence", e.sequence);
+			s.u64("frame", e.frame);
+			s.u32("elapsedMS", e.elapsed_ms);
+			s.str("stage", e.stage);
+			s.str("reason", e.reason);
+			s.u32("list", e.list);
+			s.u32("producer", e.producer);
+			s.u32("consumer", e.consumer);
+			s.u32("fence", e.fence);
+			s.u64("required", e.required);
+			s.u64("completed", e.completed);
+		});
+	});
 }
 
 template <class S> void Serialize(S &s, Profile &m)

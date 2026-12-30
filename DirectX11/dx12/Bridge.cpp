@@ -1,5 +1,6 @@
 #include "../vk/shim/VkShimBridge.h"
 #include "Bridge.h"
+#include "../desktop/RenderDiagnostics.h"
 
 #include <algorithm>
 #include <array>
@@ -203,25 +204,39 @@ __declspec(noinline) void Dx12DeferredWrites::Submit(ID3D12CommandQueue *queue)
 		auto *source = dependency.fence.Get();
 		const auto completed = source->GetCompletedValue();
 		if (completed == UINT64_MAX) {
+			DesktopDiagnostics::Record(G->frame_no, {"queue", "device_removed", list, nullptr, queue, source, dependency.value, completed});
 			execute = false;
 			break;
 		}
-		if (completed >= dependency.value)
+		if (completed >= dependency.value) {
+			DesktopDiagnostics::Record(G->frame_no, {"dependency", "completed", list, nullptr, queue, source, dependency.value, completed}, true);
 			continue;
+		}
 		auto writer = std::ranges::find(foreign_queues, source, &ForeignQueue::fence);
 		if (writer == foreign_queues.end() || (*writer)->gone || (*writer)->unordered) {
+			const char *reason = writer == foreign_queues.end() ? "writer_unknown" : (*writer)->gone ? "writer_gone" : "writer_unordered";
+			DesktopDiagnostics::Record(G->frame_no, {"queue", reason, list, writer == foreign_queues.end() ? nullptr : (*writer)->queue,
+				queue, source, dependency.value, completed});
 			execute = false;
 			break;
 		}
-		if ((*writer)->queue == queue)
+		auto *producer = (*writer)->queue;
+		if (producer == queue) {
+			DesktopDiagnostics::Record(G->frame_no, {"dependency", "same_queue", list, producer, queue, source, dependency.value, completed}, true);
 			continue;
-		if (!Dx12QueueCanWait(queue, source, dependency.value) ||
-		    FAILED(Dx12QueueWait(queue, source, dependency.value))) {
+		}
+		if (!Dx12QueueCanWait(queue, source, dependency.value, Dx12WaitIntent::Submit)) {
 			execute = false;
 			break;
 		}
+		if (FAILED(Dx12QueueWait(queue, source, dependency.value, producer, list))) {
+			execute = false;
+			break;
+		}
+		DesktopDiagnostics::Record(G->frame_no, {"dependency", "wait_submitted", list, producer, queue, source, dependency.value, completed}, true);
 		Dx12GpuTimingWaited(queue, source, dependency.value, true);
 	}
+	DesktopDiagnostics::Record(G->frame_no, {execute ? "dependency" : "queue", execute ? "published" : "rolled_back", list, nullptr, queue}, execute);
 	*enabled = execute;
 	SelectBackings(execute);
 	Dx12ShimUnlock();
@@ -1664,8 +1679,11 @@ static HRESULT signal_shim_queue(UINT64 value)
 		Dx12QueueSignalled(shim.queue, fence, value);
 	}
 	Dx12QueueUnlock(shim.queue);
-	if (FAILED(hr))
+	if (FAILED(hr)) {
+		if (DesktopDiagnostics::active.load(std::memory_order_relaxed))
+			DesktopDiagnostics::Record(G->frame_no, {"queue", "signal_failed", nullptr, shim.queue, nullptr, fence, value, fence->GetCompletedValue()});
 		Dx12LogInfo("*** Shim queue could not signal fence %llu (0x%x)\n", value, hr);
+	}
 	return hr;
 }
 
@@ -1701,6 +1719,9 @@ static bool signal_foreign_queue(ForeignQueue *foreign)
 		return true;
 	UINT64 order;
 	if (!submit_foreign_signal(foreign, &order)) {
+		if (DesktopDiagnostics::active.load(std::memory_order_relaxed))
+			DesktopDiagnostics::Record(G->frame_no, {"queue", "foreign_signal_failed", nullptr, foreign->queue, nullptr,
+				foreign->fence, foreign->signalled + 1, foreign->fence ? foreign->fence->GetCompletedValue() : 0});
 		// Only the original queue can signal completion of those executions.
 		foreign->retry_queue = foreign->queue;
 		foreign->retry_signal_after = GetTickCount64() + FOREIGN_SIGNAL_RETRY_MS;
@@ -1812,10 +1833,11 @@ void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods
 			// yet to be handed, and would then never get to it
 			if (last_shim_signal < needed)
 				signal_shim_queue(fence_signalled);
-			if (!Dx12QueueCanWait(queue, fence, needed, foreign->unordered ? NULL : why, sizeof(why))) {
+			if (!Dx12QueueCanWait(queue, fence, needed, uses_mods ? Dx12WaitIntent::Submit : Dx12WaitIntent::Probe,
+					foreign->unordered ? NULL : why, sizeof(why))) {
 				ordered = false;
 			} else if (uses_mods) {
-				HRESULT hr = Dx12QueueWait(queue, fence, needed);
+				HRESULT hr = Dx12QueueWait(queue, fence, needed, shim.queue);
 				if (SUCCEEDED(hr)) {
 					Dx12GpuTimingWaited(queue, fence, needed, true);
 					foreign->waited = needed;
@@ -2027,6 +2049,10 @@ Dx12GameListResources::~Dx12GameListResources()
 
 bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite)
 {
+	const auto fail = [this](const char *reason) {
+		DesktopDiagnostics::Record(G->frame_no, {"prepare", reason, list});
+		return false;
+	};
 	const bool write = !read_only(state);
 	if (std::find(writes.begin(), writes.end(), resource) != writes.end()) {
 		if (!write)
@@ -2037,21 +2063,26 @@ bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATE
 	const bool can_guard = !list->mBundle && !list->mInRenderPass && !list->mRays.predicated;
 	if (batch && batch->Contains(resource->resource)) {
 		if (!can_guard)
-			return false;
+			return fail("guard_unavailable");
 		GuardWrites();
 	}
 	if (!write)
-		return Dx12ShimUseOnGameList(resource, list);
+		return Dx12ShimUseOnGameList(resource, list) || fail("read_unavailable");
 	std::vector<Dx12DeferredWrites::Dependency> dependencies;
-	if (resource->foreign || (!overwrite && (pending_game_write(resource->resource, list, nullptr,
-			can_guard && is_buffer(resource) ? &dependencies : nullptr)
-	    || !ShimUploadShadow(resource, 0, UINT64_MAX)))
-	    || !prepare_transition(resource, false, false, nullptr, true))
-		return false;
+	if (resource->foreign)
+		return fail("foreign_write");
+	if (!overwrite) {
+		if (pending_game_write(resource->resource, list, nullptr, can_guard && is_buffer(resource) ? &dependencies : nullptr))
+			return fail("pending_write");
+		if (!ShimUploadShadow(resource, 0, UINT64_MAX))
+			return fail("shadow_upload");
+	}
+	if (!prepare_transition(resource, false, false, nullptr, true))
+		return fail("transition");
 
 	ID3D12Resource *old = resource->resource;
 	if (std::any_of(accesses.begin(), accesses.end(), [&](const auto &access) { return access.resource == old; }))
-		return false;
+		return fail("conflicting_access");
 
 	// Promoted texture reads allow a preserving copy. Depth reads instead
 	// transition back to COMMON on this list and cannot rely on promotion
@@ -2060,12 +2091,15 @@ bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATE
 	if ((!depth && list->mShimReads.contains(old)) || game_list_uses(old, list)) {
 		UINT64 offset = 0;
 		if (!dependencies.empty() && !batch && !reserve_game_upload(sizeof(UINT64), offset))
-			return false;
-		if ((depth && !overwrite) || !ShimRenameResource(resource, false))
-			return false;
+			return fail("predicate_upload");
+		if (depth && !overwrite)
+			return fail("depth_preserve");
+		if (!ShimRenameResource(resource, false))
+			return fail("rename");
 		if (!dependencies.empty()) {
 			if (!batch) {
 				batch = std::make_unique<Dx12DeferredWrites>();
+				batch->list = list;
 				batch->predicate = game_upload.buffer;
 				batch->offset = offset;
 				batch->enabled = reinterpret_cast<UINT64*>(game_upload.cpu + offset);
@@ -2470,7 +2504,7 @@ static HRESULT wait_for_value(UINT64 value, DWORD unreachable_ms, const wchar_t 
 	if (completed >= value)
 		return S_OK;
 
-	bool reachable = Dx12QueueCanWait(NULL, fence, value);
+	bool reachable = Dx12QueueCanWait(NULL, fence, value, Dx12WaitIntent::Probe);
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_GPU_WAIT, what);
 	hr = fence->SetEventOnCompletion(value, fence_event);
 	if (SUCCEEDED(hr)) {
@@ -2491,11 +2525,11 @@ static HRESULT wait_for_value(UINT64 value, DWORD unreachable_ms, const wchar_t 
 			if (now >= deadline)
 				break;
 			remaining = (DWORD)(deadline - now);
-			if (result == WAIT_TIMEOUT && !reachable && !(reachable = Dx12QueueCanWait(NULL, fence, value))
+			if (result == WAIT_TIMEOUT && !reachable && !(reachable = Dx12QueueCanWait(NULL, fence, value, Dx12WaitIntent::Probe))
 			    && shim_lock_waiters && (stuck += slice) >= unreachable_ms) {
 				given_up++;
 				if (GetTickCount64() - last_logged >= 10000) {
-					Dx12QueueCanWait(NULL, fence, value, why, sizeof(why));
+					Dx12QueueCanWait(NULL, fence, value, Dx12WaitIntent::Probe, why, sizeof(why));
 					Dx12LogInfo("*** Gave up waiting %u times for the shim queue with threads waiting for its lock, "
 						"which it may be behind: %s\n", given_up, why);
 					last_logged = GetTickCount64();
@@ -2510,6 +2544,8 @@ static HRESULT wait_for_value(UINT64 value, DWORD unreachable_ms, const wchar_t 
 		return DXGI_ERROR_DEVICE_REMOVED;
 	if (completed >= value)
 		return S_OK;
+	DesktopDiagnostics::Record(G->frame_no, {"queue", SUCCEEDED(hr) ? "cpu_wait_timeout" : "cpu_wait_failed",
+		nullptr, shim.queue, nullptr, fence, value, completed});
 	return SUCCEEDED(hr) ? HRESULT_FROM_WIN32(ERROR_TIMEOUT) : hr;
 }
 
@@ -2830,9 +2866,9 @@ bool Dx12ShimSetQueue(ID3D12CommandQueue *queue)
 	if (completed < fence_signalled) {
 		if (last_shim_signal < fence_signalled && FAILED(signal_shim_queue(fence_signalled)))
 			return false;
-		if (!Dx12QueueCanWait(queue, fence, fence_signalled))
+		if (!Dx12QueueCanWait(queue, fence, fence_signalled, Dx12WaitIntent::Submit))
 			return false;
-		if (FAILED(Dx12QueueWait(queue, fence, fence_signalled)))
+		if (FAILED(Dx12QueueWait(queue, fence, fence_signalled, shim.queue)))
 			return false;
 		Dx12GpuTimingWaited(queue, fence, fence_signalled, true);
 	}

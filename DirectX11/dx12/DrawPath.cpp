@@ -1,5 +1,6 @@
 #include "../ShaderRecords.h"
 #include "DrawPath.h"
+#include "../desktop/RenderDiagnostics.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
 
@@ -5696,6 +5697,8 @@ bool Dx12ScopeGameListReady()
 
 void Dx12ScopeGameListFailed()
 {
+	if (scope->game_list != Dx12DrawScope::GameList::Failed)
+		DesktopDiagnostics::Record(G->frame_no, {"draw", "game_list_failed", scope->list});
 	scope->game_list = Dx12DrawScope::GameList::Failed;
 }
 
@@ -6048,6 +6051,7 @@ static void skin_draw(UINT vertices)
 	static bool no_buffer;
 	static std::unordered_set<std::string> reported;
 	const char *failed = NULL;
+	const char *reason = nullptr;
 	const D3D12_RESOURCE_STATES read_state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
 		| D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
 	const SkinDispatch *skin = scope->skin;
@@ -6070,21 +6074,30 @@ static void skin_draw(UINT vertices)
 	// shader cannot be given fails that way every frame, and a buffer made
 	// to skin to would be let go of again every time
 	restore_overrides();
-	if (scope->game_list == Dx12DrawScope::GameList::Failed)
+	if (scope->game_list == Dx12DrawScope::GameList::Failed) {
 		failed = "the result of a failed mod command";
-	else if (!skin_bind_mod_buffer(0, 0, skin->stride, vertices))
+		reason = "game_list_failed";
+	} else if (!skin_bind_mod_buffer(0, 0, skin->stride, vertices)) {
 		failed = "the mod's vertices";
-	else if (!skin_bind_mod_buffer(1, SKIN_BLEND_SLOT, skin->weight_stride, vertices))
+		reason = "vertices";
+	} else if (!skin_bind_mod_buffer(1, SKIN_BLEND_SLOT, skin->weight_stride, vertices)) {
 		failed = "the mod's bone weights";
-	else if (!skin_bind_mod_bones())
+		reason = "weights";
+	} else if (!skin_bind_mod_bones()) {
 		failed = "the mod's bone matrices";
-	else if (!skin_bind_count(skin, vertices))
+		reason = "bone_matrices";
+	} else if (!skin_bind_count(skin, vertices)) {
 		failed = "the number of vertices";
-	else if (!skin_output_buffer(output, bytes, skin->stride))
+		reason = "vertex_count";
+	} else if (!skin_output_buffer(output, bytes, skin->stride)) {
 		log_once(&no_buffer, "Unable to create a buffer for the vertices of a mod to be skinned to. Not skinned.");
-	else if (!skin_bind_buffer(0, true, output->buffer, 0, vertices, skin->stride))
+		reason = "output_allocation";
+	} else if (!skin_bind_buffer(0, true, output->buffer, 0, vertices, skin->stride)) {
 		failed = "the buffer to skin to";
-	if (failed || !output->buffer) {
+		reason = "output_binding";
+	}
+	if (reason) {
+		DesktopDiagnostics::Record(G->frame_no, {"skin", reason, scope->list});
 		const ShimState *mod = dx12_shim->shim_context->mState;
 
 		if (failed)
@@ -7764,6 +7777,7 @@ static bool check_mod_indices(std::span<const ModDraw> draws, bool game_target)
 	for (const auto &draw : draws) {
 		if (!draw.count || !draw.instances || Dx12ContainsIndices(view, draw.start, draw.count))
 			continue;
+		DesktopDiagnostics::Record(G->frame_no, {"draw", "invalid_indices", scope->list});
 		if (game_target) {
 			scope->rejected_indices = true;
 			if (scope->list->mRays.TracksScene())
@@ -8081,8 +8095,11 @@ static bool record_mod_draw(bool indexed, const ModDraw &draw)
 		list->DrawInstanced(draw.count, draw.instances, draw.start, draw.start_instance);
 	else if (scope->index_replacement.BufferLocation || scope->list->mState.index_buffer.BufferLocation)
 		list->DrawIndexedInstanced(draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
-	else
+	else {
+		if (draw.count && draw.instances)
+			DesktopDiagnostics::Record(G->frame_no, {"draw", "missing_index_buffer", scope->list});
 		return false;
+	}
 	trace_shader_draw();
 	const auto &mod = *dx12_shim->shim_context->mState;
 	const bool game_target = !has_draw_targets(mod);
@@ -8117,7 +8134,12 @@ void Dx12ScopeDrawBatch(bool indexed, std::span<const ModDraw> draws)
 	if (indexed && dx12_shim->shim_context->mState->ib_unbound)
 		return;
 	std::optional<Dx12GameListResources> writes;
-	if (!apply_overrides(true, writes) || (indexed && !check_mod_indices(draws, true)))
+	if (!apply_overrides(true, writes)) {
+		if (std::ranges::any_of(draws, [](const ModDraw &draw) { return draw.count && draw.instances; }))
+			DesktopDiagnostics::Record(G->frame_no, {"draw", "override_failed", scope->list});
+		return;
+	}
+	if (indexed && !check_mod_indices(draws, true))
 		return;
 	bool recorded = false;
 	for (const auto &draw : draws) {
@@ -8180,6 +8202,7 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 			return;
 		const bool inherit_pipeline = inherits_game_pipeline(*mod, indexed);
 		if (!draw_apart(*mod, indexed, {count, instances, start, base_vertex, start_instance}, inherit_pipeline)) {
+			DesktopDiagnostics::Record(G->frame_no, {"draw", "render_target_failed", scope->list});
 			invalidate_draw_outputs(*mod, inherit_pipeline);
 			Dx12ScopeUnsupported("to draw to the mod's own render targets with the current bindings");
 		}
@@ -8193,7 +8216,12 @@ void Dx12ScopeDraw(bool indexed, UINT count, UINT instances, UINT start, INT bas
 	if (info.skip || (indexed && mod->ib_unbound))
 		return;
 	std::optional<Dx12GameListResources> writes;
-	if (!apply_overrides(true, writes) || (indexed && !check_mod_indices({&args, 1}, true)))
+	if (!apply_overrides(true, writes)) {
+		if (count && instances)
+			DesktopDiagnostics::Record(G->frame_no, {"draw", "override_failed", scope->list});
+		return;
+	}
+	if (indexed && !check_mod_indices({&args, 1}, true))
 		return;
 	const auto replacement = scope->index_replacement.BufferLocation;
 	const bool track_skin_draw = indexed && count && instances && scope->confirm_skin && replacement && mod->skin_ib.override;
@@ -9575,8 +9603,12 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 				restore_list();
 			} else
 				deferred = !writes && indexed && count && instances && defer_skin_index_draw();
-		} else if (G->analyse_frame && DesktopAnalysis::commands)
-			DesktopAnalysis::commands->Outcome("override_failed");
+		} else {
+			if (count && instances)
+				DesktopDiagnostics::Record(G->frame_no, {"draw", "override_failed", list});
+			if (G->analyse_frame && DesktopAnalysis::commands)
+				DesktopAnalysis::commands->Outcome("override_failed");
+		}
 		draw_game();
 		if (writes)
 			writes->CommitWrites();
@@ -9600,6 +9632,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		Profiling::Spike::Scope spike_apply(Profiling::Spike::DX12_APPLY);
 		restore_list();
 		draw_game();
+		DesktopDiagnostics::Record(G->frame_no, {"fallback",
+			scope->rejected_indices && !scope->mod_draw_submitted ? "rejected_indices" : "missing_skin_draw", list});
 		if (record)
 			record->fallback = true;
 		stats.skipped--;

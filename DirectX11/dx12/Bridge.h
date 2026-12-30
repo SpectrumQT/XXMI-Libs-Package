@@ -306,6 +306,7 @@ struct Dx12DeferredWrites {
 		ID3D12Resource *before, *after;
 		UINT64 prior_frame, version;
 	};
+	Dx12GraphicsCommandList *list = nullptr;
 	std::vector<Dependency> dependencies;
 	std::vector<Rename> renames;
 	ID3D12Resource *predicate;

@@ -119,6 +119,8 @@ int main(int argc, char **argv)
 			CASE(AnalysisState, "AnalysisState");
 			CASE(Profile, "Profile");
 			CASE(ProfileState, "ProfileState");
+			CASE(RenderDiagnostics, "RenderDiagnostics");
+			CASE(RenderDiagnosticState, "RenderDiagnosticState");
 			CASE(PickArm, "PickArm");
 			CASE(PickArmed, "PickArmed");
 			CASE(PickResult, "PickResult");

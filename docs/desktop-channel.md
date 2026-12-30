@@ -89,6 +89,8 @@ All integers are little-endian. A frame is:
   - bit 12 `TRIGGER_BINDING` supports logical INI key actions on D3D11, D3D12 and Vulkan.
   - bit 13 `SWEEP_BINDINGS` identifies conditional bindings and incomplete cycle values.
   - bit 14 `BINDING_RESULT` allows lookup of completed binding operations.
+  - bit 15 is reserved for the unpaged development protocol.
+  - bit 16 `RENDER_DIAGNOSTICS` enables paged D3D12 render failure and queue history.
   - Other bits are reserved.
 - **Error** answers the request with the same `request_id`. Codes used in
   version 1:
@@ -261,6 +263,16 @@ On D3D11, only the swap chain driving the channel advances the recording. The ca
 During a Desktop capture, D3D11 copies mapped data and D3D12 and Vulkan resolve readbacks on the capture path. The runtime retains CPU copies up to the configured byte and resource limits and submits resource file writes to a worker after the log closes. Saving includes outstanding GPU reports and worker completion. Cancellation skips remaining writes. Completed files are retained. The byte limit does not cover staging overhead, logs or text expansion on disk.
 
 ### Profiling
+
+`RenderDiagnostics` (0x76, D3D12 only) carries u8 action (0 query, 1 begin, 2 end, 3 cancel), nonzero u64 job ID, u8 mode (1 failures, 2 failures and successful dependency decisions), u32 duration in ms, u64 after, u16 limit and bool queues. Supply mode and duration (1–120000 ms) on begin. One recording runs per connection independently of frame analysis. End or timeout freezes the history. Results expire five minutes later or on replacement, cancellation or disconnect.
+
+Only queries accept paging fields. A zero limit requests a summary. A limit of 1–128 requests events with sequence greater than `after`. Set `queues` to restrict the page to `dependency`, `cannot_wait` and `queue`. Start at zero and continue with `next_after` for the same filter. The cursor can advance past filtered events.
+
+`RenderDiagnosticState` (0x77) carries u8 mode, bool recording, u32 elapsed ms, u64 failure count, u64 successful dependency count, u64 next_after, bool more, a u16-counted list of retained counts (stage string, reason string, u16 count) and a u16-counted list of events. Counts cover both histories regardless of the filter or page. Subtract retained counts from their respective totals to detect overwritten history.
+
+Each event carries u64 sequence, u64 frame, u32 elapsed ms, stage and reason strings, four u32 IDs (command list, producer queue, consumer queue, fence) and u64 required and observed completed fence values. IDs correlate addresses within the recording and can be reused if the object is replaced at the same address. Zero means unavailable, including after 4096 distinct IDs. The runtime sends no addresses.
+
+Events share one increasing sequence. Both modes retain the latest 256 failure events. Mode 2 also retains the latest 4096 `dependency` events in a separate buffer. The stages `prepare`, `dispatch`, `skin`, `draw` and `fallback` can describe different failures in a single operation. The stages `cannot_wait` and `queue` record rejected waits and queue failures. A reachability probe alone does not count as a rejected wait. A successful wait submission establishes ordering. GPU execution may still be pending.
 
 `Profile` (0x74) carries u8 action (0 query, 1 begin, 2 stop, 3 cancel), nonzero u64 job ID, u16 frames (1–8192), u16 warmup (0–4096), u32 duration in ms (0–120000, zero disables the time limit), u8 flags (1 presenting thread CPU, 2 detailed scopes), u16 offset and u16 limit (up to 512). Only one job runs at a time per connection. Stop retains samples. Cancel discards unfinished data. The runtime checks expiry at Present after 180 seconds. Reconnection invalidates job IDs.
 

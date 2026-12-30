@@ -1,5 +1,7 @@
 #include "../vk/shim/VkShimBridge.h"
 #include "ShimContext.h"
+#include "../desktop/RenderDiagnostics.h"
+#include "../Globals.h"
 #include "../CommandSimd.h"
 #include "../CommandList.h"
 
@@ -967,8 +969,10 @@ bool ShimContext::DispatchOnList(const ShimState *state, Dx12GraphicsCommandList
 		    && ShimOverwritesTexture2D(*shader, *view, x, y, z))
 			overwrite = view;
 	}
-	if (game_list && !Dx12ScopeBeginPipelineChange())
+	if (game_list && !Dx12ScopeBeginPipelineChange()) {
+		DesktopDiagnostics::Record(G->frame_no, {"dispatch", "pipeline_change", game_list});
 		return false;
+	}
 	std::optional<Dx12GameListResources> game;
 	if (game_list)
 		game.emplace(game_list);
@@ -1003,6 +1007,7 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 	bool prepared;
 	if (Dx12InDrawScope()) {
 		if (!mState->stages[DX12_STAGE_CS].shader) {
+			DesktopDiagnostics::Record(G->frame_no, {"dispatch", "missing_shader"});
 			Dx12ScopeUnsupported("to dispatch without a compute shader of its own");
 			return;
 		}

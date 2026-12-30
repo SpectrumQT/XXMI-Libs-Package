@@ -3,6 +3,7 @@
 #include "Dx12Common.h"
 
 class Dx12Device;
+class Dx12GraphicsCommandList;
 
 class Dx12CommandQueue final : public ID3D12CommandQueue
 {
@@ -41,7 +42,8 @@ Dx12CommandQueue* Dx12UnwrapSwapChainQueue(IUnknown **queue);
 // checks on other queues can see it.
 void Dx12QueueSignalled(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value);
 void Dx12ForgetQueueOrdering(ID3D12CommandQueue *queue);
-HRESULT Dx12QueueWait(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value);
+HRESULT Dx12QueueWait(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value,
+		ID3D12CommandQueue *producer = nullptr, const Dx12GraphicsCommandList *list = nullptr);
 // Held from noting a signal, a wait or an execution with buffer writes until
 // the queue has it, or the other way round, so that they are noted in the
 // order the queue has them, which Dx12QueueAfter goes by. Taken after the
@@ -54,7 +56,9 @@ void Dx12QueueUnlock(ID3D12CommandQueue *queue);
 // handed so far counts as got through: it has to be before the wait anyway,
 // and whatever holds it up there would without the wait as well. Where it is
 // false and why is given, why gets what was found in the way, for a report.
-bool Dx12QueueCanWait(ID3D12CommandQueue *waiter, ID3D12Fence *fence, UINT64 value, char *why = NULL, size_t why_size = 0);
+enum class Dx12WaitIntent { Probe, Submit };
+bool Dx12QueueCanWait(ID3D12CommandQueue *waiter, ID3D12Fence *fence, UINT64 value, Dx12WaitIntent intent,
+		char *why = NULL, size_t why_size = 0);
 bool Dx12QueueCanDrain(ID3D12CommandQueue *queue);
 // The place of an execution of lists among those signals and waits, taken
 // before the lists are handed to the queue, with Dx12QueueLock held

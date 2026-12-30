@@ -1,4 +1,6 @@
 #include "ShimPipeline.h"
+#include "../desktop/RenderDiagnostics.h"
+#include "../Globals.h"
 
 #include <bit>
 
@@ -1226,19 +1228,23 @@ static void note_made(const ShimShader *shader, ID3D12RootSignature *signature, 
 bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game, const ShimView *overwrite)
 {
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_PREPARE_DISPATCH);
+	const auto fail = [game](const char *reason) {
+		DesktopDiagnostics::Record(G->frame_no, {"dispatch", reason, game ? game->list : nullptr});
+		return false;
+	};
 	const ShimShader *shader = ShimShaderOf(state->stages[DX12_STAGE_CS].shader);
 	if (!shader)
-		return false;
+		return fail("missing_shader");
 
 	auto found = compute_pipelines.find(shader->id);
 	if (found == compute_pipelines.end()) {
 		if (!Dx12ShimSupportsShaderBindings(shader))
-			return false;
+			return fail("unsupported_bindings");
 		ComputePipeline entry = {};
 		add_to_root_key(DX12_STAGE_CS, shader, &entry.root);
 		entry.signature = get_root_signature(&entry.root);
 		if (!entry.signature)
-			return false;
+			return fail("root_signature");
 
 		entry.pipeline = take_made_ahead(shader, entry.signature);
 		if (!entry.pipeline) {
@@ -1256,7 +1262,7 @@ bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game
 	}
 	const ComputePipeline &entry = found->second;
 	if (!entry.pipeline)
-		return false;
+		return fail("pipeline_state");
 
 	if (game) {
 		Dx12ShimPin(game->list, entry.signature);
@@ -1268,7 +1274,7 @@ bool Dx12ShimPrepareDispatch(const ShimState *state, Dx12GameListResources *game
 	const ShimShader *shaders[DX12_STAGE_COUNT] = {};
 	shaders[DX12_STAGE_CS] = shader;
 	if (!bind_tables(state, &entry.root, shaders, shader->uav_used, true, game, overwrite))
-		return false;
+		return fail("bind_tables");
 	if (game) {
 		Dx12ShimPin(game->list, entry.pipeline);
 		game->list->mOrig->SetPipelineState(entry.pipeline);

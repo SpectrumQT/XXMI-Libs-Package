@@ -1,5 +1,6 @@
 #include <initializer_list>
 
+#include "DirectX11/desktop/RenderDiagnostics.h"
 #include "DirectX11/dx12/FrameDriver.h"
 #include "DirectX11/dx12/Dx12CommandQueue.h"
 #include "DirectX11/dx12/Dx12CommandList.h"
@@ -577,6 +578,12 @@ static void shim_preserving_write_probe(const ShimInterfaces &shim, const ShimSy
     const UINT values[] = {13, 29};
     auto input = shim_buffer(shim, sizeof(values), D3D11_BIND_UNORDERED_ACCESS, values);
     auto resolve = symbols.find<void (*)(Dx12DeferredWrites *, ID3D12CommandQueue *)>("xxmishim!Dx12DeferredWrites::Submit");
+    using namespace DesktopProtocol;
+    auto diagnostics = symbols.find<decltype(&DesktopDiagnostics::Request)>("xxmishim!DesktopDiagnostics::Request");
+    RenderDiagnosticState start;
+    if (auto *error = diagnostics({DIAG_BEGIN, 1, DIAG_DEPENDENCIES, 120000}, start, 0))
+        throw std::runtime_error(error);
+    expect(start.recording, "dependency recording inactive");
     enum class Case { Ready, Fresh, Busy, PreviousQueue, Chain, Cross, Abandon, FailedWait };
     auto run = [&](Case scenario, ID3D12CommandQueue *consumer) {
         const UINT previous[] = {7, 19};
@@ -626,6 +633,9 @@ static void shim_preserving_write_probe(const ShimInterfaces &shim, const ShimSy
         expect(record(0), "first buffer write was rejected");
         check(lists[0]->Close());
         expect(!record(1), "an unsubmitted writer did not block a preserving copy");
+        if (scenario == Case::Busy)
+            for (unsigned i = 0; i < 256; ++i)
+                expect(!record(1), "repeated preparation bypassed the pending writer");
         ComPtr<ID3D12Fence> gate, done, link;
         ComPtr<ID3D12CommandQueue> middle;
         check(shim.native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
@@ -681,13 +691,39 @@ static void shim_preserving_write_probe(const ShimInterfaces &shim, const ShimSy
     };
     run(Case::Ready, writer.Get());
     run(Case::Ready, main_queue);
+    run(Case::Busy, writer.Get());
     run(Case::Cross, main_queue);
     run(Case::Fresh, writer.Get());
-    run(Case::Busy, writer.Get());
     run(Case::PreviousQueue, writer.Get());
     run(Case::Chain, writer.Get());
     run(Case::Abandon, writer.Get());
     run(Case::FailedWait, writer.Get());
+    RenderDiagnosticState result;
+    expect(!diagnostics({DIAG_END, 1}, result, 0) && !result.recording, "could not freeze dependency history");
+    bool ordered = false, waited = false, blocked = false, failed = false;
+    RenderDiagnosticState queue_page;
+    expect(!diagnostics({DIAG_QUERY, 1, 0, 0, 0, 128, true}, queue_page, 0) && !queue_page.more, "queue page unavailable");
+    for (const auto &event : queue_page.events) {
+        if (event.stage == "dependency" && event.reason == "same_queue")
+            ordered |= event.producer && event.producer == event.consumer && event.required > event.completed;
+        if (event.stage == "dependency" && event.reason == "wait_submitted")
+            waited |= event.producer && event.producer != event.consumer && event.fence && event.required > event.completed;
+        if (event.stage == "cannot_wait")
+            blocked |= event.reason == "upstream_signal_missing" && event.required > event.completed;
+        if (event.stage == "queue" && event.reason == "wait_failed")
+            failed |= event.list && event.producer && event.consumer && event.fence;
+    }
+    expect(ordered && waited && blocked && failed, "dependency history did not distinguish the queue decisions");
+    expect(result.failures > 256 && result.events.empty() && queue_page.events.size() > result.dependencies,
+        "rolling failure history displaced the earlier queue decisions");
+    RenderDiagnosticState next, stale, failures;
+    expect(!diagnostics({DIAG_BEGIN, 2, DIAG_FAILURES, 120000}, next, 0) && next.events.empty(),
+        "a new recording inherited the previous history");
+    expect(diagnostics({DIAG_CANCEL, 1}, stale, 0) != nullptr, "late cancellation stopped a newer recording");
+    run(Case::Ready, writer.Get());
+    expect(!diagnostics({DIAG_END, 2}, failures, 0) && !failures.dependencies && failures.failures == 1 &&
+        failures.reasons.size() == 1 && failures.reasons[0].reason == "pending_write",
+        "failure-only recording did not isolate the blocked preparation");
 }
 
 static void shim_queue_budget_probe(const ShimInterfaces &shim, const ShimSymbols &symbols, ID3D12CommandQueue *main_queue) {
@@ -704,9 +740,14 @@ static void shim_queue_budget_probe(const ShimInterfaces &shim, const ShimSymbol
     auto buffer = shim_buffer(shim, sizeof(data), D3D11_BIND_VERTEX_BUFFER, &data);
     check(main_queue->Wait(gate.Get(), 1));
     submit();
+    using namespace DesktopProtocol;
+    auto diagnostics = symbols.find<decltype(&DesktopDiagnostics::Request)>("xxmishim!DesktopDiagnostics::Request");
+    RenderDiagnosticState start, result;
+    expect(!diagnostics({DIAG_BEGIN, 3, DIAG_FAILURES, 120000}, start, 0), "could not start queue probe");
     for (auto &queue : queues)
         queue_waits(queue.Get(), 0, false);
     check(gate->Signal(1));
+    expect(!diagnostics({DIAG_END, 3}, result, 0) && !result.failures, "reachability checks counted as failed submissions");
 }
 
 static void shim_registry_probe(const ShimSymbols &symbols, ID3D12Device *device, const fs::path &shader_path) {

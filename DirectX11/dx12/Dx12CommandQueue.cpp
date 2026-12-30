@@ -1,4 +1,5 @@
 #include "../Globals.h"
+#include "../desktop/RenderDiagnostics.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
 #include "Dx12CommandQueue.h"
@@ -629,7 +630,8 @@ static const QueuedSignal* queued_signal(ID3D12Fence *fence, UINT64 value)
 
 // Whether the queue gets through what it was handed before order without
 // anything that no queue has been handed yet
-static bool queue_reaches(ID3D12CommandQueue *waiter, ID3D12CommandQueue *queue, UINT64 order, int depth)
+static bool queue_reaches(ID3D12CommandQueue *waiter, ID3D12CommandQueue *queue, UINT64 order, int depth,
+		const char **failure = nullptr)
 {
 	if (queue == waiter)
 		return true;
@@ -639,10 +641,13 @@ static bool queue_reaches(ID3D12CommandQueue *waiter, ID3D12CommandQueue *queue,
 		if (wait.queue != queue || wait.order >= order || wait.fence->GetCompletedValue() >= wait.value)
 			continue;
 		// Queues of a game that wait in a circle are not ours to wait for
-		if (depth >= QUEUED_WAIT_DEPTH)
+		if (depth >= QUEUED_WAIT_DEPTH) {
+			if (failure)
+				*failure = "wait_depth_limit";
 			return false;
+		}
 		signal = queued_signal(wait.fence, wait.value);
-		if (!signal || !queue_reaches(waiter, signal->queue, signal->order, depth + 1))
+		if (!signal || !queue_reaches(waiter, signal->queue, signal->order, depth + 1, failure))
 			return false;
 	}
 	return true;
@@ -687,13 +692,15 @@ void Dx12QueueSignalled(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 va
 		Dx12NotifyDestruction(fence, fence_destroyed);
 }
 
-HRESULT Dx12QueueWait(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value)
+HRESULT Dx12QueueWait(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value,
+		ID3D12CommandQueue *producer, const Dx12GraphicsCommandList *list)
 {
 	std::vector<ID3D12Fence*> done;
 	UINT64 order = 0;
 
 	Dx12QueueLock(queue);
-	if (fence && fence->GetCompletedValue() < value) {
+	const auto completed = fence ? fence->GetCompletedValue() : 0;
+	if (fence && completed < value) {
 		fence->AddRef();
 		AcquireSRWLockExclusive(&fence_lock);
 		forget_reached_waits(&done);
@@ -716,6 +723,8 @@ HRESULT Dx12QueueWait(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 valu
 	}
 	Dx12QueueUnlock(queue);
 
+	if (FAILED(hr))
+		DesktopDiagnostics::Record(G->frame_no, {"queue", "wait_failed", list, producer, queue, fence, value, completed});
 	for (ID3D12Fence *reached : done)
 		reached->Release();
 	return hr;
@@ -755,19 +764,23 @@ static bool describe_block(ID3D12CommandQueue *waiter, ID3D12CommandQueue *queue
 	return false;
 }
 
-bool Dx12QueueCanWait(ID3D12CommandQueue *waiter, ID3D12Fence *fence, UINT64 value, char *why, size_t why_size)
+bool Dx12QueueCanWait(ID3D12CommandQueue *waiter, ID3D12Fence *fence, UINT64 value, Dx12WaitIntent intent,
+		char *why, size_t why_size)
 {
 	std::vector<ID3D12Fence*> done;
 	const QueuedSignal *signal;
 	bool reached;
 
-	if (fence->GetCompletedValue() >= value)
+	const auto completed = fence->GetCompletedValue();
+	if (completed >= value)
 		return true;
 
 	AcquireSRWLockExclusive(&fence_lock);
 	forget_reached_waits(&done);
 	signal = queued_signal(fence, value);
-	reached = signal && queue_reaches(waiter, signal->queue, signal->order, 0);
+	const char *failure = signal ? "upstream_signal_missing" : "signal_missing";
+	auto *producer = signal ? signal->queue : nullptr;
+	reached = signal && queue_reaches(waiter, signal->queue, signal->order, 0, &failure);
 	if (!reached && why) {
 		*why = 0;
 		if (!signal)
@@ -778,6 +791,8 @@ bool Dx12QueueCanWait(ID3D12CommandQueue *waiter, ID3D12Fence *fence, UINT64 val
 	}
 	ReleaseSRWLockExclusive(&fence_lock);
 
+	if (!reached && intent == Dx12WaitIntent::Submit)
+		DesktopDiagnostics::Record(G->frame_no, {"cannot_wait", failure, nullptr, producer, waiter, fence, value, completed});
 	for (ID3D12Fence *reached_fence : done)
 		reached_fence->Release();
 	return reached;

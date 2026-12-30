@@ -350,7 +350,7 @@ int main(int argc, char **argv)
 	UINT second_shader_at = 0;
 	bool draw_first = false, nonindexed = false, unhashed = false, place_vector = false, no_heap = false, bindings = false, rigid = false, unused_blend = false;
 	bool skin_motion = false, merged = false, root_bones = false, two_pass = false, uv = false, shared_ib = false;
-	bool shared_weights = false, conflicting_uv = false, split_skin = false, rotate = false;
+	bool shared_weights = false, conflicting_uv = false, split_skin = false, skin_queue = false, rotate = false;
 	bool unused_uv = false, discard_uv = false, submit_uv = false, partial_uv = false;
 	bool lod_parts = false, lod_compact = false, lod_split = false;
 	UINT lod_base = 0;
@@ -448,6 +448,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "submituv")) submit_uv = split_skin = uv = true;
 		else if (!strcmp(argv[a], "partialuv")) partial_uv = uv = true;
 		else if (!strcmp(argv[a], "splitskin")) split_skin = true;
+		else if (!strcmp(argv[a], "skinqueue")) skin_queue = true;
 		else if (!strcmp(argv[a], "rotate")) rotate = true;
 		else if (!strcmp(argv[a], "sameib")) shared_ib = true;
 		else {
@@ -1272,13 +1273,14 @@ int main(int argc, char **argv)
 			transition(list, back_buffers[back], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		};
 		const bool split = visibility_rays && split_visibility && f + 1 == frame_count;
+		auto *last = list;
+		auto record_raster = [&] {
+			CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&raster_list)));
+			raster_list->SetDescriptorHeaps(1, &gpu_heap);
+			draw_meshes(raster_list.Get());
+		};
 		if (split) {
 			skin_meshes();
-			auto record_raster = [&] {
-				CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&raster_list)));
-				raster_list->SetDescriptorHeaps(1, &gpu_heap);
-				draw_meshes(raster_list.Get());
-			};
 			auto *build = list;
 			if (separate_build) {
 				CHECK(list->Close());
@@ -1345,6 +1347,20 @@ int main(int argc, char **argv)
 			ID3D12CommandList *raster = raster_list.Get();
 			queue->ExecuteCommandLists(1, &raster);
 			CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&query_list)));
+			last = query_list.Get();
+		} else if (skin_queue && f + 1 == frame_count) {
+			skin_meshes();
+			CHECK(list->Close());
+			CHECK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&build_queue)));
+			CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&build_done)));
+			CHECK(build_queue->Wait(fence, signal()));
+			ID3D12CommandList *commands = list;
+			build_queue->ExecuteCommandLists(1, &commands);
+			// The consumer has no previous queue. Establish the dependency only after recording the draw.
+			record_raster();
+			last = raster_list.Get();
+			CHECK(build_queue->Signal(build_done.Get(), 1));
+			CHECK(queue->Wait(build_done.Get(), 1));
 		} else if (submit_uv && f > 2) {
 			// Keep drawing the same output past UV tracking expiry.
 			draw_meshes(list);
@@ -1374,13 +1390,20 @@ int main(int argc, char **argv)
 			transition(list, skinned, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
 			transition(list, index_buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER);
 		}
-		auto *last = split ? query_list.Get() : list;
 		if (visibility_rays && f + 1 == frame_count) {
 			if (!split)
 				probe.Build(list, skinned, index_buffer, partial_blas, 0, multiple_rows ? previous.bottom.Get() : nullptr);
 			probe.Record(last, visibility_table, indirect_visibility, split);
 		}
 		CHECK(last->Close());
+		if ((split_skin || skin_queue) && overwrite_part && f + 1 == frame_count) {
+			// Submit a write between the already submitted skin and the recorded consumer.
+			CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[back], nullptr, IID_PPV_ARGS(&prefix_list)));
+			transition(prefix_list.Get(), skinned, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
+			prefix_list->CopyBufferRegion(skinned, 0, staging[0], 0, sizeof(Vertex));
+			transition(prefix_list.Get(), skinned, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+			CHECK(prefix_list->Close());
+		}
 		if (alias_texture && palette_rays && ray_frame) {
 			wait_for(signal());
 			device->CreateShaderResourceView(texture.original.Get(), &texture.view, {cpu.ptr + 6 * view_size});

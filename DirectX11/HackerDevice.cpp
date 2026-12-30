@@ -2306,6 +2306,10 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 			handle_info->data_hash = data_hash;
 
 			handle_info->buffer_desc = *pNewDesc;
+			if (data_hash && pNewDesc->Usage == D3D11_USAGE_DEFAULT &&
+			    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)) &&
+			    !(pNewDesc->BindFlags & D3D11_BIND_RENDER_TARGET) && pDesc->ByteWidth == pNewDesc->ByteWidth)
+				handle_info->lod_buffer_epoch = LodSnapshots::buffer_epoch();
 			if (pNewDesc->Usage == D3D11_USAGE_IMMUTABLE && (pNewDesc->BindFlags & D3D11_BIND_VERTEX_BUFFER)) {
 				static std::atomic_uint64_t next_buffer;
 				handle_info->resource_generation = next_buffer.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2313,8 +2317,9 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 
 		LeaveCriticalSection(&G->mResourcesLock);
 		new ResourceReleaseTracker(*ppBuffer);
-		if (data_hash && pNewDesc->Usage == D3D11_USAGE_IMMUTABLE &&
-		    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)))
+		if (data_hash && ((pNewDesc->Usage == D3D11_USAGE_IMMUTABLE &&
+		    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER))) ||
+		    (pNewDesc->Usage == D3D11_USAGE_DEFAULT && (pNewDesc->BindFlags & D3D11_BIND_VERTEX_BUFFER))))
 			LodSnapshots::capture(data_hash, pInitialData->pSysMem, pDesc->ByteWidth);
 		if (G->hunting && pDesc)
 			RememberResourceInfo(hash, pDesc, !!data_hash);
@@ -2857,6 +2862,9 @@ STDMETHODIMP HackerDevice::CreateGeometryShaderWithStreamOutput(THIS_
 
 	HRESULT hr = mOrigDevice1->CreateGeometryShaderWithStreamOutput(pShaderBytecode, BytecodeLength, pSODeclaration,
 		NumEntries, pBufferStrides, NumStrides, RasterizedStream, pClassLinkage, ppGeometryShader);
+	if (hr == S_OK && ppGeometryShader && *ppGeometryShader && RasterizedStream == D3D11_SO_NO_RASTERIZED_STREAM &&
+	    NumStrides == 1 && pBufferStrides)
+		(*ppGeometryShader)->SetPrivateData(IID_LodStreamStride, sizeof(UINT), pBufferStrides);
 	LogInfo("  returns result = %x, handle = %p\n", hr, (ppGeometryShader ? *ppGeometryShader : NULL));
 
 	return hr;

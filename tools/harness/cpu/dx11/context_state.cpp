@@ -119,10 +119,10 @@ static void check_constant_buffer_ranges(ID3D11Device *device, ID3D11DeviceConte
 }
 
 template<unsigned Count = 4>
-static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGISwapChain *swap, UINT base, bool split = false)
+static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGISwapChain *swap, UINT base, bool split = false, bool skin = false)
 {
 	const auto buffer = [&](const auto &values, UINT bind) {
-		D3D11_BUFFER_DESC desc{sizeof(values), D3D11_USAGE_IMMUTABLE, bind};
+		D3D11_BUFFER_DESC desc{sizeof(values), skin ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE, bind};
 		D3D11_SUBRESOURCE_DATA data{values};
 		ComPtr<ID3D11Buffer> result;
 		require(device->CreateBuffer(&desc, &data, &result), "create LOD input");
@@ -130,8 +130,11 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 	};
 	constexpr char source[] = "float4 main(float3 p:POSITION,float4 w:BLENDWEIGHT,uint4 b:BLENDINDICES):SV_Position"
 		"{return float4(w.xy,b.xy);}";
+	constexpr char skin_source[] = "float4 main(float3 p:POSITION,float4 w:BLENDWEIGHT,uint4 b:BLENDINDICES):SV_Position"
+		"{return float4(w.xy,b.x,p.x);}";
 	ComPtr<ID3DBlob> code;
-	require(D3DCompile(source, sizeof(source)-1, nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &code, nullptr), "compile LOD shader");
+	require(D3DCompile(skin ? skin_source : source, skin ? sizeof(skin_source)-1 : sizeof(source)-1,
+		nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &code, nullptr), "compile LOD shader");
 	ComPtr<ID3D11VertexShader> shader;
 	require(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader), "create LOD shader");
 	D3D11_INPUT_ELEMENT_DESC elements[] = {
@@ -156,6 +159,58 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 	context->IASetInputLayout(layout.Get());
 	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	context->VSSetShader(shader.Get(), nullptr, 0);
+	if (skin) {
+		struct {
+			float positions[40][4];
+			UINT uv[40];
+			float weights[40][8];
+			uint16_t indices[6];
+		} mesh;
+		std::ifstream file("Mods/streams.buf", std::ios::binary);
+		if (!file.read(reinterpret_cast<char *>(&mesh), sizeof(mesh)))
+			std::exit(1);
+		const auto positions = buffer(mesh.positions, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+		const auto uv = buffer(mesh.uv, D3D11_BIND_VERTEX_BUFFER);
+		const auto weights = buffer(mesh.weights, D3D11_BIND_VERTEX_BUFFER);
+		const auto indices = buffer(mesh.indices, D3D11_BIND_INDEX_BUFFER);
+		ID3D11Buffer *streams[]{positions.Get(), uv.Get(), weights.Get()};
+		const UINT strides[]{16, 4, 32}, offsets[3]{};
+		ComPtr<ID3D11Buffer> skinned;
+		desc = {sizeof(mesh.positions), D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_VERTEX_BUFFER};
+		require(device->CreateBuffer(&desc, nullptr, &skinned), "create skin buffer");
+		const auto skin_mesh = [&] {
+			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+			context->IASetVertexBuffers(0, 3, streams, strides, offsets);
+			context->SOSetTargets(1, skinned.GetAddressOf(), offsets);
+			context->Draw(40, 0);
+			context->SOSetTargets(0, nullptr, nullptr);
+			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			context->IASetVertexBuffers(0, 1, skinned.GetAddressOf(), strides, offsets);
+			context->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R16_UINT, 0);
+		};
+		const auto check_draw = [&](UINT count, float weight, float position, const char *contract) {
+			context->SOSetTargets(1, stream.GetAddressOf(), offsets);
+			context->DrawIndexed(count, 0, 0);
+			context->SOSetTargets(0, nullptr, nullptr);
+			context->CopyResource(readback.Get(), stream.Get());
+			D3D11_MAPPED_SUBRESOURCE mapped;
+			require(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped), "read skinned LOD");
+			const auto *vertex = static_cast<const float *>(mapped.pData);
+			expect(vertex[0] == weight && vertex[3] == position, contract);
+			context->Unmap(readback.Get(), 0);
+		};
+		skin_mesh();
+		check_draw(6, .25f, .25f, "first draw reads replacement skin and weights");
+		check_draw(3, .75f, .75f, "partial draw still reads the original skin and weights");
+		for (auto &position : mesh.positions)
+			position[0] = .5f;
+		context->UpdateSubresource(skinned.Get(), 0, nullptr, mesh.positions, 0, 0);
+		check_draw(6, .75f, .5f, "a later write supersedes the skin output");
+		context->UpdateSubresource(positions.Get(), 0, nullptr, mesh.positions, 0, 0);
+		skin_mesh();
+		check_draw(6, .75f, .75f, "a rewritten input cannot reuse its creation hash");
+		return;
+	}
 	if (split) {
 		std::ifstream file("Mods/streams.buf", std::ios::binary);
 		const auto draw = [&](const auto &mesh, std::optional<float> expected = {}) {
@@ -308,7 +363,9 @@ int wmain(int argc, wchar_t **argv)
 	check_resets(device.Get(), context.Get());
 	check_constant_buffer_ranges(device.Get(), context1.Get());
 	check_swap(device.Get(), context1.Get());
-	if (argc == 3 && !wcscmp(argv[2], L"split"))
+	if (argc == 3 && !wcscmp(argv[2], L"skin"))
+		check_lod(device.Get(), context.Get(), swap.Get(), 0, false, true);
+	else if (argc == 3 && !wcscmp(argv[2], L"split"))
 		check_lod(device.Get(), context.Get(), swap.Get(), 0, true);
 	else if (argc == 3 && !wcscmp(argv[2], L"automatic"))
 		check_lod<40>(device.Get(), context.Get(), swap.Get(), 0);

@@ -10,7 +10,8 @@
 void LodSnapshots::activate(std::shared_ptr<LodSnapshots> snapshots, uint32_t largest)
 {
 	current.store(std::move(snapshots));
-	limit.store(largest, std::memory_order_relaxed);
+	if (limit.exchange(largest) && !largest)
+		invalidate_buffers();
 }
 
 void LodSnapshots::keep(uint32_t hash, const void *data, uint32_t size)
@@ -50,6 +51,23 @@ void LodSnapshots::keep(uint32_t hash, const void *data, uint32_t size)
 	contents.at(key).bytes = std::move(block);
 }
 
+std::shared_ptr<const LodBytes> LodSnapshots::block(uint32_t hash, uint64_t size)
+{
+	if (size > UINT32_MAX)
+		return {};
+	auto it = contents.find((uint64_t(hash) << 32) | size);
+	if (it == contents.end())
+		return {};
+	ages.splice(ages.end(), ages, it->second.age);
+	return it->second.bytes;
+}
+
+LodGeometry LodSnapshots::skin(uint32_t position, uint32_t blend, uint32_t count, uint32_t stride)
+{
+	std::lock_guard lock(mutex);
+	return {block(position, uint64_t(count) * stride), {}, block(blend, uint64_t(count) * 32), {}, stride};
+}
+
 LodGeometry LodSnapshots::find(const LodObservation &entry)
 {
 	if (!entry.blend_stride || !entry.blend_bytes || entry.blend_bytes % entry.blend_stride ||
@@ -58,15 +76,6 @@ LodGeometry LodSnapshots::find(const LodObservation &entry)
 		return {};
 	const auto vertices = entry.blend_bytes / entry.blend_stride;
 	std::lock_guard lock(mutex);
-	const auto block = [&](uint32_t hash, uint64_t size) -> std::shared_ptr<const LodBytes> {
-		if (size > UINT32_MAX)
-			return {};
-		auto it = contents.find((uint64_t(hash) << 32) | size);
-		if (it == contents.end())
-			return {};
-		ages.splice(ages.end(), ages, it->second.age);
-		return it->second.bytes;
-	};
 	return {block(entry.position_data, uint64_t(vertices) * entry.stride),
 		block(entry.uv_data, uint64_t(vertices) * entry.uv_stride), block(entry.blend, entry.blend_bytes),
 		block(entry.index.data_hash, uint64_t(entry.index.count) * entry.index.width),

@@ -108,17 +108,20 @@ stride = 12
 filename = Weights.buf
 ''')
     sys.exit(0)
-if mode in ('automatic', 'sparse'):
+if mode in ('automatic', 'sparse', 'skin'):
     positions += b''.join(struct.pack('<3f', i / 100, .5, .5) for i in range(36))
     uv = bytes(160)
     weights *= 10
     if mode == 'sparse':
         replacement = struct.pack('<4f4I', .125, .375, .5, 0, 0, 1, 2, 0) * 4
     replacement += weights[len(replacement):]
+    if mode == 'skin':
+        positions = b''.join(struct.pack('<4f', *p, 0) for p in struct.iter_unpack('<3f', positions))
     (folder / 'streams.buf').write_bytes(positions + uv + weights + indices)
     with (folder / 'test.ini').open('w') as ini:
-        partial = sys.argv[2] == 'dx11'
-        if partial:
+        partial = sys.argv[2] == 'dx11' and mode != 'skin'
+        guarded = mode == 'skin' and 'guarded' in sys.argv[4:]
+        if partial or guarded:
             ini.write('[Constants]\nglobal $ready = 0\n')
         ini.write('[ShaderRegexInputs]\nshader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1\n')
         for slot in ('vb0', 'vb1', 'vb2', 'ib'):
@@ -127,17 +130,24 @@ if mode in ('automatic', 'sparse'):
             else:
                 ini.write(f'checktextureoverride = {slot}\n')
         for i, (name, data, stride) in enumerate([
-            ('Position', positions, 12), ('UV', uv, 4), ('Weights', replacement, 32),
+            ('Position', positions, 16 if mode == 'skin' else 12), ('UV', uv, 4), ('Weights', replacement, 32),
             ('Index', struct.pack('<6H', 0, 1, 2, 0, 2, 39), 0),
         ]):
             (folder / f'{name}.buf').write_bytes(data)
             ini.write(f'\n[Resource{name}]\ntype = Buffer\nfilename = {name}.buf\n')
             ini.write(f'stride = {stride}\n' if stride else 'format = R16_UINT\n')
             ini.write(f'\n[TextureOverride{name}]\nhash = 0badf00{i}\n')
-            if stride:
+            if mode == 'skin' and i == 0:
+                ini.write('override_byte_stride = 16\noverride_vertex_count = 40\n')
+            elif mode == 'skin' and i == 2:
+                ini.write('handling = skip\nvb2 = ResourceWeights\nif DRAW_TYPE == 1\n    vb0 = ResourcePosition\n    draw = 40, 0\nendif\n')
+            elif guarded and i == 1:
+                ini.write('vb1 = ResourceUV\n$ready = 1\n')
+            elif stride:
                 ini.write(f'vb{i} = Resource{name}\n')
             else:
-                ini.write('handling = skip\nib = ResourceIndex\ndrawindexed = 6, 0, 0\n')
+                ini.write('handling = skip\nib = ResourceIndex\n')
+                ini.write('if $ready\n    drawindexed = 6, 0, 0\nendif\n' if guarded else 'drawindexed = 6, 0, 0\n')
     sys.exit(0)
 if mode == 'chain':
     indices = indices[:6] + struct.pack('<3H', 0, 2, 1) + indices[6:]

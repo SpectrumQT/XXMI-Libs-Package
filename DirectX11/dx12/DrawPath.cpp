@@ -13,6 +13,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <ranges>
 #include <span>
 #include <string_view>
 #include <set>
@@ -953,8 +954,8 @@ static void finish_reach(const ReachKey *key, VertexReach *reach)
 		if (G->lod_program && reach->generation == G->lod_program->generation &&
 		    crc32c_hw(0, data, key->ib_bytes) == reach->ib_upload &&
 		    crc32c_hw(0, data + key->ib_bytes, reach->vb_bytes) == reach->vb_upload) {
-			reach->mesh = G->lod_program->identify({data + key->ib_bytes, size_t(reach->vb_bytes)},
-				{data, key->ib_bytes}, key->stride, true);
+			reach->mesh = G->lod_program->skin_mesh(reach->vb_upload, reach->ib_upload, key->ib_bytes / 32,
+				key->stride, {data + key->ib_bytes, size_t(reach->vb_bytes)}, {data, key->ib_bytes}).value_or(nullptr);
 			reach->state = REACH_KNOWN;
 			stats.reaches_failed--;
 			stats.reaches_known++;
@@ -1915,6 +1916,9 @@ struct Dx12DrawScope {
 	const TextureOverride *texcoord_override;
 	std::optional<SkinMesh> skin_mesh;
 	std::optional<SkinTexcoord> skin_texcoord;
+	bool unknown_skin;
+	UINT64 pending_skin;
+	UINT64 *skin_predicate;
 	struct SkinInput {
 		Dx12DescriptorSlot view;
 		UINT16 stride;
@@ -4698,6 +4702,7 @@ const UINT SKIN_GROUP_VERTICES = 64;
 
 struct SkinOutput {
 	UINT64 ray_skin;
+	UINT64 pending_skin;
 	LodIndex lod_index;
 	const LodMesh *lod_mesh;
 	uint64_t lod_generation;
@@ -4836,7 +4841,7 @@ static void forget_skin_output(UINT64 va)
 }
 
 // What stands in for the game's buffer at the address, if anything does
-static SkinOutput* find_skin_output(UINT64 va)
+static SkinOutput* find_skin_output(UINT64 va, bool checking = false)
 {
 	if (scope && scope->rejected_skin_output == va)
 		return nullptr;
@@ -4846,6 +4851,8 @@ static SkinOutput* find_skin_output(UINT64 va)
 
 	if (found == skin_outputs.end())
 		return NULL;
+	if (found->second.pending_skin && !checking && (!scope || scope->pending_skin != found->second.pending_skin))
+		return nullptr;
 
 	// Taken before asking, see Dx12FindBufferStamp
 	stamp = Dx12FindBufferStamp(va);
@@ -5133,7 +5140,7 @@ const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override)
 		return nullptr;
 	scope->skin_mesh = SkinMesh{skin.source_va, source, skin.weights_va, weights->serial, skin.count, skin.stride,
 		skin.weight_stride, weights->data_hash};
-	const auto uv = dx12_skin_meshes.Lookup(*scope->skin_mesh, G->frame_no);
+	const auto uv = dx12_skin_meshes.Lookup(*scope->skin_mesh, G->frame_no, &scope->unknown_skin);
 	if (!uv)
 		return nullptr;
 
@@ -5167,7 +5174,7 @@ static void record_skin_producer(const SkinDispatch &skin, bool skip)
 	}
 	auto *list = scope->list;
 	record_skin_observation(list, {skin_config_generation, skin.output_va, Dx12BufferSerial(skin.output_va),
-		UINT64(skin.count) * skin.stride, skin.stride, scope->skin_mesh});
+		UINT64(skin.count) * skin.stride, skin.stride, scope->skin_mesh, false, scope->pending_skin});
 	if (skip && list->mSkinObservations.size() <= SkinMeshTracker::limit)
 		list->mSkinChecks.push_back({list->mSkinObservations.size() - 1, {Dx12BufferSerial(skin.source_va), skin.source_va},
 			scope->skin_capture.original_position});
@@ -5205,6 +5212,81 @@ static ID3D12Resource *record_cache_producer(Dx12GraphicsCommandList *list, UINT
 
 static bool reads_float_positions(UINT slot, std::string_view semantic = "POSITION");
 
+static UINT64 *allocate_skin_predicate(Dx12GraphicsCommandList *list)
+{
+	if (list->mSkinPredicateCount >= SkinMeshTracker::limit)
+		return nullptr;
+	// A command list owns its predicate slots until reset, including on replay.
+	if (!list->mSkinPredicates) {
+		const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
+		const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, SkinMeshTracker::limit * sizeof(UINT64),
+			1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+		Microsoft::WRL::ComPtr<ID3D12Resource> page;
+		const D3D12_RANGE empty{};
+		if (FAILED(dx12_shim->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&page))) ||
+				FAILED(page->Map(0, &empty, reinterpret_cast<void**>(&list->mSkinPredicateData))) ||
+				!Dx12ShimPin(list, page.Get()))
+			return nullptr;
+		list->mSkinPredicates = page.Get();
+	}
+	auto *value = list->mSkinPredicateData + list->mSkinPredicateCount++;
+	*value = 0;
+	return value;
+}
+
+static void set_skin_predicate(Dx12GraphicsCommandList *list, UINT64 *value, D3D12_PREDICATION_OP op)
+{
+	list->mOrig->SetPredication(list->mSkinPredicates, (value - list->mSkinPredicateData) * sizeof(UINT64), op);
+}
+
+static bool pending_skin_matches(const SkinOutput &output, UINT64 address, const SkinTexcoord &view)
+{
+	auto *list = scope->list;
+	if (!G->lod_program || output.lod_generation != G->lod_program->generation || output.written_frame != G->frame_no ||
+	    !view.index.hash || list->mSkinObservations.size() >= SkinMeshTracker::limit)
+		return false;
+	// A list can be reset without submission. Use the most recent overlapping write, not recording order across lists.
+	bool local = false;
+	const SkinTexcoord *first = nullptr;
+	for (auto &event : std::views::reverse(list->mSkinObservations)) {
+		if (const auto *uv = std::get_if<SkinTexcoord>(&event.binding)) {
+			if (event.pending_skin == output.pending_skin && uv->primary_count)
+				first = uv;
+			continue;
+		}
+		if (std::holds_alternative<SkinDraw>(event.binding))
+			continue;
+		if (event.output_va <= address ? address - event.output_va >= event.bytes :
+		    event.output_va - address >= uint64_t(output.weights_count) * output.stride)
+			continue;
+		if (event.pending_skin != output.pending_skin)
+			return false;
+		local = true;
+		break;
+	}
+	std::optional<SkinTexcoord> submitted;
+	if (!local) {
+		if (list->mInRenderPass || (list->mDeferredWrites && list->mDeferredWrites->bound))
+			return false;
+		submitted = dx12_skin_meshes.PendingView(address, output.pending_skin);
+		if (!submitted)
+			return false;
+		if (submitted->primary_count)
+			first = &*submitted;
+	}
+	if (first && !view.MatchesPrimary(*first))
+		return false;
+	if (!output.lod_mesh->matches_skin_draw(view.index, view.index_bytes, view.hash, view.bytes, view.stride,
+	    output.weights_count, first ? first->primary_count : view.primary_count))
+		return false;
+	if (local)
+		return true;
+	// The actual queue and any intervening writes are known only at ExecuteCommandLists.
+	scope->skin_predicate = allocate_skin_predicate(list);
+	return scope->skin_predicate != nullptr;
+}
+
 static std::optional<SkinObservation> check_skin_texcoord(bool indexed, DrawContext &draw)
 {
 	const auto &call = draw.call_info;
@@ -5238,8 +5320,15 @@ static std::optional<SkinObservation> check_skin_texcoord(bool indexed, DrawCont
 		}
 	}
 	// A recorded mismatch affects only this draw until the list is submitted.
-	auto *output = find_skin_output(position.BufferLocation);
-	if (output && output->texcoord_mesh) {
+	auto *output = find_skin_output(position.BufferLocation, true);
+	if (output && output->pending_skin) {
+		if (observed && position.StrideInBytes == output->stride && position.SizeInBytes == uint64_t(output->weights_count) * output->stride &&
+		    pending_skin_matches(*output, position.BufferLocation, *observed)) {
+			scope->pending_skin = output->pending_skin;
+			draw.lod_mesh = output->lod_mesh;
+			draw.pending_skin = true;
+		}
+	} else if (output && output->texcoord_mesh) {
 		const auto expected = dx12_skin_meshes.Lookup(*output->texcoord_mesh, G->frame_no);
 		if (output->lod_mesh && G->lod_program && output->lod_generation == G->lod_program->generation &&
 		    expected && observed && expected->SameView(*observed) && expected->index_serial == observed->index_serial &&
@@ -5255,7 +5344,7 @@ static std::optional<SkinObservation> check_skin_texcoord(bool indexed, DrawCont
 	if (!observed)
 		return std::nullopt;
 	return SkinObservation{skin_config_generation, position.BufferLocation, Dx12BufferSerial(position.BufferLocation),
-		position.SizeInBytes, position.StrideInBytes, *observed};
+		position.SizeInBytes, position.StrideInBytes, *observed, false, scope->pending_skin, scope->skin_predicate};
 }
 
 static bool predicate_skin_draw(Dx12GraphicsCommandList *list, bool indexed)
@@ -5266,7 +5355,7 @@ static bool predicate_skin_draw(Dx12GraphicsCommandList *list, bool indexed)
 	if (tracked == tracked_skin_outputs.end() || !tracked->second.skip || !vs || !(scope->pipeline->vb_slots & 1) ||
 			list->mRays.predicated || list->mInRenderPass || scope->mod_draw_submitted || scope->rejected_indices ||
 			(scope->vbs_changed & 1) || scope->index_replacement.BufferLocation || scope->game_list == Dx12DrawScope::GameList::Failed ||
-			list->mSkinObservations.size() >= SkinMeshTracker::limit || list->mSkinPredicateCount >= SkinMeshTracker::limit)
+			list->mSkinObservations.size() >= SkinMeshTracker::limit)
 		return false;
 	const bool position = vs->reads_position && reads_float_positions(0);
 	const bool checked = indexed && scope->checked_skin_position &&
@@ -5278,26 +5367,12 @@ static bool predicate_skin_draw(Dx12GraphicsCommandList *list, bool indexed)
 		return false;
 
 	// The final writer and mutable Skin Cache constants are only known at submission.
-	// A command list owns its predicate slots until reset, including on replay.
-	if (!list->mSkinPredicates) {
-		const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_UPLOAD};
-		const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, SkinMeshTracker::limit * sizeof(UINT64),
-			1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-		Microsoft::WRL::ComPtr<ID3D12Resource> page;
-		const D3D12_RANGE empty{};
-		if (FAILED(dx12_shim->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-				D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&page))) ||
-				FAILED(page->Map(0, &empty, reinterpret_cast<void**>(&list->mSkinPredicateData))) ||
-				!Dx12ShimPin(list, page.Get()))
-			return false;
-		list->mSkinPredicates = page.Get();
-	}
-	const UINT slot = list->mSkinPredicateCount++;
-	auto *hidden = list->mSkinPredicateData + slot;
-	*hidden = 0;
+	auto *hidden = allocate_skin_predicate(list);
+	if (!hidden)
+		return false;
 	record_skin_observation(list, {skin_config_generation, view.BufferLocation, serial, view.SizeInBytes,
 		view.StrideInBytes, SkinDraw{hidden, position, checked}});
-	list->mOrig->SetPredication(list->mSkinPredicates, UINT64(slot) * sizeof(UINT64), D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+	set_skin_predicate(list, hidden, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
 	return true;
 }
 
@@ -5341,13 +5416,19 @@ static const LodMesh *discover_skin(const SkinDispatch &skin)
 	key.ib_bytes = skin.count * skin.weight_stride;
 	key.skin = 1;
 	Dx12BufferHash position{}, weights{};
-	bool own;
+	bool own_position, own_weights;
 	if (!Dx12FindBuffer(skin.source_va, &key.vb, &key.vb_offset) ||
 	    !Dx12FindBuffer(skin.weights_va, &key.ib, &key.ib_offset) ||
-	    !Dx12FindListBufferHash(scope_writes(), key.vb, key.vb_offset, &position, &own) || own ||
-	    !Dx12FindListBufferHash(scope_writes(), key.ib, key.ib_offset, &weights, &own) || own ||
+	    !Dx12FindListBufferHash(scope_writes(), key.vb, key.vb_offset, &position, &own_position) ||
+	    !Dx12FindListBufferHash(scope_writes(), key.ib, key.ib_offset, &weights, &own_weights) ||
 	    position.bytes != uint64_t(skin.count) * skin.stride || weights.bytes != key.ib_bytes ||
 	    !position.data_hash || !weights.data_hash)
+		return nullptr;
+	if (auto match = G->lod_program->skin_mesh(position.data_hash, weights.data_hash, skin.count, skin.stride))
+		return *match;
+	// Observe the indexed consumer while the input readback is pending.
+	Dx12SkinTexcoord(nullptr);
+	if (own_position || own_weights)
 		return nullptr;
 	auto found = reaches.find(key);
 	if (found != reaches.end()) {
@@ -5396,15 +5477,18 @@ static const TextureOverride *lod_blend(const SkinDispatch &skin)
 	if (!registered && !mesh)
 		return nullptr;
 	const auto *uv = Dx12SkinTexcoord(nullptr);
-	if (!uv || !uv->index.hash)
-		return nullptr;
-	const auto ib = skin_buffer_view(uv->index_va, uv->index_bytes, 0, PUBLISHED_INDEX_BUFFER);
-	if (ib.serial != uv->index_serial || ib.hash != uv->index.hash)
-		return nullptr;
 	const auto &bones = skin_input(2);
 	const auto &view = bones.view;
 	if (bones.stride != 64 || view.format != DXGI_FORMAT_UNKNOWN || view.dimension != D3D12_SRV_DIMENSION_BUFFER ||
 	    !view.resource || dx12_shim->shim_context->mState->stages[DX12_STAGE_CS].srvs[2])
+		return nullptr;
+	if (!uv || !uv->index.hash) {
+		if (mesh && mesh->bones <= view.size && scope->unknown_skin && scope->skin_mesh)
+			scope->lod_mesh = mesh;
+		return nullptr;
+	}
+	const auto ib = skin_buffer_view(uv->index_va, uv->index_bytes, 0, PUBLISHED_INDEX_BUFFER);
+	if (ib.serial != uv->index_serial || ib.hash != uv->index.hash)
 		return nullptr;
 	const auto *shader = scope->pipeline->shaders[DX12_STAGE_CS];
 	auto &entry = scope->lod_skin;
@@ -5414,10 +5498,8 @@ static const TextureOverride *lod_blend(const SkinDispatch &skin)
 	LodPlan plan{LodDecision::Incompatible};
 	if (!mesh) {
 		plan = G->lod_program->resolve(entry, view.size);
-	} else if (mesh->bones <= view.size && uv->primary_count && uv->stride == mesh->uv_stride &&
-	           !G->mTextureOverrideMap.contains(uv->hash) && !G->mTextureOverrideMap.contains(uv->index.hash) &&
-	           uint64_t(uv->primary_count) * uv->index.width <= uv->index_bytes &&
-	           (uint64_t(uv->primary_count) * uv->index.width == uv->index_bytes) == mesh->parts[1].empty()) {
+	} else if (mesh->bones <= view.size && mesh->matches_skin_draw(uv->index, uv->index_bytes, uv->hash,
+	           uv->bytes, uv->stride, skin.count, uv->primary_count)) {
 		scope->lod_mesh = mesh;
 		plan = {LodDecision::Ready, mesh->weights, 1};
 	}
@@ -6066,7 +6148,14 @@ static bool skin_bind_mod_buffer(UINT reg, UINT slot, UINT stride, UINT vertices
 	UINT size, start = mod->vb_offsets[slot];
 
 	const auto *mesh = scope->lod_mesh;
-	if (reg == 1 && mesh && mesh->corrected && scope->skin_draw_override == mesh->weights) {
+	if (scope->pending_skin) {
+		auto &input = *mesh->vertex_buffers[slot];
+		input.Substantiate(dx12_shim->shim_device, D3D11_BIND_VERTEX_BUFFER, D3D11_RESOURCE_MISC_FLAG(0));
+		if (!input.resource || input.is_null || input.offset || input.stride != stride)
+			return false;
+		buffer = static_cast<ID3D11Buffer *>(input.resource);
+		start = 0;
+	} else if (reg == 1 && mesh && mesh->corrected && scope->skin_draw_override == mesh->weights) {
 		if (!buffer || buffer != mesh->skin->weights->resource || start || stride != 32)
 			return false;
 		auto &weights = *mesh->corrected;
@@ -6318,7 +6407,10 @@ static void skin_draw(UINT vertices)
 		? scope->skin_mesh : std::nullopt;
 	output->lod_index = output->texcoord_mesh && scope->lod_override && scope->lod_override == scope->skin_draw_override
 		? scope->skin_texcoord->index : LodIndex{};
-	output->lod_mesh = output->lod_index.hash ? scope->lod_mesh : nullptr;
+	output->pending_skin = scope->pending_skin;
+	if (scope->pending_skin)
+		output->texcoord_mesh = scope->skin_mesh;
+	output->lod_mesh = output->lod_index.hash || scope->pending_skin ? scope->lod_mesh : nullptr;
 	output->lod_generation = skin_config_generation;
 	if (output->lod_index.hash && (DesktopDiagnostics::active.load(std::memory_order_relaxed) & 2)) {
 		scope->list->mLodProgram = G->lod_program;
@@ -8272,21 +8364,30 @@ static void check_depth_write()
 static bool record_mod_draw(bool indexed, const ModDraw &draw)
 {
 	auto *list = scope->list->mOrig;
+	const auto &mod = *dx12_shim->shim_context->mState;
+	const bool game_target = !has_draw_targets(mod);
+	if (indexed && !scope->index_replacement.BufferLocation && !scope->list->mState.index_buffer.BufferLocation) {
+		if (draw.count && draw.instances)
+			DesktopDiagnostics::Record(G->frame_no, {"draw", "missing_index_buffer", scope->list});
+		return false;
+	}
+	if (game_target && scope->skin_predicate) {
+		if (scope->list->mDeferredWrites && scope->list->mDeferredWrites->bound) {
+			scope->rejected_indices = true;
+			return false;
+		}
+		set_skin_predicate(scope->list, scope->skin_predicate, D3D12_PREDICATION_OP_EQUAL_ZERO);
+	}
 	stats.mod_draws++;
 	if (G->dx12_dump_hashes)
 		note_mod_draw(indexed, draw.count, draw.start);
 	if (!indexed)
 		list->DrawInstanced(draw.count, draw.instances, draw.start, draw.start_instance);
-	else if (scope->index_replacement.BufferLocation || scope->list->mState.index_buffer.BufferLocation)
+	else
 		list->DrawIndexedInstanced(draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
-	else {
-		if (draw.count && draw.instances)
-			DesktopDiagnostics::Record(G->frame_no, {"draw", "missing_index_buffer", scope->list});
-		return false;
-	}
+	if (game_target && scope->skin_predicate)
+		list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
 	trace_shader_draw();
-	const auto &mod = *dx12_shim->shim_context->mState;
-	const bool game_target = !has_draw_targets(mod);
 	if (game_target)
 		check_depth_write();
 	if (G->analyse_frame) {
@@ -8469,6 +8570,9 @@ static void open_scope(Dx12DrawScope *opened, Dx12GraphicsCommandList *list, con
 	opened->game_list = Dx12DrawScope::GameList::Inactive;
 	opened->skin = NULL;
 	opened->lod_mesh = nullptr;
+	opened->pending_skin = 0;
+	opened->skin_predicate = nullptr;
+	opened->unknown_skin = false;
 	opened->skin_draw_override = nullptr;
 	opened->direct_skin_draw = false;
 	opened->learned_skin_hash = 0;
@@ -9774,17 +9878,21 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		check_depth_write();
 		trace_shader_draw();
 		const auto native = [&] {
-			const bool predicate = !skip_draw && !tracked_skin_outputs.empty() &&
+			const bool pending = !skip_draw && scope->skin_predicate;
+			const bool predicate = !pending && !skip_draw && !tracked_skin_outputs.empty() &&
 				(!list->mDeferredWrites || !list->mDeferredWrites->bound) && predicate_skin_draw(list, indexed);
+			if (pending)
+				set_skin_predicate(list, scope->skin_predicate, D3D12_PREDICATION_OP_EQUAL_ZERO);
 			if (indexed)
 				list->mOrig->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
 			else
 				list->mOrig->DrawInstanced(count, instances, start, start_instance);
-			if (predicate)
+			if (pending || predicate)
 				list->mOrig->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
 		};
 		if (indexed) {
-			const bool raster = list->mRays.TracksCommands() && !skip_draw && !scope->rejected_indices && !scope->mod_draw_submitted &&
+			const bool raster = list->mRays.TracksCommands() && !skip_draw && !scope->skin_predicate &&
+				!scope->rejected_indices && !scope->mod_draw_submitted &&
 				!scope->vbs_changed && !scope->index_replacement.BufferLocation && !scope->topology_changed &&
 				(scope->variant ? scope->pixel_patch_only : !scope->root_signature) && !scope->heaps_changed &&
 				std::ranges::all_of(scope->parameters, [](const ChangedParameter &change) {
@@ -9836,6 +9944,10 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 			list->mLodDevice = uintptr_t(dx12_shim->hacker_device);
 			list->mLod.append({&*c.lod, 1});
 		}
+		if (scope->skin_predicate && list->mDeferredWrites && list->mDeferredWrites->bound) {
+			writes.reset();
+			restore_list();
+		}
 		draw_game();
 		if (writes)
 			writes->CommitWrites();
@@ -9853,8 +9965,14 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 	const auto &submitted = scope->submitted_skin_draws;
 	if (skip_draw && observation && scope->mod_draw_submitted && G->lod_program) {
 		const auto *output = find_skin_output(list->mState.vertex_buffers[0].BufferLocation);
-		if (output && output->lod_index.hash)
+		if (output && (output->lod_index.hash || output->lod_mesh))
 			record_skin_observation(list, *observation);
+	}
+	if (scope->skin_predicate && !index_unbound && (!skip_draw || scope->mod_draw_submitted)) {
+		restore_list();
+		set_skin_predicate(list, scope->skin_predicate, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+		list->mOrig->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
+		list->mOrig->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
 	}
 	if (skip_draw && !index_unbound && (!indexed || list->mState.index_buffer.BufferLocation)
 	    && ((scope->rejected_indices && !scope->mod_draw_submitted) ||
@@ -10015,6 +10133,14 @@ bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z, const D
 		}
 		DesktopAnalysis::CommandScope trace(G->analyse_frame);
 		dx12_shim->hacker_context->Dx12BeforeDraw(draw, hashes);
+		// Keep the game's dispatch intact until the indexed fetch validates the pending mesh.
+		if (scope->lod_mesh && scope->unknown_skin && !skip_dispatch && !draw.call_info.skip && !scope->skin_draw_requested &&
+		    !scope->mod_skinned && !dx12_shim->shim_context->mState->vbs[0] &&
+		    !dx12_shim->shim_context->mState->vbs[SKIN_BLEND_SLOT]) {
+			static UINT64 next_skin;
+			scope->pending_skin = ++next_skin;
+			skin_draw(scope->lod_mesh->vertices);
+		}
 		if (G->analyse_frame && DesktopAnalysis::commands)
 			DesktopAnalysis::commands->Outcome(skip_dispatch ? "skipped" : "issued");
 		stats.skin_dispatches++;

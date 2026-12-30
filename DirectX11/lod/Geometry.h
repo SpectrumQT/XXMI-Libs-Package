@@ -20,6 +20,11 @@ struct LodGeometry {
 class LodSnapshots {
 public:
 	static void activate(std::shared_ptr<LodSnapshots> snapshots, uint32_t largest);
+	static uint32_t buffer_epoch()
+	{
+		return limit.load(std::memory_order_relaxed) ? epoch.load(std::memory_order_relaxed) : 0;
+	}
+	static void invalidate_buffers() { ++epoch; }
 	static void capture(uint32_t hash, const void *data, uint64_t size)
 	{
 		if (size <= limit.load(std::memory_order_relaxed) && hash && data && size >= 6)
@@ -27,8 +32,11 @@ public:
 				snapshots->keep(hash, data, uint32_t(size));
 	}
 	LodGeometry find(const LodObservation &entry);
+	LodGeometry skin(uint32_t position, uint32_t blend, uint32_t count, uint32_t stride);
 private:
+	std::shared_ptr<const LodBytes> block(uint32_t hash, uint64_t size);
 	static inline std::atomic<uint32_t> limit;
+	static inline std::atomic<uint32_t> epoch{1};
 	static inline std::atomic<std::shared_ptr<LodSnapshots>> current;
 	std::mutex mutex;
 	struct Block {

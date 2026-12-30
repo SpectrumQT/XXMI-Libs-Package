@@ -60,6 +60,7 @@ struct LodSkin {
 	uint32_t action;
 	uint32_t bones;
 	uint32_t available;
+	std::vector<class VariableAssignment *> assignments;
 };
 
 struct LodMesh {
@@ -70,6 +71,8 @@ struct LodMesh {
 	uint32_t stride, uv_stride, vertices, bones;
 	std::shared_ptr<CustomResource> corrected;
 	std::shared_ptr<TextureOverride> binding;
+	bool matches_skin_draw(const LodIndex &index, uint32_t bytes, uint32_t uv_hash, uint32_t uv_size,
+		uint32_t uv_step, uint32_t count, uint32_t primary) const;
 };
 
 using LodPalette = std::bitset<4096>;
@@ -131,9 +134,9 @@ struct LodProgram {
 	void load_components();
 	bool tracks_component(uint32_t hash, uint32_t uv_stride) const;
 	std::optional<const LodMesh *> component(LodObservation entry, LodBytes data = {});
-	const LodMesh *identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
-		uint32_t stride, bool skinned);
 	const LodMesh *indexed_mesh(const LodObservation &entry);
+	std::optional<const LodMesh *> skin_mesh(uint32_t position, uint32_t weights, uint32_t count, uint32_t stride,
+		std::span<const uint8_t> positions = {}, std::span<const uint8_t> blend = {});
 	static inline std::atomic_uint32_t skin_layouts{}, indexed_layouts{};
 	static bool observes_skin(uint32_t stride, uint32_t weight_stride)
 	{
@@ -227,6 +230,8 @@ private:
 	const LodMesh *match_component(const LodObservation &entry, ComponentCache &cache,
 		std::span<const uint8_t> positions, std::span<const uint8_t> uv, std::span<const uint8_t> weights);
 	bool has_indexed_meshes = false;
+	const LodMesh *identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
+		uint32_t stride, bool skinned);
 	struct MeshSource {
 		LodMesh mesh;
 		LodPalette palette;
@@ -238,6 +243,11 @@ private:
 	std::unordered_multimap<uint64_t, uint32_t> landmarks;
 	std::unordered_map<uint64_t, const LodMesh *> indexed_cache;
 	MissCache indexed_misses;
+	struct SkinMatch {
+		uint32_t count, stride;
+		const LodMesh *mesh;
+	};
+	std::unordered_map<uint64_t, SkinMatch> skin_matches;
 	struct Compact : LodLevel {
 		LodObservation target{};
 		std::shared_ptr<LodDirect> plan;

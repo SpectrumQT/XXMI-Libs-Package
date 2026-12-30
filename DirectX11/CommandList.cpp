@@ -2407,6 +2407,9 @@ static bool can_infer_skin_blend(const CommandListState *state, UINT slot = UINT
 	}
 	if (slot != UINT_MAX && slot != 2)
 		return false;
+	if (type == DrawCall::Draw && !state->mHackerContext->IsDx12ShimContext() &&
+	    LodProgram::skin_layouts.load(std::memory_order_relaxed) && !state->call_info->FirstVertex)
+		return true;
 	if (G->lod_program && state->mHackerContext->IsDx12ShimContext() && (Dx12InSkinDispatch() ||
 	    (state->checked_texcoord && type == DrawCall::DrawIndexedInstanced)))
 		return true;
@@ -2464,6 +2467,8 @@ static void match_skin_blend(CommandListState *state, TextureOverrideMatches &ma
 			matches.push_back(plan->command.get());
 			return;
 		}
+		if (!shim && !plan && slot == 2 && state->call_info->type == DrawCall::Draw && !state->binding_scope)
+			state->mHackerContext->CheckLodSkin(state->call_info);
 		const auto hash = plan ? plan->blend : shim ? Dx12LodBlend(state->checked_texcoord) : 0;
 		if (hash)
 			find_texture_override_for_hash(hash, &matches, state->call_info);
@@ -2498,6 +2503,11 @@ bool HackerContext::PrepareLodMesh(const LodMesh &mesh)
 		if (index.Get() != mLodBindings.index || format != mLodBindings.format || offset != mLodBindings.index_offset)
 			return false;
 	}
+	return mesh.skin || PrepareLodBuffers(mesh);
+}
+
+bool HackerContext::PrepareLodBuffers(const LodMesh &mesh, ID3D11Buffer **buffers)
+{
 	const UINT strides[]{mesh.stride, mesh.uv_stride, 32};
 	for (unsigned i = 0; i < 3; ++i) {
 		auto &source = *mesh.vertex_buffers[i];
@@ -2506,9 +2516,12 @@ bool HackerContext::PrepareLodMesh(const LodMesh &mesh)
 		if (!source.resource || source.is_null || source.offset || source.stride != strides[i])
 			return false;
 		D3D11_BUFFER_DESC desc;
-		static_cast<ID3D11Buffer *>(source.resource)->GetDesc(&desc);
+		auto *buffer = static_cast<ID3D11Buffer *>(source.resource);
+		buffer->GetDesc(&desc);
 		if (!(desc.BindFlags & D3D11_BIND_VERTEX_BUFFER) || desc.ByteWidth < mesh.vertices * strides[i])
 			return false;
+		if (buffers)
+			buffers[i] = buffer;
 	}
 	return true;
 }
@@ -2539,6 +2552,21 @@ bool HackerContext::RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandL
 		const auto &parts = mesh.parts[state->call_info->FirstIndex != 0];
 		if (parts.empty())
 			return false;
+		if (!state->post && mLodDraw->pending_skin) {
+			if (!IsDx12ShimContext() && !BindLodSkin(mesh))
+				return false;
+			for (auto *assignment : mesh.skin->assignments)
+				assignment->run(state);
+			mLodDraw->pending_skin = false;
+			if (!IsDx12ShimContext()) {
+				ResourceCopyTarget uv;
+				uv.type = ResourceCopyTargetType::VERTEX_BUFFER;
+				uv.slot = 1;
+				TextureOverrideMatches binding;
+				binding.push_back(const_cast<TextureOverride *>(mesh.uv));
+				run(*lod_checks[1], uv, binding);
+			}
+		}
 		// Separate stream overrides must take effect together, before the index list can skip the game draw.
 		if (!state->post && mesh.position) {
 			if (!PrepareLodMesh(mesh))
@@ -2555,6 +2583,10 @@ bool HackerContext::RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandL
 		for (auto *section : parts)
 			matches.push_back(const_cast<TextureOverride *>(section));
 	} else {
+		if (mLodDraw->pending_skin && !IsDx12ShimContext() && !state->post && slot < 3) {
+			lod_checks[slot] = &check;
+			return true;
+		}
 		if (slot >= std::size(streams) || !streams[slot])
 			return false;
 		if (!state->post && mesh.position) {
@@ -17653,6 +17685,7 @@ inline float CommandProgram::Value::evaluate(CommandListState *state, HackerDevi
 }
 
 struct LodSkinBody {
+	std::vector<VariableAssignment *> assignments;
 	enum class Step { Skip, Weights, Position, IfSkin, EndIf, Draw, Assign };
 	std::vector<Step> steps;
 	std::vector<std::pair<const CommandListVariable *, uint32_t>> writes;
@@ -17723,6 +17756,7 @@ static bool lod_skin_body(const CommandList &list, const LodSkin &skin, LodSkinB
 			if (!skinning || !assignment->expression.static_evaluate(&value))
 				return false;
 			body.steps.push_back(Step::Assign);
+			body.assignments.push_back(assignment);
 			body.writes.emplace_back(assignment->var, std::bit_cast<uint32_t>(value));
 		} else if (dynamic_cast<SkipCommand *>(command) && !body.skip) {
 			body.skip = true;
@@ -17829,7 +17863,7 @@ void LodProgram::link()
 	using Inputs = std::tuple<const CustomResource *, const CustomResource *, uint32_t>;
 	using Effect = std::tuple<Inputs, ResourceCopyOptions, ResourceCopyOptions,
 		decltype(LodSkinBody::steps), decltype(LodSkinBody::writes)>;
-	std::map<std::pair<const CommandList *, Inputs>, uint32_t> compiled;
+	std::map<std::pair<const CommandList *, Inputs>, const LodSkin *> compiled;
 	std::map<Effect, uint32_t> actions;
 	for (auto &[hash, skin] : skins) {
 		const auto &section = *skin.section;
@@ -17850,9 +17884,10 @@ void LodProgram::link()
 			}
 		}
 		const Inputs inputs{skin.positions, skin.weights, skin.vertices};
-		auto [summary, first] = compiled.try_emplace({target, inputs}, 0);
+		auto [summary, first] = compiled.try_emplace({target, inputs}, &skin);
 		if (!first) {
-			skin.action = summary->second;
+			skin.action = summary->second->action;
+			skin.assignments = summary->second->assignments;
 			continue;
 		}
 		LodSkinBody body;
@@ -17860,7 +17895,7 @@ void LodProgram::link()
 			continue;
 		Effect effect{inputs, body.weight_options, body.position_options, std::move(body.steps), std::move(body.writes)};
 		skin.action = actions.try_emplace(std::move(effect), uint32_t(actions.size() + 1)).first->second;
-		summary->second = skin.action;
+		skin.assignments = std::move(body.assignments);
 	}
 	compile_meshes();
 	load_components();

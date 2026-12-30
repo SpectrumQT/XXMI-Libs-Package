@@ -184,6 +184,7 @@ void HackerContext::ResetTrackedPipelineState()
 	mCurrentPSUAVStartSlot = 0;
 	mCurrentPSNumUAVs = 0;
 	mCurrentInputLayout.Reset();
+	lod_target = nullptr;
 	mOriginalInputLayout.Reset();
 	mOverrideInputLayout.Reset();
 	mInputLayoutOverridden = false;
@@ -1133,6 +1134,181 @@ static std::optional<LodObservation> observe_indexed_draw(ID3D11DeviceContext *c
 		raw[0], raw[1], slots};
 }
 
+void HackerContext::CheckLodSkin(const DrawCallInfo *call)
+{
+	if (mLodDraw && &mLodDraw->call_info == call && lod_target)
+		mLodDraw->pending_skin = true;
+}
+
+void HackerContext::FinishLodReadback()
+{
+	auto &read = lod_readback;
+	D3D11_MAPPED_SUBRESOURCE mapped;
+	const HRESULT hr = mOrigContext1->Map(read.buffer.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+	if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+		return;
+	if (SUCCEEDED(hr)) {
+		const auto *data = static_cast<const uint8_t *>(mapped.pData);
+		const auto size = read.stride * read.count;
+		if (crc32c_hw(0, data, size) == read.position && crc32c_hw(0, data + size, read.count * 32) == read.blend)
+			G->lod_program->skin_mesh(read.position, read.blend, read.count, read.stride,
+				{data, size}, {data + size, read.count * 32});
+		mOrigContext1->Unmap(read.buffer.Get(), 0);
+	}
+	read.buffer.Reset();
+}
+
+static const ResourceHandleInfo *lod_input(ID3D11Buffer *buffer)
+{
+	const auto *info = buffer ? GetResourceHandleInfo(buffer) : nullptr;
+	if (!info || !info->data_hash)
+		return nullptr;
+	if (info->buffer_desc.Usage == D3D11_USAGE_IMMUTABLE)
+		return info;
+	return info->lod_buffer_epoch && info->lod_buffer_epoch == LodSnapshots::buffer_epoch() ? info : nullptr;
+}
+
+void HackerContext::SkinLod(UINT count)
+{
+	using Microsoft::WRL::ComPtr;
+	ComPtr<ID3D11Buffer> target;
+	mOrigContext1->SOGetTargets(1, &target);
+	if (target.Get() != lod_target || !target)
+		return;
+	D3D11_PRIMITIVE_TOPOLOGY topology;
+	mOrigContext1->IAGetPrimitiveTopology(&topology);
+	if (topology != D3D11_PRIMITIVE_TOPOLOGY_POINTLIST)
+		return;
+	ComPtr<ID3D11GeometryShader> shader;
+	mOrigContext1->GSGetShader(&shader, nullptr, nullptr);
+	UINT stride = 0, size = sizeof(stride);
+	if (!shader || FAILED(shader->GetPrivateData(IID_LodStreamStride, &size, &stride)))
+		return;
+	const auto *out = GetResourceHandleInfo(target.Get());
+	if (!out || !(out->buffer_desc.BindFlags & D3D11_BIND_VERTEX_BUFFER) ||
+	    (out->buffer_desc.BindFlags & D3D11_BIND_RENDER_TARGET) ||
+	    out->buffer_desc.ByteWidth != uint64_t(count) * stride || G->mTextureOverrideMap.contains(out->hash))
+		return;
+	ID3D11Buffer *original[3];
+	UINT strides[3], offsets[3];
+	mOrigContext1->IAGetVertexBuffers(0, 3, original, strides, offsets);
+	ComPtr<ID3D11Buffer> inputs[3];
+	for (unsigned i = 0; i < 3; ++i)
+		inputs[i].Attach(original[i]);
+	if (strides[0] != stride || !LodProgram::observes_skin(stride, strides[2]) ||
+	    uint64_t(count) * (stride + 32) > (8u << 20))
+		return;
+	uint32_t hashes[3]{};
+	for (unsigned i = 0; i < 3; ++i) {
+		const auto *info = lod_input(original[i]);
+		if (!info || offsets[i] || info->buffer_desc.ByteWidth != uint64_t(count) * strides[i] ||
+		    G->mTextureOverrideMap.contains(info->hash))
+			return;
+		hashes[i] = info->data_hash;
+	}
+	const auto match = G->lod_program->skin_mesh(hashes[0], hashes[2], count, stride);
+	if (!match && !lod_readback.buffer) {
+		const D3D11_BUFFER_DESC desc{count * (stride + 32), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+		auto &read = lod_readback;
+		if (SUCCEEDED(mOrigDevice1->CreateBuffer(&desc, nullptr, &read.buffer))) {
+			read.position = hashes[0];
+			read.blend = hashes[2];
+			read.stride = stride;
+			read.count = count;
+			mOrigContext1->CopySubresourceRegion(read.buffer.Get(), 0, 0, 0, 0, original[0], 0, nullptr);
+			mOrigContext1->CopySubresourceRegion(read.buffer.Get(), 0, count * stride, 0, 0, original[2], 0, nullptr);
+		}
+	}
+	const auto *mesh = match.value_or(nullptr);
+	if (!mesh || mesh->uv_stride != strides[1])
+		return;
+	ID3D11Buffer *replacement[3];
+	if (!PrepareLodBuffers(*mesh, replacement))
+		return;
+	const UINT bytes = mesh->vertices * stride;
+	auto &output = lod_outputs[target.Get()];
+	if (!output.replacement || output.mesh != mesh) {
+		const auto previous = output.mesh ? output.mesh->vertices * output.mesh->stride : 0;
+		if (bytes > (32u << 20) - (lod_output_bytes - previous))
+			return;
+		const D3D11_BUFFER_DESC desc{bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_VERTEX_BUFFER};
+		ComPtr<ID3D11Buffer> buffer;
+		if (FAILED(mOrigDevice1->CreateBuffer(&desc, nullptr, &buffer)))
+			return;
+		output.replacement = std::move(buffer);
+		lod_output_bytes = lod_output_bytes - previous + bytes;
+	}
+	output.original = target;
+	output.mesh = mesh;
+	output.frame = G->frame_no;
+	output.uv = hashes[1];
+	output.blend = hashes[2];
+	output.count = count;
+	output.primary = {};
+	// Preserve the game's stream for consumers whose range or material doesn't match.
+	mOrigContext1->SOSetTargets(1, output.replacement.GetAddressOf(), offsets);
+	mOrigContext1->IASetVertexBuffers(0, 3, replacement, strides, offsets);
+	mOrigContext1->Draw(mesh->vertices, 0);
+	mOrigContext1->IASetVertexBuffers(0, 3, original, strides, offsets);
+	const UINT append = UINT(-1);
+	mOrigContext1->SOSetTargets(1, target.GetAddressOf(), &append);
+}
+
+const LodMesh *HackerContext::FindLodSkin(const DrawCallInfo &call)
+{
+	using Microsoft::WRL::ComPtr;
+	if (lod_outputs.empty() || (mCurrentInputLayout->InstanceSlots() & 7) ||
+	    ((mGameVertexBuffersKnown & 1) && !game_has_unwrapped_context.load(std::memory_order_relaxed) &&
+	     !lod_outputs.contains(mGameVertexBuffers[0])))
+		return nullptr;
+	ComPtr<ID3D11Buffer> position, uv, blend, ib;
+	UINT stride, offset;
+	mOrigContext1->IAGetVertexBuffers(0, 1, &position, &stride, &offset);
+	auto found = lod_outputs.find(position.Get());
+	if (found == lod_outputs.end() || offset)
+		return nullptr;
+	auto &output = found->second;
+	if (!output.mesh || output.frame != G->frame_no || !output.count || output.mesh->stride != stride)
+		return nullptr;
+	mOrigContext1->IAGetVertexBuffers(2, 1, &blend, &stride, &offset);
+	const auto *weights = lod_input(blend.Get());
+	if (!weights || offset || stride != 32 || weights->data_hash != output.blend)
+		return nullptr;
+	mOrigContext1->IAGetVertexBuffers(1, 1, &uv, &stride, &offset);
+	const auto *texture = lod_input(uv.Get());
+	if (!texture || offset || texture->data_hash != output.uv)
+		return nullptr;
+	DXGI_FORMAT format;
+	mOrigContext1->IAGetIndexBuffer(&ib, &format, &offset);
+	const auto *indices = lod_input(ib.Get());
+	if (!indices || offset)
+		return nullptr;
+	LodIndex index{indices->hash, call.FirstIndex, call.IndexCount, call.InstanceCount,
+		format == DXGI_FORMAT_R16_UINT ? 2u : format == DXGI_FORMAT_R32_UINT ? 4u : 0u};
+	if (!output.mesh->matches_skin_draw(index, indices->buffer_desc.ByteWidth, texture->hash,
+	    texture->buffer_desc.ByteWidth, stride, output.count, output.primary.hash ? output.primary.count : index.count))
+		return nullptr;
+	if (!output.primary.hash && !index.first)
+		output.primary = index;
+	if (index.hash != output.primary.hash || index.width != output.primary.width)
+		return nullptr;
+	return output.mesh;
+}
+
+bool HackerContext::BindLodSkin(const LodMesh &mesh)
+{
+	if (!PrepareLodMesh(mesh))
+		return false;
+	auto &saved = mLodBindings;
+	const auto found = lod_outputs.find(saved.streams[0]);
+	if (found == lod_outputs.end() || !found->second.count)
+		return false;
+	auto *weights = static_cast<ID3D11Buffer *>(mesh.vertex_buffers[2]->resource);
+	mOrigContext1->IASetVertexBuffers(0, 1, found->second.replacement.GetAddressOf(), saved.strides, saved.offsets);
+	mOrigContext1->IASetVertexBuffers(2, 1, &weights, saved.strides + 2, saved.offsets + 2);
+	return true;
+}
+
 void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::DRAW_PRE);
@@ -1162,11 +1338,42 @@ void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 		b.is_explicit = false;
 	}
 
-	if (G->lod_program && (G->lod_program->indexed() || G->lod_program->has_components()) &&
-	    !IsDx12ShimContext() && data.call_info.IndexCount && !data.call_info.FirstVertex &&
-	    !data.call_info.FirstInstance && data.call_info.InstanceCount <= 1 && mCurrentInputLayout)
-		data.lod = observe_indexed_draw(mOrigContext1, data.call_info, mCurrentVertexShader,
-			*mCurrentInputLayout.Get(), *G->lod_program);
+	const bool skin = mImmediateContext && !IsDx12ShimContext() && G->lod_program &&
+		LodProgram::skin_layouts.load(std::memory_order_relaxed);
+	if ((!lod_outputs.empty() || lod_readback.buffer) && (!skin || lod_generation != G->lod_program->generation)) {
+		lod_outputs.clear();
+		lod_readback.buffer.Reset();
+		lod_output_bytes = 0;
+	}
+	if (skin) {
+		lod_generation = G->lod_program->generation;
+		if (lod_frame != G->frame_no) {
+			lod_frame = G->frame_no;
+			if (lod_readback.buffer)
+				FinishLodReadback();
+			std::erase_if(lod_outputs, [&](const auto &entry) {
+				const auto &output = entry.second;
+				if (output.mesh && lod_frame - output.frame <= 1)
+					return false;
+				if (output.mesh)
+					lod_output_bytes -= output.mesh->vertices * output.mesh->stride;
+				return true;
+			});
+		}
+		if (lod_target)
+			if (auto it = lod_outputs.find(lod_target); it != lod_outputs.end())
+				it->second.count = 0;
+	}
+	if (G->lod_program && !IsDx12ShimContext() && data.call_info.IndexCount && !data.call_info.FirstVertex &&
+	    !data.call_info.FirstInstance && data.call_info.InstanceCount <= 1 && mCurrentInputLayout) {
+		if (skin) {
+			data.lod_mesh = FindLodSkin(data.call_info);
+			data.pending_skin = data.lod_mesh != nullptr;
+		}
+		if (!data.lod_mesh && (G->lod_program->indexed() || G->lod_program->has_components()))
+			data.lod = observe_indexed_draw(mOrigContext1, data.call_info, mCurrentVertexShader,
+				*mCurrentInputLayout.Get(), *G->lod_program);
+	}
 	if (data.lod && G->lod_program) {
 		if (!IsDx12ShimContext())
 			data.lod->pixel_shader = mCurrentPixelShader;
@@ -1177,7 +1384,10 @@ void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 		if (G->lod_program->direct.empty())
 			data.lod.reset();
 	}
-	mLodDraw = data.lod_plan || data.lod_mesh ? &data : nullptr;
+	const bool producer = skin && lod_target && data.call_info.type == DrawCall::Draw &&
+		data.call_info.VertexCount >= 32 && !data.call_info.FirstVertex && mCurrentInputLayout &&
+		(mCurrentInputLayout->VertexSlots() & 5) == 5 && !(mCurrentInputLayout->InstanceSlots() & 7);
+	mLodDraw = data.lod_plan || data.lod_mesh || producer ? &data : nullptr;
 	if (data.lod_mesh) {
 		lod_checks = {};
 		lod_posts.clear();
@@ -2185,6 +2395,8 @@ STDMETHODIMP HackerContext::Map(THIS_
 	HRESULT hr;
 
 	hr = mOrigContext1->Map(pResource, Subresource, MapType, MapFlags, pMappedResource);
+	if (SUCCEEDED(hr) && (MapType == D3D11_MAP_WRITE || MapType == D3D11_MAP_READ_WRITE))
+		InvalidateLodBuffer(pResource);
 
 	if (MapType == D3D11_MAP_WRITE_NO_OVERWRITE && !Subresource && mImmediateContext &&
 			!G->hunting && Profiling::mode != Profiling::Mode::SUMMARY && !Profiling::Spike::threshold) {
@@ -2421,7 +2633,11 @@ STDMETHODIMP_(void) HackerContext::SOSetTargets(THIS_
 	/* [annotation] */
 	__in_ecount_opt(NumBuffers)  const UINT *pOffsets)
 {
-	 mOrigContext1->SOSetTargets(NumBuffers, ppSOTargets, pOffsets);
+	mOrigContext1->SOSetTargets(NumBuffers, ppSOTargets, pOffsets);
+	lod_target = NumBuffers == 1 && ppSOTargets && pOffsets && !pOffsets[0] ? ppSOTargets[0] : nullptr;
+	if (ppSOTargets)
+		for (UINT i = 0; i < NumBuffers; ++i)
+			InvalidateLodBuffer(ppSOTargets[i]);
 }
 
 bool HackerContext::BeforeDispatch(DispatchContext *context)
@@ -2635,6 +2851,9 @@ void HackerContext::UpdateBufferCache(ID3D11Resource *dst, const D3D11_BOX *box,
 		InvalidateBufferWrite(dst);
 		return;
 	}
+	InvalidateLodBuffer(dst);
+	if (G->cache_resource_data == DataCacheBindFlags::INVALID)
+		return;
 	D3D11_RESOURCE_DIMENSION dimension;
 	dst->GetType(&dimension);
 	if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
@@ -2656,12 +2875,15 @@ void HackerContext::UpdateBufferCache(ID3D11Resource *dst, const D3D11_BOX *box,
 
 void HackerContext::CopyBufferCache(ID3D11Resource *src, ID3D11Resource *dst, UINT offset, const D3D11_BOX *box, UINT flags)
 {
-	if (G->cache_resource_data == DataCacheBindFlags::INVALID || IsEmptyDstBox(box))
+	if (IsEmptyDstBox(box))
 		return;
 	if (!mImmediateContext || (flags & D3D11_COPY_DISCARD)) {
 		InvalidateBufferWrite(dst);
 		return;
 	}
+	InvalidateLodBuffer(dst);
+	if (G->cache_resource_data == DataCacheBindFlags::INVALID)
+		return;
 	D3D11_RESOURCE_DIMENSION dimension;
 	dst->GetType(&dimension);
 	if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER)
@@ -2742,8 +2964,7 @@ STDMETHODIMP_(void) HackerContext::CopyResource(THIS_
 		MarkResourceHashContaminated(pDstResource, 0, pSrcResource, 0, 'C', 0, 0, 0, NULL);
 	}
 
-	if (G->cache_resource_data != DataCacheBindFlags::INVALID)
-		InvalidateBufferWrite(pDstResource);
+	InvalidateBufferWrite(pDstResource);
 
 	TextureOverrideMatches matches;
 	// The lookup below takes the global lock and walks the resource's cached
@@ -2812,7 +3033,7 @@ STDMETHODIMP_(void) HackerContext::UpdateSubresource(THIS_
 	}
 
 	const bool writes = pSrcData && !IsEmptyDstBox(pDstBox);
-	if (writes && G->cache_resource_data != DataCacheBindFlags::INVALID)
+	if (writes)
 		UpdateBufferCache(pDstResource, pDstBox, pSrcData, 0);
 
 	 mOrigContext1->UpdateSubresource(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch,
@@ -2840,8 +3061,7 @@ STDMETHODIMP_(void) HackerContext::CopyStructureCount(THIS_
 	__in  ID3D11UnorderedAccessView *pSrcView)
 {
 	mOrigContext1->CopyStructureCount(pDstBuffer, DstAlignedByteOffset, pSrcView);
-	if (G->cache_resource_data != DataCacheBindFlags::INVALID)
-		InvalidateBufferWrite(pDstBuffer);
+	InvalidateBufferWrite(pDstBuffer);
 }
 
 STDMETHODIMP_(void) HackerContext::ClearUnorderedAccessViewUint(THIS_
@@ -2930,6 +3150,7 @@ namespace {
 constexpr GUID deferred_writes_guid = {0x3c68b8ba, 0x137a, 0x489d, {0xa7,0x0e,0xb3,0x48,0x2c,0xe5,0x03,0x77}};
 
 struct DeferredWrites : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+	bool tracks_lod_buffers = LodSnapshots::buffer_epoch() != 0;
 	LodBatch lod;
 	std::vector<Microsoft::WRL::ComPtr<ID3D11Resource>> buffers;
 	std::vector<DeferredTextureWrite> textures;
@@ -2963,13 +3184,45 @@ bool HackerContext::DeferredResourceWritten(ID3D11Resource *resource) const
 	return mUntrackedDeferredWrites || mDeferredWriteSet.contains(resource);
 }
 
-void HackerContext::InvalidateBufferWrite(ID3D11Resource *resource)
+void HackerContext::InvalidateLodBuffer(ID3D11Resource *resource)
 {
+	if (!resource || !LodSnapshots::buffer_epoch())
+		return;
+	auto *info = GetResourceHandleInfo(resource);
+	if (!info || info->type != D3D11_RESOURCE_DIMENSION_BUFFER ||
+	    !(info->buffer_desc.BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)))
+		return;
 	if (!mImmediateContext) {
 		RecordCommandListBufferWrite(resource);
 		return;
 	}
-	if (!resource)
+	info->lod_buffer_epoch = 0;
+	if (!lod_outputs.empty())
+		if (auto it = lod_outputs.find(static_cast<ID3D11Buffer *>(resource)); it != lod_outputs.end())
+			it->second.count = 0;
+}
+
+void HackerContext::InvalidateLodUavs(UINT count, ID3D11UnorderedAccessView *const *views)
+{
+	if (!views || count == D3D11_KEEP_UNORDERED_ACCESS_VIEWS || !LodSnapshots::buffer_epoch())
+		return;
+	for (UINT i = 0; i < count; ++i) {
+		if (!views[i])
+			continue;
+		Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+		views[i]->GetResource(&resource);
+		InvalidateLodBuffer(resource.Get());
+	}
+}
+
+void HackerContext::InvalidateBufferWrite(ID3D11Resource *resource)
+{
+	if (!mImmediateContext && G->cache_resource_data != DataCacheBindFlags::INVALID) {
+		RecordCommandListBufferWrite(resource);
+		return;
+	}
+	InvalidateLodBuffer(resource);
+	if (!resource || G->cache_resource_data == DataCacheBindFlags::INVALID)
 		return;
 	D3D11_RESOURCE_DIMENSION type;
 	resource->GetType(&type);
@@ -2985,6 +3238,8 @@ void HackerContext::ApplyCommandListWrites(ID3D11CommandList *list)
 	Microsoft::WRL::ComPtr<IUnknown> data;
 	UINT size = sizeof(IUnknown*);
 	if (FAILED(list->GetPrivateData(deferred_writes_guid, &size, data.GetAddressOf())) || !data) {
+		if (mImmediateContext && LodSnapshots::buffer_epoch())
+			LodSnapshots::invalidate_buffers();
 		if (!track)
 			return;
 		if (mImmediateContext)
@@ -2996,11 +3251,12 @@ void HackerContext::ApplyCommandListWrites(ID3D11CommandList *list)
 		return;
 	}
 	const auto &writes = *static_cast<DeferredWrites*>(data.Get());
+	if (mImmediateContext && LodSnapshots::buffer_epoch() && !writes.tracks_lod_buffers)
+		LodSnapshots::invalidate_buffers();
 	if (mImmediateContext && G->lod_program && !writes.lod.truncated && !writes.lod.entries.empty())
 		G->lod_program->submit(writes.lod.entries, uintptr_t(mHackerDevice), G->frame_no);
-	if (G->cache_resource_data != DataCacheBindFlags::INVALID)
-		for (const auto &resource : writes.buffers)
-			InvalidateBufferWrite(resource.Get());
+	for (const auto &resource : writes.buffers)
+		InvalidateBufferWrite(resource.Get());
 	ApplyTextureWrites(writes.textures);
 }
 
@@ -3013,6 +3269,8 @@ STDMETHODIMP_(void) HackerContext::ExecuteCommandList(THIS_
 		return;
 
 	mOrigContext1->ExecuteCommandList(pCommandList, RestoreContextState);
+	lod_outputs.clear();
+	lod_output_bytes = 0;
 	ApplyCommandListWrites(pCommandList);
 	ForgetDrawOutputViews();
 	ForgetGameBindings();
@@ -3150,15 +3408,7 @@ STDMETHODIMP_(void) HackerContext::CSSetUnorderedAccessViews(THIS_
 	/* [annotation] */
 	__in_ecount(NumUAVs)  const UINT *pUAVInitialCounts)
 {
-	if (ppUnorderedAccessViews) {
-		// TODO: Record stats on unordered access view usage
-		for (UINT i = 0; i < NumUAVs; ++i) {
-			if (!ppUnorderedAccessViews[i])
-				continue;
-			// TODO: Record stats
-		}
-	}
-
+	InvalidateLodUavs(NumUAVs, ppUnorderedAccessViews);
 	mOrigContext1->CSSetUnorderedAccessViews(StartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
 }
 
@@ -3758,7 +4008,8 @@ STDMETHODIMP HackerContext::FinishCommandList(THIS_
 
 	if (SUCCEEDED(ret)) {
 		if (ppCommandList && *ppCommandList && !mUntrackedDeferredWrites &&
-			(G->cache_resource_data != DataCacheBindFlags::INVALID || G->track_texture_subresources || !mDeferredLod.entries.empty())) {
+			(G->cache_resource_data != DataCacheBindFlags::INVALID || G->track_texture_subresources ||
+			 LodSnapshots::buffer_epoch() || !mDeferredLod.entries.empty())) {
 			auto writes = Microsoft::WRL::Make<DeferredWrites>();
 			if (writes) {
 				writes->lod = std::move(mDeferredLod);
@@ -4019,8 +4270,11 @@ STDMETHODIMP_(void) HackerContext::Draw(THIS_
 	DrawContext c = DrawContext(DrawCall::Draw, VertexCount, 0, 0, StartVertexLocation, 0, 0, NULL, 0);
 	BeforeDraw(c);
 
-	if (!c.call_info.skip)
-		 mOrigContext1->Draw(VertexCount, StartVertexLocation);
+	if (!c.call_info.skip) {
+		mOrigContext1->Draw(VertexCount, StartVertexLocation);
+		if (c.pending_skin)
+			SkinLod(VertexCount);
+	}
 	AfterDraw(c);
 }
 
@@ -4197,6 +4451,7 @@ STDMETHODIMP_(void) HackerContext::OMSetRenderTargetsAndUnorderedAccessViews(THI
 		LeaveCriticalSection(&G->mCriticalSection);
 	}
 
+	InvalidateLodUavs(NumUAVs, ppUnorderedAccessViews);
 	mOrigContext1->OMSetRenderTargetsAndUnorderedAccessViews(NumRTVs, ppRenderTargetViews, pDepthStencilView,
 		UAVStartSlot, NumUAVs, ppUnorderedAccessViews, pUAVInitialCounts);
 	ForgetDrawOutputViews();
@@ -4321,8 +4576,7 @@ void STDMETHODCALLTYPE HackerContext::UpdateSubresource1(
 	if (writes) {
 		if (G->hunting && G->track_texture_updates != 2)
 			MarkResourceHashContaminated(pDstResource, DstSubresource, nullptr, 0, 'U', 0, 0, 0, nullptr);
-		if (G->cache_resource_data != DataCacheBindFlags::INVALID)
-			UpdateBufferCache(pDstResource, pDstBox, pSrcData, CopyFlags);
+		UpdateBufferCache(pDstResource, pDstBox, pSrcData, CopyFlags);
 	}
 
 	mOrigContext1->UpdateSubresource1(pDstResource, DstSubresource, pDstBox, pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
@@ -4340,8 +4594,7 @@ void STDMETHODCALLTYPE HackerContext::DiscardResource(
 	/* [annotation] */
 	_In_  ID3D11Resource *pResource)
 {
-	if (G->cache_resource_data != DataCacheBindFlags::INVALID)
-		InvalidateBufferWrite(pResource);
+	InvalidateBufferWrite(pResource);
 
 	mOrigContext1->DiscardResource(pResource);
 	DiscardTexture(pResource);
@@ -4349,13 +4602,13 @@ void STDMETHODCALLTYPE HackerContext::DiscardResource(
 
 void HackerContext::InvalidateViewWrite(ID3D11View *view, bool discard)
 {
-	if (!view || (G->cache_resource_data == DataCacheBindFlags::INVALID && !(discard && G->track_texture_subresources)))
+	if (!view || (G->cache_resource_data == DataCacheBindFlags::INVALID && !LodSnapshots::buffer_epoch() &&
+	    !(discard && G->track_texture_subresources)))
 		return;
 
 	Microsoft::WRL::ComPtr<ID3D11Resource> resource;
 	view->GetResource(&resource);
-	if (G->cache_resource_data != DataCacheBindFlags::INVALID)
-		InvalidateBufferWrite(resource.Get());
+	InvalidateBufferWrite(resource.Get());
 	if (discard && G->track_texture_subresources)
 		DiscardTextureView(resource.Get(), view);
 }
@@ -4589,6 +4842,7 @@ void STDMETHODCALLTYPE HackerContext::SwapDeviceContextState(
 	_In_ ID3DDeviceContextState *pState,
 	_Out_opt_ ID3DDeviceContextState **ppPreviousState)
 {
+	lod_target = nullptr;
 	if (!pState) {
 		mOrigContext1->SwapDeviceContextState(pState, ppPreviousState);
 		return;

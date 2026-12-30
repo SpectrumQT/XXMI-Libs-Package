@@ -5189,6 +5189,7 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides, L
 						if (added)
 							entry->second = lod_bone_count(*commands.weights, available);
 						lod->skins.emplace(hash, LodSkin{ &override, position, commands.weights, count, owner, 0, entry->second, available });
+						lod->largest = 4u << 20;
 					}
 				}
 				for (const auto &[key, binding] : commands.bindings) {

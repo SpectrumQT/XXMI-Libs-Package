@@ -26,6 +26,8 @@ DEFINE_GUID(IID_HackerContext,
 
 // Self forward reference for the factory interface.
 class HackerContext;
+DEFINE_GUID(IID_LodStreamStride,
+0xe1e1541f, 0xb137, 0x42bf, 0xab, 0xac, 0xe7, 0x65, 0x0e, 0xc6, 0x05, 0xad);
 
 HackerContext* HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1);
 
@@ -59,6 +61,7 @@ struct DrawContext
 	std::optional<LodObservation> lod;
 	std::shared_ptr<const struct LodDirect> lod_plan;
 	const struct LodMesh *lod_mesh = nullptr;
+	bool pending_skin = false;
 	Microsoft::WRL::ComPtr<ID3D11Buffer> original_blend;
 
 	DrawContext(DrawCall type,
@@ -229,6 +232,8 @@ private:
 	std::unordered_map<ID3D11Resource*, DeferredBufferData> mDeferredBufferData;
 	bool mUntrackedDeferredWrites = false;
 	void InvalidateBufferWrite(ID3D11Resource *resource);
+	void InvalidateLodBuffer(ID3D11Resource *resource);
+	void InvalidateLodUavs(UINT count, ID3D11UnorderedAccessView *const *views);
 	void UpdateBufferCache(ID3D11Resource *dst, const D3D11_BOX *box, const void *src, UINT flags);
 	void CopyBufferCache(ID3D11Resource *src, ID3D11Resource *dst, UINT offset, const D3D11_BOX *box, UINT flags);
 	ID3D11Resource *mLastNoOverwriteResource = nullptr;
@@ -322,9 +327,30 @@ private:
 	CheckTextureOverrideResult mCheckTextureOverrideResults[MAX_CHECK_TEXTURE_OVERRIDE_RESULTS];
 	unsigned mCheckTextureOverrideResultCount;
 	DrawContext *mLodDraw = nullptr;
+	struct SkinOutput {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> original, replacement;
+		const LodMesh *mesh = nullptr;
+		uint32_t frame, uv, blend, count;
+		LodIndex primary{};
+	};
+	std::unordered_map<ID3D11Buffer *, SkinOutput> lod_outputs;
+	struct SkinReadback {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+		uint32_t position, blend, count, stride;
+	};
+	SkinReadback lod_readback{};
+	void FinishLodReadback();
+	uint64_t lod_generation = 0;
+	uint32_t lod_output_bytes = 0;
+	uint32_t lod_frame = 0;
+	ID3D11Buffer *lod_target = nullptr;
+	void SkinLod(UINT count);
+	const LodMesh *FindLodSkin(const DrawCallInfo &call);
+	bool BindLodSkin(const LodMesh &mesh);
 	std::array<CheckTextureOverrideCommand *, 3> lod_checks;
 	std::vector<std::pair<CheckTextureOverrideCommand *, UINT>> lod_posts;
 	bool PrepareLodMesh(const LodMesh &mesh);
+	bool PrepareLodBuffers(const LodMesh &mesh, ID3D11Buffer **buffers = nullptr);
 	struct {
 		ID3D11Buffer *streams[3], *index;
 		UINT strides[3], offsets[3], index_offset;
@@ -561,6 +587,7 @@ public:
 		return mLodDraw && &mLodDraw->call_info == call_info ? mLodDraw->lod_plan.get() : nullptr;
 	}
 	bool PrepareLodBlend();
+	void CheckLodSkin(const DrawCallInfo *call);
 	bool RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandListState *state, ResourceCopyTarget &target);
 	const LodMesh *ReplacementMesh(const DrawCallInfo *call) const
 	{

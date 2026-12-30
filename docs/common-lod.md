@@ -10,6 +10,15 @@ The mesh override must check the game's pixel textures before binding the replac
 
 The mapping applies only to the identified writes. Reads, dynamic slots, post commands and explicit material mappings retain their existing behavior. Set `auto_lod = 0` on the index override to disable this behavior for that mesh. In a command capture, compare the slot recorded for `this` with the slot recorded for the later pixel texture write.
 
+## Separate skinning and indexed draws on D3D11 and D3D12
+
+When the game skins vertices before drawing them, the engine can identify a replacement from the input positions and weights. A candidate needs distinct matching pairs for at least 1% of the input vertices, with a minimum of 32 pairs. Each pair uses the first 12 bytes of the position and all 32 bytes of the weights and bone indices. Multiple qualifying meshes prevent selection.
+
+With both inputs in the snapshot cache, the engine can prepare a separate skinned buffer before the first indexed draw of a new LOD. The draw must use the matching output, UV layout and index range in the same frame. The primary range must start at zero. An optional second range must follow it and end at the end of the index buffer. An explicit UV or index override prevents this substitution. Missing snapshots can delay recovery while a nonblocking readback completes.
+
+* D3D11 supports immediate-context point-list draws with one non-rasterized stream output. Inputs must start at offset zero and use immutable storage or default storage with unchanged initial data. Writes and writable bindings invalidate the affected default buffer. A later write to the output cancels the replacement. The indexed draw checks all three vertex streams before the index buffer and runs the UV override before the index commands.
+* D3D12 can use a producer recorded earlier in the same command list. For a producer submitted separately, the consumer records both draws and selects one at submission based on queue ordering and intervening writes. Resetting a list discards its unsubmitted UV observations. If the shader does not read the UV stream, the draw keeps the original output.
+
 ## Shared skin command lists on D3D12
 
 The loader indexes replacement positions, weights, UVs, index bounds and output sizes in each INI namespace. It compares the commands of multiple Blend overrides after expanding supported calls. Inline and separately named lists can share a decision if the resources, binding options, command order, guards, constant variable writes and draw arguments agree. The supported list skips the original, binds weights to vb2 and issues one fixed-size skin draw with replacement positions in vb0 in the `DRAW_TYPE == 1` branch. Different actions, dynamic draw arguments, incomplete files and incompatible palettes prevent recovery.

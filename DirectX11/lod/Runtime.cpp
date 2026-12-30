@@ -74,6 +74,7 @@ void LodProgram::compile_meshes()
 	uint32_t source_bytes = 0;
 	landmarks.clear();
 	indexed_cache.clear();
+	skin_matches.clear();
 	indexed_misses = {};
 	std::unordered_multimap<uint32_t, const LodStream *> owners;
 	for (const auto &[hash, stream] : streams)
@@ -110,6 +111,7 @@ void LodProgram::compile_meshes()
 					return;
 				mesh.uv = stream.section;
 				mesh.uv_stride = stream.resource->override_stride;
+				mesh.vertex_buffers[1] = const_cast<CustomResource *>(stream.resource);
 			} else if (stream.role == SkinRole::BLEND && !skin) {
 				if (weights)
 					return;
@@ -124,9 +126,11 @@ void LodProgram::compile_meshes()
 		}
 		if (!index || !mesh.uv || !weights || weights->override_stride != 32 || (skin && !output))
 			return;
-		if (skin)
+		if (skin) {
 			mesh.weights = skin->section;
-		else {
+			mesh.vertex_buffers[0] = const_cast<CustomResource *>(positions);
+			mesh.vertex_buffers[2] = const_cast<CustomResource *>(weights);
+		} else {
 			unsigned slot = 0;
 			for (auto *section : {mesh.position, mesh.uv, mesh.weights}) {
 				const auto &commands = section->command_list.commands;
@@ -299,10 +303,10 @@ const LodMesh *LodProgram::identify(std::span<const uint8_t> positions, std::spa
 	}
 	while (!active[mesh.bones - 1] || !selected->palette[mesh.bones - 1])
 		--mesh.bones;
+	mesh.vertex_buffers[2] = mesh.corrected.get();
 	if (!skinned) {
 		mesh.binding = weight_binding(*mesh.weights, mesh.corrected.get(), 2);
 		mesh.weights = mesh.binding.get();
-		mesh.vertex_buffers[2] = mesh.corrected.get();
 	}
 	corrected_bytes += bytes;
 	return &cache.emplace(missing, std::move(mesh)).first->second;
@@ -655,6 +659,40 @@ const LodMesh *LodProgram::match_component(const LodObservation &entry, Componen
 	else
 		revoke();
 	return &candidate->replacement;
+}
+
+bool LodMesh::matches_skin_draw(const LodIndex &index, uint32_t bytes, uint32_t uv_hash, uint32_t uv_size,
+	uint32_t uv_step, uint32_t count, uint32_t primary) const
+{
+	if (!index.covers(bytes) || !primary || !uv_hash || uv_step != uv_stride || uint64_t(count) * uv_step != uv_size ||
+	    G->mTextureOverrideMap.contains(uv_hash) || G->mTextureOverrideMap.contains(index.hash))
+		return false;
+	if (!index.first)
+		return index.count == primary && (uint64_t(primary) * index.width == bytes) == parts[1].empty();
+	return !parts[1].empty() && index.first == primary && (uint64_t(primary) + index.count) * index.width == bytes;
+}
+
+std::optional<const LodMesh *> LodProgram::skin_mesh(uint32_t position, uint32_t weights, uint32_t count, uint32_t stride,
+	std::span<const uint8_t> positions, std::span<const uint8_t> blend)
+{
+	const auto key = (uint64_t(position) << 32) | weights;
+	std::lock_guard lock(mutex);
+	if (auto found = skin_matches.find(key); found != skin_matches.end()) {
+		const auto &hit = found->second;
+		return hit.stride == stride && hit.count == count ? hit.mesh : nullptr;
+	}
+	LodGeometry geometry;
+	if (positions.empty()) {
+		geometry = snapshots->skin(position, weights, count, stride);
+		if (!geometry.position || !geometry.blend)
+			return std::nullopt;
+		positions = *geometry.position;
+		blend = *geometry.blend;
+	}
+	const auto *mesh = identify(positions, blend, stride, true);
+	if (skin_matches.size() < 4096)
+		skin_matches.emplace(key, SkinMatch{count, stride, mesh});
+	return mesh;
 }
 
 const LodMesh *LodProgram::indexed_mesh(const LodObservation &entry)

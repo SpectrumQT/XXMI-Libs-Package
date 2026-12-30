@@ -424,6 +424,7 @@ struct ResourceHandleInfo
 {
 	D3D11_RESOURCE_DIMENSION type = D3D11_RESOURCE_DIMENSION_UNKNOWN;
 	unsigned untracked_generation = 0;
+	uint32_t lod_buffer_epoch = 0;
 	uint32_t hash = 0;
 	uint32_t orig_hash = 0;	// Original hash at the time of creation
 	uint32_t data_hash = 0;	// Just the data hash for track_texture_updates

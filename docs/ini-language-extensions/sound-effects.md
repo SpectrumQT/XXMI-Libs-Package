@@ -1,5 +1,8 @@
 # Sound effects
 
+> [!NOTE]
+> **[Fork extension](README.md#fork-extensions)** — `[Sound...]` sections and [playback commands](#commands) require a fork build with sound support.
+
 Declare a local MP3 or WAV file in a named `[Sound...]` section. Sound names follow INI namespaces. File paths resolve relative to the declaring INI, with the main INI directory as a fallback.
 
 ```ini

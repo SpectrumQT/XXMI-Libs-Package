@@ -1,6 +1,9 @@
 # Video Textures
 
-**XXMI DLL** lets a `[Resource]` section play a video file into a texture. An animation is one file and one resource, bound like any texture, instead of a texture section per frame chosen by an `if` chain.
+> [!NOTE]
+> **[Fork extension](../README.md#fork-extensions)** — `type = Video` requires the fork on D3D11, D3D12 and Vulkan. Ordinary file-backed textures use the existing resource syntax.
+
+Use `type = Video` in a `[Resource]` section to play one video file into a texture. Bind the resource like any other texture.
 
 The video is decoded by Media Foundation, on the GPU where it has a decoder for the codec, on a thread of its own and a D3D11 device of its own on the game's adapter. Only the texture of the resource and a few decoded frames are in video memory, and the game's thread copies one frame a frame into the texture. Video textures work in Direct3D 11, Direct3D 12 and Vulkan games.
 

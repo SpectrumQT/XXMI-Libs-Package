@@ -1,5 +1,8 @@
 # Web menus v1 preview
 
+> [!NOTE]
+> **[Fork extension](ini-language-extensions/README.md)** — The [menu declaration and JavaScript bridge](webview2-mod-ui-authoring.md#reference) require a fork build with the v1 preview.
+
 This preview adds optional local HTML and CSS menus to the x64 XXMI importer. The version number identifies the mod declaration and bridge contract. It does not identify a launcher or package release. Web menus are enabled by default. Existing mods keep their current input and rendering paths. There is no automatic conversion of shader menus.
 
 ## Try the sample

@@ -1,8 +1,11 @@
 # SPIR-V Shader Regex
 
-**XXMI DLL** can patch the SPIR-V vertex and pixel shaders of Vulkan games with ShaderRegex groups, as 3DMigoto patches D3D11 assembly.
+> [!NOTE]
+> **[Fork extension](../README.md#fork-extensions)** — `SpirvPattern` targets Vulkan. The upstream `Pattern` syntax targets D3D11.
 
-A ShaderRegex group with at least one `SpirvPattern` subsection is a SPIR-V group. D3D11 and D3D12 never apply it, and the Vulkan path applies nothing else, apart from the D3D11 patches it [converts](#d3d11-patches-of-mods-on-vulkan). Put SPIR-V groups in their own file: a DLL without this feature disables the group with a warning and does nothing else.
+Use a `ShaderRegex` group with a `SpirvPattern` subsection to patch Vulkan vertex and pixel shaders.
+
+D3D11 and D3D12 skip SPIR-V groups. Vulkan applies these groups and supported [D3D11 patch translations](#d3d11-patches-of-mods-on-vulkan). Keep SPIR-V groups in their own file. A DLL without this feature disables the group and logs a warning.
 
 The feature needs `SPIRV-Tools-shared.dll` next to `d3d11.dll`. Without it SPIR-V groups patch nothing.
 

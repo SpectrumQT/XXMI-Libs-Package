@@ -1,19 +1,27 @@
 # Resources
 
-**XXMI DLL** extends 3DMigoto resource handling with additional metadata access and support for working with buffer regions.
-
 ## Topics
+
+### Fork extensions
+
+* [Sampler states](sampler-states.md) — declare `type = SamplerState` and bind a sampler to a slot such as `ps-s0`
+* [Video textures](video-textures.md) — play a file into a texture with `type = Video`
+* [Resource queries](resource-metadata.md#fork-extensions) — read game constants with `Uint` or `Float` and compare RGBA fingerprints with `FingerprintDistance`
+* [Pixel shader resources](../shader-resources/README.md) — query the original game view and select API-specific shader hashes
+* [Direct3D 12 skinning](#direct3d-12-skinning) — check UV metadata and associate position, weight and output overrides
+
+### Upstream XXMI resources
 
 * [Resource Options](resource-options.md) — color space override
 * [Resource Metadata](resource-metadata.md) — resource identity and attributes such as size, stride, offset, region and spatial hashes
 * [Resource Regions](resource-regions.md) — existing buffer regions and explicit regions for `copy` and `ref` operations
 * [Slot Indexing](slot-indexing.md) — dynamic slot indices and slot ranges
-* [Sampler States](sampler-states.md) — sampler state resources bound to `ps-s0` and the other sampler slots
 * [Stream Output](stream-output.md) — binding `so0`–`so3`, the bind flags they need, and what D3D11 does not report back
 * [Buffer Resizing](buffer-resizing.md) — buffer size override options, including vertex count and stride
-* [Video Textures](video-textures.md) — a video file played into a texture resource
 
 ## Direct3D 12 skinning
+
+These UV queries and skin group settings require the fork’s D3D12 backend.
 
 ### UV checks during compute skinning
 

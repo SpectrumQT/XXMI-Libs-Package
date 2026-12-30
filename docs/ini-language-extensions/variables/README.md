@@ -1,6 +1,6 @@
 # Variables
 
-Variables store values that can be assigned and referenced by INI scripts.
+[Upstream XXMI and the fork](../README.md#upstream-xxmi-syntax) support the variable declarations and access rules below.
 
 ## Variable Declaration
 

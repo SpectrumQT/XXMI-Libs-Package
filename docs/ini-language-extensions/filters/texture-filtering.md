@@ -1,6 +1,6 @@
 # Texture Filtering
 
-A filter identifies a texture in a pixel-shader resource slot (`ps-t`) by a [v1 RGBA fingerprint](fingerprints.md) or a dHash. The following examples use dHash.
+The dHash examples below use [upstream XXMI syntax](README.md#compatibility) to select a texture in a pixel-shader resource slot (`ps-t`). The fork also accepts a [v1 RGBA fingerprint](fingerprints.md) and supports [D3D12 and Vulkan](#direct3d-12-and-vulkan).
 
 This is useful when the same texture can appear in different `ps-t` slots, or when its CRC32 hash changes between mip levels or game resource quality tiers.
 
@@ -8,7 +8,7 @@ For the **[Filter]** section syntax and available properties, see the [Filter ov
 
 ## Filter-Based Texture Slot Overriding
 
-Assign a replacement Resource to a filtered pixel-shader texture slots:
+Bind a replacement resource to the matching pixel shader slots.
 
 ```ini
 [CommandListExample]
@@ -176,7 +176,7 @@ Some model importers and mod INI templates perform restoration automatically. Ch
 
 ## Direct3D 12 and Vulkan
 
-`[Filter]` sections, filter references, `@FilterFoo`, `SnapshotInitialTextures` and `RestoreInitialTextures` work in Direct3D 12 and Vulkan games. A filter can match an uploaded, single-sample 2D game texture through its bound shader resource view. The GPU samples the view's format and visible mip range, including BC5 and sRGB BC7.
+The fork extends `[Filter]` sections, filter references, `@FilterFoo`, `SnapshotInitialTextures` and `RestoreInitialTextures` to Direct3D 12 and Vulkan games. A filter can match an uploaded, single-sample 2D game texture through its bound shader resource view. The GPU samples the view's format and visible mip range, including BC5 and sRGB BC7.
 
 The first draw that requests a hash may still show the original texture. The runtime submits the hash calculation with the draw's work and reads the result after GPU completion. Until a value is available, `->HammingDistance` returns the unknown resource-property result (`-1`). Later draws can use the cached result. Each result belongs to the sampled mip, so an upload to another mip can finish while the hash is pending. A recorded request becomes pending when the runtime schedules GPU work. After filters are enabled by a configuration reload, the next tracked upload can initialize an existing texture for hashing.
 

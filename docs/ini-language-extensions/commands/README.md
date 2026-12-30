@@ -1,32 +1,10 @@
 # Commands
 
-## `SnapshotInitialTextures`
+## Fork extensions
 
-[Captures the initial textures](../filters/texture-filtering.md/#capturing-the-initial-texture-snapshot) in the `ps-t` slots declared by the currently bound pixel shader.
+The commands below require this fork. For playback commands such as `play_sound` and `stop_sound`, see [Sound effects](../sound-effects.md#commands).
 
-```ini
-run = SnapshotInitialTextures
-```
-
-A snapshot can be captured only once for a given draw call. Further `SnapshotInitialTextures` calls during that draw call are ignored.
-
-This snapshot is used as the reference state for subsequent [textures filtering operations](../filters/texture-filtering.md).
-
-A snapshot is also captured automatically when the first filter-based slot operation executes without an active snapshot.
-
-## `RestoreInitialTextures`
-
-[Restores the textures](../filters/texture-filtering.md/#restoring-the-initial-texture-snapshot) captured by `SnapshotInitialTextures`.
-
-```ini
-run = RestoreInitialTextures
-```
-
-It also resets per-slot best-match distances, allowing subsequent [textures filtering operations](../filters/texture-filtering.md) to start with a clean state.
-
-It is generally recommended to restore the initial textures after the draw call that uses the replacements.
-
-## `capture_mouse`
+### `capture_mouse`
 
 Use `capture_mouse` in `[Present]` or a command list it runs to reserve a rectangular area for a mod menu. Button, movement and vertical wheel regions are independent. The command does not require a Desktop connection.
 
@@ -40,13 +18,13 @@ endif
 
 The four expressions after the input name give the left edge, top edge, width and height in the normalized client coordinates used by `cursor_x` and `cursor_y`. The origin is the upper left. Both dimensions must be positive. Use `0, 0, 1, 1` for the whole client area. Each execution registers a region for the displayed frame. Run the command only while drawing the menu.
 
-### Buttons and movement
+#### Buttons and movement
 
 `VK_LBUTTON`, `VK_RBUTTON`, `VK_MBUTTON`, `VK_XBUTTON1` and `VK_XBUTTON2` capture individual buttons. The game window does not receive a press that starts inside the region or its release. A press outside stays with the game. Crossing the boundary or closing the menu during a drag does not change who receives the release. Existing `[Key]` bindings continue to read the button.
 
 `MOVE` blocks movement inside the region while the mod can still read cursor coordinates. During a drag, the position of the first press determines whether movement is blocked until the last button is released. To block clicks as well, register the buttons separately.
 
-### Vertical wheel
+#### Vertical wheel
 
 ```ini
 [Constants]
@@ -74,13 +52,13 @@ capture_mouse = WHEEL, $x, $y, $width, $height, $wheel, $panel_id
 
 The ID is local to that command. Use a distinct integer from −16777216 through 16777216 for each panel, independent of its position or drawing order. Use a constant or a variable available at the game frame boundary. Expressions that require the current shader or render target dimensions are rejected. Omitting the ID is distinct from passing zero. An invalid numeric ID registers no region and returns zero. If the same command runs twice with the same ID in one pass, the first call receives the accumulated steps and the second receives zero.
 
-### Input delivery
+#### Input delivery
 
 The DLL filters window messages and foreground raw mouse input. It counts vertical wheel steps from ordinary messages, or from raw input when the mouse is registered with `RIDEV_NOLEGACY`. Horizontal scrolling passes through.
 
 Raw packets cannot be filtered in parts. A captured click or release also blocks movement in the same packet, even outside a `MOVE` region. If the game needs a button or wheel event, it receives the entire packet. Games that recenter the cursor, poll devices directly or read input through another window may still respond.
 
-## `store_async`
+### `store_async`
 
 Reads a buffer using the same variable, resource and 32-bit value index as [`store`](#store).
 
@@ -96,7 +74,37 @@ A CPU cache hit updates the variable immediately. On the native DX11 immediate c
 
 DX12, Vulkan and deferred contexts use the synchronous `store` path and may wait for the GPU. Use this command for sampled state. Short transitions can occur entirely between samples.
 
-## `store`
+## Upstream XXMI commands
+
+Both DLLs support these commands on D3D11. See [texture filtering on D3D12 and Vulkan](../filters/texture-filtering.md#direct3d-12-and-vulkan) for the fork's snapshot behavior on those APIs.
+
+### `SnapshotInitialTextures`
+
+[Captures the initial textures](../filters/texture-filtering.md#capturing-the-initial-texture-snapshot) in the `ps-t` slots declared by the currently bound pixel shader.
+
+```ini
+run = SnapshotInitialTextures
+```
+
+A snapshot can be captured only once for a given draw call. Further `SnapshotInitialTextures` calls during that draw call are ignored.
+
+This snapshot is used as the reference state for subsequent [textures filtering operations](../filters/texture-filtering.md).
+
+A snapshot is also captured automatically when the first filter-based slot operation executes without an active snapshot.
+
+### `RestoreInitialTextures`
+
+[Restores the textures](../filters/texture-filtering.md#restoring-the-initial-texture-snapshot) captured by `SnapshotInitialTextures`.
+
+```ini
+run = RestoreInitialTextures
+```
+
+It also resets per-slot best-match distances, allowing subsequent [textures filtering operations](../filters/texture-filtering.md) to start with a clean state.
+
+It is generally recommended to restore the initial textures after the draw call that uses the replacements.
+
+### `store`
 
 Reads a 32-bit floating-point value from a GPU resource and stores it in an INI runtime variable or a [pool variable](../pools/variables.md).
 
@@ -120,7 +128,7 @@ store = $out, ResourceFoo, 4
 
 The offset is interpreted as a **32-bit value index**, so `4` reads the fifth 32-bit value from the resource.
 
-### GPU Readback
+#### GPU Readback
 
 `store` performs **GPU → CPU readback**. The requested data is copied from the GPU resource into a CPU-readable staging buffer and then read by the CPU.
 
@@ -130,7 +138,7 @@ Readback staging buffers are reused across `store` invocations rather than recre
 
 Despite these optimizations, GPU → CPU readback remains **very expensive**: the CPU has to wait for the GPU to finish everything it was given before the value can be read, which serializes the two and can cut the frame rate by a large factor when done frequently. `store` should therefore only be used when the value is actually needed by the CPU-side INI runtime, there is no other way around it, and the call is guarded so it does not execute on every draw or frame.
 
-### Cached Reads
+#### Cached Reads
 
 Buffer types listed in `cache_resource_data` in the `[Rendering]` section are kept in RAM as the game writes them through `Map` or `UpdateSubresource`. `store` reads such a value straight from that copy, with no staging buffer and no stall:
 

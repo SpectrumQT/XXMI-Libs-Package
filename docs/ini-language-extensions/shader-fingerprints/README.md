@@ -1,5 +1,8 @@
 # Shader fingerprints
 
+> [!NOTE]
+> **[Fork extension](../README.md#fork-extensions)** — The `FingerprintOverride`, `FingerprintRegex` and `FingerprintFix` sections require the fork. See [coverage by shader format](#coverage-and-reload).
+
 A fingerprint selects an original shader by its interface, resource use and instructions.
 It can keep a mod working after an update changes the shader hash. Two unrelated
 passes can share these features. Check similar passes and scenes where the target

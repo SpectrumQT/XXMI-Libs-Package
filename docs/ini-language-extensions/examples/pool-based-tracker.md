@@ -1,4 +1,6 @@
-### Pool-Based Tracker
+# Pool-Based Tracker
+
+**DLL support** — [Upstream XXMI and the fork](README.md#upstream-xxmi-and-the-fork) on D3D11.
 
 Suppose we want to keep the shapekey calculation results for an object from the last two frames while the game processes all objects in a single batch. Assuming shapekeys compute shader hash is `0123456789absdef` and `cs-u0` hash for our object is `12345678`, we can do the following:
 

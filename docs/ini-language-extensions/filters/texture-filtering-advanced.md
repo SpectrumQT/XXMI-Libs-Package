@@ -1,6 +1,6 @@
 # Texture Filtering - Advanced
 
-This page explains how Filter matching compares texture fingerprints and how `match_confidence` controls the allowed difference. It is an advanced companion to the [Texture Filtering](texture-filtering.md) usage guide.
+[Upstream XXMI and this fork](README.md#compatibility) use `match_confidence` to limit dHash differences. See [Texture Filtering](texture-filtering.md) for examples. The fork's [RGBA fingerprints](fingerprints.md) use a separate distance scale.
 
 ## 1. What Is dHash?
 
@@ -12,9 +12,9 @@ The DLL chooses the mip level used to create the fingerprint. By default, it **p
 
 ### Computation and Performance
 
-All three backends use a compute shader to calculate a 64-bit dHash and cache the result. Direct3D 11 reads it back synchronously on the immediate context.
+On Direct3D 11, a compute shader calculates the 64-bit dHash. The immediate context reads it back synchronously and the DLL caches the result.
 
-Direct3D 12 and Vulkan read results asynchronously. The first draw can still show the original texture. Direct3D 12 batches hashes from the same submission into a shared readback buffer. See [texture filtering](texture-filtering.md#direct3d-12-and-vulkan) for mip selection and resource restrictions.
+The fork uses asynchronous readback on Direct3D 12 and Vulkan. The first draw can still show the original texture. Direct3D 12 batches hashes from the same submission into a shared readback buffer. See [texture filtering](texture-filtering.md#direct3d-12-and-vulkan) for mip selection and resource restrictions.
 
 ## 2. What Is Hamming Distance?
 

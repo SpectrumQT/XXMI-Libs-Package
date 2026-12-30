@@ -1,5 +1,8 @@
 # RGBA texture fingerprints
 
+> [!NOTE]
+> **[Fork extension](../README.md#fork-extensions)** — RGBA matching requires the fork on D3D11, D3D12 and Vulkan. For upstream compatibility, use [dHash filtering](texture-filtering.md).
+
 Use a v1 fingerprint when textures with the same layout differ in color, alpha, normal components or packed material channels. A match identifies a sampled view. Two textures can have the same 16 region averages, even at distance zero. Restrict the operation to a known draw or material and use `match_format` when available.
 
 ## Capture and use

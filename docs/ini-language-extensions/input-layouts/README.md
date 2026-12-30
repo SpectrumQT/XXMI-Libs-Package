@@ -1,6 +1,6 @@
 # Input Layouts
 
-**XXMI DLL** provides setters for overriding vertex input-layout elements.
+[Upstream XXMI and the fork](../README.md#upstream-xxmi-syntax) support vertex input layout overrides on D3D11.
 
 An input-layout element is identified by its semantic name and semantic index. Its DXGI format and aligned byte offset can be overridden independently.
 

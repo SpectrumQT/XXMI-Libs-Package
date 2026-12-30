@@ -1,5 +1,8 @@
 # DXIL Shader Regex
 
+> [!NOTE]
+> **[Fork extension](../README.md#fork-extensions)** — `DxilPattern` targets D3D12. The upstream `Pattern` syntax targets D3D11.
+
 `DxilPattern` sections match or rewrite DXC's disassembly of a Direct3D 12 game's shader. They use the same PCRE2 syntax and replacement rules as `Pattern`; legacy `Pattern` sections continue to target Direct3D 11 shaders.
 
 ```ini

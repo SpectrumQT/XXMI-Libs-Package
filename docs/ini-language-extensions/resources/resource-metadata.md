@@ -1,6 +1,6 @@
 # Resource Metadata
 
-Resource metadata can be accessed using two operators:
+Both DLLs support two metadata operators. See [fork extensions](#fork-extensions) for constant buffer reads and RGBA matching.
 
 - `@` returns a numeric identity for the underlying D3D11 resource.
 - `->` retrieves resource attributes such as size and stride.
@@ -38,7 +38,7 @@ Resource attributes can be accessed using the `->` syntax.
 
 ### `BindFlags`
 
-Returns [D3D11_BIND_FLAGs](../expressions/literals.md/#d3d11_bind_flags-enum-literals) of a resource.
+Returns [D3D11_BIND_FLAGs](../expressions/literals.md#d3d11_bind_flags-enum-literals) of a resource.
 
 ```ini
 $bind_flags = ResourceFoo->BindFlags
@@ -78,7 +78,7 @@ $stride = ResourceFoo->Stride
 
 ### `Format`
 
-Returns [DXGI_FORMAT](../expressions/literals.md/#dxgi_format-enum-literals) of resource (integer enum value).
+Returns [DXGI_FORMAT](../expressions/literals.md#dxgi_format-enum-literals) of resource (integer enum value).
 
 ```ini
 $format = ResourceFoo->Format
@@ -150,7 +150,7 @@ Returns a hash of the buffer contents in the specified region.
 $object_id = vs-cb1->HashRegion(0, 64) ; Hash of the first 64 bytes visible to the shader.
 ```
 
-The value is a CRC32C of the data encoded as a 30-bit float, so it fits an INI variable and can be compared or used as a [FIFO pool](../pools/indexing.md/#fifo-indexing) key. It is derived from the data itself, unlike the [resource identity](#resource-identity), so equal data in different buffers produces the same hash.
+The value is a CRC32C of the data encoded as a 30-bit float, so it fits an INI variable and can be compared or used as a [FIFO pool](../pools/indexing.md#fifo-indexing) key. It is derived from the data itself, unlike the [resource identity](#resource-identity-), so equal data in different buffers produces the same hash.
 
 Hashing requires a CPU-side copy of the buffer contents, so the buffer type has to be listed in `cache_resource_data` in the `[Rendering]` section. Hashing a buffer of a type that is not cached returns an [error value](#error-values).
 
@@ -178,35 +178,15 @@ Returns a **spatial hash** of a world position stored in the buffer: the positio
 $hash = vs-cb1->SpatialHash(12, 13, 14, 0.5) ; Position at floats 12-14 of the visible region, 0.5 unit cells.
 ```
 
-Positions within the same cell produce the same hash, and positions in neighboring cells produce hashes that a [spatial pool](../pools/indexing.md/#spatial-indexing) can resolve to the same element. The grid wraps around along each axis, so positions `4096` cells apart on X or Z (`256` on Y) collide.
+Positions within the same cell produce the same hash, and positions in neighboring cells produce hashes that a [spatial pool](../pools/indexing.md#spatial-indexing) can resolve to the same element. The grid wraps around along each axis, so positions `4096` cells apart on X or Z (`256` on Y) collide.
 
-Direct3D 12 game constant buffers use the live CPU reads described below. Other resources follow the caching rules for [`HashRegion`](#hashregionbyte_offset-byte_size).
+On D3D12, the fork reads game constant buffers using the [live CPU access rules](#fork-extensions). Other resources follow the caching rules for [`HashRegion`](#hashregionbyte_offset-byte_size).
 
 > **Experimental:** `->SpatialHash(...)` is experimental and its behavior may change. **Only CB regions** are really tested.
 
-### `Uint($byte_offset)` and `Float($byte_offset)`
-
-Return the 32-bit value at `$byte_offset` of a constant buffer the game bound, read as an unsigned integer or as a float.
-
-```ini
-$vertex_offset = cs-cb0->Uint(65 * 16 + 4) ; cb0[65].y
-$scale = vs-cb1->Float(12)                 ; cb1[0].w
-```
-
-* Direct3D 12 reads upload memory and initialized root constants. Each 32-bit word touched by the read must have been set for the current root signature. A skinning dispatch exposed as a vertex draw also exposes its compute constants through the corresponding vertex slots.
-* Vulkan reads a mapped uniform buffer at the bound offset, including the dynamic offset. Buffers created with GPU write capabilities such as storage or transfer destination usage are excluded from these queries.
-* Both backends read on the CPU while recording the call. Writes made later are invisible to the query. There is no GPU wait.
-* Only constant buffer slots (`<stage>-cb0` to `<stage>-cb13`) of the current draw or dispatch are supported, and only while the slot still holds the game's buffer.
-* `$byte_offset` is relative to the start of the buffer view and must lie within the buffer size the shader declares.
-* `Uint` values above `16777216` are rounded to the nearest float.
-
-Assigning `null` to a constant buffer override removes it and exposes the game's binding again. Assigning `null` directly to a game slot leaves it unbound.
-
-Both queries return `-1` on Direct3D 11, for an unbound slot or a mod buffer, or when the requested bytes are unavailable. A `Float` read can also return `-1` as data, so check readability with `Uint` when that matters. For compatibility with DLLs that skip lines containing unknown attributes, assign the result to a variable initialized to `-1` before testing it.
-
 ### `HammingDistance(FilterReferenceTexture)`
 
-Returns the [Hamming distance](../filters/texture-filtering-advanced.md/#2-what-is-hamming-distance) between the dHash of the target texture and `match_dhash` of [FilterTexture](../filters/README.md).
+Returns the [Hamming distance](../filters/texture-filtering-advanced.md#2-what-is-hamming-distance) between the dHash of the target texture and `match_dhash` of [FilterTexture](../filters/README.md).
 
 ```ini
 $hamming_distance = ps-t[$slot_id]->HammingDistance(FilterReferenceTexture)
@@ -218,16 +198,6 @@ match_dhash = 56577a2d6a2759a8
 - `0` means an exact dHash match.
 - Larger values indicate greater differences.
 - `64` represents the maximum possible Hamming distance.
-
-### `FingerprintDistance(FilterReferenceTexture)`
-
-Returns the sum of absolute differences between the target texture and a [v1 RGBA reference](../filters/fingerprints.md). Results range from `0` to `16320`. A query returns `-1` for an unavailable fingerprint or incompatible filter. A missing resource retains the ordinary resource-property error code. Check for a nonnegative value before testing a limit.
-
-```ini
-$distance = ps-t0->FingerprintDistance(FilterDiffuse)
-```
-
-The expression measures one view. It does not rank other slots or apply the filter threshold. Both distance expressions may trigger GPU work on a cache miss.
 
 ### Performance
 
@@ -255,3 +225,37 @@ Attribute getters return the following values when data retrieval fails:
 | `-2.0f` | `RESOURCE_NOT_FOUND` — no buffer was found for the target |
 | `-3.0f` | `NOT_A_BUFFER` — the target is not a D3D11 buffer         |
 | `-4.0f` | `NOT_A_TEXTURE` — the target is not a texture resource    |
+
+## Fork extensions
+
+These additional `->` attributes require XXMI-Libs-Package-Forked.
+
+### `Uint($byte_offset)` and `Float($byte_offset)`
+
+Return the 32-bit value at `$byte_offset` of a constant buffer the game bound, read as an unsigned integer or as a float.
+
+```ini
+$vertex_offset = cs-cb0->Uint(65 * 16 + 4) ; cb0[65].y
+$scale = vs-cb1->Float(12)                 ; cb1[0].w
+```
+
+* Direct3D 12 reads upload memory and initialized root constants. Each 32-bit word touched by the read must have been set for the current root signature. A skinning dispatch exposed as a vertex draw also exposes its compute constants through the corresponding vertex slots.
+* Vulkan reads a mapped uniform buffer at the bound offset, including the dynamic offset. Buffers created with GPU write capabilities such as storage or transfer destination usage are excluded from these queries.
+* Both backends read on the CPU while recording the call. Writes made later are invisible to the query. There is no GPU wait.
+* Only constant buffer slots (`<stage>-cb0` to `<stage>-cb13`) of the current draw or dispatch are supported, and only while the slot still holds the game's buffer.
+* `$byte_offset` is relative to the start of the buffer view and must lie within the buffer size the shader declares.
+* `Uint` values above `16777216` are rounded to the nearest float.
+
+Assigning `null` to a constant buffer override removes it and exposes the game's binding again. Assigning `null` directly to a game slot leaves it unbound.
+
+Both queries return `-1` on Direct3D 11, for an unbound slot or a mod buffer, or when the requested bytes are unavailable. A `Float` read can also return `-1` as data, so check readability with `Uint` when that matters. For compatibility with DLLs that skip lines containing unknown attributes, assign the result to a variable initialized to `-1` before testing it.
+
+### `FingerprintDistance(FilterReferenceTexture)`
+
+Returns the sum of absolute differences between the target texture and a [v1 RGBA reference](../filters/fingerprints.md). Results range from `0` to `16320`. A query returns `-1` for an unavailable fingerprint or incompatible filter. A missing resource retains the ordinary resource-property error code. Check for a nonnegative value before testing a limit.
+
+```ini
+$distance = ps-t0->FingerprintDistance(FilterDiffuse)
+```
+
+The expression measures one view. It does not rank other slots or apply the filter threshold. Both `FingerprintDistance` and the upstream `HammingDistance` query may trigger GPU work on a cache miss.

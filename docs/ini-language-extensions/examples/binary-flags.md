@@ -1,5 +1,7 @@
 # Binary Flags
 
+**DLL support** — [Upstream XXMI and the fork](README.md#upstream-xxmi-and-the-fork) on D3D11.
+
 This example uses a single INI variable to store and manipulate up to 24 independent binary flags using [bitwise and bitshift operators](../expressions/operators.md).
 
 ```ini

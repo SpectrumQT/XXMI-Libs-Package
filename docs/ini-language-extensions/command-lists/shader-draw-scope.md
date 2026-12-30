@@ -1,5 +1,7 @@
 # Shader callbacks and draw scope
 
+The example uses upstream XXMI syntax. The [fork](../README.md#extended-support-for-existing-mods) also supports this draw pattern on D3D12.
+
 A `[ShaderOverride]` command list runs at the corresponding stage of the
 intercepted application draw. It is not a callback for every draw submitted
 by other command lists, and is not a persistent shader-bytecode replacement.

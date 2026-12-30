@@ -1,5 +1,8 @@
 # Desktop channel protocol, version 1
 
+> [!NOTE]
+> **[Fork extension](../README.md#nahida-desktop-integration)** — The desktop channel requires XXMI-Libs-Package-Forked. Upstream XXMI does not provide this protocol.
+
 The channel connects Nahida Desktop to the forked 3DMigoto DLL running inside a
 game. The DLL is the server and the desktop is its only client. This repository
 keeps the v1 codec test vectors in `testdata/desktop-channel/v1`.

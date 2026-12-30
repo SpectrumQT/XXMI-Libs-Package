@@ -1,5 +1,8 @@
 # DX11 shader compatibility on D3D12 and Vulkan
 
+> [!NOTE]
+> **[Fork extension](ini-language-extensions/README.md)** — The fork translates supported DX11 shader patches for D3D12 and Vulkan. The original DX11 INI syntax remains usable with upstream XXMI on D3D11.
+
 Keep the DX11 version of a mod and its dependencies. The DLL reads the
 original INIs and runs their command lists. See the [upgrade instructions](INSTALLATION.md#dx11-mods-on-dx12-and-vulkan)
 before switching from a NativeMaterials installation. A missing provider
@@ -244,5 +247,5 @@ that the runtime DLL and compiler libraries come from the same release.
 Use info logging and the backend's shader hash dump for a short reproduction.
 Retain the provider version, failing effect, before and after images and
 the matching shader reports. A matched group alone cannot establish
-visual equivalence. See the [shader inventory](../tools/harness/shader-scope/README.md#shader-replacement-inventory)
+visual equivalence. See the [shader inventory](../tools/harness/shader-scope/README.md#shader-rule-inventory)
 for correlating reports with INIs.

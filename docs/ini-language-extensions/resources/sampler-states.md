@@ -1,8 +1,13 @@
 # Sampler States
 
-**XXMI DLL** lets a `[Resource]` section declare a sampler state, and binds it to the sampler slots (`s0`–`s15`) of any shader stage with `<stage>-s<slot>` lines. Custom shaders can then call `Sample()`, `SampleLevel()` and the like with the filtering and addressing they need.
+Declare a sampler state in a `[Resource]` section and bind it to a shader stage with `<stage>-s<slot>`. Custom shaders can use `Sample()` and `SampleLevel()` with the selected filtering and addressing modes.
 
-Sampler bindings work in Direct3D 11 games and, for additional sampler registers, in Direct3D 12 games. Vulkan and Direct3D 12 restrictions are described under [Direct3D 12 and Vulkan](#direct3d-12-and-vulkan).
+| Binding | Upstream XXMI | This fork |
+| --- | --- | --- |
+| [Legacy `sampler` key](#legacy-sampler) | Supported | Supported |
+| `type = SamplerState` with `<stage>-s<slot>` | Unavailable | D3D11 slots `s0`–`s15` and [additional D3D12 graphics registers](#direct3d-12-and-vulkan) |
+
+Vulkan ignores the new slot bindings.
 
 ## Declaration
 
@@ -87,7 +92,7 @@ In Vulkan games, `<stage>-s<slot>` lines are parsed but ignored. The legacy `sam
 
 ## Detecting Support
 
-[`DLL_SAMPLER_SLOTS`](../parameters/README.md#dll_sampler_slots) is `1` when the DLL binds sampler states for the running game, and `0` in Direct3D 12 and Vulkan games.
+[`DLL_SAMPLER_SLOTS`](../parameters/README.md#dll_sampler_slots) reports full slot support on D3D11 (`1`). It returns `0` on D3D12 and Vulkan, including when a D3D12 shader can use an additional register.
 
 DLLs without this feature do not know the identifier, so an expression that names it cannot be parsed: the line is dropped with an `Unrecognised entry` warning when the ini is loaded. Using it directly in an `if` would leave that block's `else` / `endif` without their `if`, so copy it into a variable instead, from a line that can be lost safely, and choose between two custom shaders with that:
 

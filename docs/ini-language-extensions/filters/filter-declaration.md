@@ -11,19 +11,19 @@ match_confidence = 0.75
 
 ## Filter Options
 
-| Option | Default | Description |
-| ------ | -------- | ----------- |
-| `match_fingerprint` | — | [Versioned RGBA reference](fingerprints.md) with 128 hexadecimal digits after `v1:`. |
-| `match_distance` | 64 or 0 | Inclusive integer limit for v1. Low-contrast references default to exact matching. |
-| `match_dhash` | — | Reference texture dHash. |
-| `match_format` | — | Restricts matching to slots whose texture SRV format matches the specified `DXGI_FORMAT`. |
-| `match_confidence` | `0.75` | Minimum required dHash similarity, from `0.0` to `1.0`. |
+| Option | DLL support | Default | Purpose |
+| --- | --- | --- | --- |
+| `match_dhash` | Both | — | Reference dHash. |
+| `match_confidence` | Both | `0.75` | Minimum dHash similarity from `0.0` to `1.0`. |
+| `match_format` | Both | — | Restrict candidates by the SRV's `DXGI_FORMAT`. |
+| `match_fingerprint` | Fork only | — | [Versioned RGBA reference](fingerprints.md) with 128 hexadecimal digits after `v1:`. |
+| `match_distance` | Fork only | 64 or 0 | Inclusive integer limit for v1. Low-contrast references default to exact matching. |
 
-Choose one reference per filter. `match_distance` requires `match_fingerprint`. Combining either v1 key with `match_dhash` or `match_confidence` disables matching for that section. `match_format` applies to both algorithms.
+[Both DLLs](README.md#compatibility) accept the dHash example above. In the fork, choose one reference per filter. `match_distance` requires `match_fingerprint`. Combining either v1 key with `match_dhash` or `match_confidence` disables matching for that section. `match_format` applies to both algorithms.
 
 ## Difference Hash (DHash)
 
-Specifies the 64-bit [dHash](texture-filtering-advanced.md/#1-what-is-dhash) used as the reference for texture matching.
+Specifies the 64-bit [dHash](texture-filtering-advanced.md#1-what-is-dhash) used as the reference for texture matching.
 
 The value can be obtained from the original texture's entry in the dumped `log.txt`.
 
@@ -33,7 +33,7 @@ Use `match_dhash`:
 match_dhash = 1363895a02495a04
 ```
 
-A smaller [Hamming distance](texture-filtering-advanced.md/#2-what-is-hamming-distance) between the reference dHash and a candidate texture indicates a closer match.
+A smaller [Hamming distance](texture-filtering-advanced.md#2-what-is-hamming-distance) between the reference dHash and a candidate texture indicates a closer match.
 
 ## DXGI Format
 

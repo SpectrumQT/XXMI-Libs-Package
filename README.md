@@ -27,12 +27,15 @@ The [v1 preview](docs/webview2-mod-ui-preview-v1.md) uses WebView2 and DirectCom
 * **D3D12/Vulkan memory & diagnostics**: Optional idle mod VRAM eviction (`dx12_evict_idle`), deferred and GPU-accelerated upload hashing (`dx12_defer_upload_hash`), hash dumps (`dx12_dump_hashes`, `vk_dump_hashes`), and DRED/stall minidump reporting (`dx12_dred`, `dx12_stall_dump_seconds`).
 
 ### Extended INI Language
-See [Extended INI Language](docs/ini-language-extensions/README.md) for the complete reference. Notable additions in this fork include:
-* [DX11 shader compatibility](docs/unified-shader.md) translates supported sample replacements, masks and color operations for DXIL and SPIR-V.
-* [Explicit materials](docs/ini-language-extensions/materials/README.md) support draw-scoped texture binding, emission, cutout and color adjustment.
-* **Video textures (`type = Video`)**: Hardware-accelerated Media Foundation video playback directly into a `Texture2D` across D3D11, D3D12, and Vulkan ([Video Textures](docs/ini-language-extensions/resources/video-textures.md)).
-* **Sampler states (`type = SamplerState`)**: Declare custom sampler states as INI resources and bind them to `<stage>-s<slot>` ([Sampler States](docs/ini-language-extensions/resources/sampler-states.md)).
-* **Shader draw scope & shader resources**: Fine-grained control over shader draw callbacks and custom shader bindings ([Shader Draw Scope](docs/ini-language-extensions/command-lists/shader-draw-scope.md)).
+
+The [INI reference](docs/ini-language-extensions/README.md) separates fork extensions from upstream syntax. [Examples by DLL requirement](docs/ini-language-extensions/examples/README.md) identify which scripts also work with upstream XXMI.
+
+* [Mouse capture](docs/ini-language-extensions/commands/README.md#capture_mouse) reserves buttons, movement and wheel input for a mod menu.
+* [Asynchronous readback](docs/ini-language-extensions/commands/README.md#store_async) lets scripts collect completed GPU reads on the D3D11 immediate context.
+* [Explicit materials](docs/ini-language-extensions/materials/README.md) control textures, emission, cutout and color per draw. [DX11 shader compatibility](docs/unified-shader.md) translates supported existing patches for D3D12 and Vulkan.
+* [Texture fingerprints](docs/ini-language-extensions/filters/fingerprints.md) compare RGBA values. [Shader fingerprints](docs/ini-language-extensions/shader-fingerprints/README.md) select shaders across updates.
+* [Video textures](docs/ini-language-extensions/resources/video-textures.md) and [sound effects](docs/ini-language-extensions/sound-effects.md) play local media from a mod.
+* [Sampler states](docs/ini-language-extensions/resources/sampler-states.md) configure sampler slots on D3D11 and additional graphics sampler registers on D3D12.
 
 ### Performance & Runtime Improvements
 * **SafetyHook function hooks**: Graphics, cursor and window hooks use SafetyHook. The runtime handles shared hook targets and keeps forwarded exports available while their hooks are installed. Hook diagnostics use `d3d11_log.txt`.
@@ -45,7 +48,8 @@ See [Extended INI Language](docs/ini-language-extensions/README.md) for the comp
 
 ## Inherited from Upstream XXMI / 3DMigoto
 
-This fork retains the core changes introduced by [XXMI-Libs-Package](https://github.com/SpectrumQT/XXMI-Libs-Package) on top of 3DMigoto:
+The [upstream INI reference](docs/ini-language-extensions/README.md#upstream-xxmi-syntax) covers shared features including pools, dHash texture filters, proxy command lists and dynamic slot indexing. This fork also retains the following upstream changes to 3DMigoto.
+
 * Stripped stereoscopic (3D) features and legacy solution projects.
 * UTF-8 support for file paths and namespaces.
 * Configurable buffer resizing ("vertex limit raise") and GPU-to-INI transfer via `store` (backward-compatible with GIMI).
@@ -103,7 +107,9 @@ Regression tests, synthetic D3D11/D3D12/Vulkan harnesses, CPU benchmarks, and de
 | Document | Description |
 | --- | --- |
 | [Installation](docs/INSTALLATION.md) | Manual installation with XXMI Launcher, updates, troubleshooting, and rollback |
-| [Extended INI Language](docs/ini-language-extensions/README.md) | Commands, expressions, filters, pools, video textures, sampler states, and DXIL/SPIR-V `ShaderRegex` |
+| [Extended INI Language](docs/ini-language-extensions/README.md) | Fork extensions, API-specific behavior and shared XXMI syntax |
+| [Hunting and Frame Analysis](docs/frame-analysis.md) | Capture and inspect D3D12 and Vulkan draws |
+| [DirectX 12 Ray Tracing](docs/dx12-ray-tracing.md) | Supported WWMI and ZZMI draws and reflections |
 | [Runtime Dependencies](docs/runtime-dependencies.md) | Sidecar DLL manifest schema, launcher installation rules, and release asset packaging |
 | [Desktop Channel Protocol](docs/desktop-channel.md) | Named-pipe IPC protocol v1 for Nahida Desktop (INI variables and D3D11 overlay) |
 | [Test Harnesses](tools/harness/README.md) | Standalone D3D11, D3D12, Vulkan, video, sampler, cache, and CPU regression harnesses |

@@ -1,5 +1,8 @@
 # Explicit materials
 
+> [!NOTE]
+> **[Fork extension](../README.md#fork-extensions)** — Explicit material commands work on D3D11, D3D12 and Vulkan. For existing DX11 patches, see [automatic translation](../../unified-shader.md).
+
 A material binds named textures for one draw and its explicit replacement draws.
 It can adjust masked texture colors before lighting, discard masked pixels,
 combine emission with a color target and write a separate bloom output.

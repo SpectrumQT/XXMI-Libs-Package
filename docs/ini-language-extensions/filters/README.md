@@ -1,8 +1,16 @@
 # Filters
 
-The **XXMI DLL** provides the `Filter` section for defining reusable criteria that identify existing resources.
+A `[Filter...]` section selects textures from the current pixel shader's resource slots. A [resource](../resources/README.md) supplies the replacement.
 
-A filter selects textures from the current pixel shader's resource slots. Use a [v1 RGBA fingerprint](fingerprints.md) to compare absolute channel values and spatial layout, or a [dHash](texture-filtering-advanced.md) for existing difference-hash references. A [Resource section](../resources/README.md) supplies the replacement.
+## Compatibility
+
+| Feature | [Upstream XXMI](../README.md#upstream-xxmi-syntax) | This fork |
+| --- | --- | --- |
+| [dHash matching](texture-filtering.md) with `match_dhash` and `match_confidence` | D3D11 | D3D11, D3D12, Vulkan |
+| [RGBA matching](fingerprints.md) with `match_fingerprint` and `match_distance` | Unavailable | D3D11, D3D12, Vulkan |
+| [Format restriction](filter-declaration.md#dxgi-format) with `match_format` | dHash | dHash and RGBA |
+
+Use dHash for a mod that must also run on upstream XXMI. Use an RGBA fingerprint when a difference in channel values matters even if the textures have similar patterns. The fork resolves [D3D12 and Vulkan requests](texture-filtering.md#direct3d-12-and-vulkan) asynchronously, so the first draw can still use the original texture.
 
 ## Topics
 

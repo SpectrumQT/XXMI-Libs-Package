@@ -1,5 +1,8 @@
 # Authoring an XXMI web menu
 
+> [!NOTE]
+> **[Fork extension](ini-language-extensions/README.md)** — Web menus require a fork build with the v1 preview and the x64 WebView2 Runtime. Existing INI variables and command lists can also be used without a web menu.
+
 **Version 1 · preview.** Start with the [Wardrobe sample](../testdata/webui/Wardrobe) and the [runtime requirements and game matrix](webview2-mod-ui-preview-v1.md). The [integration design](webview2-mod-ui-plan.md) describes the execution order and security boundaries.
 
 ## Build a settings panel

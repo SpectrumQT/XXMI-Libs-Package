@@ -1,5 +1,8 @@
 # Hunting and frame analysis on D3D12 and Vulkan
 
+> [!NOTE]
+> **[Fork extension](ini-language-extensions/README.md)** — Upstream XXMI provides hunting and frame analysis on D3D11. The fork extends these bindings to D3D12 and Vulkan. [Desktop-controlled captures](#desktop-controlled-captures) use the optional desktop channel.
+
 Use the existing `[Hunting]` bindings. Enable hunting before starting the game so resources created at startup can participate in capture. On Vulkan this also lets the wrapper request transfer source usage on eligible buffers and images.
 
 ```ini

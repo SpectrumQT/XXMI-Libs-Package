@@ -1,5 +1,8 @@
 # DirectX 12 ray tracing in WWMI and ZZMI
 
+> [!NOTE]
+> **[Fork extension](ini-language-extensions/README.md)** — The D3D12 ray tracing settings below require the fork. Existing D3D11 mesh overrides can also be used with upstream XXMI.
+
 WWMI can apply mods to supported skinned character draws. ZZMI can use
 modded geometry and materials in supported reflections. Check the main
 view and the reflection separately when reporting a problem.

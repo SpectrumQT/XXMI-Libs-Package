@@ -1,4 +1,6 @@
-### Per-Object State
+# Per-Object State
+
+**DLL support** — [Upstream XXMI and the fork](README.md#upstream-xxmi-and-the-fork) on D3D11.
 
 Suppose a game draws many instances of the same mesh, and we want to keep the previous frame's transform of every instance to compute motion vectors, without knowing in advance how many instances there are.
 
@@ -39,7 +41,7 @@ $PoolObjects[*] = null ; Mark every element as unseen (-1).
 
 How the pool options work together:
 
-* `pool_index_type = fifo` maps each `$object_id` to its own element. Once all 32 elements are taken, a new instance evicts the oldest one.
+* `pool_index_type = fifo` maps each `$object_id` to its own element. With the timeout below, [slot replacement](../pools/indexing.md#assignment) differs between DLLs. Upstream advances to the next slot in rotation. The fork uses a free slot first and replaces the least recently updated entry when all 32 slots are taken.
 * `pool_variable_default_value = -1` makes `$PoolObjects[$object_id]` return `-1` for an instance that is not tracked, so the `if` falls through and the instance is simply recorded.
 * `pool_element_type_switch_reset = 0` allows `PoolObjects[$object_id]` and `$PoolObjects[$object_id]` to be assigned independently. With the default `1`, the `$PoolObjects[...]` assignment would set the resource that was just copied to `null`.
 * `pool_expiration_timeout_frames = 1` expires elements that were not assigned for more than one frame. An instance that stops being drawn is forgotten: its key no longer resolves, its resource is set to `null` and its variable back to `-1`, so a stale transform is never paired with a new instance that happens to reuse the same key.

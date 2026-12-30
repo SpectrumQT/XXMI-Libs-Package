@@ -1,10 +1,10 @@
 # Custom Textures Filtering
 
-The implementation below is unoptimized equivalent of built-in **XXMI DLL** dHash-based textures replacement strategy, described by [Textures Filtering](../filters/texture-filtering.md) page.
+**DLL support** — [Upstream XXMI and the fork](README.md#upstream-xxmi-and-the-fork) on D3D11. [RGBA matching](../filters/fingerprints.md) requires the fork.
 
-It uses a lot of the recently added XXMI DLL INI syntax, so should form a decent example.
+This example implements [dHash texture filtering](../filters/texture-filtering.md) in INI. It shows how slot iteration, pools and Hamming distance work together. Supply the replacement file in `[ResourceTexture]` with `filename`. Set `match_dhash` and `match_format` in `[FilterTexture]` for the original texture.
 
-> Fun fact: Actually it's the final form of related research and originally was planned to be bundled in model importer's core as INI API, but after some discussions and functionality formalization it was deemed sensible to be hardcoded to C++.
+Set `$use_dll_strategy` to `0` to run the INI implementation or `1` to use the built-in filter.
 
 ```ini
 ; ------------------------------------------------------------------------------
@@ -15,7 +15,7 @@ It uses a lot of the recently added XXMI DLL INI syntax, so should form a decent
 global $slot_id = 0
 global $last_slot_id = 0
 
-[CommandListCallback_OnTexture]
+[CommandListCallback_OnTextureSlot]
 
 [CommandListIterateTextureSlots]
 $slot_id = ps->srv_first_slot
@@ -26,7 +26,7 @@ endif
 
 [CommandList_IterateTextureSlotsRecursive_Internal]
 if ps->srv_type($slot_id) > 0
-    run = CommandListCallback_OnTexture
+    run = CommandListCallback_OnTextureSlot
 endif
 $slot_id = $slot_id + 1
 if $slot_id <= $last_slot_id
@@ -102,9 +102,9 @@ global $use_dll_strategy = 1
 
 ; Overrides best matching texture with ResourceTexture across all ps-t slots declared by the current pixel shader.
 ;
-; Matching is based on Hamming distance between dhash of texture in ps-t slot and `original_dhash` of ResourceTexture.
+; Compare each original texture against match_dhash in FilterTexture.
 ; Hamming distance can be read as "visual similarity", where Hamming distance of 0 is 100% similarity, and 64 is 0%.
-; Default matching threshold is Hamming distance of 16 (75% similarity), and can be adjusted via $hamming_distance.
+; The default match_confidence of 0.75 permits a Hamming distance of 16.
 [CommandListOverrideBestMatchingTexture]
 if $use_dll_strategy
     ps-t[FilterTexture] = ref ResourceTexture
@@ -117,7 +117,7 @@ else
     ; The threshold is inclusive: a distance equal to this value is accepted.
     local $hamming_threshold = 64 - 64 * FilterTexture->Confidence
 
-    ; PASS 1. Calculate Hamming distances between `original_dhash` of ResourceTexture and texture in each ps-t slot.
+    ; Calculate distances before replacing any textures.
     ; The smallest Hamming distance will be stored in $best_hamming_distance.
     $best_hamming_distance = 65
     CommandListCallback_OnTextureSlot = ref CommandListCalculateHammingDistance
@@ -131,7 +131,7 @@ else
 endif
 
 
-; Calculate the Hamming distance between the original texture in the current slot and ResourceTexture.
+; Compare the original texture in the current slot with FilterTexture.
 ;
 ; Only textures with a matching format are compared.
 ; A negative distance indicates that the comparison failed or produced an invalid result.

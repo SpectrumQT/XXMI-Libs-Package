@@ -1,5 +1,8 @@
 # Pixel shader resources
 
+> [!NOTE]
+> **[Fork extension](../README.md#fork-extensions)** — The fork extends existing D3D11 slot checks to D3D12 and Vulkan and adds [API-specific hashes](#api-specific-shader-hashes) and [original view queries](#original-dx12-and-vulkan-texture-formats).
+
 ## Legacy material slots on Direct3D 12 and Vulkan
 
 For Vulkan pixel shaders, `ps->cb_size(n)` uses the highest accessed 16-byte vector
@@ -62,6 +65,3 @@ It returns `-1` outside a DX12 or Vulkan game draw, for stages other than `ps`, 
 the original slot is missing, out of range, or has no known texture format.
 It does not change bindings. Existing `->format` queries continue to describe
 the resource currently bound by the game or a mod.
-
-This query requires a DLL containing this extension; INI files using it must be
-distributed with a compatible DLL.

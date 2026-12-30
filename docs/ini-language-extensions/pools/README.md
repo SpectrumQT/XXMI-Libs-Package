@@ -1,6 +1,6 @@
 # Pools
 
-Pools provide indexed storage for INI scripting entities.
+[Upstream XXMI and the fork](../README.md#upstream-xxmi-syntax) support indexed storage for variables and resources. [FIFO slot replacement](indexing.md#assignment) differs when expiration is enabled.
 
 A pool manages a fixed number of elements that can be accessed using different indexing strategies. Every element can store a resource, an INI variable, or both.
 

@@ -6,7 +6,7 @@ Pool indexing strategy controls how pool elements are accessed and assigned.
 | ----------------- | -------------------- | --------------------------------------------------------------- |
 | `ring`            | Element index        | Wraps around the pool size, evaluated at runtime                |
 | `static`          | Element index        | Wraps around the pool size, resolved at parse time              |
-| `fifo`            | Key (UID)            | Same key returns the same element, oldest is evicted when full  |
+| `fifo`            | Key (UID)            | Same key keeps its slot until [replacement](#assignment) or expiration|
 | `spatial`         | Key (spatial hash)   | Nearest element within `pool_spatial_radius`, FIFO when missing |
 
 The same strategy is used for both [resources](resources.md) and [variables](variables.md) of a pool.
@@ -61,7 +61,7 @@ PoolFooStatic[$i]  ; Syntax error
 
 Since the element is known when the line is parsed, it is accessed directly with no per-run index evaluation. Use a static pool when the indices are fixed and the pool is accessed in hot command lists.
 
-> [Full range operations](variables.md/#full-range-operations) and [pool ranges](../resources/slot-indexing.md/#pool-ranges) accept expressions on static pools, since they do not resolve a single element.
+> [Full range operations](variables.md#full-range-operations) and [pool ranges](../resources/slot-indexing.md#pool-ranges) accept expressions on static pools, since they do not resolve a single element.
 
 ## FIFO indexing
 
@@ -84,17 +84,18 @@ When new UID is accessed:
 1. If UID is found, returns previously assigned element.
 2. If UID is not found, returns default element value (for resource, it's resource template, for variable, it's `pool_variable_default_value`).
 
-A read of an unknown UID does not allocate an element unless `pool_allocate_slot_on_missing = 1` is set. See [Lookup Misses](declaration.md/#lookup-misses) for details.
+A read of an unknown UID does not allocate an element unless `pool_allocate_slot_on_missing = 1` is set. See [Lookup Misses](declaration.md#lookup-misses) for details.
 
 ### Assignment
 
-When assignment happens for UID:
+An existing UID keeps its slot. Without [expiration](declaration.md#element-expiration), both DLLs replace the oldest assignment when the pool is full. Updating an existing UID does not change its position in that order.
 
-1. If UID already exists, assignment re-uses previously assigned element slot.
-2. If UID is new, assignment uses a non-assigned element slot. Slots freed by [expiration](declaration.md/#element-expiration) count as non-assigned.
-3. When every slot is assigned, one UID is evicted and insertion writes the emptied element slot:
-   * Without expiration, the UID that was assigned to its slot first is evicted. Updating an existing UID does not change this order, so a UID that is still updated every frame can be evicted.
-   * With expiration, the UID that was updated least recently is evicted.
+With expiration enabled, the same INI can retain different UIDs in the two DLLs.
+
+| New UID | [Upstream XXMI](../README.md#upstream-xxmi-syntax) | This fork |
+| --- | --- | --- |
+| An unused or expired slot exists | Takes the next slot in rotation, even if it is still assigned | Uses an unassigned slot first |
+| Every slot is assigned | Replaces the next slot in rotation | Replaces the least recently updated slot |
 
 ### Recycling
 
@@ -138,7 +139,7 @@ UID `1.0` is no longer mapped.
 
 Spatial indexing is a FIFO map keyed by world position. It is meant for tracking objects that have no stable identifier but move only a little between frames.
 
-The value inside brackets must be a **spatial hash**: a world position quantized into a 4096×256×4096 grid of cells (X, Y, Z) and packed into a single value. Spatial hashes are produced by the [`->SpatialHash(...)`](../resources/resource-metadata.md/#spatialhashx-y-z-cell_size) resource attribute:
+The value inside brackets must be a **spatial hash**: a world position quantized into a 4096×256×4096 grid of cells (X, Y, Z) and packed into a single value. Spatial hashes are produced by the [`->SpatialHash(...)`](../resources/resource-metadata.md#spatialhashx-y-z-cell_size) resource attribute:
 
 ```ini
 $hash = vs-cb1->SpatialHash($x, $y, $z, $cell_size)
@@ -166,4 +167,4 @@ Distance between cells is the Chebyshev distance: the largest difference along a
 | `60`  | `2` cells                 | `4` cells                 |
 | `30`  | `4` cells                 | `8` cells                 |
 
-Combine spatial indexing with [element expiration](declaration.md/#element-expiration) to free up elements of objects that left the scene.
+Combine spatial indexing with [element expiration](declaration.md#element-expiration) to free up elements of objects that left the scene.

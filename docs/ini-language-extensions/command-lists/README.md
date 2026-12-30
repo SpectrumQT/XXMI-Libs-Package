@@ -1,5 +1,7 @@
 # Command Lists
 
+Both DLLs support the recursion limit and proxy commands below. The [callback example](../examples/command-list-callbacks.md) uses upstream XXMI syntax.
+
 See [Shader callbacks and draw scope](shader-draw-scope.md) before combining
 mesh overrides with a custom shader invoked by a later shader callback.
 

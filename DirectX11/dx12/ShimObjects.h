@@ -96,6 +96,7 @@ public:
 struct ShimView;
 
 struct ShimResource {
+	ID3D11Resource *owner;
 	struct VkShimResourceState *vk = nullptr;
 	bool read_only_file = false;
 	D3D11_RESOURCE_DIMENSION dimension;
@@ -254,7 +255,7 @@ class ShimResourceObject : public ShimChild<Interface>
 public:
 	ShimResource r;
 
-	ShimResourceObject() : r() {}
+	ShimResourceObject() : r() { r.owner = this; }
 	~ShimResourceObject()
 	{
 		ShimDestroyResource(&r);

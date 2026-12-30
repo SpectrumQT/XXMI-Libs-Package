@@ -3,6 +3,7 @@
 #include "TextureDHash.h"
 #include "../DHashRect.h"
 
+#include <memory>
 #include <unordered_set>
 #include <vector>
 
@@ -12,6 +13,7 @@
 #include "SkinMeshTracker.h"
 #include "TextureHash.h"
 
+struct Dx12DeferredWrites;
 class Dx12Device;
 class Dx12DescriptorSpan;
 
@@ -104,6 +106,8 @@ public:
 	// The value of the shim's fence that says what the mods had done for
 	// this list has been executed, see Dx12ShimQueueWaits
 	UINT64 mShimFence;
+	std::unique_ptr<Dx12DeferredWrites> mDeferredWrites;
+	void DiscardWrites();
 	// The queue the list was last executed on, which is taken for the one
 	// it will be executed on again. Not referenced, only compared.
 	ID3D12CommandQueue *mQueue;

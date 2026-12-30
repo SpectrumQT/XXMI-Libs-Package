@@ -957,7 +957,14 @@ bool Dx12ShimPrepareDraw(const ShimState *state, bool indexed, Dx12GameListResou
 		// draw on the list
 		auto address = [&](ID3D11Buffer *source, D3D12_RESOURCE_STATES usage) {
 			UINT size;
-			return game ? Dx12ShimGameBufferAddress(source, game->list, &size) : Dx12ShimBufferAddress(source, usage);
+			if (!game)
+				return Dx12ShimBufferAddress(source, usage);
+			auto &batch = game->list->mDeferredWrites;
+			const UINT reads = batch ? batch->guarded_reads : 0;
+			const auto va = Dx12ShimGameBufferAddress(source, game->list, &size);
+			if (batch && batch->guarded_reads != reads)
+				game->GuardWrites();
+			return va;
 		};
 		if (indexed) {
 			if (!state->ib || !(ib.BufferLocation = address(state->ib, D3D12_RESOURCE_STATE_INDEX_BUFFER))) {

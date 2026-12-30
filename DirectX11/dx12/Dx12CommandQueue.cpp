@@ -302,6 +302,8 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			object->AddRef();
 			pins.push_back(object);
 		}
+		if (proxy->mDeferredWrites)
+			proxy->mDeferredWrites->Submit(mOrig);
 		if (!proxy->mPins.empty())
 			needed = max(needed, proxy->mShimFence);
 		// What was worked out for its draws went by the queue, see

@@ -148,6 +148,7 @@ def main():
         ("bindings-unbounded", "bindings-unsupported", unbounded),
         ("registry-dxil", "registry", stripped),
         ("queue-lifetime", "queue-lifetime", dxbc),
+        ("preserving-write", "preserving-write", dxbc),
         ("queue-budget", "queue-budget", dxbc),
         ("present-queues", "present-queues", dxbc),
         ("removed-resize", "removed-resize", dxbc),

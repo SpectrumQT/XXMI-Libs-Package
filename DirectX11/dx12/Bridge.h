@@ -4,6 +4,7 @@
 #include <vector>
 
 #include <d3d11_1.h>
+#include <wrl/client.h>
 
 #include "Dx12Common.h"
 
@@ -293,6 +294,30 @@ void Dx12ShimPinsInherited(Dx12GraphicsCommandList *list, Dx12GraphicsCommandLis
 // A write still pending on another list must complete before it can be read.
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list);
 
+// The destination queue is known only at submission. The preserving copy
+// and every operation consuming its result share one decision on each replay.
+struct Dx12DeferredWrites {
+	struct Dependency {
+		Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+		UINT64 value;
+	};
+	struct Rename {
+		Microsoft::WRL::ComPtr<ID3D11Resource> owner;
+		ID3D12Resource *before, *after;
+		UINT64 prior_frame, version;
+	};
+	std::vector<Dependency> dependencies;
+	std::vector<Rename> renames;
+	ID3D12Resource *predicate;
+	UINT64 offset, *enabled;
+	bool published = false;
+	bool bound = false;
+	UINT guarded_reads = 0;
+	bool Contains(ID3D12Resource *resource) const;
+	void SelectBackings(bool execute);
+	void Submit(ID3D12CommandQueue *queue);
+};
+
 class Dx12GameListResources {
 	struct Access {
 		ID3D12Resource *resource;
@@ -303,6 +328,7 @@ class Dx12GameListResources {
 	std::vector<Access> accesses;
 	std::vector<D3D12_RESOURCE_BARRIER> restores;
 	std::vector<ShimResource*> writes;
+	bool guarded = false;
 
 	bool Prepare(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite);
 	bool TransitionResource(ShimResource *resource, UINT subresource, D3D12_RESOURCE_STATES state);
@@ -318,6 +344,7 @@ public:
 	bool ReuseDepthCopy(const ShimTexture2D *source, const ShimResource *destination) const;
 	bool Transition(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite = false);
 	bool TransitionView(const ShimView *view, D3D12_RESOURCE_STATES state);
+	void GuardWrites();
 	void CommitWrites();
 };
 // As Dx12ShimBufferAddress, for a game list. size is how much can be read

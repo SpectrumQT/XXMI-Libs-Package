@@ -114,6 +114,7 @@ ULONG STDMETHODCALLTYPE Dx12GraphicsCommandList::Release()
 		return ref;
 	}
 
+	DiscardWrites();
 	Dx12ShimPinsAbandoned(&mPins, mExecuted);
 	if (!mExecuted) {
 		Dx12AbandonTextureUploads(&mTextureUploads);
@@ -195,6 +196,7 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mInRenderPass = false;
 	mDepthCopy.source = nullptr;
 	mShimReads.clear();
+	DiscardWrites();
 	ForgetInfo();
 	mTransitions.clear();
 	mAfterAliasing = 0;

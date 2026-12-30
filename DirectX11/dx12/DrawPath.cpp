@@ -7325,6 +7325,15 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 	UINT slot, size, mask;
 	unsigned long bit;
 
+	auto &batch = scope->list->mDeferredWrites;
+	const UINT reads = batch ? batch->guarded_reads : 0;
+	auto guard_inputs = [&] {
+		if (batch && batch->guarded_reads != reads) {
+			if (!writes)
+				writes.emplace(scope->list);
+			writes->GuardWrites();
+		}
+	};
 	restore_overrides();
 	// Before the bindings, which go by the shaders of the draw
 	scope->custom_failed = false;
@@ -7388,8 +7397,10 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 	}
 	bind_changed_tables();
 
-	if (scope->compute)
+	if (scope->compute) {
+		guard_inputs();
 		return true;
+	}
 	if (scope->blend_overridden) {
 		const auto inherit = static_cast<const ShimBlendState*>(mod->blend)->mInheritFactors;
 		FLOAT factors[4];
@@ -7563,6 +7574,7 @@ static bool apply_overrides(bool mod_draw, std::optional<Dx12GameListResources> 
 		list->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)mod->topology);
 		scope->topology_changed = true;
 	}
+	guard_inputs();
 	return true;
 }
 
@@ -9515,7 +9527,8 @@ bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT inst
 		check_depth_write();
 		trace_shader_draw();
 		const auto native = [&] {
-			const bool predicate = !skip_draw && !tracked_skin_outputs.empty() && predicate_skin_draw(list, indexed);
+			const bool predicate = !skip_draw && !tracked_skin_outputs.empty() &&
+				(!list->mDeferredWrites || !list->mDeferredWrites->bound) && predicate_skin_draw(list, indexed);
 			if (indexed)
 				list->mOrig->DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
 			else

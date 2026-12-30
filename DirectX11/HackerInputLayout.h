@@ -22,6 +22,8 @@ public:
 	UINT GetElementCount() const;
 	const D3D11_INPUT_ELEMENT_DESC* GetElements() const;
 	uint64_t GetLayoutHash() const;
+	UINT InstanceSlots() const { return mInstanceSlots; }
+	UINT VertexSlots() const { return mVertexSlots; }
 
 #pragma region IUnknown
 	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
@@ -41,6 +43,8 @@ private:
 	ID3D11InputLayout* mOrigLayout = nullptr;
 	std::vector<uint8_t> mShaderSignature;
 	uint64_t mLayoutHash = 0;
+	UINT mInstanceSlots = 0;
+	UINT mVertexSlots = 0;
 
 	std::vector<D3D11_INPUT_ELEMENT_DESC> mElements;
 	std::vector<std::string> mSemanticNames;

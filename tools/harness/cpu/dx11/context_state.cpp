@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
+#include <optional>
+#include "../../common/lod.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -116,27 +118,205 @@ static void check_constant_buffer_ranges(ID3D11Device *device, ID3D11DeviceConte
 			"the context wrapper forwards D3D11.1 constant buffer ranges");
 }
 
+template<unsigned Count = 4>
+static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGISwapChain *swap, UINT base, bool split = false)
+{
+	const auto buffer = [&](const auto &values, UINT bind) {
+		D3D11_BUFFER_DESC desc{sizeof(values), D3D11_USAGE_IMMUTABLE, bind};
+		D3D11_SUBRESOURCE_DATA data{values};
+		ComPtr<ID3D11Buffer> result;
+		require(device->CreateBuffer(&desc, &data, &result), "create LOD input");
+		return result;
+	};
+	constexpr char source[] = "float4 main(float3 p:POSITION,float4 w:BLENDWEIGHT,uint4 b:BLENDINDICES):SV_Position"
+		"{return float4(w.xy,b.xy);}";
+	ComPtr<ID3DBlob> code;
+	require(D3DCompile(source, sizeof(source)-1, nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &code, nullptr), "compile LOD shader");
+	ComPtr<ID3D11VertexShader> shader;
+	require(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &shader), "create LOD shader");
+	D3D11_INPUT_ELEMENT_DESC elements[] = {
+		{"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, base},
+		{"BLENDWEIGHT", 0, split ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT, base + 2},
+		{"BLENDINDICES", 0, split ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT, split ? 1u : base + 2, split ? 0u : 16u}
+	};
+	ComPtr<ID3D11InputLayout> layout;
+	require(device->CreateInputLayout(elements, 3, code->GetBufferPointer(), code->GetBufferSize(), &layout), "create LOD layout");
+	D3D11_SO_DECLARATION_ENTRY output{0, "SV_Position", 0, 0, 4, 0};
+	ComPtr<ID3D11GeometryShader> capture;
+	const UINT output_stride = 16;
+	require(device->CreateGeometryShaderWithStreamOutput(code->GetBufferPointer(), code->GetBufferSize(),
+		&output, 1, &output_stride, 1, D3D11_SO_NO_RASTERIZED_STREAM, nullptr, &capture), "capture LOD vertex output");
+	context->GSSetShader(capture.Get(), nullptr, 0);
+	const UINT bytes = (split ? 42 : 6) * output_stride;
+	D3D11_BUFFER_DESC desc{bytes, D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT};
+	ComPtr<ID3D11Buffer> stream, readback;
+	require(device->CreateBuffer(&desc, nullptr, &stream), "create LOD output");
+	desc = {bytes, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
+	require(device->CreateBuffer(&desc, nullptr, &readback), "create LOD readback");
+	context->IASetInputLayout(layout.Get());
+	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	context->VSSetShader(shader.Get(), nullptr, 0);
+	if (split) {
+		std::ifstream file("Mods/streams.buf", std::ios::binary);
+		const auto draw = [&](const auto &mesh, std::optional<float> expected = {}) {
+			const auto positions = buffer(mesh.positions, D3D11_BIND_VERTEX_BUFFER);
+			const auto uv = buffer(mesh.uv, D3D11_BIND_VERTEX_BUFFER);
+			const auto weights = buffer(mesh.weights, D3D11_BIND_VERTEX_BUFFER);
+			const auto indices = buffer(mesh.indices, D3D11_BIND_INDEX_BUFFER);
+			ID3D11Buffer *streams[]{positions.Get(), uv.Get(), weights.Get()};
+			const UINT strides[]{16, sizeof(mesh.uv[0]), 12}, offsets[3]{};
+			context->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R16_UINT, 0);
+			context->IASetVertexBuffers(0, 3, streams, strides, offsets);
+			context->SOSetTargets(1, stream.GetAddressOf(), offsets);
+			context->DrawIndexed(42, 0, 0);
+			context->SOSetTargets(0, nullptr, nullptr);
+			if (!expected)
+				return;
+			context->CopyResource(readback.Get(), stream.Get());
+			D3D11_MAPPED_SUBRESOURCE mapped;
+			require(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped), "read split LOD");
+			expect(*static_cast<const float *>(mapped.pData) == *expected, "split LOD selects weights by geometry");
+			context->Unmap(readback.Get(), 0);
+		};
+		draw(SplitLodInputs<3>(file), .75f);
+		SplitLodInputs<2> far_mesh(file);
+		auto unrelated = far_mesh;
+		for (auto &uv : unrelated.uv)
+			uv[0] = 1;
+		draw(unrelated, .75f);
+		// Vary two streams independently to fill the miss cache without exhausting snapshots.
+		for (unsigned i = 0; i < 4096; ++i) {
+			unrelated.uv[0][0] = float(2 + i / 64);
+			unrelated.indices[0] = 4 + i % 8;
+			unrelated.indices[1] = 12 + (i / 8) % 8;
+			draw(unrelated);
+		}
+		draw(far_mesh, .25f);
+		draw(far_mesh, .75f);
+		return;
+	}
+	LodInputs<Count> mesh;
+	const auto positions = buffer(mesh.positions, D3D11_BIND_VERTEX_BUFFER);
+	const auto uv = buffer(mesh.uv, D3D11_BIND_VERTEX_BUFFER);
+	const auto weights = buffer(mesh.weights, D3D11_BIND_VERTEX_BUFFER);
+	const auto indices = buffer(mesh.indices, D3D11_BIND_INDEX_BUFFER);
+	context->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R16_UINT, 0);
+	ID3D11Buffer *streams[]{positions.Get(), uv.Get(), weights.Get()};
+	const UINT strides[]{12, 4, 32}, offsets[]{0, 0, 0};
+	context->IASetVertexBuffers(base, 3, streams, strides, offsets);
+	if constexpr (Count != 40)
+		context->DrawIndexed(3, 0, 0);
+	for (unsigned i = 0; i < (Count == 4 ? 4 : 3); ++i) {
+		if (i == 3) {
+			// The previous position buffer is still bound, but the layout reads another slot.
+			elements[0].InputSlot = base + 3;
+			ComPtr<ID3D11InputLayout> other;
+			require(device->CreateInputLayout(elements, 3, code->GetBufferPointer(), code->GetBufferSize(), &other),
+				"create alternate position layout");
+			context->IASetVertexBuffers(base + 3, 1, streams, strides, offsets);
+			context->IASetInputLayout(other.Get());
+		}
+		context->SOSetTargets(1, stream.GetAddressOf(), offsets);
+		context->DrawIndexed(i == 2 ? 3 : 6, 0, 0);
+		context->SOSetTargets(0, nullptr, nullptr);
+		ComPtr<ID3D11Buffer> actual;
+		context->IAGetVertexBuffers(base + 2, 1, &actual, nullptr, nullptr);
+		expect(actual.Get() == weights.Get(), "LOD restores original weights");
+		context->CopyResource(readback.Get(), stream.Get());
+		D3D11_MAPPED_SUBRESOURCE mapped;
+		require(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped), "read LOD vertex output");
+		const auto *vertex = static_cast<const float *>(mapped.pData);
+		const auto weight = i == 1 ? .25f : .75f;
+		expect(vertex[0] == weight && vertex[1] == 1 - weight && vertex[2] == 0 && vertex[3] == 1,
+			i == 3 ? "LOD ignores slots missing from the input layout" : "LOD applies the translated palette only to the matching draw");
+		context->Unmap(readback.Get(), 0);
+	}
+	context->IASetInputLayout(layout.Get());
+	if constexpr (Count == 40)
+		return;
+	if constexpr (Count == 4) {
+		if (base) {
+			for (unsigned i = 0; i < 601; ++i)
+				require(swap->Present(0, 0), "expire LOD history");
+		} else {
+			for (unsigned i = 0; i < 2048; ++i) {
+				const UINT other[]{i, 12345};
+				buffer(other, D3D11_BIND_VERTEX_BUFFER);
+			}
+		}
+	}
+	const auto compact = [&](const auto &values) {
+		char data[(Count == 6 ? 4 : 3) * sizeof(values[0])]{};
+		compact_lod(data, values);
+		return buffer(data, D3D11_BIND_VERTEX_BUFFER);
+	};
+	const auto p = compact(mesh.positions), t = compact(mesh.uv), w = compact(mesh.weights);
+	const uint16_t triangle[]{0, 1, 2};
+	const auto ib = buffer(triangle, D3D11_BIND_INDEX_BUFFER);
+	ID3D11Buffer *reduced[]{p.Get(), t.Get(), w.Get()};
+	for (unsigned frame = 0; frame < 64; ++frame) {
+		require(swap->Present(0, 0), "advance LOD frame");
+		if (Count == 4 && !base && frame == 16) {
+			// The first two trips had no source bytes. Upload identical data without rebinding.
+			buffer(mesh.positions, D3D11_BIND_VERTEX_BUFFER);
+			buffer(mesh.uv, D3D11_BIND_VERTEX_BUFFER);
+			buffer(mesh.weights, D3D11_BIND_VERTEX_BUFFER);
+			buffer(mesh.indices, D3D11_BIND_INDEX_BUFFER);
+		}
+		const bool use_compact = (frame / 2) % 2;
+		context->IASetIndexBuffer(use_compact ? ib.Get() : indices.Get(), DXGI_FORMAT_R16_UINT, 0);
+		context->IASetVertexBuffers(base, 3, use_compact ? reduced : streams, strides, offsets);
+		context->SOSetTargets(1, stream.GetAddressOf(), offsets);
+		context->DrawIndexed(use_compact ? 3 : 6, 0, 0);
+		context->SOSetTargets(0, nullptr, nullptr);
+	}
+	context->CopyResource(readback.Get(), stream.Get());
+	D3D11_MAPPED_SUBRESOURCE mapped;
+	require(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped), "read compact LOD");
+	const auto *v = static_cast<const float *>(mapped.pData);
+	expect(v[0] == .5f && v[1] == .5f && v[2] == 0 && v[3] == 1 && v[4] == .25f && v[8] == .25f,
+		"compact LOD reorders translated weights by original vertex");
+	context->Unmap(readback.Get(), 0);
+}
+
 int wmain(int argc, wchar_t **argv)
 {
-	if (argc != 2 || !SetCurrentDirectoryW(argv[1]))
+	if ((argc != 2 && argc != 3) || !SetCurrentDirectoryW(argv[1]))
 		return 1;
 	const HMODULE module = LoadLibraryW(L".\\d3d11.dll");
 	if (!module)
 		return 1;
-	const auto create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE>(GetProcAddress(module, "D3D11CreateDevice"));
+	const auto create = reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(GetProcAddress(module, "D3D11CreateDeviceAndSwapChain"));
 	if (!create)
 		return 1;
 
 	D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
 	ComPtr<ID3D11Device> device;
 	ComPtr<ID3D11DeviceContext> context;
+	ComPtr<IDXGISwapChain> swap;
+	DXGI_SWAP_CHAIN_DESC desc{};
+	desc.OutputWindow = CreateWindowW(L"STATIC", L"LOD", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, nullptr, nullptr);
+	desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+	desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+	desc.BufferCount = desc.SampleDesc.Count = 1;
+	desc.Windowed = TRUE;
 	require(create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
-			device.GetAddressOf(), nullptr, context.GetAddressOf()), "create WARP device");
+			&desc, &swap, &device, nullptr, &context), "create WARP device");
 
 	ComPtr<ID3D11DeviceContext1> context1;
 	require(context->QueryInterface(IID_PPV_ARGS(context1.GetAddressOf())), "query context1");
 	check_resets(device.Get(), context.Get());
 	check_constant_buffer_ranges(device.Get(), context1.Get());
 	check_swap(device.Get(), context1.Get());
+	if (argc == 3 && !wcscmp(argv[2], L"split"))
+		check_lod(device.Get(), context.Get(), swap.Get(), 0, true);
+	else if (argc == 3 && !wcscmp(argv[2], L"automatic"))
+		check_lod<40>(device.Get(), context.Get(), swap.Get(), 0);
+	else if (argc == 3 && !wcscmp(argv[2], L"padded"))
+		check_lod<6>(device.Get(), context.Get(), swap.Get(), 0);
+	else
+		check_lod(device.Get(), context.Get(), swap.Get(), argc == 3 ? 3 : 0);
+	swap.Reset();
+	DestroyWindow(desc.OutputWindow);
 	return failures ? 2 : 0;
 }

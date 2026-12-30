@@ -7,6 +7,7 @@
 
 #include "CommandList.h"
 #include "CommandSimd.h"
+#include "lod/Program.h"
 #include "ModAudio.h"
 #include <mutex>
 #include "desktop/Channel.h"
@@ -21,6 +22,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <immintrin.h>
 #include <optional>
 #include <ranges>
@@ -1230,6 +1232,63 @@ public:
 };
 }
 
+void LodProgram::compile_textures()
+{
+	using Type = ResourceCopyTargetType;
+	using Mode = ResourceCopyTargetEvaluationMode;
+	std::unordered_map<const CustomResource *, const CustomResource *> copies;
+	std::unordered_map<std::filesystem::path, uint32_t> files;
+	std::vector<ResourceCopyOperation *> inputs, outputs;
+	for (auto *list : registered_command_lists) {
+		for (const auto &command : list->commands) {
+			auto *op = dynamic_cast<ResourceCopyOperation *>(command.get());
+			if (!op)
+				continue;
+			auto &dst = op->dst;
+			const auto *src = op->src.StaticCustomResource();
+			if (auto *target = dst.StaticCustomResource()) {
+				// A generated texture can start as a copy of the material and then be
+				// modified through a UAV. Multiple possible initializers have no unique origin.
+				if (!src || src->filename.empty() || src->written_by_command_list ||
+				    op->options != ResourceCopyOptions::COPY || op->src.evaluation_mode != Mode::RESOURCE ||
+				    dst.evaluation_mode != Mode::RESOURCE)
+					src = nullptr;
+				auto [it, first] = copies.try_emplace(target, src);
+				if (!first && it->second != src)
+					it->second = nullptr;
+				continue;
+			}
+			if (list->post || !src || op->options != ResourceCopyOptions::REFERENCE ||
+			    op->src.evaluation_mode != Mode::RESOURCE || dst.evaluation_mode != Mode::RESOURCE ||
+			    dst.slot_expression || dst.slot_filter)
+				continue;
+			if (dst.type == Type::THIS_RESOURCE && !src->filename.empty() && !src->written_by_command_list) {
+				files.try_emplace(std::filesystem::path(src->filename).lexically_normal(), 0);
+				inputs.push_back(op);
+			} else if (dst.type == Type::SHADER_RESOURCE && dst.shader_type == L'p') {
+				outputs.push_back(op);
+			}
+		}
+	}
+	uint32_t next = 0;
+	for (auto *op : outputs) {
+		const auto *source = op->src.StaticCustomResource();
+		if (auto copy = copies.find(source); copy != copies.end())
+			source = copy->second;
+		if (!source || source->written_by_command_list || source->filename.empty())
+			continue;
+		auto file = files.find(std::filesystem::path(source->filename).lexically_normal());
+		if (file == files.end())
+			continue;
+		if (!file->second)
+			file->second = ++next;
+		op->dst.lod_texture = file->second;
+	}
+	for (auto *op : inputs)
+		op->dst.lod_texture = files.at(std::filesystem::path(op->src.StaticCustomResource()->filename).lexically_normal());
+	texture_bindings = next != 0;
+}
+
 void optimise_command_lists(HackerDevice *device)
 {
 	for (auto &condition : ModAudio::conditions)
@@ -1351,6 +1410,8 @@ void optimise_command_lists(HackerDevice *device)
 		if (!list->branch_body && !list->commands.empty() && !list->runtime_populated)
 			list->Compile();
 
+	if (G->lod_program)
+		G->lod_program->link();
 	WebUI::FinalizeActions();
 	Profiling::update_cto_warning(!ignore_cto_post);
 
@@ -2334,11 +2395,23 @@ bool CheckTextureOverrideCommand::RecallMatches(CommandListState *state, Texture
 	return true;
 }
 
-static bool can_infer_skin_blend(const CommandListState *state)
+static bool can_infer_skin_blend(const CommandListState *state, UINT slot = UINT_MAX)
 {
-	if (state->post || !state->call_info || state->call_info->skip || G->skin_blend_by_texcoord.empty())
+	if (state->post || !state->call_info || state->call_info->skip)
 		return false;
 	const auto type = state->call_info->type;
+	if (G->lod_program) {
+		const auto *direct = state->mHackerContext->LodBlend(state->call_info);
+		if (direct && (slot == UINT_MAX || slot == direct->slots.blend))
+			return true;
+	}
+	if (slot != UINT_MAX && slot != 2)
+		return false;
+	if (G->lod_program && state->mHackerContext->IsDx12ShimContext() && (Dx12InSkinDispatch() ||
+	    (state->checked_texcoord && type == DrawCall::DrawIndexedInstanced)))
+		return true;
+	if (G->skin_blend_by_texcoord.empty())
+		return false;
 	if (type == DrawCall::Draw)
 		return !state->mHackerContext->IsDx12ShimContext() && !state->call_info->FirstVertex;
 	return state->checked_texcoord && (type == DrawCall::DrawIndexed || type == DrawCall::DrawIndexedInstanced);
@@ -2376,10 +2449,122 @@ static const SkinBlendOverride *skin_blend_override(const CommandListState *stat
 	return &match;
 }
 
-static void match_skin_blend(CommandListState *state, TextureOverrideMatches &matches)
+static void match_skin_blend(CommandListState *state, TextureOverrideMatches &matches, UINT slot)
 {
-	if (const auto *match = skin_blend_override(state); match && !match->palette_only)
-		find_texture_override_for_hash(match->blend, &matches, state->call_info);
+	const bool shim = state->mHackerContext->IsDx12ShimContext();
+	if (slot == 2 && !G->skin_blend_by_texcoord.empty() && !(shim && Dx12InSkinDispatch())) {
+		if (const auto *match = skin_blend_override(state); match && !match->palette_only)
+			find_texture_override_for_hash(match->blend, &matches, state->call_info);
+	}
+	if (matches.empty() && G->lod_program) {
+		const auto *plan = state->mHackerContext->LodBlend(state->call_info);
+		if (plan && (slot != plan->slots.blend || !state->mHackerContext->PrepareLodBlend()))
+			return;
+		if (plan && plan->command) {
+			matches.push_back(plan->command.get());
+			return;
+		}
+		const auto hash = plan ? plan->blend : shim ? Dx12LodBlend(state->checked_texcoord) : 0;
+		if (hash)
+			find_texture_override_for_hash(hash, &matches, state->call_info);
+	}
+}
+
+bool HackerContext::PrepareLodMesh(const LodMesh &mesh)
+{
+	if (std::ranges::contains(lod_checks, nullptr))
+		return false;
+	if (IsDx12ShimContext()) {
+		const auto &mod = *dx12_shim->shim_context->mState;
+		if (mod.ib || mod.ib_unbound || mod.vbs[0] || mod.vbs[1] || mod.vbs[2])
+			return false;
+	} else {
+		ID3D11Buffer *buffers[3];
+		UINT strides[3], offsets[3];
+		mOrigContext1->IAGetVertexBuffers(0, 3, buffers, strides, offsets);
+		bool unchanged = true;
+		for (unsigned i = 0; i < 3; ++i) {
+			unchanged &= buffers[i] == mLodBindings.streams[i] && strides[i] == mLodBindings.strides[i] &&
+				offsets[i] == mLodBindings.offsets[i];
+			if (buffers[i])
+				buffers[i]->Release();
+		}
+		if (!unchanged)
+			return false;
+		Microsoft::WRL::ComPtr<ID3D11Buffer> index;
+		DXGI_FORMAT format;
+		UINT offset;
+		mOrigContext1->IAGetIndexBuffer(&index, &format, &offset);
+		if (index.Get() != mLodBindings.index || format != mLodBindings.format || offset != mLodBindings.index_offset)
+			return false;
+	}
+	const UINT strides[]{mesh.stride, mesh.uv_stride, 32};
+	for (unsigned i = 0; i < 3; ++i) {
+		auto &source = *mesh.vertex_buffers[i];
+		source.expire(mOrigDevice1, mOrigContext1);
+		source.Substantiate(mOrigDevice1, D3D11_BIND_VERTEX_BUFFER, D3D11_RESOURCE_MISC_FLAG(0));
+		if (!source.resource || source.is_null || source.offset || source.stride != strides[i])
+			return false;
+		D3D11_BUFFER_DESC desc;
+		static_cast<ID3D11Buffer *>(source.resource)->GetDesc(&desc);
+		if (!(desc.BindFlags & D3D11_BIND_VERTEX_BUFFER) || desc.ByteWidth < mesh.vertices * strides[i])
+			return false;
+	}
+	return true;
+}
+
+bool HackerContext::RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandListState *state, ResourceCopyTarget &target)
+{
+	const auto &mesh = *mLodDraw->lod_mesh;
+	const bool index = target.type == ResourceCopyTargetType::INDEX_BUFFER;
+	if (target.slot_expression)
+		return false;
+	const UINT slot = index ? UINT_MAX : target.slot;
+	if (state->post) {
+		auto found = std::ranges::find(lod_posts, std::pair{&check, slot});
+		if (found == lod_posts.end())
+			return false;
+		lod_posts.erase(found);
+	}
+
+	const auto run = [&](CheckTextureOverrideCommand &command, ResourceCopyTarget &checked, TextureOverrideMatches &matches) {
+		if (!state->post && !command.run_pre_and_post_together &&
+		    std::ranges::any_of(matches, [](auto *section) { return !section->post_command_list.noop(); }))
+			lod_posts.emplace_back(&command, checked.type == ResourceCopyTargetType::INDEX_BUFFER ? UINT_MAX : checked.slot);
+		command.RunMatches(state, matches, &checked);
+	};
+	const TextureOverride *streams[]{mesh.position, mesh.uv, mesh.weights};
+	TextureOverrideMatches matches;
+	if (index) {
+		const auto &parts = mesh.parts[state->call_info->FirstIndex != 0];
+		if (parts.empty())
+			return false;
+		// Separate stream overrides must take effect together, before the index list can skip the game draw.
+		if (!state->post && mesh.position) {
+			if (!PrepareLodMesh(mesh))
+				return false;
+			ResourceCopyTarget vertex;
+			vertex.type = ResourceCopyTargetType::VERTEX_BUFFER;
+			for (unsigned i = 0; i < std::size(streams); ++i) {
+				vertex.slot = i;
+				TextureOverrideMatches binding;
+				binding.push_back(const_cast<TextureOverride *>(streams[i]));
+				run(*lod_checks[i], vertex, binding);
+			}
+		}
+		for (auto *section : parts)
+			matches.push_back(const_cast<TextureOverride *>(section));
+	} else {
+		if (slot >= std::size(streams) || !streams[slot])
+			return false;
+		if (!state->post && mesh.position) {
+			lod_checks[slot] = &check;
+			return true;
+		}
+		matches.push_back(const_cast<TextureOverride *>(streams[slot]));
+	}
+	run(check, target, matches);
+	return true;
 }
 
 void CheckTextureOverrideCommand::run(CommandListState *state)
@@ -2416,8 +2601,10 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 	// unless something touched the binding in between, so only look it up
 	// the first time:
 	// A previous vb2 miss can become a match after checking vb1 without rebinding vb2.
-	const bool infer_blend = vertex_slot == 2 && can_infer_skin_blend(state);
-	const bool memoise = static_slot && !infer_blend && !state->binding_scope && !native_weights.Active() &&
+	const bool infer_blend = vertex_slot != UINT_MAX && can_infer_skin_blend(state, vertex_slot);
+	const auto *mesh = (vertex || target.type == ResourceCopyTargetType::INDEX_BUFFER) && !state->binding_scope ?
+		state->mHackerContext->ReplacementMesh(state->call_info) : nullptr;
+	const bool memoise = static_slot && !mesh && !infer_blend && !state->binding_scope && !native_weights.Active() &&
 		(!state->pixel_slots || srv_stage_index < 0 || target.ResolveSlot(state) == target.slot);
 
 	if (!memoise || !RecallMatches(state, TextureCheckSlot(target), &matches)) {
@@ -2445,10 +2632,15 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 				view->Release();
 			}
 		} else {
+			if (mesh && state->post && state->mHackerContext->RunLodMeshCheck(*this, state, *checked))
+				return;
 			bool bound = false;
 			checked->FindTextureOverrides(state, &bound, &matches);
+			if (mesh && !state->post && bound && matches.empty() &&
+			    state->mHackerContext->RunLodMeshCheck(*this, state, *checked))
+				return;
 			if (infer_blend && bound && matches.empty())
-				match_skin_blend(state, matches);
+				match_skin_blend(state, matches, vertex_slot);
 		}
 
 		// Before running the matches, see RecallMatches():
@@ -2505,6 +2697,44 @@ void CheckTextureOverrideCommand::RunRange(CommandListState *state)
 	}
 }
 
+struct LodTextureBindings {
+	struct Entry { uint32_t texture, slot; };
+	Entry entries[16];
+	unsigned count;
+
+	void record(uint32_t texture, unsigned slot)
+	{
+		if (count > std::size(entries))
+			return;
+		for (unsigned i = 0; i < count; ++i) {
+			if (entries[i].slot == slot) {
+				entries[i].texture = texture;
+				return;
+			}
+		}
+		if (!texture)
+			return;
+		if (count < std::size(entries))
+			entries[count] = {texture, slot};
+		++count;
+	}
+
+	unsigned resolve(uint32_t texture, unsigned logical) const
+	{
+		unsigned physical = UINT_MAX;
+		if (count > std::size(entries))
+			return logical;
+		for (unsigned i = 0; i < count; ++i) {
+			if (entries[i].texture != texture)
+				continue;
+			if (physical != UINT_MAX)
+				return logical;
+			physical = entries[i].slot;
+		}
+		return physical == UINT_MAX ? logical : physical;
+	}
+};
+
 void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOverrideMatches &matches, ResourceCopyTarget *checked)
 {
 	if (G->analyse_frame && DesktopAnalysis::commands)
@@ -2552,6 +2782,9 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 		}
 	}
 	const auto *saved_override = state->texture_override;
+	auto *saved_textures = state->lod_textures;
+	LodTextureBindings textures;
+	const bool index = checked_target->type == ResourceCopyTargetType::INDEX_BUFFER;
 	const auto *saved_slots = state->pixel_slots;
 	const auto *saved_bindings = state->binding_scope;
 	state->binding_scope = nullptr;
@@ -2562,6 +2795,18 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 			if (inferred.Skip())
 				continue;
 			state->texture_override = match;
+			if (index) {
+				state->lod_textures = nullptr;
+				if (!state->post && state->call_info && G->lod_program && G->lod_program->texture_bindings &&
+				    !saved_slots && !saved_bindings) {
+					auto &tags = G->lod_program->declarations;
+					auto tag = tags.find(match);
+					if (tag == tags.end() || tag->second.enabled) {
+						textures.count = 0;
+						state->lod_textures = &textures;
+					}
+				}
+			}
 			_RunCommandList(state->post ? &match->post_command_list : &match->command_list, state);
 		}
 	};
@@ -2576,6 +2821,7 @@ void CheckTextureOverrideCommand::RunMatches(CommandListState *state, TextureOve
 		run();
 	}
 	state->texture_override = saved_override;
+	state->lod_textures = saved_textures;
 	state->pixel_slots = saved_slots;
 	state->binding_scope = saved_bindings;
 
@@ -13743,6 +13989,10 @@ unsigned ResourceCopyTarget::ResolveSlot(CommandListState *state)
 		if (type == ResourceCopyTargetType::SHADER_RESOURCE && shader_type == L'p' && state && state->pixel_slots &&
 		    !state->mHackerContext->mCurrentPixelShaderHandle)
 			return state->pixel_slots->resolve(slot);
+		if (lod_texture && state && state->lod_textures && type == ResourceCopyTargetType::SHADER_RESOURCE &&
+		    !state->post && !state->binding_scope && !state->pixel_slots && state->this_target &&
+		    state->this_target->type == ResourceCopyTargetType::INDEX_BUFFER)
+			return state->lod_textures->resolve(lod_texture, slot);
 		return slot;
 	}
 
@@ -14469,6 +14719,11 @@ void ResourceCopyTarget::SetResource(CommandListState *state, const ResourceCopy
 		break;
 
 	case ResourceCopyTargetType::THIS_RESOURCE:
+		if (state->lod_textures && state->this_target && !state->post &&
+		    state->this_target->type == ResourceCopyTargetType::SHADER_RESOURCE &&
+		    state->this_target->shader_type == L'p' && !state->this_target->slot_expression &&
+		    state->texture_override && state->texture_override->desktop_hash)
+			state->lod_textures->record(lod_texture, state->this_target->slot);
 		if (state->this_target)
 			return state->this_target->SetResource(state, binding, nullptr, operation);
 
@@ -17397,6 +17652,221 @@ inline float CommandProgram::Value::evaluate(CommandListState *state, HackerDevi
 	return apply_operator(*operation, left ? *left : std::numeric_limits<float>::quiet_NaN(), *right);
 }
 
+struct LodSkinBody {
+	enum class Step { Skip, Weights, Position, IfSkin, EndIf, Draw, Assign };
+	std::vector<Step> steps;
+	std::vector<std::pair<const CommandListVariable *, uint32_t>> writes;
+	ResourceCopyOptions weight_options{}, position_options{};
+	std::array<const CommandList *, MAX_COMMAND_LIST_RECURSION + 1> stack;
+	bool skip = false, position = false, weights = false, draw = false;
+	unsigned commands = 0;
+};
+
+static bool lod_skin_body(const CommandList &list, const LodSkin &skin, LodSkinBody &body, bool skinning, unsigned depth)
+{
+	if (depth > MAX_COMMAND_LIST_RECURSION || list.runtime_populated || list.material_scope())
+		return false;
+	if (std::find(body.stack.begin(), body.stack.begin() + depth, &list) != body.stack.begin() + depth)
+		return false;
+	body.stack[depth] = &list;
+	using Step = LodSkinBody::Step;
+	for (const auto &entry : list.commands) {
+		if (++body.commands > 256)
+			return false;
+		auto *command = entry.get();
+		if (auto *copy = dynamic_cast<ResourceCopyOperation *>(command)) {
+			const auto &dst = copy->dst;
+			if (dst.type != ResourceCopyTargetType::VERTEX_BUFFER || dst.slot_expression || dst.IsRange() ||
+			    copy->src.type != ResourceCopyTargetType::CUSTOM_RESOURCE ||
+			    copy->src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE ||
+			    (copy->options & ResourceCopyOptions::COPY_MASK))
+				return false;
+			const auto *resource = copy->src.StaticCustomResource();
+			if (dst.slot == 2 && resource == skin.weights && !body.weights) {
+				body.steps.push_back(Step::Weights);
+				body.weight_options = copy->options;
+				body.weights = true;
+			} else if (skinning && dst.slot == 0 && resource == skin.positions && !body.position) {
+				body.steps.push_back(Step::Position);
+				body.position_options = copy->options;
+				body.position = true;
+			} else {
+				return false;
+			}
+		} else if (auto *branch = dynamic_cast<IfCommand *>(command)) {
+			auto *op = dynamic_cast<equality_operatorT *>(branch->expression.evaluatable.get());
+			if (!op || !op->lhs || !op->rhs || !branch->true_commands_pre ||
+			    (branch->false_commands_pre && !branch->false_commands_pre->commands.empty()))
+				return false;
+			auto *left = op->lhs->as_operand;
+			float type;
+			body.steps.push_back(Step::IfSkin);
+			if (!left || left->type != ParamOverrideType::DRAW_TYPE || !op->rhs->static_evaluate(&type) ||
+			    type != 1 || !lod_skin_body(*branch->true_commands_pre, skin, body, true, depth + 1))
+				return false;
+			body.steps.push_back(Step::EndIf);
+		} else if (auto *run = dynamic_cast<RunExplicitCommandList *>(command)) {
+			auto &target = *run->command_list_section;
+			if (run->run_pre_and_post_together || !target.post_command_list.commands.empty() ||
+			    !lod_skin_body(target.command_list, skin, body, skinning, depth + 1))
+				return false;
+		} else if (auto *draw = dynamic_cast<DrawCommand *>(command)) {
+			float vertices, start;
+			if (!skinning || body.draw || !body.skip || !body.position || !body.weights ||
+			    draw->type != DrawCommandType::DRAW || !draw->args[0].static_evaluate(&vertices) ||
+			    vertices != skin.vertices || !draw->args[1].static_evaluate(&start) || start != 0)
+				return false;
+			body.draw = true;
+			body.steps.push_back(Step::Draw);
+		} else if (auto *assignment = dynamic_cast<VariableAssignment *>(command)) {
+			float value;
+			if (!skinning || !assignment->expression.static_evaluate(&value))
+				return false;
+			body.steps.push_back(Step::Assign);
+			body.writes.emplace_back(assignment->var, std::bit_cast<uint32_t>(value));
+		} else if (dynamic_cast<SkipCommand *>(command) && !body.skip) {
+			body.skip = true;
+			body.steps.push_back(Step::Skip);
+		} else {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool component_streams(const CommandList &draw, const CommandListVariable &level,
+	uint32_t &uv_stride, uint32_t &blend_stride)
+{
+	for (auto &command : draw.commands) {
+		auto *branch = dynamic_cast<IfCommand *>(command.get());
+		if (!branch || !branch->false_commands_pre)
+			continue;
+		for (auto &alternative : branch->false_commands_pre->commands) {
+			auto *lower = dynamic_cast<IfCommand *>(alternative.get());
+			if (!lower || !lower->true_commands_pre)
+				continue;
+			auto *op = dynamic_cast<equality_operatorT *>(lower->expression.evaluatable.get());
+			auto *left = op && op->lhs ? op->lhs->as_operand : nullptr;
+			float value;
+			if (!left || left->type != ParamOverrideType::VARIABLE || left->var_ftarget != &level.fval ||
+			    !op->rhs || !op->rhs->static_evaluate(&value) || value != 1)
+				continue;
+			uint32_t strides[3]{};
+			for (auto &bind : lower->true_commands_pre->commands) {
+				auto *copy = dynamic_cast<ResourceCopyOperation *>(bind.get());
+				if (!copy || copy->dst.type != ResourceCopyTargetType::VERTEX_BUFFER || copy->dst.slot_expression ||
+				    copy->dst.slot >= 3 || !copy->src.StaticCustomResource())
+					continue;
+				strides[copy->dst.slot] = copy->src.StaticCustomResource()->override_stride;
+			}
+			if (strides[0] == 16 && strides[1] == 8 && (strides[2] == 12 || strides[2] == 4)) {
+				uv_stride = strides[1];
+				blend_stride = strides[2];
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void LodProgram::compile_component(TextureOverride &section, CommandListVariable &level)
+{
+	const auto &commands = section.command_list.commands;
+	if (commands.size() != 3 || section.filter_index != FLT_MAX ||
+	    !section.iterations.empty() || section.match_first_index.op != FuzzyMatchOp::ALWAYS ||
+	    section.match_first_vertex.op != FuzzyMatchOp::ALWAYS || section.match_vertex_count.op != FuzzyMatchOp::ALWAYS ||
+	    section.match_instance_count.op != FuzzyMatchOp::ALWAYS || section.match_first_instance.op != FuzzyMatchOp::ALWAYS)
+		return;
+	auto *detect = dynamic_cast<VariableAssignment *>(commands[0].get());
+	auto *assign = dynamic_cast<VariableAssignment *>(commands[1].get());
+	auto *branch = dynamic_cast<IfCommand *>(commands[2].get());
+	float value;
+	if (!detect || !detect->expression.static_evaluate(&value) || value != 1 ||
+	    !assign || assign->var != &level || !assign->expression.static_evaluate(&value) || value != 0 ||
+	    !branch || !branch->true_commands_pre || (branch->false_commands_pre && !branch->false_commands_pre->commands.empty()))
+		return;
+	const auto &body = branch->true_commands_pre->commands;
+	if (body.empty() || body.size() > 2 || !dynamic_cast<SkipCommand *>(body.front().get()))
+		return;
+	uint32_t uv_stride = 0, blend_stride = 0;
+	if (body.size() == 2) {
+		auto *run = dynamic_cast<RunExplicitCommandList *>(body[1].get());
+		if (!run || !run->command_list_section || !component_streams(run->command_list_section->command_list,
+		    level, uv_stride, blend_stride))
+			return;
+	}
+	auto select = std::make_shared<VariableAssignment>();
+	select->var = &level;
+	const std::wstring one = L"1";
+	if (!select->expression.parse(&one, nullptr, nullptr))
+		return;
+	select->ini_line = L"[" + section.ini_section + L"] $lod_level = 1";
+	auto [it, inserted] = components.try_emplace(*section.desktop_hash);
+	if (!inserted)
+		return;
+	auto &component = it->second;
+	component.count = section.match_index_count.val;
+	component.uv_stride = uv_stride;
+	component.blend_stride = blend_stride;
+	auto &mesh = component.replacement;
+	mesh.binding = std::make_shared<TextureOverride>();
+	auto &variant = *mesh.binding;
+	variant.ini_section = section.ini_section;
+	variant.desktop_ini_id = section.desktop_ini_id;
+	variant.command_list.ini_section = section.command_list.ini_section;
+	variant.command_list.commands = {commands[0], std::move(select), commands[2]};
+	variant.post_command_list.SetSourceCommandList(&section.post_command_list);
+	mesh.parts[0].push_back(&variant);
+	common_slots &= 7;
+	largest = (std::max)(largest, 2000000u);
+}
+
+void LodProgram::link()
+{
+	std::lock_guard lock(mutex);
+	plans.clear();
+	by_owner.clear();
+	using Inputs = std::tuple<const CustomResource *, const CustomResource *, uint32_t>;
+	using Effect = std::tuple<Inputs, ResourceCopyOptions, ResourceCopyOptions,
+		decltype(LodSkinBody::steps), decltype(LodSkinBody::writes)>;
+	std::map<std::pair<const CommandList *, Inputs>, uint32_t> compiled;
+	std::map<Effect, uint32_t> actions;
+	for (auto &[hash, skin] : skins) {
+		const auto &section = *skin.section;
+		const auto &pre = section.command_list;
+		skin.action = 0;
+		by_owner.emplace(skin.owner, &skin);
+		if (!pre.program || pre.runtime_populated || pre.material_scope() ||
+		    !section.post_command_list.commands.empty() || section.filter_index != FLT_MAX ||
+		    !section.iterations.empty() || section.expand_region_copy || section.deny_cpu_read ||
+		    section.override_byte_width != -1 || section.override_num_elements != -1)
+			continue;
+		const auto *target = &pre;
+		if (pre.commands.size() == 1) {
+			if (auto *call = dynamic_cast<RunExplicitCommandList *>(pre.commands.front().get())) {
+				if (call->run_pre_and_post_together || !call->command_list_section->post_command_list.commands.empty())
+					continue;
+				target = &call->command_list_section->command_list;
+			}
+		}
+		const Inputs inputs{skin.positions, skin.weights, skin.vertices};
+		auto [summary, first] = compiled.try_emplace({target, inputs}, 0);
+		if (!first) {
+			skin.action = summary->second;
+			continue;
+		}
+		LodSkinBody body;
+		if (!target->program || !lod_skin_body(*target, skin, body, false, 0) || !body.draw)
+			continue;
+		Effect effect{inputs, body.weight_options, body.position_options, std::move(body.steps), std::move(body.writes)};
+		skin.action = actions.try_emplace(std::move(effect), uint32_t(actions.size() + 1)).first->second;
+		summary->second = skin.action;
+	}
+	compile_meshes();
+	load_components();
+	packed_components = !components.empty();
+}
+
 void CommandList::Compile()
 {
 	auto compiled = std::make_shared<CommandProgram>();
@@ -20172,7 +20642,8 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		? dx12_shim->shim_context : NULL;
 	// Material remapping and native skin weights can change which binding a check reads.
 	size_t first_check = 0;
-	if (!G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
+	const auto *mesh = context->ReplacementMesh(state->call_info);
+	if (!mesh && !G->analyse_frame && gLogVerbosity < LogVerbosity::DEBUG
 			&& !state->pixel_slots && !state->binding_scope && (!shim || !Dx12InSkinDispatch()) && !can_infer_skin_blend(state))
 		first_check = context->CountCachedTextureMisses(checks, state->call_info);
 	if (first_check == checks.size())
@@ -20215,7 +20686,8 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 			? state->resolve_srv_range(fetch.shader_type, fetch.first_slot, fetch.count) : fetch.first_slot;
 		if (shim && state->call_info && !state->post && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && !command->target.slot)
 			Dx12CheckSkinPosition();
-		if (state->binding_scope || base == UINT_MAX || (shim && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && Dx12SkinCheckNeedsNativeWeights(command->target.slot))) {
+		if ((mesh && fetch.type != ResourceCopyTargetType::SHADER_RESOURCE) || state->binding_scope || base == UINT_MAX ||
+		    (shim && fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && Dx12SkinCheckNeedsNativeWeights(command->target.slot))) {
 			bindings.Release(bindings.fetched);
 			command->run(state);
 			matched = true;
@@ -20227,7 +20699,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 		TextureOverrideMatches matches;
 
-		const bool infer_blend = fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && command->target.slot == 2 && can_infer_skin_blend(state);
+		const bool infer_blend = fetch.type == ResourceCopyTargetType::VERTEX_BUFFER && can_infer_skin_blend(state, command->target.slot);
 		const bool memoise = base == fetch.first_slot && !infer_blend;
 		if (memoise && (!none_noted || matched || check.repeated) && command->RecallMatches(state, check.slot, &matches)) {
 			if (!matches.empty())
@@ -20297,7 +20769,7 @@ void CheckTextureOverrideBatch::run(CommandListState *state)
 		if (resource) {
 			command->target.MatchTextureOverrides(state, ResourceCopyInfo(resource, nullptr, stride, offset, format), &matches);
 			if (infer_blend && matches.empty())
-				match_skin_blend(state, matches);
+				match_skin_blend(state, matches, command->target.slot);
 			if (fetch.type == ResourceCopyTargetType::SHADER_RESOURCE) {
 				NoteTextureOverrideViewResource(bindings.views[b], resource);
 				resource->Release();

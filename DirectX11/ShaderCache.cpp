@@ -31,7 +31,8 @@ static_assert(sizeof(Header) == 64);
 
 static const wchar_t *const folders[] = {
 	L"Patched\\DX11", L"Patched\\DX12", L"Patched\\Vulkan",
-	L"Compiled\\DXBC", L"Compiled\\DXIL", L"Compiled\\SPIRV", L"Pipeline\\DX12", L"Pipeline\\Vulkan"
+	L"Compiled\\DXBC", L"Compiled\\DXIL", L"Compiled\\SPIRV", L"Pipeline\\DX12", L"Pipeline\\Vulkan",
+	nullptr, L"Observations\\LOD"
 };
 
 std::wstring filename_for(const Key &key)
@@ -111,6 +112,8 @@ struct DiskReservation {
 			std::vector<Victim> victims;
 			used = 0;
 			for (size_t i = 0; i < std::size(folders); ++i) {
+				if (!folders[i])
+					continue;
 				auto dir = root / folders[i];
 				if (redirected(dir.parent_path()) || redirected(dir))
 					continue;
@@ -173,6 +176,7 @@ struct PendingWrite {
 	std::vector<BYTE> code;
 	std::vector<uint32_t> groups;
 	WriteStats *stats;
+	bool replaceable;
 	Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
 
 	size_t bytes() const { return sizeof(Header) + code.capacity() + groups.capacity() * sizeof(uint32_t); }
@@ -191,6 +195,9 @@ void CALLBACK write_files(PTP_CALLBACK_INSTANCE instance, void *module)
 	while (!queue.empty()) {
 		// Keep the active entry addressable until the file is published.
 		PendingWrite &next = queue.front();
+		std::vector<BYTE> snapshot;
+		if (next.replaceable)
+			snapshot = next.code;
 		guard.unlock();
 		LARGE_INTEGER start, end;
 		QueryPerformanceCounter(&start);
@@ -202,12 +209,14 @@ void CALLBACK write_files(PTP_CALLBACK_INSTANCE instance, void *module)
 				&& next.write->file.save({static_cast<const BYTE*>(blob->GetBufferPointer()), blob->GetBufferSize()}, {});
 			next.pipeline.Reset();
 		} else {
-			saved = next.write->file.save(next.code, next.groups);
+			saved = next.write->file.save(next.replaceable ? snapshot : next.code, next.groups);
 		}
 		QueryPerformanceCounter(&end);
 		next.stats->ticks.fetch_add(end.QuadPart - start.QuadPart, std::memory_order_relaxed);
 		(saved ? next.stats->writes : next.stats->failures).fetch_add(1, std::memory_order_relaxed);
 		guard.lock();
+		if (next.replaceable && snapshot != next.code)
+			continue;
 		queued_bytes -= next.bytes();
 		queued_pipelines -= pipeline;
 		pending_paths.erase(next.write->file.filename());
@@ -274,7 +283,7 @@ File::File(const wchar_t *directory, Kind kind, Key input) : kind(kind), key(inp
 	}
 	static constexpr uint64_t revisions[] = {
 		Compatibility::DX11, Compatibility::DX12, Compatibility::Vulkan,
-		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV, 1, 1
+		Compatibility::DXBC, Compatibility::DXIL, Compatibility::SPIRV, 1, 1, 0, 1
 	};
 	key.environment ^= revisions[size_t(kind)] ^ strict_build.load();
 	path = long_path_for_open(std::wstring(directory) + L"\\Shaders\\v2\\" + folders[size_t(kind)] + L"\\" + filename_for(key));
@@ -296,6 +305,7 @@ bool File::load(std::vector<BYTE> &code, std::vector<uint32_t> &groups, size_t c
 	bool valid = GetFileSizeEx(file, &size) && size.QuadPart <= max_bytes
 		&& ReadFile(file, &header, sizeof(header), &read, nullptr) && read == sizeof(header)
 		&& header.magic == 'CHSX' && header.version == 2 && header.kind == kind && header.key == key
+		&& (kind != Kind::Lod || header.bytes <= 1024)
 		&& header.groups <= candidates
 		&& uint64_t(size.QuadPart) == sizeof(Header) + uint64_t(header.groups) * sizeof(uint32_t) + header.bytes;
 	if (valid) {
@@ -353,11 +363,13 @@ std::shared_ptr<Write> File::save_async(std::vector<BYTE> code, std::vector<uint
 	std::lock_guard guard(writer_mutex);
 	auto found = pending_paths.find(path);
 	if (found != pending_paths.end() && found->second->write->file.key == key) {
+		if (kind == Kind::Lod && code.size() == found->second->code.size())
+			std::copy(code.begin(), code.end(), found->second->code.begin());
 		++merged;
 		return found->second->write;
 	}
 	auto write = std::make_shared<Write>(*this);
-	PendingWrite pending{write, std::move(code), std::move(groups), &background[size_t(kind)]};
+	PendingWrite pending{write, std::move(code), std::move(groups), &background[size_t(kind)], kind == Kind::Lod};
 	if (found != pending_paths.end() || pending.bytes() > max_bytes - queued_bytes || pending_paths.size() >= 4096
 			|| (pipeline && queued_pipelines >= 64)
 			|| (!writing && !submit_worker(write_files))) {

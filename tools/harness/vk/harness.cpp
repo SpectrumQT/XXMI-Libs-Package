@@ -8,7 +8,7 @@
 //               [--rewrite] [--bonetick] [--round-up-last] [--pool-transfer | --pool-no-transfer] [--unmap-pool] [--unmapped | --map2 | --gpufilled] [--compute]
 //               [--upload late|unmapped|discard|fill|srcfill|lastfill]
 //               [--generated N [--overlay [--overlay-draws N]]] [--submits N [--unsignalled-parts] [--record-ahead]]
-//               [--markers] [--aux-queue | --aux-queue2 | --split-present | --extra-signal | --relay-signal] [--reload 1|2|3] [--d3d11-first] [--switch-ini] [--profile] [--reset-sets N]
+//               [--markers] [--aux-queue | --aux-queue2 | --split-present | --extra-signal | --relay-signal] [--reload 1|2|3] [--d3d11-first] [--d3d11-late] [--switch-ini] [--profile] [--reset-sets N]
 //               [--efmi file [--characters N] [--passes N] [--appear N]] [--lowmip [--wide]]
 //               [--frames N [--min-seconds N]] [--resize N] [--rotate] [--cbring N] [--bind2 | --vb2] [--tail] [--occlusion]
 //               [--material-secondary | --extra-target] [--dynamic-blend | --unused-blend] [--compatible-pass] [--red-only]
@@ -55,6 +55,7 @@
 #include "../common/isolate.h"
 #include "../common/lockstep.h"
 #include "../common/watchdog.h"
+#include "../common/lod.h"
 
 #pragma comment(lib, "dbghelp.lib")
 
@@ -175,6 +176,20 @@ struct Vertex {
 	unsigned char indices[4];
 };
 
+static bool probe_d3d11(PFN_D3D11_CREATE_DEVICE create_device)
+{
+	ID3D11Device *probe;
+	ID3D11DeviceContext *context;
+	if (!create_device || FAILED(create_device(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+			D3D11_SDK_VERSION, &probe, nullptr, &context))) {
+		printf("FAILED creating the D3D11 probe device\n");
+		return false;
+	}
+	context->Release();
+	probe->Release();
+	return true;
+}
+
 int main(int argc, char **argv)
 {
 	static const Vertex vertices[4] = {
@@ -185,6 +200,10 @@ int main(int argc, char **argv)
 	};
 	static const uint16_t indices[6] = { 0, 1, 2, 0, 2, 3 };
 	bool instance_path = false, load_dll = true, pool_path = false, share = true, profile = false;
+	bool lod = false, transition = false, lod_parts = false, lod_once = false;
+	bool lod_packed = false, lod_uniform = false, lod_split = false;
+	bool lod_compact = false, lod_mismatch = false, lod_chain = false, lod_reversed = false, lod_automatic = false;
+	unsigned lod_base = 0;
 	int draws = 1;
 	// Presents between those of the frames drawn, each with a submission
 	// that draws nothing, as frame generation makes them
@@ -287,6 +306,7 @@ int main(int argc, char **argv)
 	double min_seconds = 0;
 	int reload = 0;
 	bool d3d11_first = false;
+	bool d3d11_late = false;
 	// Each frame the descriptor pool is reset and the sets drawn with are
 	// allocated and written again, with as many more of the first layout
 	int reset_sets = -1;
@@ -344,6 +364,32 @@ int main(int argc, char **argv)
 			unmapped = true;
 		else if (!strcmp(argv[i], "--map2"))
 			map2 = true;
+		else if (!strcmp(argv[i], "--lod"))
+			lod = true;
+		else if (!strcmp(argv[i], "--lod-automatic"))
+			lod_automatic = lod = true;
+		else if (!strcmp(argv[i], "--lod-packed"))
+			lod_packed = lod = true;
+		else if (!strcmp(argv[i], "--lod-split"))
+			lod_split = lod_packed = lod = true;
+		else if (!strcmp(argv[i], "--lod-uniform"))
+			lod_uniform = lod_packed = lod = true;
+		else if (!strcmp(argv[i], "--lod-shifted"))
+			lod_base = 3;
+		else if (!strcmp(argv[i], "--lod-transition"))
+			transition = lod = pool_path = true;
+		else if (!strcmp(argv[i], "--lod-chain"))
+			lod_chain = lod = pool_path = true;
+		else if (!strcmp(argv[i], "--lod-reversed"))
+			lod_reversed = transition = lod = pool_path = true;
+		else if (!strcmp(argv[i], "--lod-compact") || !strcmp(argv[i], "--lod-mismatch")) {
+			lod_mismatch = !strcmp(argv[i], "--lod-mismatch");
+			lod_compact = transition = lod = pool_path = true;
+		}
+		else if (!strcmp(argv[i], "--lod-once"))
+			lod_once = lod = pool_path = true;
+		else if (!strcmp(argv[i], "--lod-parts"))
+			lod_parts = lod = pool_path = true;
 		else if (!strcmp(argv[i], "--bind2"))
 			bind2 = vb2 = true;
 		else if (!strcmp(argv[i], "--vb2"))
@@ -440,6 +486,8 @@ int main(int argc, char **argv)
 			reload = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--d3d11-first"))
 			d3d11_first = true;
+		else if (!strcmp(argv[i], "--d3d11-late"))
+			d3d11_late = true;
 		else if (!strcmp(argv[i], "--draws") && i + 1 < argc)
 			draws = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--lockstep") && i + 1 < argc) {
@@ -555,15 +603,8 @@ int main(int argc, char **argv)
 		auto create_device = (PFN_D3D11_CREATE_DEVICE)GetProcAddress(GetModuleHandleA("d3d11.dll"), "D3D11CreateDevice");
 		printf("d3d11.dll %p, D3D11CreateDevice %p\n", GetModuleHandleA("d3d11.dll"), create_device);
 		if (d3d11_first) {
-			ID3D11Device *probe;
-			ID3D11DeviceContext *context;
-			if (!create_device || FAILED(create_device(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
-					D3D11_SDK_VERSION, &probe, nullptr, &context))) {
-				printf("FAILED creating the initial D3D11 device\n");
+			if (!probe_d3d11(create_device))
 				return 1;
-			}
-			context->Release();
-			probe->Release();
 		} else if (create_device)
 			printf("D3D11CreateDevice %p = 0x%lx\n", create_device, create_device(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, NULL, NULL, NULL));
 	}
@@ -1046,7 +1087,10 @@ int main(int argc, char **argv)
 	stages[1].module = ps;
 	stages[1].pName = "main";
 
-	VkVertexInputBindingDescription binding = { 0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX };
+	VkVertexInputBindingDescription bindings[] = {
+		{ 0, lod ? 12u : unsigned(sizeof(Vertex)), VK_VERTEX_INPUT_RATE_VERTEX },
+		{ 1, 4, VK_VERTEX_INPUT_RATE_VERTEX }, { 2, 32, VK_VERTEX_INPUT_RATE_VERTEX }
+	};
 	VkVertexInputAttributeDescription attributes[3] = {
 		{ 0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0 },
 		{ 1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 12 },
@@ -1063,8 +1107,22 @@ int main(int argc, char **argv)
 	VkPipelineDynamicStateCreateInfo dynamic = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
 	VkGraphicsPipelineCreateInfo pipeline_info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
 	VkPipeline pipeline;
-	input.vertexBindingDescriptionCount = 1;
-	input.pVertexBindingDescriptions = &binding;
+	if (lod) {
+		attributes[1] = {1, 2, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+		if (lod_packed) {
+			bindings[0].stride = 16;
+			bindings[1].stride = lod_uniform ? 8 : 12;
+			bindings[2].stride = 12;
+			attributes[1].format = VK_FORMAT_R32G32_SFLOAT;
+		}
+		attributes[2] = {2, 1, VK_FORMAT_R8G8B8A8_UINT, 0};
+		for (auto &binding : bindings)
+			binding.binding += lod_base;
+		for (auto &attribute : attributes)
+			attribute.binding += lod_base;
+	}
+	input.vertexBindingDescriptionCount = lod ? 3 : 1;
+	input.pVertexBindingDescriptions = bindings;
 	input.vertexAttributeDescriptionCount = 3;
 	input.pVertexAttributeDescriptions = attributes;
 	assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -1101,6 +1159,11 @@ int main(int argc, char **argv)
 	if (compatible_pass)
 		CHECK(vk.CreateRenderPass(device, &pass_info, NULL, &pipeline_info.renderPass));
 	CHECK(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline));
+	VkPipeline lower_pipeline = VK_NULL_HANDLE;
+	if (lod_packed) {
+		bindings[1].stride = 8;
+		CHECK(vk.CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &lower_pipeline));
+	}
 	if (compatible_pass) {
 		vk.DestroyRenderPass(device, pipeline_info.renderPass, NULL);
 		pipeline_info.renderPass = pass;
@@ -1143,6 +1206,55 @@ int main(int argc, char **argv)
 		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ib_memory);
 	void *mapped;
 	bool late = !strcmp(upload, "late"), staging_mapped = true;
+	VkBuffer lod_streams[6]{};
+	VkDeviceMemory lod_memory[6]{};
+	const unsigned stream_count = lod_split ? 4 : lod_packed ? 2 : lod_compact ? 6 : 3;
+	const auto upload_lod = [&]<unsigned Count>(const LodInputs<Count> &inputs) {
+		const void *data[]{inputs.positions, inputs.uv, inputs.weights};
+		const size_t sizes[]{sizeof(inputs.positions), sizeof(inputs.uv), sizeof(inputs.weights)};
+		for (unsigned i = 0; i < stream_count; ++i) {
+			const auto stride = sizes[i % 3] / Count;
+			lod_streams[i] = make_buffer(stride * (i < 3 ? Count : 3), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &lod_memory[i]);
+			CHECK(vk.MapMemory(device, lod_memory[i], 0, VK_WHOLE_SIZE, 0, &mapped));
+			if (i < 3)
+				memcpy(mapped, data[i], sizes[i]);
+			else {
+				if (i == 3)
+					compact_lod(mapped, inputs.positions);
+				else if (i == 4)
+					compact_lod(mapped, inputs.uv);
+				else
+					compact_lod(mapped, inputs.weights);
+				if (i == 5 && lod_mismatch)
+					static_cast<uint32_t *>(mapped)[4] = 7;
+			}
+		}
+	};
+	if (lod_packed) {
+		std::ifstream file("Mods/streams.buf", std::ios::binary);
+		for (unsigned i = 0; i < 2; ++i) {
+			const unsigned bytes = 40 * (i || lod_uniform ? 36 : 40) + 84;
+			lod_streams[i] = make_buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &lod_memory[i]);
+			CHECK(vk.MapMemory(device, lod_memory[i], 0, VK_WHOLE_SIZE, 0, &mapped));
+			if (!file.read(static_cast<char *>(mapped), bytes))
+				return 1;
+			if (lod_split && i) {
+				for (unsigned slot = 0; slot < 2; ++slot) {
+					const unsigned size = slot ? 320 : 640;
+					lod_streams[2 + slot] = make_buffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+						VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &lod_memory[2 + slot]);
+					void *stream;
+					CHECK(vk.MapMemory(device, lod_memory[2 + slot], 0, VK_WHOLE_SIZE, 0, &stream));
+					memcpy(stream, static_cast<char *>(mapped) + slot * 640, size);
+				}
+			}
+		}
+	} else if (lod_automatic)
+		upload_lod(LodInputs<40>{});
+	else if (lod)
+		upload_lod(LodInputs<>{});
 	CHECK(vk.MapMemory(device, staging_memory, 0, VK_WHOLE_SIZE, 0, &mapped));
 	if (!late) {
 		memcpy((char*)mapped + 256, vertices, sizeof(vertices));
@@ -1223,7 +1335,7 @@ int main(int argc, char **argv)
 		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | (transfer ? 0 : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
 		| (pool_transfer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory, pool_no_transfer ? &local_memory : nullptr);
-	VkDeviceSize pool_ib = 256, pool_vb = 272;
+	VkDeviceSize pool_ib = lod_chain ? 240 : 256, pool_vb = 272;
 	void *pool_mapped;
 	// A white texture of two by two, so that a draw is the colour it was
 	// before there was one
@@ -1451,7 +1563,15 @@ int main(int argc, char **argv)
 
 	CHECK(vk.MapMemory(device, pool_memory, 0, VK_WHOLE_SIZE, 0, &pool_mapped));
 	memset(pool_mapped, 0xcd, 65536);
-	memcpy((char*)pool_mapped + pool_ib, indices, sizeof(indices));
+	if (lod_chain) {
+		static const uint16_t chain_indices[]{0, 1, 2, 0, 2, 1, 0, 2, 3};
+		memcpy((char*)pool_mapped + pool_ib, chain_indices, sizeof(chain_indices));
+	} else
+		memcpy((char*)pool_mapped + pool_ib, indices, sizeof(indices));
+	if (lod_reversed) {
+		static const uint16_t reversed[]{0, 2, 1};
+		memcpy((char*)pool_mapped + pool_ib - sizeof(reversed), reversed, sizeof(reversed));
+	}
 	memcpy((char*)pool_mapped + pool_vb, vertices, sizeof(vertices));
 
 	// The constants are at 2048 + 4096: where the descriptor says and the
@@ -2013,11 +2133,30 @@ int main(int argc, char **argv)
 			const VkBuffer mesh_vb = pool_path ? pool_buffer : vb, mesh_ib = pool_path ? pool_buffer : ib;
 			const VkDeviceSize mesh_vb_offset = pool_path ? pool_vb : zero, mesh_ib_offset = pool_path ? pool_ib : zero;
 			const VkDeviceSize vb_size = sizeof(vertices);
-			if (vb2)
+			const unsigned levels[]{0, 1, 2, 1};
+			const unsigned level = lod_chain ? levels[frames / 4 % 4] : 0;
+			const bool reduced = lod_chain ? level != 0 : lod_once ? frames >= 12 : transition && (frames / 2) % 2;
+			const bool lower = lod_packed && (lod_once || frames >= 3);
+			if (lod_packed) {
+				if (lower)
+					bind_graphics(part_cmd, lower_pipeline);
+				const auto buffer = lod_streams[lower];
+				const bool split = lower && lod_split;
+				const VkBuffer packed[]{split ? lod_streams[2] : buffer, split ? lod_streams[3] : buffer, buffer};
+				const VkDeviceSize offsets[]{0, split ? 0u : 640u, lower || lod_uniform ? 960u : 1120u};
+				vk.CmdBindVertexBuffers(part_cmd, 0, 3, packed, offsets);
+			} else if (lod) {
+				const VkDeviceSize offsets[3]{};
+				vk.CmdBindVertexBuffers(part_cmd, lod_base, 3, lod_streams + (lod_compact && reduced ? 3 : 0), offsets);
+			} else if (vb2)
 				bind_vertex_buffers2(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset, &vb_size, NULL);
 			else
 				vk.CmdBindVertexBuffers(part_cmd, 0, 1, &mesh_vb, &mesh_vb_offset);
-			if (bind2)
+			if (lod_packed)
+				vk.CmdBindIndexBuffer(part_cmd, lod_streams[lower], lower || lod_uniform ? 1440 : 1600, VK_INDEX_TYPE_UINT16);
+			else if (lod_reversed && reduced)
+				vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset - 6, VK_INDEX_TYPE_UINT16);
+			else if (bind2)
 				bind_index_buffer2(part_cmd, mesh_ib, mesh_ib_offset, sizeof(indices), VK_INDEX_TYPE_UINT16);
 			else
 				vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset, VK_INDEX_TYPE_UINT16);
@@ -2027,7 +2166,11 @@ int main(int argc, char **argv)
 				_mm_setcsr((saved_control & ~_MM_ROUND_MASK) | (last ? _MM_ROUND_UP : _MM_ROUND_NEAREST));
 			}
 			for (int n = 0; n < draws; n++)
-				vk.CmdDrawIndexed(part_cmd, 6, 1, 0, 0, 0);
+				vk.CmdDrawIndexed(part_cmd, lod_packed ? 42 : lod_chain ? 9 - 3 * level : lod_parts || reduced ? 3 : 6, 1, 0, 0, 0);
+			if (lod_parts) {
+				vk.CmdBindIndexBuffer(part_cmd, mesh_ib, mesh_ib_offset + 6, VK_INDEX_TYPE_UINT16);
+				vk.CmdDrawIndexed(part_cmd, 3, 1, 0, 0, 0);
+			}
 			if (round_up_last)
 				_mm_setcsr(saved_control);
 			if (tail)
@@ -2207,6 +2350,9 @@ int main(int argc, char **argv)
 			++image_presents[image];
 		}
 		CHECK(vk.QueueWaitIdle(queue));
+		if (d3d11_late && frames == 4 &&
+		    !probe_d3d11((PFN_D3D11_CREATE_DEVICE)GetProcAddress(GetModuleHandleA("d3d11.dll"), "D3D11CreateDevice")))
+			return 1;
 		if (wheel && frames >= 10 && !check_wheel(window, frames - 9))
 			return 1;
 		pacer_job = [&]() {
@@ -2365,6 +2511,13 @@ int main(int argc, char **argv)
 		vk.FreeMemory(device, full_memory, NULL);
 	}
 	vk.DestroyBuffer(device, staging, NULL);
+	if (lod) {
+		for (unsigned i = 0; i < stream_count; ++i) {
+			vk.UnmapMemory(device, lod_memory[i]);
+			vk.DestroyBuffer(device, lod_streams[i], NULL);
+			vk.FreeMemory(device, lod_memory[i], NULL);
+		}
+	}
 	vk.DestroyBuffer(device, vb, NULL);
 	vk.DestroyBuffer(device, ib, NULL);
 	if (staging_mapped)
@@ -2373,6 +2526,8 @@ int main(int argc, char **argv)
 	vk.FreeMemory(device, vb_memory, NULL);
 	vk.FreeMemory(device, ib_memory, NULL);
 	vk.DestroyPipeline(device, pipeline, NULL);
+	if (lower_pipeline)
+		vk.DestroyPipeline(device, lower_pipeline, NULL);
 	if (compute_pipeline)
 		vk.DestroyPipeline(device, compute_pipeline, NULL);
 	vk.DestroyPipelineLayout(device, layout, NULL);

@@ -58,6 +58,7 @@
 
 #include <windows.h>
 #include "../common/window.h"
+#include "../common/lod.h"
 #include <d3d12.h>
 #include <d3d11on12.h>
 #include <dxgi1_6.h>
@@ -351,6 +352,9 @@ int main(int argc, char **argv)
 	bool skin_motion = false, merged = false, root_bones = false, two_pass = false, uv = false, shared_ib = false;
 	bool shared_weights = false, conflicting_uv = false, split_skin = false, rotate = false;
 	bool unused_uv = false, discard_uv = false, submit_uv = false, partial_uv = false;
+	bool lod_parts = false, lod_compact = false, lod_split = false;
+	UINT lod_base = 0;
+	bool lod_instance = false, sparse_palette = false;
 	bool rays = false, private_rays = false, palette_rays = false, visibility_rays = false, partial_blas = false;
 	bool registration = false, short_indices = false, toggle_pose = false, search_hits = false, alias_texture = false, written_deltas = false;
 	bool pause_rays = false, warmup_rays = false;
@@ -368,6 +372,12 @@ int main(int argc, char **argv)
 		if (!strncmp(argv[a], "frames=", 7)) frame_count = atoi(argv[a] + 7);
 		else if (!strncmp(argv[a], "dump=", 5)) dump = argv[a] + 5;
 		else if (!strcmp(argv[a], "nodll")) load_dll = false;
+		else if (!strcmp(argv[a], "lod_parts")) lod_parts = true;
+		else if (!strcmp(argv[a], "lod_compact")) lod_compact = true;
+		else if (!strcmp(argv[a], "lod_split")) lod_split = true;
+		else if (!strcmp(argv[a], "lod_shifted")) lod_base = 3;
+		else if (!strcmp(argv[a], "lod_instance")) lod_instance = true;
+		else if (!strcmp(argv[a], "sparse_palette")) sparse_palette = true;
 		else if (!strcmp(argv[a], "rays")) rays = true;
 		else if (!strcmp(argv[a], "private_rays")) private_rays = true;
 		else if (!strcmp(argv[a], "registration")) private_rays = registration = true;
@@ -688,10 +698,11 @@ int main(int argc, char **argv)
 		draw_signature_desc.NumParameters = ARRAYSIZE(draw_parameters);
 	}
 	ID3D12RootSignature *draw_signature = root_signature(&draw_signature_desc);
-	std::vector<char> vs = read_file(merged ? "draw_vs_merged.cso" : private_rays ? "draw_vs_capture.cso" :
+	const bool lod = lod_parts || lod_compact || lod_split;
+	std::vector<char> vs = read_file(lod ? "lod_vs.cso" : merged ? "draw_vs_merged.cso" : private_rays ? "draw_vs_capture.cso" :
 		bindings ? "draw_vs_bindings.cso" : place_vector ? "draw_vs_place.cso" :
 		unused_uv ? "draw_vs_unused_uv.cso" : uv ? "draw_vs_uv.cso" : "draw_vs.cso");
-	std::vector<char> ps = read_file(private_rays ? "draw_ps_capture.cso" : bindings ? "draw_ps_bindings.cso" : "draw_ps.cso");
+	std::vector<char> ps = read_file(lod ? "lod_ps.cso" : private_rays ? "draw_ps_capture.cso" : bindings ? "draw_ps_bindings.cso" : "draw_ps.cso");
 	UINT place_offset = skin_motion ? 256 : 0;
 	UINT place_bytes = place_offset + (bindings ? 768 : 256);
 	ID3D12Resource *place_buffer = create_buffer(place_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -724,6 +735,16 @@ int main(int argc, char **argv)
 		// Every mod vertex carries the transformed first game vertex for comparison.
 		layout.push_back({ "POSITION", 2, DXGI_FORMAT_R32G32B32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1 });
 		layout.push_back({ "POSITION", 1, DXGI_FORMAT_R32G32B32_FLOAT, 3, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+	}
+	if (lod) {
+		layout.push_back({ "TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 1, 0 });
+		layout.push_back({ "BLENDWEIGHT", 0, lod_split ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0 });
+		if (lod_instance) {
+			layout.back().InputSlotClass = D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
+			layout.back().InstanceDataStepRate = 1;
+		}
+		for (auto &element : layout)
+			element.InputSlot += lod_base;
 	}
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC draw_pso_desc = {};
 	draw_pso_desc.pRootSignature = draw_signature;
@@ -796,6 +817,49 @@ int main(int argc, char **argv)
 	ID3D12GraphicsCommandList *list;
 	CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0], NULL, IID_PPV_ARGS(&list)));
 	std::vector<ID3D12Resource*> staging;
+	Microsoft::WRL::ComPtr<ID3D12Resource> lod_buffers[8];
+	D3D12_VERTEX_BUFFER_VIEW lod_streams[6];
+	D3D12_INDEX_BUFFER_VIEW lod_indices[2];
+	if (lod_split) {
+		std::ifstream file("Mods/streams.buf", std::ios::binary);
+		const auto level = [&](UINT part, const auto &mesh) {
+			const auto stream = [&](UINT slot, const auto &data) {
+				auto &buffer = lod_buffers[3 * part + slot];
+				buffer.Attach(upload(list, &staging, data, sizeof(data), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
+				lod_streams[3 * part + slot] = {buffer->GetGPUVirtualAddress(), sizeof(data), sizeof(data[0])};
+			};
+			stream(0, mesh.positions);
+			stream(1, mesh.uv);
+			stream(2, mesh.weights);
+			auto &buffer = lod_buffers[6 + part];
+			buffer.Attach(upload(list, &staging, mesh.indices, sizeof(mesh.indices), D3D12_RESOURCE_STATE_INDEX_BUFFER));
+			lod_indices[part] = {buffer->GetGPUVirtualAddress(), sizeof(mesh.indices), DXGI_FORMAT_R16_UINT};
+		};
+		level(0, SplitLodInputs<3>(file));
+		level(1, SplitLodInputs<2>(file));
+	} else if (lod) {
+		LodInputs mesh;
+		const auto stream = [&](unsigned slot, const auto &data) {
+			lod_buffers[slot].Attach(upload(list, &staging, data, sizeof(data), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
+			lod_streams[slot] = {lod_buffers[slot]->GetGPUVirtualAddress(), sizeof(data), sizeof(data[0])};
+			if (lod_compact) {
+				char compact[3 * sizeof(data[0])];
+				compact_lod(compact, data);
+				auto &buffer = lod_buffers[slot + 3];
+				buffer.Attach(upload(list, &staging, compact, sizeof(compact), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
+				lod_streams[slot + 3] = {buffer->GetGPUVirtualAddress(), sizeof(compact), sizeof(data[0])};
+			}
+		};
+		stream(0, mesh.positions);
+		stream(1, mesh.uv);
+		stream(2, mesh.weights);
+		for (unsigned part = 0; part < 2; ++part) {
+			auto &buffer = lod_buffers[6 + part];
+			const UINT bytes = lod_compact && !part ? 12 : 6;
+			buffer.Attach(upload(list, &staging, mesh.indices + (lod_compact ? 0 : 3 * part), bytes, D3D12_RESOURCE_STATE_INDEX_BUFFER));
+			lod_indices[part] = {buffer->GetGPUVirtualAddress(), bytes, DXGI_FORMAT_R16_UINT};
+		}
+	}
 	const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 	ID3D12Resource *vertex_buffer = upload(list, &staging, vertices.data(), vertices.size() * sizeof(Vertex), read);
 	std::vector<UINT> rigid_weights(GAME_VERTICES, 0);
@@ -882,7 +946,7 @@ int main(int argc, char **argv)
 		device->CreateShaderResourceView(palette_rays ? nullptr : texture.detail.Get(), &texture.view, {cpu.ptr + 6 * view_size});
 	}
 	ID3D12Resource *srv_buffers[3] = { vertex_buffer, weight_buffer, bone_buffer };
-	UINT srv_counts[3] = { GAME_VERTICES, GAME_VERTICES, rigid || merged ? 2u : 1u }, srv_strides[3] = { sizeof(Vertex), rigid ? 4u : (UINT)sizeof(Weight), 64 };
+	UINT srv_counts[3] = { GAME_VERTICES, GAME_VERTICES, rigid || merged || sparse_palette ? 2u : 1u }, srv_strides[3] = { sizeof(Vertex), rigid ? 4u : (UINT)sizeof(Weight), 64 };
 	for (i = 0; i < 3; i++) {
 		D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
 		srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
@@ -1151,7 +1215,18 @@ int main(int argc, char **argv)
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);
 			if (conflicting_uv)
 				list->IASetVertexBuffers(1, 1, &uv_views[1]);
-			if (nonindexed)
+			if (lod_compact || lod_split) {
+				const auto variant = lod_split ? f >= frame_count / 2 : (f / 2) % 2;
+				list->IASetVertexBuffers(lod_base, 3, lod_streams + 3 * variant);
+				list->IASetIndexBuffer(&lod_indices[variant]);
+				list->DrawIndexedInstanced(lod_split ? 42 : variant ? 3 : 6, 1, 0, 0, 0);
+			} else if (lod_parts) {
+				list->IASetVertexBuffers(lod_base, 3, lod_streams);
+				for (auto &part : lod_indices) {
+					list->IASetIndexBuffer(&part);
+					list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+				}
+			} else if (nonindexed)
 				list->DrawInstanced(6, 1, 0, 0);
 			else
 				list->DrawIndexedInstanced(GAME_INDICES, 1, 0, 0, 0);

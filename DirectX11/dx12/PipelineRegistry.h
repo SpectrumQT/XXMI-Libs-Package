@@ -337,6 +337,7 @@ struct Dx12PipelineInfo {
 	std::vector<Dx12InputElement> input_layout;
 	// Bit per vertex buffer slot the input layout reads
 	UINT vb_slots = 0;
+	UINT instance_slots = 0;
 	// Slots with an input that the vertex shader signature actually consumes.
 	UINT vb_read_slots = 0;
 	bool vb_reads_known = false;

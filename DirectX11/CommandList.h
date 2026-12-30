@@ -112,6 +112,7 @@ class CommandListState {
 public:
 	const class RunLinkedCommandList *binding_scope = nullptr;
 	const PixelSlotMap *pixel_slots = nullptr;
+	struct LodTextureBindings *lod_textures = nullptr;
 	unsigned resolve_srv_range(wchar_t stage, unsigned first, unsigned count) const;
 	const struct ShaderBindings *material_shader = nullptr;
 	HackerDevice *mHackerDevice;
@@ -1633,6 +1634,7 @@ public:
 	ResourceCopyTargetEvaluationMode evaluation_mode = ResourceCopyTargetEvaluationMode::RESOURCE;
 	wchar_t shader_type = L'\0';
 	unsigned slot = 0;
+	uint32_t lod_texture = 0;
 
 	CustomResourcePool* custom_resource_pool = nullptr;
 	std::unique_ptr<CommandListExpression> pool_dynamic_index_expression;
@@ -1948,7 +1950,7 @@ public:
 	// A folded if/elif/else chain overrides it:
 	// the slot it drives is its branches', not its own.
 	virtual const ResourceCopyTarget& BatchTarget(BatchDirection direction) const;
-	virtual bool IsBatchable() const { return true; }
+	virtual bool IsBatchable() const { return !dst.lod_texture; }
 
 private:
 	// src_info by value: each destination refines its own copy of it.

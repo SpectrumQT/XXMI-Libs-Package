@@ -2267,7 +2267,7 @@ bool FuzzyMatchResourceDesc::update_types_matched()
 	return matches_buffer || matches_tex1d || matches_tex2d || matches_tex3d;
 }
 
-static bool matches_draw_info(TextureOverride *tex_override, DrawCallInfo *call_info)
+bool matches_draw_info(const TextureOverride *tex_override, const DrawCallInfo *call_info)
 {
 	if (!tex_override->has_draw_context_match)
 		return true;

@@ -54,6 +54,8 @@
 # Modes 83 and 84 hide one mesh by its original position buffer.
 # Mode 85 combines a position skip with a replacement identified by its UV stream.
 # Mode 86 restricts the skip to the original vertex count at dispatch.
+# Modes 92–97 share a skinning list across LODs. Only 92 has the current weights hash.
+# 94 changes a caller's guard and 95 lacks the last 40 input vertices.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 bone_mode = mode if 76 <= mode <= 79 else None
@@ -229,10 +231,113 @@ post cs-t0 = null
             for i in range(start, start + n):
                 values[i] -= base
     ib = struct.pack(f'<{count}H', *values)
+V = GX * GY
+if 100 <= mode <= 104:
+    from ctypes import c_float
+    def coordinate(start, n, steps):
+        scale = c_float(c_float(.6).value * n).value
+        return c_float(start).value + c_float(scale / steps).value
+    for i in range(60):
+        struct.pack_into('<3f', pos, i * 40, coordinate(-.8, i % 20, 19), coordinate(-.3, i // 20, 14), .5)
+        if mode == 101:
+            struct.pack_into('<2f', blend, i * 32, .5, .5)
+    del ib[:2 * (GX - 1) * 24]
+    count = len(ib) // 4
+    if mode in (103, 104):
+        missing = .95 if mode == 103 else 1.
+        blend[60 * 32:] = struct.pack('<4f4I', missing, 1 - missing, 0, 0, 1, 0, 0, 0) * (V - 60)
+if mode == 95:
+    del pos[-40 * 40:]
+    del blend[-40 * 32:]
 open(os.path.join(out, 'pos.buf'), 'wb').write(pos)
+if mode == 97:
+    struct.pack_into('<I', blend, 16, 1)
 open(os.path.join(out, 'blend.buf'), 'wb').write(blend)
 open(os.path.join(out, 'ib.buf'), 'wb').write(ib)
-V = GX * GY
+if 92 <= mode <= 104:
+    with open(os.path.join(out, 'uv.buf'), 'wb') as f:
+        f.write(bytes(4 * (len(pos) // 40)))
+    with open(os.path.join(out, 'skin.ini'), 'w') as f:
+        if mode == 102:
+            V += 40
+            f.write('[Constants]\nglobal $active = 0\n[CommandListMaterial]\nchecktextureoverride = ps-t1\n')
+        def skin_body(name, value):
+            return f'''[CommandList{name}]
+handling = skip
+vb2 = ResourceSkinBlend
+if DRAW_TYPE == 1
+    vb0 = ResourceSkinPosition
+    draw = {V}, 0
+{value}
+endif
+'''
+        if mode in (98, 99):
+            f.write('[Constants]\nglobal $skin_state = 0\n')
+            f.write(skin_body('SkinBody', '    $skin_state = 1'))
+            f.write(skin_body('OtherBody', f'    $skin_state = {1 if mode == 98 else 2}'))
+        else:
+            f.write(skin_body('SkinBody', '    $active = 1' if mode == 102 else ''))
+        f.write('''
+[ResourceSkinPosition]
+type = Buffer
+stride = 40
+filename = pos.buf
+
+[ResourceSkinBlend]
+type = Buffer
+stride = 32
+filename = blend.buf
+
+[ResourceSkinUV]
+type = Buffer
+stride = 4
+filename = uv.buf
+
+[ResourceSkinIB]
+type = Buffer
+format = DXGI_FORMAT_R32_UINT
+filename = ib.buf
+''')
+        for level, (weights, uv, output, index) in enumerate((
+            ('0bad1000', '0bad1001', '0bad1002', '0bad1003'),
+            ('69bfccb7' if mode == 92 else '0bad2000', 'bac59802', 'd0c85681', '52a140fd'),
+            ('0bad3000', '0bad3001', '0bad3002', '0bad3003'),
+        )):
+            if mode >= 100 and level:
+                break
+            call = 'run = CommandListSkinBody'
+            if mode in (98, 99) and level == 2:
+                call = 'run = CommandListOtherBody'
+            if mode == 94 and level == 2:
+                call = f'if DRAW_TYPE == 1\n    {call}\nendif'
+            if mode == 96 and level == 1:
+                call = f'auto_lod = 0\n{call}'
+            f.write(f'''
+[TextureOverrideWeights{level}]
+hash = {weights}
+{call}
+
+[TextureOverrideUV{level}]
+hash = {uv}
+vb1 = ResourceSkinUV
+
+[TextureOverrideOutput{level}]
+hash = {output}
+override_byte_stride = 40
+override_vertex_count = {V}
+
+[TextureOverrideIndex{level}]
+hash = {index}
+handling = skip
+
+[TextureOverridePart{level}]
+hash = {index}
+match_first_index = 0
+{'run = CommandListMaterial' if mode == 102 else ''}
+ib = ResourceSkinIB
+drawindexed = {count}, 0, 0
+''')
+    sys.exit(0)
 if mode == 81:
     with open(os.path.join(out, 'skin.ini'), 'w') as f:
         f.write(f'''[TextureOverrideCoordinates]

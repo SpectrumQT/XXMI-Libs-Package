@@ -107,6 +107,7 @@ const uint64_t CAPABILITY_BINDING_RESULT = 1ull << 14;
 const uint64_t CAPABILITY_RENDER_DIAGNOSTICS = 1ull << 16;
 
 const uint64_t CAPABILITY_SHADER_ANALYSIS = 1ull << 17;
+const uint64_t CAPABILITY_LOD_DIAGNOSTICS = 1ull << 18;
 
 enum BindingAction : uint8_t {
 	BINDING_PRESS = 1,
@@ -610,7 +611,7 @@ struct ShaderArtifact {
 };
 
 enum RenderDiagnosticAction : uint8_t { DIAG_QUERY, DIAG_BEGIN, DIAG_END, DIAG_CANCEL };
-enum RenderDiagnosticMode : uint8_t { DIAG_FAILURES = 1, DIAG_DEPENDENCIES = 2 };
+enum RenderDiagnosticMode : uint8_t { DIAG_FAILURES = 1, DIAG_DEPENDENCIES = 2, DIAG_LOD = 3 };
 
 struct RenderDiagnostics {
 	uint8_t action = 0;
@@ -627,12 +628,18 @@ struct RenderReason {
 	uint16_t count;
 };
 
+struct LodDiagnostic {
+	uint64_t generation = 0, shader = 0;
+	uint32_t index = 0, output = 0, uv = 0, blend = 0, candidates = 0;
+};
+
 struct RenderEvent {
 	uint64_t sequence = 0, frame = 0;
 	uint32_t elapsed_ms = 0;
 	std::string stage, reason;
 	uint32_t list = 0, producer = 0, consumer = 0, fence = 0;
 	uint64_t required = 0, completed = 0;
+	LodDiagnostic lod;
 };
 
 struct RenderDiagnosticState {
@@ -1390,6 +1397,15 @@ template <class S> void Serialize(S &s, RenderDiagnosticState &m)
 			s.u32("fence", e.fence);
 			s.u64("required", e.required);
 			s.u64("completed", e.completed);
+			if (m.mode == DIAG_LOD) {
+				s.u64("generation", e.lod.generation);
+				s.u64("shader", e.lod.shader);
+				s.u32("index", e.lod.index);
+				s.u32("output", e.lod.output);
+				s.u32("uv", e.lod.uv);
+				s.u32("blend", e.lod.blend);
+				s.u32("candidates", e.lod.candidates);
+			}
 		});
 	});
 }

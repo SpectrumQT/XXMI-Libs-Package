@@ -11,7 +11,7 @@
 struct ID3D12PipelineState;
 
 namespace ShaderCache {
-enum class Kind : uint32_t { DX11, DX12, Vulkan, DXBC, DXIL, SPIRV, Pipeline, VulkanPipeline, Evidence };
+enum class Kind : uint32_t { DX11, DX12, Vulkan, DXBC, DXIL, SPIRV, Pipeline, VulkanPipeline, Evidence, Lod };
 
 bool submit_worker(PTP_SIMPLE_CALLBACK callback);
 uint64_t module_identity(HMODULE module);
@@ -24,7 +24,7 @@ inline std::atomic<uint64_t> retained_bytes{}, peak_retained{}, peak_queued{}, d
 struct WriteStats {
 	std::atomic<uint64_t> ticks{}, writes{}, failures{};
 };
-inline WriteStats background[size_t(Kind::VulkanPipeline) + 1];
+inline WriteStats background[size_t(Kind::Lod) + 1];
 
 struct Key {
 	uint64_t source, environment, configuration, variant;

@@ -4,6 +4,7 @@
 #   tests  every case/tests/test_*.ini and bench_*.ini drawn with the DLL of run
 #          and with that of ref (setup.sh ref <older d3d11.dll>): the pixels
 #          and the checksum of the picture have to be the same
+#   lod  check Blend replacement, topology changes, palette maps and cache recovery
 #   game-targets  condition the mesh override on the active framebuffer
 #   blend  check custom blend factors, game state restoration and patched shaders
 #   material a displaced texture is classified, replaced and restored across command lists
@@ -801,7 +802,137 @@ PY
 	done
 }
 
-for what in ${@:-tests game-targets blend material rounding postdraw fg upload lowmip filter bind2 resetsets submits queues native native-draw native-present native-overlay native-fg}; do
+run_lod() (
+	set -eu
+	local dir
+	dir=$(mktemp -d "$here/bin/lod-XXXXXX")
+	trap 'rm -rf -- "$dir"' EXIT
+	bash "$here/setup.sh" "$dir" "$PWD/d3d11.dll" Rendering.auto_lod=1
+	cp "$here/case/tests/lod_texture.ini" "$dir/Mods/test.ini"
+	mkdir "$dir/Mods/material"
+	cp "$dir/Mods/tex_rgba.dds" "$dir/Mods/material/"
+	local result
+	result=$(cd "$dir" && ./harness.exe --pool --d3d11-late --frames 12 --min-seconds 0)
+	echo "$result" | grep -q '^middle: 64 127 96 255' || { echo "LOD texture slot failed: $result"; exit 1; }
+	echo 'LOD texture slot: OK'
+	python "$here/../common/make_lod.py" "$dir" vk automatic
+	result=$(cd "$dir" && ./harness.exe --lod-automatic --frames 10)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD0 discovery failed: $result"; exit 1; }
+	echo 'LOD0 discovery: OK'
+	python "$here/../common/make_lod.py" "$dir" vk sparse
+	result=$(cd "$dir" && ./harness.exe --lod-automatic --frames 10)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "Sparse palette failed: $result"; exit 1; }
+	echo 'LOD sparse palette: OK'
+	python "$here/../common/make_lod.py" "$dir" vk
+	cd "$dir"
+	result=$(./harness.exe --lod --frames 10)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD replacement failed: $result"; exit 1; }
+	echo 'LOD replacement: OK'
+	result=$(./harness.exe --lod-once --frames 24)
+	echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Unverified LOD transition: $result"; exit 1; }
+	result=$(./harness.exe --lod-transition --frames 32)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD transition failed: $result"; exit 1; }
+	result=$(./harness.exe --lod-once --frames 24)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD restart failed: $result"; exit 1; }
+	local records=(ShaderCache/Shaders/v2/Observations/LOD/*.bin)
+	[ -f "${records[0]}" ] || exit 1
+	printf 'truncated' > "${records[0]}"
+	result=$(./harness.exe --lod-once --frames 24)
+	echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Invalid LOD cache accepted: $result"; exit 1; }
+	echo 'LOD cache: OK'
+	result=$(./harness.exe --lod-transition --tail --frames 32)
+	echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "LOD overlap failed: $result"; exit 1; }
+	echo 'LOD transition and overlap: OK'
+	result=$(./harness.exe --lod-reversed --frames 32)
+	echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Reversed LOD face accepted: $result"; exit 1; }
+	result=$(./harness.exe --lod-compact --lod-once --frames 32)
+	echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Premature compact LOD: $result"; exit 1; }
+	result=$(./harness.exe --lod-compact --frames 64)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "Compact LOD failed: $result"; exit 1; }
+	result=$(./harness.exe --lod-compact --lod-once --frames 64)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "Compact LOD restart failed: $result"; exit 1; }
+	result=$(./harness.exe --lod-mismatch --frames 64)
+	echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Incompatible LOD accepted: $result"; exit 1; }
+	echo 'LOD compact vertex streams: OK'
+	python "$here/../common/make_lod.py" . vk poses
+	result=$(./harness.exe --lod --frames 24)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD pose mapping failed: $result"; exit 1; }
+	for invalid in diverged ambiguous; do
+		python "$here/../common/make_lod.py" . vk "$invalid"
+		result=$(./harness.exe --lod --frames 24)
+		echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Invalid pose mapping ($invalid): $result"; exit 1; }
+	done
+	echo 'LOD pose mapping: OK'
+	python "$here/../common/make_lod.py" . vk missing
+	result=$(./harness.exe --lod --frames 16)
+	echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Incomplete bone map accepted: $result"; exit 1; }
+	python "$here/../common/make_lod.py" . vk parts
+	result=$(./harness.exe --lod-parts --frames 32)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD parts failed: $result"; exit 1; }
+	result=$(./harness.exe --lod-transition --frames 32)
+	echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Partial LOD parts accepted: $result"; exit 1; }
+	echo 'LOD bones and parts: OK'
+	python "$here/../common/make_lod.py" . vk remap shifted
+	result=$(./harness.exe --lod-compact --lod-shifted --frames 64)
+	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD slot selection failed: $result"; exit 1; }
+	echo 'LOD vertex slot selection: OK'
+	python "$here/../common/make_lod.py" . vk chain
+	for mesh in shared compact; do
+		local args=(--lod-chain)
+		if [ "$mesh" = compact ]; then args+=(--lod-compact); fi
+		result=$(./harness.exe "${args[@]}" --frames 24)
+		echo "$result" | grep -q '^middle: 0 64 191 0' || { echo "Counted a repeated level as a second trip ($mesh): $result"; exit 1; }
+		for frames in 60 8 12; do
+			result=$(./harness.exe "${args[@]}" --frames "$frames")
+			echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD chain failed ($mesh, $frames frames): $result"; exit 1; }
+		done
+	done
+	echo 'LOD multi-level transitions and restart: OK'
+	python "$here/../common/make_lod.py" "$dir" vk packed
+	result=$(./harness.exe --lod-packed --frames 10)
+	echo "$result" | grep -q '^middle: 0 191 64 255' || { echo "Packed component not replaced: $result"; exit 1; }
+	result=$(./harness.exe --lod-packed --lod-once --frames 10)
+	echo "$result" | grep -q '^middle: 0 191 64 255' || { echo "Packed restart failed: $result"; exit 1; }
+	result=$(./harness.exe --lod-split --lod-once --frames 10)
+	echo "$result" | grep -q '^middle: 0 191 64 255' || { echo "Split stream restart failed: $result"; exit 1; }
+	python - "$here/../common" <<'PY'
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from lod_cache import read_mappings, crc32c
+
+path, = Path('ShaderCache/Shaders/v2/Observations/LOD').glob('*-00000005-*.bin')
+level, = read_mappings(path)['levels']
+end = -42 * 2
+data = Path('Mods/streams.buf').read_bytes()
+geometry = data[end - 40 * (16 + 8 + 12):end]
+if (level['backend'] != 'vulkan' or level['source']['count'] != level['target']['count']
+        or level['source_streams']['geometry'] != f'{crc32c(data[:1600]):08x}'
+        or level['evidence'] != {'source_points': 40, 'target_points': 40, 'exclusive': 40, 'matching_weights': 40}
+        or level['target_streams'] != {'geometry': f'{crc32c(geometry):08x}', 'vertices': 40}):
+    sys.exit(f'Invalid packed component report: {level}')
+PY
+	for invalid in rival changed_source; do
+		python "$here/../common/make_lod.py" "$dir" vk "$invalid"
+		result=$(./harness.exe --lod-packed --frames 16)
+		echo "$result" | grep -q '^middle: 0 64 191 255' || { echo "Stale component accepted ($invalid): $result"; exit 1; }
+		python "$here/../common/make_lod.py" "$dir" vk packed
+		result=$(./harness.exe --lod-split --lod-once --frames 10)
+		echo "$result" | grep -q '^middle: 0 64 191 255' || { echo "Revoked component restored ($invalid): $result"; exit 1; }
+		result=$(./harness.exe --lod-packed --frames 16)
+		echo "$result" | grep -q '^middle: 0 191 64 255' || { echo "Component relearning failed ($invalid): $result"; exit 1; }
+	done
+	echo 'LOD component revocation and relearning: OK'
+	python "$here/../common/make_lod.py" "$dir" vk unrelated
+	result=$(./harness.exe --lod-packed --frames 10)
+	echo "$result" | grep -q '^middle: 0 64 191 255' || { echo "Unrelated UVs accepted: $result"; exit 1; }
+	python "$here/../common/make_lod.py" "$dir" vk uniform
+	result=$(./harness.exe --lod-uniform --frames 10)
+	echo "$result" | grep -q '^middle: 0 191 64 255' || { echo "Same-stride LOD failed: $result"; exit 1; }
+	echo 'LOD packed components: OK'
+)
+
+for what in ${@:-tests game-targets blend material rounding postdraw fg upload lowmip filter bind2 resetsets submits queues native native-draw native-present native-overlay native-fg lod}; do
 	case $what in
 	tests) run_tests ;;
 	game-targets) run_game_targets || ok=0 ;;
@@ -823,6 +954,7 @@ for what in ${@:-tests game-targets blend material rounding postdraw fg upload l
 	native-present) run_native_present || ok=0 ;;
 	native-overlay) run_native_overlay || ok=0 ;;
 	native-fg) run_native_fg || ok=0 ;;
+	lod) run_lod; [ $? = 0 ] || ok=0 ;;
 	*) sed -n '2,20p' "$0"; exit 1 ;;
 	esac
 done

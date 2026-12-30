@@ -178,6 +178,9 @@ HRESULT STDMETHODCALLTYPE Dx12GraphicsCommandList::Reset(ID3D12CommandAllocator 
 	mBundleWritesUnknown = false;
 	mResets++;
 	mSkinObservations.clear();
+	mLod.entries.clear();
+	mLod.truncated = false;
+	mLodProgram.reset();
 	mSkinChecks.clear();
 	mSkinPredicates = nullptr;
 	mSkinPredicateData = nullptr;

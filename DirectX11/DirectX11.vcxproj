@@ -161,6 +161,13 @@
     <ClCompile Include="dx12\DeviceRemoved.cpp" />
     <ClCompile Include="dx12\DrawPath.cpp" />
     <ClCompile Include="dx12\SkinMeshTracker.cpp" />
+    <ClCompile Include="lod\Runtime.cpp">
+      <ObjectFileName>$(IntDir)LodRuntime.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="lod\MappingStore.cpp" />
+    <ClCompile Include="lod\Geometry.cpp">
+      <ObjectFileName>$(IntDir)LodGeometry.obj</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="dx12\Dxc.cpp" />
     <ClCompile Include="dx12\HlslSignature.cpp" />
     <ClCompile Include="dx12\DxilPatch.cpp" />
@@ -293,6 +300,11 @@
     <ClInclude Include="dx12\DeviceRemoved.h" />
     <ClInclude Include="dx12\DrawPath.h" />
     <ClInclude Include="dx12\SkinMeshTracker.h" />
+    <ClInclude Include="lod\Program.h" />
+    <ClInclude Include="lod\Observation.h" />
+    <ClInclude Include="lod\Discovery.h" />
+    <ClInclude Include="lod\MappingStore.h" />
+    <ClInclude Include="lod\Geometry.h" />
     <ClInclude Include="dx12\Dxc.h" />
     <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />

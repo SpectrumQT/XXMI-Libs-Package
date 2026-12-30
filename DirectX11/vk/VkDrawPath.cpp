@@ -3,6 +3,7 @@
 #include "../ShaderStats.h"
 #include "../ShaderRecovery.h"
 #include "../RenderTrace.h"
+#include "../lod/Program.h"
 #include "VkDrawPath.h"
 #include "VkTextureDHash.h"
 #include "../FrameCapture.h"
@@ -297,6 +298,7 @@ struct Pipeline {
 	// The vertex bindings it was created with, if that is known: a bit for
 	// each, and their strides
 	bool vbs_known;
+	bool triangle_list;
 	UINT vbs, vbs_per_instance;
 	UINT vb_strides[MAX_VBS];
 	// Whether a draw with it is the engine's business, as of the
@@ -940,8 +942,12 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 		entry->entries[stage] = entries[stage] ? entries[stage] : "";
 	entry->vbs = 0;
 	entry->vbs_per_instance = 0;
+	entry->triangle_list = recipe && recipe->info.pInputAssemblyState &&
+		recipe->info.pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 	// Set while the pipeline is bound instead, the pointer is not looked at
 	for (i = 0; input && info->pDynamicState && i < info->pDynamicState->dynamicStateCount; i++) {
+		if (info->pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY)
+			entry->triangle_list = false;
 		if (info->pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_VERTEX_INPUT_EXT
 		    || info->pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE)
 			input = NULL;
@@ -962,6 +968,7 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	if (vertex_part) {
 		entry->vbs = vertex_part->vbs;
 		entry->vbs_per_instance = vertex_part->vbs_per_instance;
+		entry->triangle_list = vertex_part->triangle_list;
 		memcpy(entry->vb_strides, vertex_part->vb_strides, sizeof(entry->vb_strides));
 		entry->vbs_known = true;
 	}
@@ -1237,10 +1244,12 @@ static bool written_before(const std::vector<IndexWrite> *writes, VkBuffer buffe
 }
 
 struct Region {
+	uint64_t lod_generation;
 	uint32_t hash;
 	bool hashed;
 	UINT hashed_frame, checked_frame;
 	BYTE samples[REGION_SAMPLES * REGION_SAMPLE_BYTES];
+	UINT component_vertices;
 };
 
 // A buffer of the game as the engine is given it
@@ -1482,7 +1491,7 @@ static void forget_region_memos(const std::vector<VkBuffer> &gone)
 // 0 if there is no telling. writes: what the command buffer of the draw
 // recorded before it.
 static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSize offset, UINT bytes,
-		const std::vector<IndexWrite> *writes)
+		const std::vector<IndexWrite> *writes, uint64_t lod_generation = 0)
 {
 	Profiling::Spike::Scope spike(Profiling::Spike::VK_REGION_HASH);
 	Profiling::Spike::SelfTime self_time(Profiling::Spike::CL_VK_REGION_HASH);
@@ -1496,7 +1505,7 @@ static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSiz
 		return hash;
 
 	region = &entry->regions[std::make_pair(offset, bytes)];
-	if (region->hashed && region->checked_frame == frame) {
+	if (region->hashed && region->checked_frame == frame && (!lod_generation || lod_generation == region->lod_generation)) {
 		remember_region(buffer, offset, bytes, region);
 		return region->hash;
 	}
@@ -1517,7 +1526,11 @@ static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSiz
 	take_samples(data, bytes, samples);
 	if (!region->hashed || memcmp(samples, region->samples, sizeof(samples))
 	    || frame - region->hashed_frame >= REGION_REHASH_FRAMES) {
-		region->hash = Dx12Crc32cWriteCombined(0, data, bytes);
+		const auto current = Dx12Crc32cWriteCombined(0, data, bytes);
+		if (region->hashed && current != region->hash)
+			region->component_vertices = 0;
+		region->hash = current;
+		region->lod_generation = 0;
 		spike.add_bytes(bytes);
 		region->hashed = true;
 		// Not all of them in the same frame
@@ -1526,6 +1539,10 @@ static uint32_t region_hash(VkBuffer buffer, PublishedBuffer *entry, VkDeviceSiz
 		stats.regions_hashed++;
 	} else {
 		stats.regions_checked++;
+	}
+	if (lod_generation && region->lod_generation != lod_generation) {
+		LodSnapshots::capture(region->hash, data, bytes);
+		region->lod_generation = lod_generation;
 	}
 
 	ReleaseSRWLockShared(&memory_lock);
@@ -5623,6 +5640,7 @@ struct CmdState : BoundSets {
 	// In the order recorded, those of the secondaries it executes included.
 	// Made once and kept by the handle: the state is copied for every scope.
 	std::vector<IndexWrite> *index_writes;
+	std::shared_ptr<LodBatch> lod;
 };
 
 // One for every handle there has been, which is what lets a thread remember
@@ -5700,7 +5718,13 @@ void VkModsBeginCommands(VkCommandBuffer cmd)
 		Dx12ShimUnlock();
 	}
 	const auto recording = state->recording + 1;
+	auto lod = std::move(state->lod);
 	*state = {};
+	if (lod) {
+		lod->entries.clear();
+		lod->truncated = false;
+		state->lod = std::move(lod);
+	}
 	state->recording = recording;
 	// What was recorded before and never submitted is not written
 	if (index_writes)
@@ -5764,6 +5788,12 @@ void VkModsExecuteCommands(VkCommandBuffer cmd, uint32_t count, const VkCommandB
 		if (!secondary)
 			continue;
 		primary->shown += secondary->shown;
+		if (secondary->lod && (secondary->lod->truncated || !secondary->lod->entries.empty())) {
+			if (!primary->lod)
+				primary->lod = std::make_shared<LodBatch>();
+			primary->lod->truncated |= secondary->lod->truncated;
+			primary->lod->append(secondary->lod->entries);
+		}
 		primary->draws += secondary->draws;
 		primary->shim_fence = max(primary->shim_fence, secondary->shim_fence);
 		if (secondary->index_writes && !secondary->index_writes->empty()) {
@@ -6008,7 +6038,7 @@ void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 	for (i = 0; i < count; i++) {
 		CmdState *state = known_cmd_state(cmds[i]);
 
-		if (state && state->has_mods)
+		if (state && (state->has_mods || (state->lod && !state->lod->entries.empty())))
 			states.push_back(state);
 	}
 	if (states.empty())
@@ -6020,7 +6050,9 @@ void VkModsSubmitted(VkQueue queue, const VkCommandBuffer *cmds, size_t count)
 		return;
 	}
 	for (CmdState *state : states) {
-		if (state->pending)
+		if (state->lod && !state->lod->truncated && G->lod_program && dx12_shim)
+			G->lod_program->submit(state->lod->entries, uintptr_t(dx12_shim->hacker_device), G->frame_no, uintptr_t(queue));
+		if (state->has_mods && state->pending)
 			states[kept++] = state;
 	}
 	states.resize(kept);
@@ -7138,6 +7170,15 @@ static bool region_is_quiet(const CmdState *state, uint32_t count, uint32_t firs
 	return data && !memcmp(samples, was.samples, sizeof(samples));
 }
 
+static bool packed_component_input(const Pipeline &pipeline, const CmdState &state)
+{
+	const auto *strides = pipeline.vb_strides;
+	return LodProgram::packed_components.load(std::memory_order_relaxed) && pipeline.vbs_known &&
+		pipeline.triangle_list && (pipeline.vbs & 7) == 7 && !(pipeline.vbs_per_instance & 7) &&
+		LodProgram::component_layout(strides[0], strides[1], strides[2]) &&
+		state.ib && (state.vbs_bound & 7) == 7;
+}
+
 // Without the lock. True only if the engine would look at the draw and leave
 // it at that.
 static bool draw_is_boring(Pipeline *pipeline, const CmdState *state, bool indexed, uint32_t count, uint32_t first, SlowReason *reason)
@@ -7149,6 +7190,10 @@ static bool draw_is_boring(Pipeline *pipeline, const CmdState *state, bool index
 	// A frame being analysed has the dumps of the command lists do
 	// something, which the filter takes them not to
 	*reason = SLOW_SETTINGS;
+	if (indexed && !first && packed_component_input(*pipeline, *state))
+		return false;
+	if (indexed && pipeline->vbs_known && LodProgram::observing(pipeline->shaders[DX12_STAGE_VS], pipeline->vbs))
+		return false;
 	if (want_all || G->analyse_frame || !overrides || pipeline->fix_stages)
 		return false;
 
@@ -11202,6 +11247,160 @@ static VkPipeline fixed_pipeline(Pipeline *pipeline)
 	return patched_variant(pipeline, &draw, shaders, stages, pipeline->pipeline_layout, UINT_MAX, &pending);
 }
 
+static const LodMesh *split_component(const CmdState &state, UINT count, LodProgram &program)
+{
+	VkDeviceSize offset;
+	UINT bytes;
+	DXGI_FORMAT format;
+	uint32_t hash;
+	if (count < 30 || count > 1000000 || count % 3 || state.index_type != VK_INDEX_TYPE_UINT16 ||
+	    !draw_indices(&state, count, 0, &offset, &bytes) || !VkScopeIndexBuffer(&format) ||
+	    written_before(state.index_writes, state.ib, offset, bytes, &hash))
+		return nullptr;
+	hash = region_hash(state.ib, scope->ib, offset, bytes, state.index_writes);
+	const auto *strides = state.pipeline->vb_strides;
+	if (!hash || !program.tracks_component(hash, strides[1]))
+		return nullptr;
+	auto &region = scope->ib->regions.at({offset, bytes});
+	if (!region.hashed || region.hash != hash)
+		return nullptr;
+	if (!region.component_vertices) {
+		LodBytes indices(bytes);
+		AcquireSRWLockShared(&memory_lock);
+		const auto *data = mapped_bytes(state.ib, offset, bytes);
+		if (data)
+			copy_mapped(indices.data(), data, bytes);
+		ReleaseSRWLockShared(&memory_lock);
+		if (!data || crc32c_hw(0, indices.data(), bytes) != hash)
+			return nullptr;
+		region.component_vertices = LodProgram::component_vertex_count(indices);
+	}
+	if (!region.component_vertices)
+		return nullptr;
+	std::array<uint32_t, 3> hashes;
+	UINT sizes[3];
+	for (UINT i = 0; i < 3; ++i) {
+		UINT stride;
+		const auto begin = state.vb_offsets[i];
+		if (!VkScopeVertexBuffer(i, &stride))
+			return nullptr;
+		sizes[i] = region.component_vertices * stride;
+		if (written_before(state.index_writes, state.vbs[i], begin, sizes[i], &hashes[i]))
+			return nullptr;
+		hashes[i] = region_hash(state.vbs[i], scope->vertex_bindings[i], begin, sizes[i], state.index_writes);
+		if (!hashes[i])
+			return nullptr;
+	}
+	const LodObservation entry{program.generation, 0, {hash, 0, count, 1, 2, hash},
+		0, 0, hashes[2], 16, strides[1], strides[2], sizes[2], 0, 0, LodBackend::Vulkan,
+		LodSubmission::Original, hashes[0], hashes[1]};
+	if (auto match = program.component(entry))
+		return *match;
+
+	LodBytes copy(sizes[0] + sizes[1] + sizes[2]);
+	auto *dst = copy.data();
+	for (UINT i = 0; i < 3; ++i) {
+		AcquireSRWLockShared(&memory_lock);
+		const auto *data = mapped_bytes(state.vbs[i], state.vb_offsets[i], sizes[i]);
+		if (data)
+			copy_mapped(dst, data, sizes[i]);
+		ReleaseSRWLockShared(&memory_lock);
+		if (!data || crc32c_hw(0, dst, sizes[i]) != hashes[i])
+			return nullptr;
+		dst += sizes[i];
+	}
+	return program.component(entry, std::move(copy)).value_or(nullptr);
+}
+
+static const LodMesh *packed_component(const CmdState &state, UINT count, LodProgram &program)
+{
+	if (state.vbs[0] != state.ib || state.vbs[1] != state.ib || state.vbs[2] != state.ib)
+		return split_component(state, count, program);
+	const auto *strides = state.pipeline->vb_strides;
+	const auto *offsets = state.vb_offsets;
+	const auto start = offsets[0];
+	if (!count || count > 1000000 || count % 3 || offsets[1] <= start || offsets[1] - start > 16 * 65536)
+		return nullptr;
+	const UINT vertices = UINT((offsets[1] - start) / 16);
+	if (vertices < 32 || vertices > count + 3 || offsets[1] - start != vertices * 16 ||
+	    offsets[2] - offsets[1] != vertices * strides[1] || state.ib_offset - offsets[2] != vertices * strides[2])
+		return nullptr;
+	VkDeviceSize offset;
+	UINT bytes;
+	DXGI_FORMAT format;
+	uint32_t hash;
+	if (!draw_indices(&state, count, 0, &offset, &bytes) || !VkScopeIndexBuffer(&format) ||
+	    written_before(state.index_writes, state.ib, start, offset - start + bytes, &hash))
+		return nullptr;
+	hash = region_hash(state.ib, scope->ib, offset, bytes, state.index_writes);
+	if (!hash || !program.tracks_component(hash, strides[1]))
+		return nullptr;
+	const UINT size = UINT(offset - start);
+	const auto geometry = region_hash(state.ib, scope->ib, start, size, state.index_writes);
+	if (!geometry)
+		return nullptr;
+	const LodObservation entry{program.generation, 0, {hash, 0, count, 1, bytes / count, hash},
+		geometry, 0, 0, 16, strides[1], strides[2], vertices * strides[2], 0, 0, LodBackend::Vulkan};
+	if (auto match = program.component(entry))
+		return *match;
+	LodBytes copy(size);
+	AcquireSRWLockShared(&memory_lock);
+	const auto *data = mapped_bytes(state.ib, start, size);
+	if (data)
+		copy_mapped(copy.data(), data, size);
+	ReleaseSRWLockShared(&memory_lock);
+	if (!data || crc32c_hw(0, copy.data(), size) != geometry)
+		return nullptr;
+	return program.component(entry, std::move(copy)).value_or(nullptr);
+}
+
+static std::optional<LodObservation> observe_indexed_draw(const CmdState &state, const DrawCallInfo &call, const LodProgram &program)
+{
+	VkDeviceSize offset;
+	UINT bytes;
+	if (!state.pipeline->vbs_known || (state.pipeline->vbs & program.common_slots) != program.common_slots || !call.IndexCount ||
+	    !draw_indices(&state, call.IndexCount, call.FirstIndex, &offset, &bytes))
+		return {};
+	DXGI_FORMAT format;
+	if (!VkScopeIndexBuffer(&format))
+		return {};
+	const auto generation = program.snapshots && state.pipeline->triangle_list ? program.generation : 0;
+	const auto hash = region_hash(state.ib, scope->ib, offset, bytes, state.index_writes, generation);
+	const auto slots = program.slots_for(hash, state.pipeline->shaders[DX12_STAGE_VS], call);
+	if (!hash || !slots || (state.pipeline->vbs & slots.mask()) != slots.mask() ||
+	    (state.pipeline->vbs_per_instance & slots.mask()))
+		return {};
+	const UINT inputs[]{slots.position, slots.uv, slots.blend};
+	LodIndex index{hash, call.FirstIndex, call.IndexCount, call.InstanceCount, bytes / call.IndexCount, generation ? hash : 0};
+	uint32_t hashes[3], strides[3], blend_bytes = 0;
+	uint64_t serial = 0;
+	for (UINT i = 0; i < 3; ++i) {
+		const UINT slot = inputs[i];
+		if (!VkScopeVertexBuffer(slot, &strides[i]) || !strides[i])
+			return {};
+		auto *entry = scope->vertex_bindings[slot];
+		const auto begin = state.vb_offsets[slot], end = entry->object->r.desc.Width;
+		if (begin >= end || end - begin > 32 * 1024 * 1024)
+			return {};
+		AcquireSRWLockShared(&memory_lock);
+		const bool readable = mapped_bytes(state.vbs[slot], begin, end - begin, true) != nullptr;
+		if (!i && readable)
+			serial = buffers.at(state.vbs[slot]).serial;
+		ReleaseSRWLockShared(&memory_lock);
+		if (!readable)
+			return {};
+		hashes[i] = region_hash(state.vbs[slot], entry, begin, UINT(end - begin), state.index_writes, generation);
+		if (!hashes[i])
+			return {};
+		if (i == 2)
+			blend_bytes = UINT(end - begin);
+	}
+	return LodObservation{program.generation, state.pipeline->shaders[DX12_STAGE_VS], index,
+		hashes[0], hashes[1], hashes[2], strides[0], strides[1], strides[2], blend_bytes, serial,
+		state.pipeline->shaders[DX12_STAGE_PS], LodBackend::Vulkan, LodSubmission::Original,
+		hashes[0], hashes[1], slots};
+}
+
 bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t instances, uint32_t first,
 		int32_t vertex_offset, uint32_t first_instance, PFN_vkCmdDraw draw, PFN_vkCmdDrawIndexed draw_indexed)
 {
@@ -11300,6 +11499,12 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		: DrawContext(DrawCall::DrawInstanced, count, 0, instances, first, 0, first_instance, NULL, 0);
 
 	mod_draws_before = stats.mod_draws;
+	if (G->lod_program && indexed && instances == 1 && !vertex_offset && !first_instance && !hunting_only) {
+		if (!first && packed_component_input(*state->pipeline, *state))
+			c.lod_mesh = packed_component(*state, count, *G->lod_program);
+		if (!c.lod_mesh && G->lod_program->indexed())
+			c.lod = observe_indexed_draw(*state, c.call_info, *G->lod_program);
+	}
 	DesktopAnalysis::CommandScope trace(G->analyse_frame);
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, opened.state.pipeline->shaders, hunting_only);
 	stats.draws++;
@@ -11307,6 +11512,20 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	const auto draw_game = [&] {
 		auto *pipeline = opened.state.pipeline;
+		Mirror *weights = nullptr;
+		if (c.lod_plan && !opened.mod_draws_failed && dx12_shim->hacker_context->LodBlend(&c.call_info)) {
+			const auto &mod = *dx12_shim->shim_context->mState;
+			const auto &plan = *c.lod_plan;
+			const UINT slot = plan.slots.blend;
+			if (mod.vbs[slot] && mod.vbs[slot] == plan.weights->resource && !mod.vb_offsets[slot] &&
+			    mod.vb_strides[slot] == c.lod->blend_stride) {
+				auto *mirror = mirror_of(static_cast<ShimBuffer *>(mod.vbs[slot]));
+				if (mirror && mirror->size == plan.bytes) {
+					weights = mirror;
+					api.CmdBindVertexBuffers(cmd, slot, 1, &mirror->buffer, &mirror->offset);
+				}
+			}
+		}
 		if (!hunting_only && c.marking == MarkingMode::PINK && pipeline->shaders[DX12_STAGE_PS]) {
 			auto pink = pipeline_variant(pipeline, nullptr, pipeline->vb_strides, nullptr, true);
 			if (pink.pipeline)
@@ -11319,6 +11538,11 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 			draw_indexed(cmd, count, instances, first, vertex_offset, first_instance);
 		else
 			draw(cmd, count, instances, first, first_instance);
+		if (weights) {
+			c.lod->submission = LodSubmission::Blend;
+			const UINT slot = c.lod->slots.blend;
+			api.CmdBindVertexBuffers(cmd, slot, 1, state->vbs + slot, state->vb_offsets + slot);
+		}
 		bind_pipeline(pipeline->handle);
 		if (G->analyse_frame)
 			capture_draw(c.call_info);
@@ -11330,6 +11554,11 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		mod_batches.clear();
 		mod_draws.clear();
 		draw_game();
+		if (c.lod) {
+			if (!state->lod)
+				state->lod = std::make_shared<LodBatch>();
+			state->lod->append({&*c.lod, 1});
+		}
 	}
 
 	dx12_shim->hacker_context->Dx12AfterDraw(c);

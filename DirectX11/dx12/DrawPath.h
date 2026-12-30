@@ -221,6 +221,7 @@ void Dx12NoteSkinBinding(bool index, const TextureOverride *override, const Reso
 const TextureOverride *Dx12SetSkinDrawOverride(const TextureOverride *override);
 bool Dx12InSkinDispatch();
 bool Dx12MatchesSkinOutput(uint32_t output, uint32_t blend);
+uint32_t Dx12LodBlend(uint32_t checked_uv);
 void Dx12SkipSkinPosition(const TextureOverride *override);
 void Dx12CheckSkinPosition();
 const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override);

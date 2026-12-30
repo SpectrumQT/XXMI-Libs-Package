@@ -8,6 +8,7 @@
 #include "HashDump.h"
 #include "TextureHash.h"
 #include "../globals.h"
+#include "../lod/Geometry.h"
 #include "../profiling.h"
 
 Dx12BufferStats dx12_buffer_stats;
@@ -349,6 +350,7 @@ static void hash_upload(Dx12BufferWrite *write)
 	if (Dx12HashUploadBytes(data + write->src_offset, write->bytes, &write->partial, &write->partial_crc, true, defer)) {
 		write->hashed = true;
 		write->data_hash = write->partial_crc;
+		LodSnapshots::capture(write->data_hash, data + write->src_offset, write->bytes);
 	} else {
 		write->deferred = true;
 	}
@@ -669,6 +671,7 @@ void Dx12HashBufferUploadNow(const Dx12BufferUpload *upload)
 		return;
 	}
 	Dx12HashUploadBytes(data + rest.src_offset, rest.bytes, &rest.hashed, &rest.crc, true, false);
+	LodSnapshots::capture(rest.crc, data + rest.src_offset, rest.bytes);
 	rest.upload->Unmap(0, NULL);
 	Dx12BufferHashDone(&rest, &rest.crc);
 }

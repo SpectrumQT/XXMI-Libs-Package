@@ -10,6 +10,7 @@
 #include "ResourceTracker.h"
 #include "TextureHash.h"
 #include "../profiling.h"
+#include "../lod/Geometry.h"
 
 // {8B3E5C1A-2F47-4D6B-9A10-6C2E7F3D8B54}
 static const GUID QueueGoneGuid = { 0x8b3e5c1a, 0x2f47, 0x4d6b, { 0x9a, 0x10, 0x6c, 0x2e, 0x7f, 0x3d, 0x8b, 0x54 } };
@@ -200,11 +201,14 @@ static bool hash_copy(PendingUpload *p, LONG64 deadline, UINT64 *done)
 	}
 	if (p->buffer) {
 		Dx12BufferUpload &upload = p->buffer_upload;
+		const bool whole = !upload.hashed;
 		UINT64 bytes = 0;
 		bool complete = Dx12HashUploadBytes(data, upload.bytes - upload.hashed, &bytes, &upload.crc, false, false, deadline);
 		upload.hashed += bytes;
 		p->at += bytes;
 		*done += bytes;
+		if (complete && whole)
+			LodSnapshots::capture(upload.crc, data, upload.bytes);
 		if (complete)
 			Dx12BufferHashDone(&upload, &upload.crc);
 		return complete;

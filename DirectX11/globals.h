@@ -305,7 +305,7 @@ struct ShaderOverride {
 };
 typedef std::unordered_map<UINT64, struct ShaderOverride> ShaderOverrideMap;
 
-enum class Dx12SkinRole {
+enum class SkinRole {
 	NONE, POSITION, BLEND, OUTPUT, INDEX, TEXCOORD
 };
 
@@ -343,7 +343,7 @@ struct Dx12InferredSkinCandidates {
 struct TextureOverride {
 	std::wstring ini_section;
 	std::wstring dx12_skin_group;
-	Dx12SkinRole dx12_skin_role = Dx12SkinRole::NONE;
+	SkinRole dx12_skin_role = SkinRole::NONE;
 	int format;
 	int width;
 	int height;
@@ -741,6 +741,7 @@ struct Globals
 
 	ShaderOverrideMap mShaderOverrideMap;
 	TextureOverrideMap mTextureOverrideMap;
+	std::shared_ptr<struct LodProgram> lod_program;
 	std::unordered_map<const TextureOverride*, PaletteDeclaration> dx12_palette_ranges;
 	std::shared_ptr<struct PaletteMeshCache> dx12_palette_meshes;
 	std::unordered_map<UINT, PaletteDeclaration::Registration> dx12_skin_registrations;

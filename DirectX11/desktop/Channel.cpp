@@ -1415,6 +1415,7 @@ void start(uint8_t render_api)
 		| CAPABILITY_TRIGGER_BINDING | CAPABILITY_SWEEP_BINDINGS | CAPABILITY_BINDING_RESULT
 		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE | CAPABILITY_SHADER_ANALYSIS
 		| (render_api == RENDER_D3D12 ? CAPABILITY_RENDER_DIAGNOSTICS : 0)
+		| CAPABILITY_LOD_DIAGNOSTICS
 		| (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 
 	wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -1685,7 +1686,8 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 		}
 		case MessageType::RenderDiagnostics: {
 			RenderDiagnosticState reply;
-			const char *error = render_api != RENDER_D3D12 ? "UNSUPPORTED"
+			const char *error = render_api != RENDER_D3D12 && in.diagnostics.action == DIAG_BEGIN &&
+					in.diagnostics.mode != DIAG_LOD ? "UNSUPPORTED"
 				: GetTickCount64() > in.control_deadline && in.diagnostics.action == DIAG_BEGIN ? "EXPIRED"
 				: DesktopDiagnostics::Request(in.diagnostics, reply, in.connection);
 			if (error)

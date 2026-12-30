@@ -8,6 +8,7 @@
 #include <span>
 #include <unordered_map>
 #include <variant>
+#include "../lod/Observation.h"
 
 struct SkinMesh {
 	UINT64 source_va, source_serial, weights_va, weights_serial;
@@ -21,6 +22,10 @@ struct SkinTexcoord {
 	UINT64 va, serial;
 	UINT bytes, stride;
 	uint32_t hash, data_hash;
+	LodIndex index{};
+	UINT64 index_va = 0, index_serial = 0;
+	UINT index_bytes = 0;
+	UINT primary_count = 0;
 
 	bool SameView(const SkinTexcoord &other) const
 	{

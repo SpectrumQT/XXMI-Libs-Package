@@ -1,4 +1,5 @@
 #include "../Globals.h"
+#include "../lod/Program.h"
 #include "../desktop/RenderDiagnostics.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
@@ -252,6 +253,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	bool buffer_writes = false, locked;
 	bool trace = false;
 	bool skin_observations = false;
+	bool lod = false;
 	UINT i;
 
 	if (!ppCommandLists) {
@@ -284,6 +286,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		Dx12GraphicsCommandList *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
 		draws += proxy->mRecordedDraws;
 		skin_observations |= !proxy->mSkinObservations.empty();
+		lod |= !proxy->mLod.entries.empty();
 		if (proxy->mCaptureFence)
 			captures.push_back(proxy->mCaptureFence);
 		if (proxy->mRays.has_dxr)
@@ -450,6 +453,15 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		if (dx12_sample_rays)
 			QueryPerformanceCounter(&submitted);
 		mOrig->ExecuteCommandLists(timed.count, timed.lists);
+		if (lod) {
+			for (i = 0; i < NumCommandLists; ++i) {
+				if (lists[i] == ppCommandLists[i])
+					continue;
+				auto *proxy = static_cast<Dx12GraphicsCommandList *>(ppCommandLists[i]);
+				if (auto program = proxy->mLodProgram.lock(); program && !proxy->mLod.truncated)
+					program->submit(proxy->mLod.entries, proxy->mLodDevice, G->frame_no, uintptr_t(mOrig));
+			}
+		}
 		for (auto &capture : captures)
 			Dx12CaptureSubmitted(mOrig, *capture);
 	}

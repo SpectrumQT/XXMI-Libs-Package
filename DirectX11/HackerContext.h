@@ -9,6 +9,7 @@
 #include <INITGUID.h>
 
 #include "DrawCallInfo.h"
+#include "lod/Observation.h"
 
 #include "CommandList.h"
 
@@ -55,6 +56,10 @@ struct DrawContext
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
 	DrawCallInfo call_info;
+	std::optional<LodObservation> lod;
+	std::shared_ptr<const struct LodDirect> lod_plan;
+	const struct LodMesh *lod_mesh = nullptr;
+	Microsoft::WRL::ComPtr<ID3D11Buffer> original_blend;
 
 	DrawContext(DrawCall type,
 			UINT VertexCount, UINT IndexCount, UINT InstanceCount,
@@ -194,6 +199,7 @@ private:
 	std::vector<NoOverwriteMapping> mNoOverwriteMaps;
 	bool FinishNoOverwrite(ID3D11Resource *resource);
 	bool mImmediateContext;
+	LodBatch mDeferredLod;
 	std::vector<DeferredTextureWrite> mDeferredTextureWrites;
 	void ApplyTextureWrites(std::span<const DeferredTextureWrite> writes);
 	template<typename Action>
@@ -315,6 +321,15 @@ private:
 	static const unsigned MAX_CHECK_TEXTURE_OVERRIDE_RESULTS = 32;
 	CheckTextureOverrideResult mCheckTextureOverrideResults[MAX_CHECK_TEXTURE_OVERRIDE_RESULTS];
 	unsigned mCheckTextureOverrideResultCount;
+	DrawContext *mLodDraw = nullptr;
+	std::array<CheckTextureOverrideCommand *, 3> lod_checks;
+	std::vector<std::pair<CheckTextureOverrideCommand *, UINT>> lod_posts;
+	bool PrepareLodMesh(const LodMesh &mesh);
+	struct {
+		ID3D11Buffer *streams[3], *index;
+		UINT strides[3], offsets[3], index_offset;
+		DXGI_FORMAT format;
+	} mLodBindings;
 	// Where the search for a result starts: a command list asks for them
 	// in the order it noted them, so that is the one after the last found:
 	mutable unsigned mCheckTextureOverrideResultHint;
@@ -540,6 +555,16 @@ public:
 	bool InDrawCommandLists(const DrawCallInfo *call_info) const
 	{
 		return call_info && call_info == mCheckTextureOverrideResultsDraw;
+	}
+	const LodDirect *LodBlend(const DrawCallInfo *call_info) const
+	{
+		return mLodDraw && &mLodDraw->call_info == call_info ? mLodDraw->lod_plan.get() : nullptr;
+	}
+	bool PrepareLodBlend();
+	bool RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandListState *state, ResourceCopyTarget &target);
+	const LodMesh *ReplacementMesh(const DrawCallInfo *call) const
+	{
+		return mLodDraw && &mLodDraw->call_info == call ? mLodDraw->lod_mesh : nullptr;
 	}
 	// The output views bound while the command lists of the draw call in
 	// progress run, as the output filters (o0, od) first read them. Held

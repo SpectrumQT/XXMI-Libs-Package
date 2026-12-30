@@ -14,6 +14,7 @@
 #include "lock.h"
 
 #include "HackerDevice.h"
+#include "lod/Geometry.h"
 #include "FrameAnalysis.h"
 
 #include <D3Dcompiler.h>
@@ -2305,9 +2306,16 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 			handle_info->data_hash = data_hash;
 
 			handle_info->buffer_desc = *pNewDesc;
+			if (pNewDesc->Usage == D3D11_USAGE_IMMUTABLE && (pNewDesc->BindFlags & D3D11_BIND_VERTEX_BUFFER)) {
+				static std::atomic_uint64_t next_buffer;
+				handle_info->resource_generation = next_buffer.fetch_add(1, std::memory_order_relaxed) + 1;
+			}
 
 		LeaveCriticalSection(&G->mResourcesLock);
 		new ResourceReleaseTracker(*ppBuffer);
+		if (data_hash && pNewDesc->Usage == D3D11_USAGE_IMMUTABLE &&
+		    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)))
+			LodSnapshots::capture(data_hash, pInitialData->pSysMem, pDesc->ByteWidth);
 		if (G->hunting && pDesc)
 			RememberResourceInfo(hash, pDesc, !!data_hash);
 	}

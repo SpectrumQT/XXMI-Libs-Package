@@ -1495,8 +1495,11 @@ static void set_input_layout(Dx12PipelineInfo *info, const D3D12_INPUT_LAYOUT_DE
 		out->offset = element->AlignedByteOffset;
 		out->per_instance = element->InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
 		out->step_rate = element->InstanceDataStepRate;
-		if (element->InputSlot < 32)
+		if (element->InputSlot < 32) {
 			info->vb_slots |= 1u << element->InputSlot;
+			if (out->per_instance)
+				info->instance_slots |= 1u << element->InputSlot;
+		}
 	}
 }
 

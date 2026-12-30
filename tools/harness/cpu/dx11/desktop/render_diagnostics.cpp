@@ -55,4 +55,13 @@ int main()
 			query.after = page.next_after;
 		}
 	}
+	RenderDiagnosticState lod, page, queues;
+	if (Request({DIAG_BEGIN, 2, DIAG_LOD, 5000}, lod, 1))
+		return 1;
+	DesktopDiagnostics::Record(frame, {"queue", "wait_failed"});
+	RecordLod(45, {7, 8, {9}, 10, 11, 12}, "ambiguous", 2);
+	if (Request({DIAG_QUERY, 2, 0, 0, 0, 1}, page, 1) || page.failures || page.dependencies != 1 ||
+	    page.events.size() != 1 || page.events.front().lod.blend != 12 || page.events.front().lod.candidates != 2 ||
+	    Request({DIAG_QUERY, 2, 0, 0, 0, 1, true}, queues, 1) || !queues.events.empty() || queues.next_after != 1)
+		return 1;
 }

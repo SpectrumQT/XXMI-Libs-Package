@@ -45,6 +45,7 @@ jobs:
 
         & ./tools/harness/inject/check_hook_lifetime.bat
         & ./tools/harness/cpu/dx11/build.bat
+        & "C:/Program Files/Git/bin/bash.exe" tools/harness/cpu/dx11/check_context_state.sh
         python tools/harness/cpu/dx11/check_shader_reload.py
         python tools/harness/cpu/dx11/check_toggle_lock.py
         & ./tools/harness/shader-scope/check_fingerprints.bat "$env:RUNNER_TEMP/shader-fingerprints"

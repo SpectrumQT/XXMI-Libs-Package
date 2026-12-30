@@ -57,7 +57,7 @@ struct Run {
 
 	Run(const RenderDiagnostics &request, uint64_t now)
 		: id(request.id), start(now), stop(now + request.duration_ms), mode(request.mode),
-		  dependencies(mode == DIAG_DEPENDENCIES ? 4096 : 0) {}
+		  dependencies(mode != DIAG_FAILURES ? 4096 : 0) {}
 };
 
 static std::unique_ptr<Run> run;
@@ -123,13 +123,13 @@ const char *Request(const RenderDiagnostics &request, RenderDiagnosticState &rep
 	if (request.action == DIAG_BEGIN) {
 		if (active.load())
 			return "BUSY";
-		if ((request.mode != DIAG_FAILURES && request.mode != DIAG_DEPENDENCIES)
+		if ((request.mode != DIAG_FAILURES && request.mode != DIAG_DEPENDENCIES && request.mode != DIAG_LOD)
 				|| !request.duration_ms || request.duration_ms > 120000)
 			return "INVALID_ARGUMENT";
 		run = std::make_unique<Run>(request, now);
 		next_expiry.store(run->stop);
 		// An in-flight writer from the previous run must not enter the next one.
-		active.store((++generation << 1) | (request.mode == DIAG_DEPENDENCIES), std::memory_order_relaxed);
+		active.store((++generation << 2) | (request.mode - 1), std::memory_order_relaxed);
 	} else if (!run || request.id != run->id) {
 		return "UNKNOWN_DIAGNOSTICS";
 	} else if (request.action == DIAG_CANCEL) {
@@ -173,7 +173,8 @@ const char *Request(const RenderDiagnostics &request, RenderDiagnosticState &rep
 			(f < failures.Size() && failures.At(f).sequence < dependencies.At(d).sequence);
 		const auto &s = failure ? failures.At(f++) : dependencies.At(d++);
 		const auto &e = s.event;
-		if (request.queues && failure && std::string_view(e.stage) != "queue" && std::string_view(e.stage) != "cannot_wait") {
+		if (request.queues && (run->mode == DIAG_LOD ||
+		    (failure && std::string_view(e.stage) != "queue" && std::string_view(e.stage) != "cannot_wait"))) {
 			reply.next_after = s.sequence;
 			continue;
 		}
@@ -183,7 +184,7 @@ const char *Request(const RenderDiagnostics &request, RenderDiagnosticState &rep
 		}
 		reply.next_after = s.sequence;
 		reply.events.push_back({ s.sequence, s.frame, s.elapsed, e.stage, e.reason, identify(e.list),
-			identify(e.producer), identify(e.consumer), identify(e.fence), e.required, e.completed });
+			identify(e.producer), identify(e.consumer), identify(e.fence), e.required, e.completed, e.lod });
 	}
 	return nullptr;
 }

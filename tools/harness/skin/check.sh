@@ -111,7 +111,11 @@ cases="0||bar low
 88|second|bar low second||8
 89|uv second|moved second||8
 90|uv second|moved second||8
-91|uv second|moved second||8"
+91|uv second|moved second||8
+92|uv second|bar low second||8
+93|uv second|square second||8
+94|uv second|square second||8
+95|uv second|square second||8"
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:
@@ -224,4 +228,53 @@ for life in queuelife queuegone "queuegone rtss" devicelife; do
 	fi
 done
 python check_analysis.py || ok=0
+(
+	backup=$(mktemp run/d3dx.ini.XXXXXX) || exit 1
+	cp run/d3dx.ini "$backup" || exit 1
+	trap 'mv "$backup" run/d3dx.ini' EXIT
+	python ../common/make_ini.py run/d3dx.ini System.check_foreground_window=0 Hunting.dx12_dump_hashes=1 \
+		Rendering.dx12_debug_layer=1 Logging.log_level=info Logging.unbuffered=1 Rendering.auto_lod=1 || exit 1
+	run_case 92 'uv second' 'bar low second' '' 8
+	run_case 93 'uv second' 'bar low second' '' 8
+	cmp run/mode92.bmp run/mode93.bmp || ok=0
+	run_case 93 'uv second' 'bar low second' '' 125
+	run_case 93 'second' 'square second' '' 8
+	for mode in 94 95 96 97; do
+		run_case "$mode" 'uv second' 'square second' '' 8
+	done
+	run_case 98 'uv second' 'bar low second' '' 8
+	run_case 99 'uv second' 'square second' '' 8
+	run_case 100 'uv second' 'bar low second' '' 30
+	run_case 101 'uv second' 'square second' '' 30
+	run_case 102 'uv second' 'bar low second' '' 30
+	run_case 103 'uv sparse_palette' 'bar low' '' 30
+	run_case 104 'uv sparse_palette' 'square' '' 30
+	[ "$ok" = 1 ]
+) || ok=0
+(
+	set -e
+	dir=$(mktemp -d bin/lod-XXXXXX)
+	trap 'rm -rf -- "$dir"' EXIT
+	bash setup.sh "$dir" "$PWD/run/d3d11.dll" Rendering.auto_lod=1
+	rm "$dir/Mods/harness.ini"
+	python ../common/make_lod.py "$dir" dx12 parts
+	out=$(cd "$dir" && ./skin.exe lod_parts frames=12)
+	[ "$(echo "$out" | grep -c 'DRAWN (64,191,0)')" = 3 ] || { echo "LOD parts failed: $out"; exit 1; }
+	echo "LOD parts: OK"
+	python ../common/make_lod.py "$dir" dx12
+	out=$(cd "$dir" && ./skin.exe lod_compact frames=64)
+	[ "$(echo "$out" | grep -c 'DRAWN (64,191,0)')" = 2 ] || { echo "Compact LOD failed: $out"; exit 1; }
+	echo "LOD compact vertex streams: OK"
+	python ../common/make_lod.py "$dir" dx12 direct shifted
+	out=$(cd "$dir" && ./skin.exe lod_compact lod_shifted frames=64)
+	[ "$(echo "$out" | grep -c 'DRAWN (64,191,0)')" = 2 ] || { echo "LOD slot selection failed: $out"; exit 1; }
+	out=$(cd "$dir" && ./skin.exe lod_compact lod_shifted lod_instance frames=64)
+	[ "$(echo "$out" | grep -c 'DRAWN (191,64,0)')" = 2 ] || { echo "LOD replaced per-instance input: $out"; exit 1; }
+	echo "LOD vertex slot selection: OK"
+	python ../common/make_lod.py "$dir" dx12 packed
+	out=$(cd "$dir" && ./skin.exe lod_split frames=32)
+	[ "$(echo "$out" | grep -c 'DRAWN (64,191,0)')" = 3 ] || { echo "Split LOD failed: $out"; exit 1; }
+	echo "LOD split vertex streams: OK"
+)
+[ $? = 0 ] || ok=0
 [ $ok = 1 ] && echo "CHECK OK" || { echo "CHECK FAILED"; exit 1; }

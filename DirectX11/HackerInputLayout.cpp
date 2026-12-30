@@ -57,6 +57,10 @@ HackerInputLayout::HackerInputLayout(
 	for (UINT i = 0; i < numElements; ++i)
 	{
 		mElements[i] = pElements[i];
+		if (pElements[i].InputSlot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
+			auto &slots = pElements[i].InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA ? mInstanceSlots : mVertexSlots;
+			slots |= 1u << pElements[i].InputSlot;
+		}
 
 		if (pElements[i].SemanticName)
 		{

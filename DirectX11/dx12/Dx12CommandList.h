@@ -66,6 +66,9 @@ public:
 	Dx12CmdState mState;
 	Dx12RayRecording mRays;
 	std::vector<SkinObservation> mSkinObservations;
+	LodBatch mLod;
+	std::weak_ptr<struct LodProgram> mLodProgram;
+	uintptr_t mLodDevice = 0;
 	struct SkinCheck {
 		size_t observation;
 		Dx12Ray::Range source;

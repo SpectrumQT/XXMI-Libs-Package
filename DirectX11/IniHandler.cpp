@@ -9,6 +9,7 @@
 #include "RenderTrace.h"
 #include "ResourceLoading.h"
 #include "ShaderCache.h"
+#include "lod/Program.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -4183,6 +4184,17 @@ const wchar_t *const TextureOverrideIniKeys[] = {
 	L"match_priority",
 	L"dx12_skin_group",
 	L"dx12_skin_role",
+	L"auto_lod",
+	L"lod_group",
+	L"lod_level",
+	L"lod_role",
+	L"lod_slot",
+	L"lod_reference",
+	L"lod_bone_map",
+	L"lod_source_poses",
+	L"lod_target_poses",
+	L"lod_source_parts",
+	L"lod_target_parts",
 	TEXTURE_OVERRIDE_FUZZY_MATCHES,
 	TEXTURE_OVERRIDE_DRAW_CALL_MATCHES,
 	NULL
@@ -5040,9 +5052,56 @@ struct SkinCandidateHash {
 	}
 };
 
-static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
+bool LodProgram::accepts(const TextureOverride &section, SkinRole role) const
 {
-	if (!G->extended_rendering)
+	const auto it = declarations.find(&section);
+	return it == declarations.end() || (it->second.enabled &&
+		(it->second.role == SkinRole::NONE || it->second.role == role));
+}
+
+static uint32_t lod_vertices(const CustomResource &resource)
+{
+	if (!is_skin_file_buffer(&resource) || resource.written_by_command_list ||
+	    resource.override_byte_width > 0 || resource.override_stride <= 0)
+		return 0;
+	FileContents file;
+	if (!file.open(resource.filename.c_str()) || file.identity.size > UINT32_MAX ||
+	    file.identity.size % resource.override_stride)
+		return 0;
+	return uint32_t(file.identity.size / resource.override_stride);
+}
+
+static uint32_t lod_bone_count(const CustomResource &weights, uint32_t vertices)
+{
+	struct Vertex {
+		float weights[4];
+		uint32_t indices[4];
+	};
+	FileContents file;
+	if (weights.override_stride != sizeof(Vertex) || !file.open(weights.filename.c_str()) ||
+	    file.identity.size < uint64_t(vertices) * sizeof(Vertex) || file.identity.size > 32 * 1024 * 1024 || !file.read())
+		return 0;
+	uint32_t highest = 0;
+	for (uint32_t i = 0; i < vertices; ++i) {
+		Vertex vertex;
+		memcpy(&vertex, file.data + i * sizeof(Vertex), sizeof(Vertex));
+		float sum = 0;
+		for (int j = 0; j < 4; ++j) {
+			const float weight = vertex.weights[j];
+			if (!(weight >= 0 && weight <= 1))
+				return 0;
+			sum += weight;
+			highest = (std::max)(highest, vertex.indices[j]);
+		}
+		if (sum < 0.99f || sum > 1.01f)
+			return 0;
+	}
+	return highest + 1;
+}
+
+static void infer_skin_candidates(const TextureOverrideMap &texture_overrides, LodProgram *lod)
+{
+	if (!G->extended_rendering && !lod)
 		return;
 
 	const bool native = Dx12IsD3D11Game();
@@ -5065,10 +5124,30 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 	auto &candidates = G->dx12_inferred_skin_candidates;
 
 	SkinCommandScan scan;
+	std::map<wstring, uint32_t, WStringInsensitiveLess> owners;
+	std::map<std::tuple<const CustomResource *, bool, int>, SkinBindingSize> sizes;
+	const auto binding_size = [&](const SkinBinding &binding) {
+		if (!lod)
+			return skin_binding_size(binding);
+		if (binding.command->src.evaluation_mode != ResourceCopyTargetEvaluationMode::RESOURCE)
+			return SkinBindingSize{};
+		auto [it, added] = sizes.try_emplace(std::tuple{binding.resource, binding.index, binding.index_count});
+		if (added)
+			it->second = skin_binding_size(binding);
+		return it->second;
+	};
+	std::unordered_map<const CustomResource *, uint32_t> vertex_counts;
+	std::map<std::pair<const CustomResource *, uint32_t>, uint32_t> bone_counts;
+	const auto vertices_in = [&](const CustomResource *resource) {
+		auto [entry, added] = vertex_counts.try_emplace(resource);
+		if (added)
+			entry->second = lod_vertices(*resource);
+		return entry->second;
+	};
 	for (const auto &[hash, overrides] : texture_overrides) {
 		for (const auto &override : overrides) {
 			const auto role = override.dx12_skin_role;
-			if (role != Dx12SkinRole::NONE && role != Dx12SkinRole::POSITION)
+			if (role != SkinRole::NONE && role != SkinRole::POSITION)
 				continue;
 			const bool resize = override.override_byte_width > 0 && override.override_num_elements >= 0;
 			const bool without_commands = override.command_list.commands.empty() && override.post_command_list.commands.empty();
@@ -5079,8 +5158,71 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 					inputs.insert(SkinInputState{ nullptr, SkinWeights::UNKNOWN });
 				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, scan);
 			}
+			if (lod && hash && role == SkinRole::NONE && (resize || commands.vb0_written || commands.weights ||
+			    !commands.positions.empty() || !commands.bindings.empty())) {
+				const auto &name = ini_sections.at(override.ini_section).ini_namespace;
+				const auto owner = owners.try_emplace(name, uint32_t(owners.size())).first->second;
+				if (overrides.size() == 1 && !override.has_draw_context_match && override.command_list.commands.size() == 1 &&
+				    override.post_command_list.commands.empty() && !lod->declarations.contains(&override)) {
+					auto *copy = dynamic_cast<const ResourceCopyOperation *>(override.command_list.commands.front().get());
+					if (copy && copy->dst.type == ResourceCopyTargetType::VERTEX_BUFFER && !copy->dst.slot_expression &&
+					    !copy->dst.IsRange() && (copy->dst.slot == 0 || copy->dst.slot == 2) &&
+					    !(copy->options & ResourceCopyOptions::COPY_MASK) && copy->src.StaticCustomResource()) {
+						const auto *resource = copy->src.StaticCustomResource();
+						if (const auto count = vertices_in(resource)) {
+							lod->streams.emplace(hash, LodStream{&override, copy, resource, count, owner,
+								copy->dst.slot ? SkinRole::BLEND : SkinRole::POSITION});
+							lod->largest = 4u << 20;
+						}
+					}
+				}
+				if (resize && without_commands && overrides.size() == 1 && lod->accepts(override, SkinRole::OUTPUT))
+					lod->streams.emplace(hash, LodStream{ &override, nullptr, nullptr,
+						uint32_t(override.override_num_elements), owner, SkinRole::OUTPUT });
+				if (overrides.size() == 1 && !override.allows_duplicate_hash() &&
+				    !commands.conflicting_weights && commands.weights && commands.positions.size() == 1) {
+					const auto &[position, layout] = commands.positions.front();
+					const auto count = uint32_t(layout.count);
+					const auto available = (std::min)({count, vertices_in(position), vertices_in(commands.weights)});
+					if (!layout.native_weights && available) {
+						auto [entry, added] = bone_counts.try_emplace({commands.weights, available});
+						if (added)
+							entry->second = lod_bone_count(*commands.weights, available);
+						lod->skins.emplace(hash, LodSkin{ &override, position, commands.weights, count, owner, 0, entry->second, available });
+					}
+				}
+				for (const auto &[key, binding] : commands.bindings) {
+					const auto type = binding.index ? SkinRole::INDEX : SkinRole::TEXCOORD;
+					if (!binding.resource || !lod->accepts(override, type))
+						continue;
+					// A preceding material call can make the scan conservative. A full mesh replays
+					// that call in order, but an isolated Blend repair cannot assume it ran.
+					const bool isolated = binding.unconditional && !commands.vb0_written &&
+						(binding.index ? commands.ib_writes : commands.uv_writes) == 1;
+					if (!isolated && (!binding.index || binding.command->src.StaticCustomResource() != binding.resource ||
+					    binding.command->dst.type != ResourceCopyTargetType::INDEX_BUFFER ||
+					    std::ranges::count_if(commands.bindings, [](const auto &item) { return item.second.index; }) != 1 ||
+					    !std::ranges::any_of(override.command_list.commands, [&](const auto &op) { return op.get() == binding.command; })))
+						continue;
+					const auto size = binding_size(binding);
+					auto count = binding.index ? size.minimum_vertices : size.uv_vertices;
+					if (binding.index && !count && !binding.index_count) {
+						FileContents file;
+						const auto width = Dx12IndexWidth(binding.resource->override_format);
+						if (width && !binding.resource->written_by_command_list && binding.resource->override_byte_width <= 0 &&
+						    file.open(binding.resource->filename.c_str()) && file.identity.size && file.identity.size <= (8u << 20) &&
+						    file.identity.size % (3 * width) == 0 && file.read())
+							count = uint64_t(index_extrema(file.data, uint32_t(file.identity.size / width), width).second) + 1;
+					}
+					if (count && count <= UINT32_MAX)
+						lod->streams.emplace(hash, LodStream{ &override, binding.command, binding.resource, uint32_t(count), owner, type,
+							!isolated || (binding.index && !binding.index_count) });
+				}
+			}
+			if (!G->extended_rendering)
+				continue;
 			// Branches can retain different resource references at the same weighted draw.
-			if (role == Dx12SkinRole::NONE && commands.draw_texcoord && !commands.conflicting_weights &&
+			if (role == SkinRole::NONE && commands.draw_texcoord && !commands.conflicting_weights &&
 			    !commands.positions.empty() && !commands.positions.front().layout.native_weights &&
 			    overrides.size() == 1 && !override.has_draw_context_match &&
 			    std::ranges::all_of(commands.positions, [&](const auto &p) { return p == commands.positions.front(); })) {
@@ -5098,7 +5240,7 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 					if (std::ranges::find(resources, position.vertices) == resources.end())
 						resources.push_back(position.vertices);
 			}
-			if (role == Dx12SkinRole::POSITION)
+			if (role == SkinRole::POSITION)
 				continue;
 			if (!resize && !without_commands && commands.positions.empty() && commands.bindings.empty())
 				continue;
@@ -5156,7 +5298,7 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 		std::vector<Dx12SkinCandidate> group;
 		std::unordered_set<Dx12SkinCandidate, SkinCandidateHash> seen;
 		for (const auto &[override, binding] : assets.bindings) {
-			const auto size = assets.positions.size() > 1 ? skin_binding_size(binding) : SkinBindingSize{};
+			const auto size = assets.positions.size() > 1 ? binding_size(binding) : SkinBindingSize{};
 			const auto directory = asset_directory(binding.resource);
 			std::map<uint32_t, uint32_t> compatible;
 			for (const auto &[hash, counts] : assets.positions) {
@@ -5197,6 +5339,106 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 	}
 }
 
+static EnumName_t<const wchar_t *, SkinRole> skin_roles[] = {
+	{ L"position", SkinRole::POSITION },
+	{ L"blend", SkinRole::BLEND },
+	{ L"output", SkinRole::OUTPUT },
+	{ L"index", SkinRole::INDEX },
+	{ L"texcoord", SkinRole::TEXCOORD },
+	{ NULL, SkinRole::NONE },
+};
+
+static void parse_lod_declaration(LodProgram &program, const TextureOverride &section)
+{
+	IniSectionScope current(section.ini_section);
+	const auto *id = section.ini_section.c_str();
+	const auto *group = GetIniWstring(id, L"lod_group");
+	const auto *role = GetIniWstring(id, L"lod_role");
+	const auto *slot = GetIniWstring(id, L"lod_slot");
+	const auto *level = GetIniWstring(id, L"lod_level");
+	const auto *enabled = GetIniWstring(id, L"auto_lod");
+	const auto *reference = GetIniWstring(id, L"lod_reference");
+	const auto *bone_map = GetIniWstring(id, L"lod_bone_map");
+	const auto *source_poses = GetIniWstring(id, L"lod_source_poses");
+	const auto *target_poses = GetIniWstring(id, L"lod_target_poses");
+	const auto *source_parts = GetIniWstring(id, L"lod_source_parts");
+	const auto *target_parts = GetIniWstring(id, L"lod_target_parts");
+	const bool advanced = reference || bone_map || source_parts || target_parts || source_poses || target_poses;
+	if (!group && !role && !level && !enabled && !advanced && !slot)
+		return;
+
+	auto &declaration = program.declarations[&section];
+	if (enabled && !GetIniBool(id, L"auto_lod", false, nullptr)) {
+		declaration.enabled = false;
+		return;
+	}
+	if (group) {
+		if (group->empty() || group->contains(L'\\')) {
+			IniWarningW(L"Invalid lod_group in [%ls]. Automatic LOD disabled for this section.\n", id);
+			declaration.enabled = false;
+			return;
+		}
+		get_section_namespace(id, &declaration.group);
+		declaration.group += L'\\' + *group;
+		std::ranges::transform(declaration.group, declaration.group.begin(), towlower);
+	}
+	if (level) {
+		declaration.level = GetIniInt(id, L"lod_level", -1, nullptr);
+		if (declaration.level < 0) {
+			IniWarningW(L"Expected a non-negative lod_level in [%ls].\n", id);
+			declaration.enabled = false;
+		}
+	}
+	if (role) {
+		declaration.role = GetIniEnumClass(id, L"lod_role", SkinRole::NONE, nullptr, skin_roles);
+		if (declaration.role == SkinRole::NONE)
+			declaration.enabled = false;
+	}
+	if (slot) {
+		declaration.slot = GetIniInt(id, L"lod_slot", -1, nullptr);
+		if (declaration.slot < 0 || declaration.slot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
+		    (declaration.role != SkinRole::POSITION && declaration.role != SkinRole::TEXCOORD)) {
+			IniWarningW(L"Expected a vertex slot for a position or texcoord anchor in [%ls].\n", id);
+			declaration.enabled = false;
+		}
+	}
+	if (advanced) {
+		wstring ns;
+		get_section_namespace(id, &ns);
+		const auto resource = [&](wstring name) -> const CustomResource * {
+			wstring key;
+			std::ranges::transform(name, name.begin(), towlower);
+			if (!get_namespaced_section_name_lower(&name, &ns, &key))
+				key = name;
+			auto found = customResources.find(key);
+			return found == customResources.end() ? nullptr : &found->second;
+		};
+		const auto resources = [&](const wstring *list, std::vector<const CustomResource *> &out) {
+			if (!list)
+				return true;
+			std::wistringstream stream(*list);
+			for (wstring name; stream >> name;) {
+				const auto *part = resource(name);
+				if (!part || out.size() == 64)
+					return false;
+				out.push_back(part);
+			}
+			return !out.empty();
+		};
+		declaration.reference = reference ? resource(*reference) : nullptr;
+		declaration.bone_map = bone_map ? resource(*bone_map) : nullptr;
+		if (declaration.role != SkinRole::BLEND || declaration.group.empty() ||
+		    !declaration.reference || (bone_map && !declaration.bone_map) || bool(source_parts) != bool(target_parts) ||
+		    !resources(source_parts, declaration.source_parts) || !resources(target_parts, declaration.target_parts) ||
+		    !resources(source_poses, declaration.source_poses) || !resources(target_poses, declaration.target_poses) ||
+		    ((source_poses || target_poses) && (bone_map || declaration.source_poses.size() != 3 ||
+		    declaration.target_poses.size() != 3))) {
+			IniWarningW(L"Invalid LOD resource declaration in [%ls].\n", id);
+			declaration.enabled = false;
+		}
+	}
+}
+
 static void ParseTextureOverrideSections()
 {
 	IniSections::iterator lower, upper, i;
@@ -5208,14 +5450,9 @@ static void ParseTextureOverrideSections()
 	FuzzyTextureOverrides fuzzy_overrides;
 	decltype(G->fuzzy_texture_overrides_by_dimension) fuzzy_by_dimension;
 	map<uint32_t, int> max_byte_width_map;
-	static EnumName_t<const wchar_t *, Dx12SkinRole> skin_roles[] = {
-		{ L"position", Dx12SkinRole::POSITION },
-		{ L"blend", Dx12SkinRole::BLEND },
-		{ L"output", Dx12SkinRole::OUTPUT },
-		{ L"index", Dx12SkinRole::INDEX },
-		{ L"texcoord", Dx12SkinRole::TEXCOORD },
-		{ NULL, Dx12SkinRole::NONE },
-	};
+	std::shared_ptr<LodProgram> lod;
+	if (GetIniBool(L"Rendering", L"auto_lod", false, nullptr))
+		lod = std::make_shared<LodProgram>();
 
 	// Lock entire routine, this can be re-inited.  These shaderoverrides
 	// are unlikely to be changing much, but for consistency.
@@ -5257,9 +5494,9 @@ static void ParseTextureOverrideSections()
 		override->desktop_ini_id = DesktopChannelRegisterIniPath(GetIniSectionSource(id));
 
 		const wstring *skin_group = GetIniWstring(id, L"dx12_skin_group");
-		const auto skin_role = GetIniEnumClass(id, L"dx12_skin_role", Dx12SkinRole::NONE, NULL, skin_roles);
-		if (skin_group || skin_role != Dx12SkinRole::NONE) {
-			if (!skin_group || skin_group->empty() || skin_group->contains(L'\\') || skin_role == Dx12SkinRole::NONE) {
+		const auto skin_role = GetIniEnumClass(id, L"dx12_skin_role", SkinRole::NONE, NULL, skin_roles);
+		if (skin_group || skin_role != SkinRole::NONE) {
+			if (!skin_group || skin_group->empty() || skin_group->contains(L'\\') || skin_role == SkinRole::NONE) {
 				IniWarningW(L"DX12 skinning requires dx12_skin_group and a valid dx12_skin_role\n - [%ls]\n", id);
 			} else {
 				override->dx12_skin_role = skin_role;
@@ -5308,14 +5545,35 @@ static void ParseTextureOverrideSections()
 		// to hold pointers so it can rearrange the pointers however it
 		// likes without changing the TextureOverrides they point to,
 		// similar to how the CommandList data structures work.
+		const bool single_model = lod && std::ranges::count_if(tolkv.second,
+			[](const TextureOverride &section) { return !section.has_match_priority; }) == 1;
 		for (TextureOverride &to : tolkv.second) {
+			if (lod) {
+				parse_lod_declaration(*lod, to);
+				if (single_model && !to.has_match_priority && to.match_index_count.op == FuzzyMatchOp::EQUAL &&
+				    !lod->declarations.contains(&to)) {
+					const auto &name = ini_sections.at(to.ini_section).ini_namespace;
+					auto level = command_list_globals.find(get_namespaced_var_name_lower(L"$lod_level", &name));
+					if (level != command_list_globals.end() && level->second.flags == VariableFlags::GLOBAL)
+						lod->compile_component(to, level->second);
+				}
+				if (tolkv.second.size() != 1) {
+					auto tag = lod->declarations.find(&to);
+					if (tag != lod->declarations.end() && tag->second.role == SkinRole::BLEND)
+						tag->second.enabled = false;
+				}
+			}
 			registered_command_lists.push_back(&to.command_list);
 			registered_command_lists.push_back(&to.post_command_list);
 		}
 	}
 
-	infer_skin_candidates(texture_overrides);
+	infer_skin_candidates(texture_overrides, lod.get());
+	if (lod)
+		lod->compile_direct();
 	++G->dx12_inferred_skin_candidates.generation;
+	if (lod)
+		lod->generation = G->dx12_inferred_skin_candidates.generation;
 
 	// Note whether any TextureOverride uses one of the options that the hot
 	// resource and copy paths would otherwise have to look up on every call.
@@ -5359,6 +5617,21 @@ static void ParseTextureOverrideSections()
 	{
 		CriticalSectionGuard(&G->resource_creation_overrides_lock);
 		G->mTextureOverrideMap.swap(texture_overrides);
+		if (lod) {
+			// Immutable uploads can precede the first Present that loads mod includes.
+			if (!G->gConfigInitialized && G->gSkipEarlyIncludesLoad)
+				lod->largest = 4u << 20;
+			if (lod->largest) {
+				if (G->lod_program)
+					lod->snapshots = G->lod_program->snapshots;
+				if (!lod->snapshots)
+					lod->snapshots = std::make_shared<LodSnapshots>();
+			}
+		}
+		if (G->lod_program)
+			G->lod_program->retire();
+		LodSnapshots::activate(lod ? lod->snapshots : nullptr, lod ? lod->largest : 0);
+		G->lod_program = std::move(lod);
 		G->mFuzzyTextureOverrides.swap(fuzzy_overrides);
 		G->fuzzy_texture_overrides_by_dimension.swap(fuzzy_by_dimension);
 	}
@@ -7453,6 +7726,8 @@ void LoadConfigFile(bool parallel_shaders)
 	// through chains of custom resource references:
 	PropagateDeferredBindFlags();
 	WebUI::FinishConfig();
+	if (G->lod_program)
+		G->lod_program->compile_textures();
 	BuildTextureOverrideDrawMaps();
 
 	LogInfo("\n");

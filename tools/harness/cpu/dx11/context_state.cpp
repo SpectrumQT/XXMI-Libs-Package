@@ -118,9 +118,14 @@ static void check_constant_buffer_ranges(ID3D11Device *device, ID3D11DeviceConte
 			"the context wrapper forwards D3D11.1 constant buffer ranges");
 }
 
+enum class LodCase { Direct, Split, Skin, SeparateUV };
+
 template<unsigned Count = 4>
-static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGISwapChain *swap, UINT base, bool split = false, bool skin = false)
+static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGISwapChain *swap, UINT base, LodCase mode = LodCase::Direct)
 {
+	const bool separate_uv = mode == LodCase::SeparateUV;
+	const bool skin = mode == LodCase::Skin || separate_uv;
+	const bool split = mode == LodCase::Split;
 	const auto buffer = [&](const auto &values, UINT bind) {
 		D3D11_BUFFER_DESC desc{sizeof(values), skin ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE, bind};
 		D3D11_SUBRESOURCE_DATA data{values};
@@ -130,8 +135,9 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 	};
 	constexpr char source[] = "float4 main(float3 p:POSITION,float4 w:BLENDWEIGHT,uint4 b:BLENDINDICES):SV_Position"
 		"{return float4(w.xy,b.xy);}";
-	constexpr char skin_source[] = "float4 main(float3 p:POSITION,float4 w:BLENDWEIGHT,uint4 b:BLENDINDICES):SV_Position"
-		"{return float4(w.xy,b.x,p.x);}";
+	constexpr char skin_source[] = "cbuffer Pose:register(b7){float shift;};"
+		"float4 main(float3 p:POSITION,float4 w:BLENDWEIGHT,uint4 b:BLENDINDICES):SV_Position"
+		"{return float4(w.x+shift,w.y,b.x,p.x);}";
 	ComPtr<ID3DBlob> code;
 	require(D3DCompile(skin ? skin_source : source, skin ? sizeof(skin_source)-1 : sizeof(source)-1,
 		nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &code, nullptr), "compile LOD shader");
@@ -142,6 +148,8 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 		{"BLENDWEIGHT", 0, split ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R32G32B32A32_FLOAT, base + 2},
 		{"BLENDINDICES", 0, split ? DXGI_FORMAT_R32G32_UINT : DXGI_FORMAT_R32G32B32A32_UINT, split ? 1u : base + 2, split ? 0u : 16u}
 	};
+	if (separate_uv)
+		elements[1].InputSlot = elements[2].InputSlot = 1;
 	ComPtr<ID3D11InputLayout> layout;
 	require(device->CreateInputLayout(elements, 3, code->GetBufferPointer(), code->GetBufferSize(), &layout), "create LOD layout");
 	D3D11_SO_DECLARATION_ENTRY output{0, "SV_Position", 0, 0, 4, 0};
@@ -170,25 +178,71 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 		if (!file.read(reinterpret_cast<char *>(&mesh), sizeof(mesh)))
 			std::exit(1);
 		const auto positions = buffer(mesh.positions, D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
-		const auto uv = buffer(mesh.uv, D3D11_BIND_VERTEX_BUFFER);
+		struct PackedUV {
+			float uv;
+			uint16_t indices[4];
+			float weights[4];
+		};
+		const PackedUV original_uv[40]{{.75f, {2, 3}, {.625f}}};
+		const auto uv = separate_uv ? buffer(original_uv, D3D11_BIND_VERTEX_BUFFER) : buffer(mesh.uv, D3D11_BIND_VERTEX_BUFFER);
+		ComPtr<ID3D11InputLayout> draw_layout, history_layout, extended_layout, packed_layout;
+		ComPtr<ID3D11VertexShader> draw_shader, history_shader, extended_shader, packed_shader;
+		if (separate_uv) {
+			D3D11_INPUT_ELEMENT_DESC inputs[4] = {
+				{"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0},
+				{"TEXCOORD", 0, DXGI_FORMAT_R32_FLOAT, 1},
+				{"NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 2}
+			};
+			const auto compile_draw = [&](const auto &source, UINT count, ComPtr<ID3D11VertexShader> &vs, ComPtr<ID3D11InputLayout> &input) {
+				ComPtr<ID3DBlob> blob;
+				require(D3DCompile(source, sizeof(source)-1, nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0,
+					&blob, nullptr), "compile indexed shader");
+				require(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &vs), "create indexed shader");
+				require(device->CreateInputLayout(inputs, count, blob->GetBufferPointer(), blob->GetBufferSize(), &input), "create indexed layout");
+			};
+			compile_draw("float4 main(float4 p:POSITION,float uv:TEXCOORD):SV_Position{return float4(uv,0,0,p.x);}",
+				2, draw_shader, draw_layout);
+			compile_draw("float4 main(float4 p:POSITION,float uv:TEXCOORD,float3 old:NORMAL):SV_Position{return float4(uv,old.x,0,p.x);}",
+				3, history_shader, history_layout);
+			inputs[2] = {"TEXCOORD", 1, DXGI_FORMAT_R16G16_UINT, 1, D3D11_APPEND_ALIGNED_ELEMENT};
+			compile_draw("float4 main(float4 p:POSITION,float uv:TEXCOORD,uint2 extra:TEXCOORD1):SV_Position{return float4(uv,extra.x,0,p.x);}",
+				3, extended_shader, extended_layout);
+			inputs[2] = {"TEXCOORD", 1, DXGI_FORMAT_R16G16B16A16_UINT, 1, 4};
+			inputs[3] = {"TEXCOORD", 2, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, D3D11_APPEND_ALIGNED_ELEMENT};
+			compile_draw("float4 main(float4 p:POSITION,float uv:TEXCOORD,uint4 b:TEXCOORD1,float4 w:TEXCOORD2):SV_Position"
+				"{return float4(uv,w.x+b.y,0,p.x);}", 4, packed_shader, packed_layout);
+		}
 		const auto weights = buffer(mesh.weights, D3D11_BIND_VERTEX_BUFFER);
 		const auto indices = buffer(mesh.indices, D3D11_BIND_INDEX_BUFFER);
 		ID3D11Buffer *streams[]{positions.Get(), uv.Get(), weights.Get()};
-		const UINT strides[]{16, 4, 32}, offsets[3]{};
+		const UINT strides[]{16, separate_uv ? UINT(sizeof(PackedUV)) : 4u, 32}, offsets[3]{};
 		ComPtr<ID3D11Buffer> skinned;
 		desc = {sizeof(mesh.positions), D3D11_USAGE_DEFAULT, D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_VERTEX_BUFFER};
 		require(device->CreateBuffer(&desc, nullptr, &skinned), "create skin buffer");
 		const auto skin_mesh = [&] {
 			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
-			context->IASetVertexBuffers(0, 3, streams, strides, offsets);
+			context->VSSetShader(shader.Get(), nullptr, 0);
+			context->IASetInputLayout(layout.Get());
+			if (separate_uv) {
+				context->IASetVertexBuffers(0, 1, streams, strides, offsets);
+				context->IASetVertexBuffers(1, 1, streams + 2, strides + 2, offsets);
+			} else {
+				context->IASetVertexBuffers(0, 3, streams, strides, offsets);
+			}
 			context->SOSetTargets(1, skinned.GetAddressOf(), offsets);
 			context->Draw(40, 0);
 			context->SOSetTargets(0, nullptr, nullptr);
 			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 			context->IASetVertexBuffers(0, 1, skinned.GetAddressOf(), strides, offsets);
+			if (separate_uv) {
+				context->VSSetShader(draw_shader.Get(), nullptr, 0);
+				context->IASetInputLayout(draw_layout.Get());
+				context->IASetVertexBuffers(1, 1, streams + 1, strides + 1, offsets);
+			}
 			context->IASetIndexBuffer(indices.Get(), DXGI_FORMAT_R16_UINT, 0);
 		};
-		const auto check_draw = [&](UINT count, float weight, float position, const char *contract) {
+		const auto check_draw = [&](UINT count, float attribute, float position, const char *contract,
+			std::optional<float> second = {}) {
 			context->SOSetTargets(1, stream.GetAddressOf(), offsets);
 			context->DrawIndexed(count, 0, 0);
 			context->SOSetTargets(0, nullptr, nullptr);
@@ -196,12 +250,61 @@ static void check_lod(ID3D11Device *device, ID3D11DeviceContext *context, IDXGIS
 			D3D11_MAPPED_SUBRESOURCE mapped;
 			require(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped), "read skinned LOD");
 			const auto *vertex = static_cast<const float *>(mapped.pData);
-			expect(vertex[0] == weight && vertex[3] == position, contract);
+			expect(vertex[0] == attribute && vertex[3] == position && (!second || vertex[1] == *second), contract);
 			context->Unmap(readback.Get(), 0);
 		};
 		skin_mesh();
-		check_draw(6, .25f, .25f, "first draw reads replacement skin and weights");
-		check_draw(3, .75f, .75f, "partial draw still reads the original skin and weights");
+		check_draw(6, .25f, .25f, separate_uv ? "indexed draw reads replacement skin and separate UVs" : "first draw reads replacement skin and weights");
+		if (separate_uv) {
+			context->VSSetShader(extended_shader.Get(), nullptr, 0);
+			context->IASetInputLayout(extended_layout.Get());
+			check_draw(6, .75f, .75f, "an appended UV outside the replacement stride keeps the original streams", 2.f);
+
+			context->VSSetShader(packed_shader.Get(), nullptr, 0);
+			context->IASetInputLayout(packed_layout.Get());
+			check_draw(6, .25f, .25f, "packed indices and weights come from the replacement blend stream", 1.25f);
+			check_draw(3, .75f, .75f, "a partial draw reads the original packed layout", 3.625f);
+
+			context->IASetVertexBuffers(2, 1, streams, strides, offsets);
+			skin_mesh();
+			check_draw(6, .25f, .25f, "unused vb2 does not affect two-stream skinning");
+			skin_mesh();
+			const PackedUV other_uv[40]{{.5f}};
+			const auto other = buffer(other_uv, D3D11_BIND_VERTEX_BUFFER);
+			context->IASetVertexBuffers(1, 1, other.GetAddressOf(), strides + 1, offsets);
+			context->VSSetShader(history_shader.Get(), nullptr, 0);
+			context->IASetInputLayout(history_layout.Get());
+			check_draw(6, .5f, .75f, "missing history keeps the original streams", -.5f);
+			context->IASetVertexBuffers(1, 1, uv.GetAddressOf(), strides + 1, offsets);
+			context->VSSetShader(draw_shader.Get(), nullptr, 0);
+			context->IASetInputLayout(draw_layout.Get());
+			check_draw(6, .25f, .25f, "a rejected history pass does not lock the UVs of a two-stream draw");
+		}
+		check_draw(3, .75f, .75f, "partial draw still reads the original vertex streams");
+		if (separate_uv) {
+			skin_mesh();
+			context->VSSetShader(history_shader.Get(), nullptr, 0);
+			context->IASetInputLayout(history_layout.Get());
+			check_draw(6, .75f, .75f, "a history-only pass starts on the original pose", -.5f);
+			ComPtr<ID3D11Buffer> previous = std::move(skinned);
+			require(device->CreateBuffer(&desc, nullptr, &skinned), "create second skin output");
+			require(swap->Present(0, 0), "advance skin frame");
+			const float shift[4]{.25f};
+			const auto pose = buffer(shift, D3D11_BIND_CONSTANT_BUFFER);
+			context->VSSetConstantBuffers(7, 1, pose.GetAddressOf());
+			skin_mesh();
+			ID3D11Buffer *empty = nullptr;
+			context->VSSetConstantBuffers(7, 1, &empty);
+
+			context->VSSetShader(history_shader.Get(), nullptr, 0);
+			context->IASetInputLayout(history_layout.Get());
+			context->IASetVertexBuffers(2, 1, previous.GetAddressOf(), strides, offsets);
+			check_draw(6, .25f, .5f, "vb2 reads the replacement from the previous pose", .25f);
+			context->UpdateSubresource(previous.Get(), 0, nullptr, mesh.positions, 0, 0);
+			check_draw(6, .75f, 1.f, "overwriting history keeps all original streams", -.5f);
+			context->VSSetShader(draw_shader.Get(), nullptr, 0);
+			context->IASetInputLayout(draw_layout.Get());
+		}
 		for (auto &position : mesh.positions)
 			position[0] = .5f;
 		context->UpdateSubresource(skinned.Get(), 0, nullptr, mesh.positions, 0, 0);
@@ -364,9 +467,11 @@ int wmain(int argc, wchar_t **argv)
 	check_constant_buffer_ranges(device.Get(), context1.Get());
 	check_swap(device.Get(), context1.Get());
 	if (argc == 3 && !wcscmp(argv[2], L"skin"))
-		check_lod(device.Get(), context.Get(), swap.Get(), 0, false, true);
+		check_lod(device.Get(), context.Get(), swap.Get(), 0, LodCase::Skin);
+	else if (argc == 3 && !wcscmp(argv[2], L"separate-uv"))
+		check_lod(device.Get(), context.Get(), swap.Get(), 0, LodCase::SeparateUV);
 	else if (argc == 3 && !wcscmp(argv[2], L"split"))
-		check_lod(device.Get(), context.Get(), swap.Get(), 0, true);
+		check_lod(device.Get(), context.Get(), swap.Get(), 0, LodCase::Split);
 	else if (argc == 3 && !wcscmp(argv[2], L"automatic"))
 		check_lod<40>(device.Get(), context.Get(), swap.Get(), 0);
 	else if (argc == 3 && !wcscmp(argv[2], L"padded"))

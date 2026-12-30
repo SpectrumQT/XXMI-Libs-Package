@@ -330,13 +330,15 @@ private:
 	struct SkinOutput {
 		Microsoft::WRL::ComPtr<ID3D11Buffer> original, replacement;
 		const LodMesh *mesh = nullptr;
-		uint32_t frame, uv, blend, count;
+		uint32_t frame, position, uv, blend, count;
 		LodIndex primary{};
+		bool bound;
 	};
 	std::unordered_map<ID3D11Buffer *, SkinOutput> lod_outputs;
 	struct SkinReadback {
 		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
 		uint32_t position, blend, count, stride;
+		bool separate_uv;
 	};
 	SkinReadback lod_readback{};
 	void FinishLodReadback();
@@ -355,6 +357,7 @@ private:
 		ID3D11Buffer *streams[3], *index;
 		UINT strides[3], offsets[3], index_offset;
 		DXGI_FORMAT format;
+		bool previous_skin, split_blend;
 	} mLodBindings;
 	// Where the search for a result starts: a command list asks for them
 	// in the order it noted them, so that is the one after the last found:
@@ -587,7 +590,7 @@ public:
 		return mLodDraw && &mLodDraw->call_info == call_info ? mLodDraw->lod_plan.get() : nullptr;
 	}
 	bool PrepareLodBlend();
-	void CheckLodSkin(const DrawCallInfo *call);
+	void CheckLodSkin(const DrawCallInfo *call, UINT slot);
 	bool RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandListState *state, ResourceCopyTarget &target);
 	const LodMesh *ReplacementMesh(const DrawCallInfo *call) const
 	{

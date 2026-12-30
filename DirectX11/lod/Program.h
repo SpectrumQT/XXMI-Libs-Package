@@ -64,6 +64,8 @@ struct LodSkin {
 };
 
 struct LodMesh {
+	enum class Layout { Indexed, SharedUV, SeparateUV };
+	Layout layout = Layout::Indexed;
 	const LodSkin *skin = nullptr;
 	const TextureOverride *position = nullptr, *uv = nullptr, *weights = nullptr;
 	std::array<CustomResource *, 3> vertex_buffers{};
@@ -136,7 +138,7 @@ struct LodProgram {
 	std::optional<const LodMesh *> component(LodObservation entry, LodBytes data = {});
 	const LodMesh *indexed_mesh(const LodObservation &entry);
 	std::optional<const LodMesh *> skin_mesh(uint32_t position, uint32_t weights, uint32_t count, uint32_t stride,
-		std::span<const uint8_t> positions = {}, std::span<const uint8_t> blend = {});
+		std::span<const uint8_t> positions = {}, std::span<const uint8_t> blend = {}, bool separate_uv = false);
 	static inline std::atomic_uint32_t skin_layouts{}, indexed_layouts{};
 	static bool observes_skin(uint32_t stride, uint32_t weight_stride)
 	{
@@ -231,7 +233,7 @@ private:
 		std::span<const uint8_t> positions, std::span<const uint8_t> uv, std::span<const uint8_t> weights);
 	bool has_indexed_meshes = false;
 	const LodMesh *identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
-		uint32_t stride, bool skinned);
+		uint32_t stride, LodMesh::Layout layout);
 	struct MeshSource {
 		LodMesh mesh;
 		LodPalette palette;
@@ -247,7 +249,7 @@ private:
 		uint32_t count, stride;
 		const LodMesh *mesh;
 	};
-	std::unordered_map<uint64_t, SkinMatch> skin_matches;
+	std::array<std::unordered_map<uint64_t, SkinMatch>, 2> skin_matches;
 	struct Compact : LodLevel {
 		LodObservation target{};
 		std::shared_ptr<LodDirect> plan;

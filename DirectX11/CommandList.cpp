@@ -2405,11 +2405,12 @@ static bool can_infer_skin_blend(const CommandListState *state, UINT slot = UINT
 		if (direct && (slot == UINT_MAX || slot == direct->slots.blend))
 			return true;
 	}
-	if (slot != UINT_MAX && slot != 2)
-		return false;
 	if (type == DrawCall::Draw && !state->mHackerContext->IsDx12ShimContext() &&
+	    (slot == UINT_MAX || slot == 1 || slot == 2) &&
 	    LodProgram::skin_layouts.load(std::memory_order_relaxed) && !state->call_info->FirstVertex)
 		return true;
+	if (slot != UINT_MAX && slot != 2)
+		return false;
 	if (G->lod_program && state->mHackerContext->IsDx12ShimContext() && (Dx12InSkinDispatch() ||
 	    (state->checked_texcoord && type == DrawCall::DrawIndexedInstanced)))
 		return true;
@@ -2467,8 +2468,8 @@ static void match_skin_blend(CommandListState *state, TextureOverrideMatches &ma
 			matches.push_back(plan->command.get());
 			return;
 		}
-		if (!shim && !plan && slot == 2 && state->call_info->type == DrawCall::Draw && !state->binding_scope)
-			state->mHackerContext->CheckLodSkin(state->call_info);
+		if (!shim && !plan && state->call_info->type == DrawCall::Draw && !state->binding_scope)
+			state->mHackerContext->CheckLodSkin(state->call_info, slot);
 		const auto hash = plan ? plan->blend : shim ? Dx12LodBlend(state->checked_texcoord) : 0;
 		if (hash)
 			find_texture_override_for_hash(hash, &matches, state->call_info);
@@ -2477,7 +2478,7 @@ static void match_skin_blend(CommandListState *state, TextureOverrideMatches &ma
 
 bool HackerContext::PrepareLodMesh(const LodMesh &mesh)
 {
-	if (std::ranges::contains(lod_checks, nullptr))
+	if (!lod_checks[0] || !lod_checks[1] || (mesh.layout != LodMesh::Layout::SeparateUV && !lod_checks[2]))
 		return false;
 	if (IsDx12ShimContext()) {
 		const auto &mod = *dx12_shim->shim_context->mState;
@@ -2503,7 +2504,7 @@ bool HackerContext::PrepareLodMesh(const LodMesh &mesh)
 		if (index.Get() != mLodBindings.index || format != mLodBindings.format || offset != mLodBindings.index_offset)
 			return false;
 	}
-	return mesh.skin || PrepareLodBuffers(mesh);
+	return mesh.layout != LodMesh::Layout::Indexed || PrepareLodBuffers(mesh);
 }
 
 bool HackerContext::PrepareLodBuffers(const LodMesh &mesh, ID3D11Buffer **buffers)
@@ -2533,6 +2534,9 @@ bool HackerContext::RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandL
 	if (target.slot_expression)
 		return false;
 	const UINT slot = index ? UINT_MAX : target.slot;
+	if (!index && slot == 2 && mesh.layout == LodMesh::Layout::SeparateUV &&
+	    (!mLodDraw->pending_skin || !mLodBindings.previous_skin))
+		return false;
 	if (state->post) {
 		auto found = std::ranges::find(lod_posts, std::pair{&check, slot});
 		if (found == lod_posts.end())
@@ -2555,8 +2559,9 @@ bool HackerContext::RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandL
 		if (!state->post && mLodDraw->pending_skin) {
 			if (!IsDx12ShimContext() && !BindLodSkin(mesh))
 				return false;
-			for (auto *assignment : mesh.skin->assignments)
-				assignment->run(state);
+			if (mesh.skin)
+				for (auto *assignment : mesh.skin->assignments)
+					assignment->run(state);
 			mLodDraw->pending_skin = false;
 			if (!IsDx12ShimContext()) {
 				ResourceCopyTarget uv;

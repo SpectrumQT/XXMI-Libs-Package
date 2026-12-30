@@ -121,6 +121,9 @@ if mode in ('automatic', 'sparse', 'skin'):
     with (folder / 'test.ini').open('w') as ini:
         partial = sys.argv[2] == 'dx11' and mode != 'skin'
         guarded = mode == 'skin' and 'guarded' in sys.argv[4:]
+        separate_uv = mode == 'skin' and 'separate-uv' in sys.argv[4:]
+        if separate_uv:
+            uv = struct.pack('<f', .25) * 40
         if partial or guarded:
             ini.write('[Constants]\nglobal $ready = 0\n')
         ini.write('[ShaderRegexInputs]\nshader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1\n')
@@ -137,8 +140,12 @@ if mode in ('automatic', 'sparse', 'skin'):
             ini.write(f'\n[Resource{name}]\ntype = Buffer\nfilename = {name}.buf\n')
             ini.write(f'stride = {stride}\n' if stride else 'format = R16_UINT\n')
             ini.write(f'\n[TextureOverride{name}]\nhash = 0badf00{i}\n')
+            if separate_uv and i == 0:
+                ini.write('vb0 = ResourcePosition\n\n[TextureOverrideOutput]\nhash = 0badf004\n')
             if mode == 'skin' and i == 0:
                 ini.write('override_byte_stride = 16\noverride_vertex_count = 40\n')
+            elif separate_uv and i == 2:
+                ini.write('handling = skip\nvb1 = ResourceWeights\ndraw = 40, 0\n')
             elif mode == 'skin' and i == 2:
                 ini.write('handling = skip\nvb2 = ResourceWeights\nif DRAW_TYPE == 1\n    vb0 = ResourcePosition\n    draw = 40, 0\nendif\n')
             elif guarded and i == 1:

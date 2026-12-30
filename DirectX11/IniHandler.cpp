@@ -5193,7 +5193,20 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides, L
 					}
 				}
 				for (const auto &[key, binding] : commands.bindings) {
-					const auto type = binding.index ? SkinRole::INDEX : SkinRole::TEXCOORD;
+					auto type = binding.index ? SkinRole::INDEX : SkinRole::TEXCOORD;
+					const auto &pre = override.command_list.commands;
+					if (!binding.index && binding.resource && binding.resource->override_stride == 32 &&
+					    pre.size() == 3 && binding.command == pre[1].get() &&
+					    dynamic_cast<SkipCommand *>(pre.front().get())) {
+						auto *draw = dynamic_cast<DrawCommand *>(pre.back().get());
+						int count;
+						if (!draw || draw->type != DrawCommandType::DRAW || !static_draw_count(draw, &count) ||
+						    !binding.unconditional || binding.command->StaticFileReference() != binding.resource ||
+						    vertices_in(binding.resource) != uint32_t(count) ||
+						    overrides.size() != 1 || !override.post_command_list.commands.empty())
+							continue;
+						type = SkinRole::BLEND;
+					}
 					if (!binding.resource || !lod->accepts(override, type))
 						continue;
 					// A preceding material call can make the scan conservative. A full mesh replays
@@ -5217,7 +5230,7 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides, L
 					}
 					if (count && count <= UINT32_MAX)
 						lod->streams.emplace(hash, LodStream{ &override, binding.command, binding.resource, uint32_t(count), owner, type,
-							!isolated || (binding.index && !binding.index_count) });
+							type == SkinRole::BLEND || !isolated || (binding.index && !binding.index_count) });
 				}
 			}
 			if (!G->extended_rendering)

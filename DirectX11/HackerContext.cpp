@@ -1134,9 +1134,10 @@ static std::optional<LodObservation> observe_indexed_draw(ID3D11DeviceContext *c
 		raw[0], raw[1], slots};
 }
 
-void HackerContext::CheckLodSkin(const DrawCallInfo *call)
+void HackerContext::CheckLodSkin(const DrawCallInfo *call, UINT slot)
 {
-	if (mLodDraw && &mLodDraw->call_info == call && lod_target)
+	if (mLodDraw && &mLodDraw->call_info == call && lod_target && mCurrentInputLayout &&
+	    slot == (mCurrentInputLayout->VertexSlots() == 3 ? 1u : 2u))
 		mLodDraw->pending_skin = true;
 }
 
@@ -1152,7 +1153,7 @@ void HackerContext::FinishLodReadback()
 		const auto size = read.stride * read.count;
 		if (crc32c_hw(0, data, size) == read.position && crc32c_hw(0, data + size, read.count * 32) == read.blend)
 			G->lod_program->skin_mesh(read.position, read.blend, read.count, read.stride,
-				{data, size}, {data + size, read.count * 32});
+				{data, size}, {data + size, read.count * 32}, read.separate_uv);
 		mOrigContext1->Unmap(read.buffer.Get(), 0);
 	}
 	read.buffer.Reset();
@@ -1173,7 +1174,7 @@ void HackerContext::SkinLod(UINT count)
 	using Microsoft::WRL::ComPtr;
 	ComPtr<ID3D11Buffer> target;
 	mOrigContext1->SOGetTargets(1, &target);
-	if (target.Get() != lod_target || !target)
+	if (target.Get() != lod_target || !target || !mCurrentInputLayout)
 		return;
 	D3D11_PRIMITIVE_TOPOLOGY topology;
 	mOrigContext1->IAGetPrimitiveTopology(&topology);
@@ -1189,38 +1190,41 @@ void HackerContext::SkinLod(UINT count)
 	    (out->buffer_desc.BindFlags & D3D11_BIND_RENDER_TARGET) ||
 	    out->buffer_desc.ByteWidth != uint64_t(count) * stride || G->mTextureOverrideMap.contains(out->hash))
 		return;
+	const bool separate_uv = mCurrentInputLayout->VertexSlots() == 3;
+	const UINT weight_slot = separate_uv ? 1 : 2;
 	ID3D11Buffer *original[3];
 	UINT strides[3], offsets[3];
-	mOrigContext1->IAGetVertexBuffers(0, 3, original, strides, offsets);
+	mOrigContext1->IAGetVertexBuffers(0, weight_slot + 1, original, strides, offsets);
 	ComPtr<ID3D11Buffer> inputs[3];
-	for (unsigned i = 0; i < 3; ++i)
+	for (unsigned i = 0; i <= weight_slot; ++i)
 		inputs[i].Attach(original[i]);
-	if (strides[0] != stride || !LodProgram::observes_skin(stride, strides[2]) ||
+	if (strides[0] != stride || !LodProgram::observes_skin(stride, strides[weight_slot]) ||
 	    uint64_t(count) * (stride + 32) > (8u << 20))
 		return;
 	uint32_t hashes[3]{};
-	for (unsigned i = 0; i < 3; ++i) {
+	for (unsigned i = 0; i <= weight_slot; ++i) {
 		const auto *info = lod_input(original[i]);
 		if (!info || offsets[i] || info->buffer_desc.ByteWidth != uint64_t(count) * strides[i] ||
 		    G->mTextureOverrideMap.contains(info->hash))
 			return;
 		hashes[i] = info->data_hash;
 	}
-	const auto match = G->lod_program->skin_mesh(hashes[0], hashes[2], count, stride);
+	const auto match = G->lod_program->skin_mesh(hashes[0], hashes[weight_slot], count, stride, {}, {}, separate_uv);
 	if (!match && !lod_readback.buffer) {
 		const D3D11_BUFFER_DESC desc{count * (stride + 32), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ};
 		auto &read = lod_readback;
 		if (SUCCEEDED(mOrigDevice1->CreateBuffer(&desc, nullptr, &read.buffer))) {
 			read.position = hashes[0];
-			read.blend = hashes[2];
+			read.blend = hashes[weight_slot];
+			read.separate_uv = separate_uv;
 			read.stride = stride;
 			read.count = count;
 			mOrigContext1->CopySubresourceRegion(read.buffer.Get(), 0, 0, 0, 0, original[0], 0, nullptr);
-			mOrigContext1->CopySubresourceRegion(read.buffer.Get(), 0, count * stride, 0, 0, original[2], 0, nullptr);
+			mOrigContext1->CopySubresourceRegion(read.buffer.Get(), 0, count * stride, 0, 0, original[weight_slot], 0, nullptr);
 		}
 	}
 	const auto *mesh = match.value_or(nullptr);
-	if (!mesh || mesh->uv_stride != strides[1])
+	if (!mesh || (!separate_uv && mesh->uv_stride != strides[1]))
 		return;
 	ID3D11Buffer *replacement[3];
 	if (!PrepareLodBuffers(*mesh, replacement))
@@ -1241,15 +1245,19 @@ void HackerContext::SkinLod(UINT count)
 	output.original = target;
 	output.mesh = mesh;
 	output.frame = G->frame_no;
-	output.uv = hashes[1];
-	output.blend = hashes[2];
+	output.position = hashes[0];
+	output.uv = separate_uv ? 0 : hashes[1];
+	output.blend = hashes[weight_slot];
 	output.count = count;
 	output.primary = {};
+	output.bound = false;
 	// Preserve the game's stream for consumers whose range or material doesn't match.
 	mOrigContext1->SOSetTargets(1, output.replacement.GetAddressOf(), offsets);
-	mOrigContext1->IASetVertexBuffers(0, 3, replacement, strides, offsets);
+	if (separate_uv)
+		replacement[1] = replacement[2];
+	mOrigContext1->IASetVertexBuffers(0, weight_slot + 1, replacement, strides, offsets);
 	mOrigContext1->Draw(mesh->vertices, 0);
-	mOrigContext1->IASetVertexBuffers(0, 3, original, strides, offsets);
+	mOrigContext1->IASetVertexBuffers(0, weight_slot + 1, original, strides, offsets);
 	const UINT append = UINT(-1);
 	mOrigContext1->SOSetTargets(1, target.GetAddressOf(), &append);
 }
@@ -1270,13 +1278,26 @@ const LodMesh *HackerContext::FindLodSkin(const DrawCallInfo &call)
 	auto &output = found->second;
 	if (!output.mesh || output.frame != G->frame_no || !output.count || output.mesh->stride != stride)
 		return nullptr;
-	mOrigContext1->IAGetVertexBuffers(2, 1, &blend, &stride, &offset);
-	const auto *weights = lod_input(blend.Get());
-	if (!weights || offset || stride != 32 || weights->data_hash != output.blend)
-		return nullptr;
+	const bool separate_uv = output.mesh->layout == LodMesh::Layout::SeparateUV;
+	if (separate_uv) {
+		const auto slots = mCurrentInputLayout->VertexSlots();
+		if (slots != 3 && slots != 7)
+			return nullptr;
+	} else {
+		mOrigContext1->IAGetVertexBuffers(2, 1, &blend, &stride, &offset);
+		const auto *weights = lod_input(blend.Get());
+		if (!weights || offset || stride != 32 || weights->data_hash != output.blend)
+			return nullptr;
+	}
 	mOrigContext1->IAGetVertexBuffers(1, 1, &uv, &stride, &offset);
 	const auto *texture = lod_input(uv.Get());
-	if (!texture || offset || texture->data_hash != output.uv)
+	if (separate_uv && mCurrentInputLayout->UVExtent() > output.mesh->uv_stride &&
+	    (mCurrentInputLayout->VertexSlots() != 3 || stride != mCurrentInputLayout->UVExtent()))
+		return nullptr;
+	// A history-only pass needs evidence for the next frame even when its previous pose is missing.
+	// Only a successful binding constrains later separate-UV passes in this frame.
+	const bool provisional = separate_uv && !output.bound;
+	if (!texture || offset || (!provisional && texture->data_hash != output.uv))
 		return nullptr;
 	DXGI_FORMAT format;
 	mOrigContext1->IAGetIndexBuffer(&ib, &format, &offset);
@@ -1285,27 +1306,60 @@ const LodMesh *HackerContext::FindLodSkin(const DrawCallInfo &call)
 		return nullptr;
 	LodIndex index{indices->hash, call.FirstIndex, call.IndexCount, call.InstanceCount,
 		format == DXGI_FORMAT_R16_UINT ? 2u : format == DXGI_FORMAT_R32_UINT ? 4u : 0u};
-	if (!output.mesh->matches_skin_draw(index, indices->buffer_desc.ByteWidth, texture->hash,
-	    texture->buffer_desc.ByteWidth, stride, output.count, output.primary.hash ? output.primary.count : index.count))
+	const bool first = provisional || !output.primary.hash;
+	if ((first && index.first) || !output.mesh->matches_skin_draw(index, indices->buffer_desc.ByteWidth, texture->hash,
+	    texture->buffer_desc.ByteWidth, stride, output.count, first ? index.count : output.primary.count))
 		return nullptr;
-	if (!output.primary.hash && !index.first)
+	if (first) {
 		output.primary = index;
-	if (index.hash != output.primary.hash || index.width != output.primary.width)
+		output.uv = texture->data_hash;
+	} else if (index.hash != output.primary.hash || index.width != output.primary.width) {
 		return nullptr;
+	}
 	return output.mesh;
 }
 
 bool HackerContext::BindLodSkin(const LodMesh &mesh)
 {
-	if (!PrepareLodMesh(mesh))
+	if (!mCurrentInputLayout || !PrepareLodMesh(mesh))
 		return false;
 	auto &saved = mLodBindings;
 	const auto found = lod_outputs.find(saved.streams[0]);
 	if (found == lod_outputs.end() || !found->second.count)
 		return false;
-	auto *weights = static_cast<ID3D11Buffer *>(mesh.vertex_buffers[2]->resource);
-	mOrigContext1->IASetVertexBuffers(0, 1, found->second.replacement.GetAddressOf(), saved.strides, saved.offsets);
-	mOrigContext1->IASetVertexBuffers(2, 1, &weights, saved.strides + 2, saved.offsets + 2);
+	auto &current = found->second;
+	ID3D11Buffer *third = nullptr;
+	UINT third_stride = saved.strides[2], third_offset = saved.offsets[2];
+	if (mesh.layout != LodMesh::Layout::SeparateUV) {
+		third = static_cast<ID3D11Buffer *>(mesh.vertex_buffers[2]->resource);
+	} else if (saved.previous_skin) {
+		// The two stream-output buffers can have identical descriptor hashes. Follow the game's actual history binding.
+		if (!lod_checks[2] || saved.offsets[2] || saved.strides[2] != mesh.stride)
+			return false;
+		const auto history = lod_outputs.find(saved.streams[2]);
+		if (history == lod_outputs.end())
+			return false;
+		const auto &previous = history->second;
+		if (previous.frame + 1 != current.frame || previous.mesh != &mesh || previous.count != current.count ||
+		    previous.position != current.position || previous.blend != current.blend || previous.uv != current.uv ||
+		    previous.primary.hash != current.primary.hash || previous.primary.width != current.primary.width ||
+		    previous.primary.count != current.primary.count)
+			return false;
+		third = previous.replacement.Get();
+	} else if (mCurrentInputLayout->UVExtent() > mesh.uv_stride) {
+		auto *layout = mCurrentInputLayout->SplitBlendLayout(mOrigDevice1, mesh.uv_stride);
+		third = static_cast<ID3D11Buffer *>(mesh.vertex_buffers[2]->resource);
+		if (!layout || !third)
+			return false;
+		mOrigContext1->IASetInputLayout(layout);
+		saved.split_blend = true;
+		third_stride = 32;
+		third_offset = 0;
+	}
+	mOrigContext1->IASetVertexBuffers(0, 1, current.replacement.GetAddressOf(), saved.strides, saved.offsets);
+	if (third)
+		mOrigContext1->IASetVertexBuffers(2, 1, &third, &third_stride, &third_offset);
+	current.bound = true;
 	return true;
 }
 
@@ -1386,7 +1440,8 @@ void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 	}
 	const bool producer = skin && lod_target && data.call_info.type == DrawCall::Draw &&
 		data.call_info.VertexCount >= 32 && !data.call_info.FirstVertex && mCurrentInputLayout &&
-		(mCurrentInputLayout->VertexSlots() & 5) == 5 && !(mCurrentInputLayout->InstanceSlots() & 7);
+		((mCurrentInputLayout->VertexSlots() & 5) == 5 || mCurrentInputLayout->VertexSlots() == 3) &&
+		!(mCurrentInputLayout->InstanceSlots() & 7);
 	mLodDraw = data.lod_plan || data.lod_mesh || producer ? &data : nullptr;
 	if (data.lod_mesh) {
 		lod_checks = {};
@@ -1394,6 +1449,8 @@ void HackerContext::BeforeDraw(DrawContext &data, bool hunting_only)
 	}
 	if (data.lod_mesh && !IsDx12ShimContext()) {
 		auto &saved = mLodBindings;
+		saved.previous_skin = data.lod_mesh->layout == LodMesh::Layout::SeparateUV && (mCurrentInputLayout->VertexSlots() & 4);
+		saved.split_blend = false;
 		mOrigContext1->IAGetVertexBuffers(0, 3, saved.streams, saved.strides, saved.offsets);
 		mOrigContext1->IAGetIndexBuffer(&saved.index, &saved.format, &saved.index_offset);
 	}
@@ -1673,10 +1730,13 @@ void HackerContext::AfterDraw(DrawContext &data)
 	// The bindings are the game's to change again from here:
 	if (data.lod_mesh && !IsDx12ShimContext()) {
 		auto &saved = mLodBindings;
+		if (saved.split_blend)
+			mOrigContext1->IASetInputLayout(mCurrentInputLayout ? mCurrentInputLayout->GetOrigInputLayout() : nullptr);
 		mOrigContext1->IASetVertexBuffers(0, 3, saved.streams, saved.strides, saved.offsets);
 		mOrigContext1->IASetIndexBuffer(saved.index, saved.format, saved.index_offset);
 		for (auto *stream : saved.streams)
-			stream->Release();
+			if (stream)
+				stream->Release();
 		saved.index->Release();
 	}
 	if (!material_slots.empty() || !effect_slots.empty() || !color_slots.empty())

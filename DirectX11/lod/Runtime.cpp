@@ -74,7 +74,8 @@ void LodProgram::compile_meshes()
 	uint32_t source_bytes = 0;
 	landmarks.clear();
 	indexed_cache.clear();
-	skin_matches.clear();
+	for (auto &cache : skin_matches)
+		cache.clear();
 	indexed_misses = {};
 	std::unordered_multimap<uint32_t, const LodStream *> owners;
 	for (const auto &[hash, stream] : streams)
@@ -91,17 +92,17 @@ void LodProgram::compile_meshes()
 		if (mesh.vertices < 32 || mesh.stride < 12 || mesh.stride > 256 ||
 		    mesh.vertices > (4u << 20) / (std::max)(32u, mesh.stride))
 			return;
-		if (position)
-			mesh.position = position->section;
+		if (skin)
+			mesh.layout = LodMesh::Layout::SharedUV;
 		const auto [first, end] = owners.equal_range(owner);
 		uint32_t index = 0;
 		const TextureOverride *output = nullptr;
+		bool ambiguous_output = false;
 		for (auto it = first; it != end; ++it) {
 			const auto &stream = *it->second;
-			if (stream.role == SkinRole::OUTPUT && skin && stream.vertices == skin->vertices &&
-			    stream.section->override_byte_width == skin->vertices * mesh.stride) {
-				if (output)
-					return;
+			if (stream.role == SkinRole::OUTPUT && stream.vertices == (skin ? skin->vertices : mesh.vertices) &&
+			    stream.section->override_byte_width == stream.vertices * mesh.stride) {
+				ambiguous_output |= output != nullptr;
 				output = stream.section;
 			}
 			if (stream.vertices != mesh.vertices)
@@ -117,6 +118,8 @@ void LodProgram::compile_meshes()
 					return;
 				mesh.weights = stream.section;
 				weights = stream.resource;
+				if (stream.binding->dst.slot == 1)
+					mesh.layout = LodMesh::Layout::SeparateUV;
 			} else if (stream.role == SkinRole::INDEX) {
 				const auto hash = *stream.section->desktop_hash;
 				if (index && index != hash)
@@ -124,27 +127,34 @@ void LodProgram::compile_meshes()
 				index = hash;
 			}
 		}
-		if (!index || !mesh.uv || !weights || weights->override_stride != 32 || (skin && !output))
+		const bool skinned = mesh.layout != LodMesh::Layout::Indexed;
+		if (!index || !mesh.uv || !weights || weights->override_stride != 32)
 			return;
-		if (skin) {
+		if (skinned && (!output || ambiguous_output))
+			return;
+		if (!skinned) {
+			mesh.position = position->section;
+			output = nullptr;
+		}
+		if (skin)
 			mesh.weights = skin->section;
-			mesh.vertex_buffers[0] = const_cast<CustomResource *>(positions);
-			mesh.vertex_buffers[2] = const_cast<CustomResource *>(weights);
-		} else {
-			unsigned slot = 0;
-			for (auto *section : {mesh.position, mesh.uv, mesh.weights}) {
+		mesh.vertex_buffers[0] = const_cast<CustomResource *>(positions);
+		mesh.vertex_buffers[2] = const_cast<CustomResource *>(weights);
+		if (position) {
+			const TextureOverride *sections[]{position->section, mesh.uv, mesh.weights};
+			for (unsigned slot = 0; slot < (skinned ? 2u : 3u); ++slot) {
+				const auto *section = sections[slot];
 				const auto &commands = section->command_list.commands;
-				if (commands.size() != 1)
+				if (commands.size() != 1 || (skinned && !section->post_command_list.commands.empty()))
 					return;
 				const auto *copy = dynamic_cast<const ResourceCopyOperation *>(commands.front().get());
-				auto *resource = copy ? copy->StaticFileReference() : nullptr;
-				if (!resource || copy->dst.type != ResourceCopyTargetType::VERTEX_BUFFER || copy->dst.slot != slot ||
+				if (!copy || copy->StaticFileReference() != mesh.vertex_buffers[slot] ||
+				    copy->dst.type != ResourceCopyTargetType::VERTEX_BUFFER || copy->dst.slot != slot ||
 				    copy->dst.slot_expression || copy->dst.IsRange())
 					return;
-				mesh.vertex_buffers[slot++] = resource;
 			}
 		}
-		for (auto *section : {mesh.weights, mesh.position, mesh.uv, output})
+		for (auto *section : {mesh.weights, position ? position->section : nullptr, mesh.uv, output})
 			if (section && (declarations.contains(section) || section->filter_index != FLT_MAX ||
 			    section->has_match_priority || section->has_draw_context_match || !section->iterations.empty()))
 				return;
@@ -213,7 +223,7 @@ void LodProgram::compile_meshes()
 			--mesh.bones;
 		for (auto key : unique)
 			landmarks.emplace(key, uint32_t(meshes.size()));
-		(skin ? compute : indexed) |= 1u << (mesh.stride % 32);
+		(skinned ? compute : indexed) |= 1u << (mesh.stride % 32);
 		meshes.push_back(std::move(source));
 	};
 	for (const auto &[hash, skin] : skins)
@@ -232,7 +242,7 @@ void LodProgram::compile_meshes()
 }
 
 const LodMesh *LodProgram::identify(std::span<const uint8_t> positions, std::span<const uint8_t> weights,
-	uint32_t stride, bool skinned)
+	uint32_t stride, LodMesh::Layout layout)
 {
 	const size_t count = weights.size() / 32;
 	if (stride < 12 || count < 32 || count * stride != positions.size() || count * 32 != weights.size())
@@ -253,7 +263,7 @@ const LodMesh *LodProgram::identify(std::span<const uint8_t> positions, std::spa
 		for (; it != end; ++it) {
 			auto &source = meshes[it->second];
 			const auto &mesh = source.mesh;
-			if (mesh.stride != stride || bool(mesh.skin) != skinned || ++votes[it->second] != threshold)
+			if (mesh.stride != stride || mesh.layout != layout || ++votes[it->second] != threshold)
 				continue;
 			if (selected)
 				return nullptr;
@@ -304,7 +314,7 @@ const LodMesh *LodProgram::identify(std::span<const uint8_t> positions, std::spa
 	while (!active[mesh.bones - 1] || !selected->palette[mesh.bones - 1])
 		--mesh.bones;
 	mesh.vertex_buffers[2] = mesh.corrected.get();
-	if (!skinned) {
+	if (layout == LodMesh::Layout::Indexed) {
 		mesh.binding = weight_binding(*mesh.weights, mesh.corrected.get(), 2);
 		mesh.weights = mesh.binding.get();
 	}
@@ -664,7 +674,8 @@ const LodMesh *LodProgram::match_component(const LodObservation &entry, Componen
 bool LodMesh::matches_skin_draw(const LodIndex &index, uint32_t bytes, uint32_t uv_hash, uint32_t uv_size,
 	uint32_t uv_step, uint32_t count, uint32_t primary) const
 {
-	if (!index.covers(bytes) || !primary || !uv_hash || uv_step != uv_stride || uint64_t(count) * uv_step != uv_size ||
+	if (!index.covers(bytes) || !primary || !uv_hash || (layout == Layout::SeparateUV ? uv_step < uv_stride : uv_step != uv_stride) ||
+	    uint64_t(count) * uv_step != uv_size ||
 	    G->mTextureOverrideMap.contains(uv_hash) || G->mTextureOverrideMap.contains(index.hash))
 		return false;
 	if (!index.first)
@@ -673,11 +684,12 @@ bool LodMesh::matches_skin_draw(const LodIndex &index, uint32_t bytes, uint32_t 
 }
 
 std::optional<const LodMesh *> LodProgram::skin_mesh(uint32_t position, uint32_t weights, uint32_t count, uint32_t stride,
-	std::span<const uint8_t> positions, std::span<const uint8_t> blend)
+	std::span<const uint8_t> positions, std::span<const uint8_t> blend, bool separate_uv)
 {
 	const auto key = (uint64_t(position) << 32) | weights;
 	std::lock_guard lock(mutex);
-	if (auto found = skin_matches.find(key); found != skin_matches.end()) {
+	auto &cache = skin_matches[separate_uv];
+	if (auto found = cache.find(key); found != cache.end()) {
 		const auto &hit = found->second;
 		return hit.stride == stride && hit.count == count ? hit.mesh : nullptr;
 	}
@@ -689,9 +701,9 @@ std::optional<const LodMesh *> LodProgram::skin_mesh(uint32_t position, uint32_t
 		positions = *geometry.position;
 		blend = *geometry.blend;
 	}
-	const auto *mesh = identify(positions, blend, stride, true);
-	if (skin_matches.size() < 4096)
-		skin_matches.emplace(key, SkinMatch{count, stride, mesh});
+	const auto *mesh = identify(positions, blend, stride, separate_uv ? LodMesh::Layout::SeparateUV : LodMesh::Layout::SharedUV);
+	if (skin_matches[0].size() + skin_matches[1].size() < 4096)
+		cache.emplace(key, SkinMatch{count, stride, mesh});
 	return mesh;
 }
 
@@ -721,7 +733,7 @@ const LodMesh *LodProgram::indexed_mesh(const LodObservation &entry)
 		// can have a verified index hash without retaining the original bytes.
 		if (!geometry.position || !geometry.blend || !geometry.uv)
 			return nullptr;
-		const auto *mesh = identify(*geometry.position, *geometry.blend, entry.stride, false);
+		const auto *mesh = identify(*geometry.position, *geometry.blend, entry.stride, LodMesh::Layout::Indexed);
 		if (!mesh) {
 			indexed_misses.remember(key);
 			return nullptr;

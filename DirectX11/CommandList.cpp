@@ -164,6 +164,20 @@ static void invalidate_resolved_resources(CommandListState *state)
 	state->resolved_count = 0;
 }
 
+static void invalidate_resolved_this(CommandListState *state)
+{
+	if (!state->resolved_count)
+		return;
+
+	for (unsigned i = 0; i < state->resolved_count; i++) {
+		if (state->resolved_resources[i].key.type == ResourceCopyTargetType::THIS_RESOURCE)
+			state->resolved_resources[i].Release();
+	}
+
+	while (state->resolved_count && state->resolved_resources[state->resolved_count - 1].key.type == ResourceCopyTargetType::INVALID)
+		state->resolved_count--;
+}
+
 // Drops the resolves a bind to one t or cb slot makes stale, and keeps the rest.
 // "this" goes too, since it may be a view of the same slot.
 // A dropped entry in the middle leaves a hole that is only reused once the entries after it are gone.
@@ -688,6 +702,7 @@ void optimise_command_lists(HackerDevice *device)
 		merge_shader_resource_batches(command_list);
 
 	Profiling::update_cto_warning(!ignore_cto_post);
+	InvalidateTextureOverrideCandidates();
 
 	LogInfo("Command List Optimiser finished after %ums\n", GetTickCount() - start);
 	registered_command_lists.clear();
@@ -1468,29 +1483,90 @@ bool ParseCommandListGeneralCommands(const wchar_t *section,
 static std::string slot_log_name(const ResourceCopyTarget &target, unsigned slot);
 static CustomResource* pool_element(CustomResourcePool *pool, int pool_first, unsigned index, bool is_assignment);
 
-void CheckTextureOverrideCommand::run(CommandListState *state)
+static void run_check_texture_override_target(ResourceCopyTarget &checked, CommandListState *state, bool run_pre_and_post_together)
 {
-	ResourceCopyTarget *saved_this = NULL;
-	bool saved_post;
+	TextureOverrideMatches matches;
+	bool post_only = state->post && !run_pre_and_post_together;
+	bool ran_any = false;
 	unsigned i;
 
+	// A "this" resolved for the previous target would answer for this one,
+	// while other resolved slot entries remain valid unless a matched
+	// command list actually runs:
+	invalidate_resolved_this(state);
+	state->this_target = &checked;
+	checked.FindTextureOverrides(state, NULL, &matches, post_only);
+
+	if (matches.empty())
+		return;
+
+	if (run_pre_and_post_together) {
+		bool saved_post = state->post;
+		state->post = false;
+		for (i = 0; i < matches.size(); i++) {
+			CommandList *cl = matches[i]->command_list.ResolveCommandList();
+			if (!cl->commands.empty()) {
+				ran_any = true;
+				_RunCommandList(cl, state);
+			}
+		}
+		state->post = true;
+		for (i = 0; i < matches.size(); i++) {
+			CommandList *cl = matches[i]->post_command_list.ResolveCommandList();
+			if (!cl->commands.empty()) {
+				ran_any = true;
+				_RunCommandList(cl, state);
+			}
+		}
+		state->post = saved_post;
+	} else if (state->post) {
+		for (i = 0; i < matches.size(); i++) {
+			CommandList *cl = matches[i]->post_command_list.ResolveCommandList();
+			if (!cl->commands.empty()) {
+				ran_any = true;
+				_RunCommandList(cl, state);
+			}
+		}
+	} else {
+		for (i = 0; i < matches.size(); i++) {
+			CommandList *cl = matches[i]->command_list.ResolveCommandList();
+			if (!cl->commands.empty()) {
+				ran_any = true;
+				_RunCommandList(cl, state);
+			}
+		}
+	}
+
+	if (ran_any)
+		invalidate_resolved_resources(state);
+}
+
+void CheckTextureOverrideCommand::run(CommandListState *state)
+{
+	ResourceCopyTarget *saved_this = state->this_target;
+
 	COMMAND_LIST_LOG(state, "%S\n", ini_line.c_str());
+
+	// Common non-range path: avoid constructing/destroying a temporary
+	// ResourceCopyTarget (and its 4 unique_ptrs) on every call:
+	if (!target.IsRange()) {
+		run_check_texture_override_target(target, state, run_pre_and_post_together);
+		state->this_target = saved_this;
+		return;
+	}
 
 	// A range checks every slot or element in turn, as the equivalent single
 	// lines would. "this" refers to the one being checked:
 	int first = (int)target.slot;
 	unsigned count = 1;
-	if (target.IsRange() && !target.ResolveRange(state, &first, &count))
+	if (!target.ResolveRange(state, &first, &count))
 		return;
 
-	saved_this = state->this_target;
 	for (unsigned s = 0; s < count; s++) {
-		TextureOverrideMatches matches;
 		// Each slot or element of a range is checked through a local target,
 		// rather than rewriting the command's own, which every context
 		// running it shares:
 		ResourceCopyTarget range_target;
-		ResourceCopyTarget &checked = target.IsRange() ? range_target : target;
 
 		if (target.evaluation_mode == ResourceCopyTargetEvaluationMode::POOL_RANGE) {
 			// Range bounds are element indices on every pool type, and
@@ -1500,38 +1576,16 @@ void CheckTextureOverrideCommand::run(CommandListState *state)
 			range_target.type = ResourceCopyTargetType::CUSTOM_RESOURCE;
 			range_target.SetCustomResource(element);
 			COMMAND_LIST_LOG(state, "  checktextureoverride = %S\n", element ? element->name.c_str() : L"null");
-		} else if (target.IsRange()) {
+		} else {
 			range_target.type = target.type;
 			range_target.shader_type = target.shader_type;
 			range_target.slot = (unsigned)first + s;
 			COMMAND_LIST_LOG(state, "  checktextureoverride = %s\n", slot_log_name(range_target, range_target.slot).c_str());
 		}
 
-		// A "this" resolved for the previous target would answer for this one:
-		invalidate_resolved_resources(state);
-		state->this_target = &checked;
-		checked.FindTextureOverrides(state, NULL, &matches);
-
-		if (run_pre_and_post_together) {
-			saved_post = state->post;
-			state->post = false;
-			for (i = 0; i < matches.size(); i++)
-				_RunCommandList(&matches[i]->command_list, state);
-			state->post = true;
-			for (i = 0; i < matches.size(); i++)
-				_RunCommandList(&matches[i]->post_command_list, state);
-			state->post = saved_post;
-		} else {
-			for (i = 0; i < matches.size(); i++) {
-				if (state->post)
-					_RunCommandList(&matches[i]->post_command_list, state);
-				else
-					_RunCommandList(&matches[i]->command_list, state);
-			}
-		}
+		run_check_texture_override_target(range_target, state, run_pre_and_post_together);
 	}
 
-	invalidate_resolved_resources(state);
 	state->this_target = saved_this;
 }
 
@@ -11413,7 +11467,7 @@ D3D11_BIND_FLAG ResourceCopyTarget::BindFlags(CommandListState *state, D3D11_RES
 	throw(std::range_error("Bad 3DMigoto ResourceCopyTarget"));
 }
 
-void ResourceCopyTarget::FindTextureOverrides(CommandListState *state, bool *resource_found, TextureOverrideMatches *matches)
+void ResourceCopyTarget::FindTextureOverrides(CommandListState *state, bool *resource_found, TextureOverrideMatches *matches, bool post_only)
 {
 	ResolvedResourceRead resolved(*this, state);
 
@@ -11421,12 +11475,12 @@ void ResourceCopyTarget::FindTextureOverrides(CommandListState *state, bool *res
 		*resource_found = !!resolved->info.resource;
 
 	if (resolved->info.resource)
-		MatchTextureOverrides(state, resolved->info, matches);
+		MatchTextureOverrides(state, resolved->info, matches, post_only);
 }
 
 // What `o0 == 1234` compares, and what CheckTextureOverride runs:
 // the [TextureOverride] sections matching a resource that has already been resolved.
-void ResourceCopyTarget::MatchTextureOverrides(CommandListState *state, const ResourceCopyInfo &info, TextureOverrideMatches *matches)
+void ResourceCopyTarget::MatchTextureOverrides(CommandListState *state, const ResourceCopyInfo &info, TextureOverrideMatches *matches, bool post_only)
 {
 	ID3D11Resource *resource = info.resource;
 
@@ -11462,7 +11516,7 @@ void ResourceCopyTarget::MatchTextureOverrides(CommandListState *state, const Re
 			// Resource isn't index or vertex buffer, or region size cannot be computed.
 			// Fallback to original behavior. 
 			// Run Hash Matching and Fuzzy Matching.
-			find_texture_overrides_for_resource(resource, matches, state->call_info);
+			find_texture_overrides_for_resource(resource, matches, state->call_info, post_only);
 		} 
 		else 
 		{
@@ -11500,12 +11554,12 @@ void ResourceCopyTarget::MatchTextureOverrides(CommandListState *state, const Re
 			// description only, not on the region, so the per resource
 			// cache applies here too - but only its fuzzy list, hash matching
 			// was done above by region_hash.
-			find_fuzzy_texture_overrides_for_resource(resource, matches, state->call_info);
+			find_fuzzy_texture_overrides_for_resource(resource, matches, state->call_info, post_only);
 		}
 	}
 	else
 	{
-		find_texture_overrides_for_resource(resource, matches, state->call_info);
+		find_texture_overrides_for_resource(resource, matches, state->call_info, post_only);
 	}
 
 	//COMMAND_LIST_LOG(state, "  found texture hash = %08llx\n", hash);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d11_1.h>
+#include <cstdint>
 #include <ctime>
 #include <vector>
 #include <set>
@@ -132,14 +133,33 @@ struct OriginalShaderInfo
 // the handle have been removed in the event that it has been reused:
 void CleanupShaderMaps(ID3D11DeviceChild *handle);
 
+// Fast pointer/integer hash functors for hot lookup maps.
+// Replaces MSVC std::hash's 8-byte FNV-1a loop while preserving std::unordered_map
+// node/reference stability (required by GetResourceHandleInfo pointers).
+struct FastPointerHash {
+	size_t operator()(const void *p) const noexcept {
+		uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+		x = (x >> 4) * 0x9e3779b97f4a7c15ULL;
+		return static_cast<size_t>(x ^ (x >> 32));
+	}
+};
+
+struct FastIntHash {
+	size_t operator()(uint64_t x) const noexcept {
+		x ^= x >> 33;
+		x *= 0xff51afd7ed558ccdULL;
+		return static_cast<size_t>(x ^ (x >> 33));
+	}
+};
+
 // Key is the overridden shader that was given back to the game at CreateVertexShader (vs or ps)
-typedef std::unordered_map<ID3D11DeviceChild *, OriginalShaderInfo> ShaderReloadMap;
+typedef std::unordered_map<ID3D11DeviceChild *, OriginalShaderInfo, FastPointerHash> ShaderReloadMap;
 
 // TODO: We can probably merge this into ShaderReloadMap
-typedef std::unordered_map<ID3D11DeviceChild *, ID3D11DeviceChild *> ShaderReplacementMap;
+typedef std::unordered_map<ID3D11DeviceChild *, ID3D11DeviceChild *, FastPointerHash> ShaderReplacementMap;
 
 // Key is shader, value is hash key.
-typedef std::unordered_map<ID3D11DeviceChild *, UINT64> ShaderMap;
+typedef std::unordered_map<ID3D11DeviceChild *, UINT64, FastPointerHash> ShaderMap;
 
 enum class FrameAnalysisOptions {
 	INVALID         = 0,
@@ -279,7 +299,7 @@ struct ShaderOverride {
 		model[0] = '\0';
 	}
 };
-typedef std::unordered_map<UINT64, struct ShaderOverride> ShaderOverrideMap;
+typedef std::unordered_map<UINT64, struct ShaderOverride, FastIntHash> ShaderOverrideMap;
 
 struct TextureOverride {
 	std::wstring ini_section;
@@ -326,7 +346,7 @@ struct TextureOverride {
 	{}
 };
 
-typedef std::unordered_map<ID3D11Resource *, ResourceHandleInfo> ResourceMap;
+typedef std::unordered_map<ID3D11Resource *, ResourceHandleInfo, FastPointerHash> ResourceMap;
 
 // The TextureOverrideList will be sorted because we want multiple
 // [TextureOverrides] that share the same hash (differentiated by draw context
@@ -335,7 +355,7 @@ typedef std::unordered_map<ID3D11Resource *, ResourceHandleInfo> ResourceMap;
 // TextureOverrides const, but there are a few places we modify it. Instead, we
 // will sort it in the ini parser when we create the list.
 typedef std::vector<struct TextureOverride> TextureOverrideList;
-typedef std::unordered_map<uint32_t, TextureOverrideList> TextureOverrideMap;
+typedef std::unordered_map<uint32_t, TextureOverrideList, FastIntHash> TextureOverrideMap;
 
 // We use this when collecting resource info for ShaderUsage.txt to take a
 // snapshot of the resource handle, hash and original hash. We used to just

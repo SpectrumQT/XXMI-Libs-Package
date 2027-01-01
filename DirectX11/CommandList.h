@@ -1286,10 +1286,11 @@ public:
 	void FindTextureOverrides(
 			CommandListState *state,
 			bool *resource_found,
-			TextureOverrideMatches *matches);
+			TextureOverrideMatches *matches,
+			bool post_only = false);
 	// The same matching, for a resource already resolved,
 	// which is how a filter index comparison gets at it without resolving again:
-	void MatchTextureOverrides(CommandListState *state, const ResourceCopyInfo &info, TextureOverrideMatches *matches);
+	void MatchTextureOverrides(CommandListState *state, const ResourceCopyInfo &info, TextureOverrideMatches *matches, bool post_only = false);
 	float TextureFilterIndex(CommandListState *state);
 
 	float GetResourceId(CommandListState* state);

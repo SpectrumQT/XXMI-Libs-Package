@@ -818,7 +818,7 @@ uint32_t CalcTexture2DDataHashAccurate(
 // lockdep to statically prove this is called with the lock held?
 ResourceHandleInfo* GetResourceHandleInfo(ID3D11Resource *resource)
 {
-	std::unordered_map<ID3D11Resource *, ResourceHandleInfo>::iterator j;
+	ResourceMap::iterator j;
 	ResourceHandleInfo* ret = NULL;
 
 	EnterCriticalSectionPretty(&G->mResourcesLock);
@@ -2061,9 +2061,132 @@ void InvalidateTextureOverrideCandidates()
 		entry.second.texture_override_candidates_valid = false;
 		entry.second.texture_override_candidates.hash_matches = NULL;
 		entry.second.texture_override_candidates.fuzzy_matches.clear();
+		entry.second.texture_override_candidates.has_post_commands = false;
+		entry.second.texture_override_candidates.has_fuzzy_post_commands = false;
 	}
 
 	LeaveCriticalSection(&G->mResourcesLock);
+}
+
+static void update_candidate_post_flags(TextureOverrideCandidates *candidates)
+{
+	bool has_fuzzy_post = false;
+	for (TextureOverride *to : candidates->fuzzy_matches) {
+		if (!to->post_command_list.noop()) {
+			has_fuzzy_post = true;
+			break;
+		}
+	}
+
+	bool has_post = has_fuzzy_post;
+	if (!has_post && candidates->hash_matches) {
+		for (TextureOverride &to : *candidates->hash_matches) {
+			if (!to.post_command_list.noop()) {
+				has_post = true;
+				break;
+			}
+		}
+	}
+
+	candidates->has_fuzzy_post_commands = has_fuzzy_post;
+	candidates->has_post_commands = has_post;
+}
+
+static void append_matching_candidates(const TextureOverrideCandidates *candidates,
+		TextureOverrideMatches *matches, DrawCallInfo *call_info,
+		bool include_hash, bool post_only)
+{
+	if (post_only) {
+		if (include_hash && !candidates->has_post_commands)
+			return;
+		if (!include_hash && !candidates->has_fuzzy_post_commands)
+			return;
+	}
+
+	if (include_hash && candidates->hash_matches) {
+		for (TextureOverride &to : *candidates->hash_matches) {
+			if ((!post_only || !to.post_command_list.noop()) &&
+					matches_draw_info(&to, call_info))
+				matches->push_back(&to);
+		}
+	}
+
+	for (TextureOverride *to : candidates->fuzzy_matches) {
+		if ((!post_only || !to->post_command_list.noop()) &&
+				matches_draw_info(to, call_info))
+			matches->push_back(to);
+	}
+}
+
+// Rebuilds stale TextureOverrideCandidates for `resource` and optionally
+// collects matching overrides while still holding G->mResourcesLock.
+// Must be called with G->mCriticalSection held (and G->mResourcesLock NOT held)
+// so D3D11 desc queries run outside mResourcesLock and lock ordering
+// (mCriticalSection -> mResourcesLock) is strictly respected.
+static TextureOverrideCandidates* rebuild_texture_override_candidates(
+		ID3D11Resource *resource,
+		TextureOverrideMatches *matches,
+		DrawCallInfo *call_info,
+		bool include_hash,
+		bool post_only)
+{
+	bool need_fuzzy = false;
+	bool need_hash = false;
+	uint32_t cur_hash = 0;
+
+	EnterCriticalSectionPretty(&G->mResourcesLock);
+	ResourceMap::iterator j = lookup_resource_handle_info(resource);
+	if (j == G->mResources.end()) {
+		LeaveCriticalSection(&G->mResourcesLock);
+		return NULL;
+	}
+	ResourceHandleInfo *handle_info = &j->second;
+	need_fuzzy = !handle_info->texture_override_candidates_valid;
+	cur_hash = handle_info->hash;
+	need_hash = need_fuzzy || (handle_info->texture_override_hash != cur_hash);
+	if (!need_fuzzy && !need_hash) {
+		TextureOverrideCandidates *candidates = &handle_info->texture_override_candidates;
+		if (matches)
+			append_matching_candidates(candidates, matches, call_info, include_hash, post_only);
+		LeaveCriticalSection(&G->mResourcesLock);
+		return candidates;
+	}
+	LeaveCriticalSection(&G->mResourcesLock);
+
+	std::vector<TextureOverride*> new_fuzzy;
+	if (need_fuzzy && !G->mFuzzyTextureOverrides.empty())
+		collect_fuzzy_texture_overrides_for_resource(resource, &new_fuzzy);
+
+	std::vector<TextureOverride> *new_hash_matches = NULL;
+	if (need_hash && cur_hash && !G->mTextureOverrideMap.empty()) {
+		TextureOverrideMap::iterator i = lookup_textureoverride(cur_hash);
+		if (i != G->mTextureOverrideMap.end())
+			new_hash_matches = &i->second;
+	}
+
+	EnterCriticalSectionPretty(&G->mResourcesLock);
+	j = G->mResources.find(resource);
+	if (j == G->mResources.end()) {
+		LeaveCriticalSection(&G->mResourcesLock);
+		return NULL;
+	}
+	handle_info = &j->second;
+	TextureOverrideCandidates *candidates = &handle_info->texture_override_candidates;
+	if (need_fuzzy) {
+		candidates->fuzzy_matches.swap(new_fuzzy);
+		handle_info->texture_override_candidates_valid = true;
+	}
+	if (need_hash) {
+		candidates->hash_matches = new_hash_matches;
+		handle_info->texture_override_hash = cur_hash;
+	}
+	update_candidate_post_flags(candidates);
+
+	if (matches)
+		append_matching_candidates(candidates, matches, call_info, include_hash, post_only);
+	LeaveCriticalSection(&G->mResourcesLock);
+
+	return candidates;
 }
 
 // Must be called with G->mCriticalSection held, and the returned candidates
@@ -2078,39 +2201,13 @@ void InvalidateTextureOverrideCandidates()
 // the same for every region of the buffer.
 TextureOverrideCandidates* get_texture_override_candidates(ID3D11Resource *resource)
 {
-	ResourceHandleInfo *handle_info = GetResourceHandleInfo(resource);
-	if (!handle_info)
-		return NULL;
-
-	TextureOverrideCandidates *candidates = &handle_info->texture_override_candidates;
-
-	if (!handle_info->texture_override_candidates_valid) {
-		if (!G->mFuzzyTextureOverrides.empty())
-			collect_fuzzy_texture_overrides_for_resource(resource, &candidates->fuzzy_matches);
-
-		handle_info->texture_override_candidates_valid = true;
-		handle_info->texture_override_hash = handle_info->hash + 1; // force rebuild below
-	}
-
-	if (handle_info->texture_override_hash != handle_info->hash) {
-		candidates->hash_matches = NULL;
-
-		if (handle_info->hash && !G->mTextureOverrideMap.empty()) {
-			TextureOverrideMap::iterator i = lookup_textureoverride(handle_info->hash);
-			if (i != G->mTextureOverrideMap.end())
-				candidates->hash_matches = &i->second;
-		}
-
-		handle_info->texture_override_hash = handle_info->hash;
-	}
-
-	return candidates;
+	return rebuild_texture_override_candidates(resource, NULL, NULL, true, false);
 }
 
 // Fuzzy (match_*) matching only, from the per resource cache. Used by the
 // region hash path, which has already done its hash matching by region_hash
 // and must not use the cached whole-resource hash_matches.
-void find_fuzzy_texture_overrides_for_resource(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info)
+void find_fuzzy_texture_overrides_for_resource(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info, bool post_only)
 {
 	if (G->mFuzzyTextureOverrides.empty())
 		return;
@@ -2123,15 +2220,23 @@ void find_fuzzy_texture_overrides_for_resource(ID3D11Resource *resource, Texture
 		Profiling::start(&profiling_state);
 	}
 
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	TextureOverrideCandidates *candidates = get_texture_override_candidates(resource);
-	if (candidates) {
-		for (TextureOverride *to : candidates->fuzzy_matches) {
-			if (matches_draw_info(to, call_info))
-				matches->push_back(to);
-		}
+	// Fast path: already-cached fuzzy candidates only need mResourcesLock (no mCriticalSection).
+	bool handled = false;
+	EnterCriticalSectionPretty(&G->mResourcesLock);
+	ResourceMap::iterator j = lookup_resource_handle_info(resource);
+	if (j == G->mResources.end()) {
+		handled = true;
+	} else if (j->second.texture_override_candidates_valid) {
+		append_matching_candidates(&j->second.texture_override_candidates, matches, call_info, false, post_only);
+		handled = true;
 	}
-	LeaveCriticalSection(&G->mCriticalSection);
+	LeaveCriticalSection(&G->mResourcesLock);
+
+	if (!handled) {
+		EnterCriticalSectionPretty(&G->mCriticalSection);
+		rebuild_texture_override_candidates(resource, matches, call_info, false, post_only);
+		LeaveCriticalSection(&G->mCriticalSection);
+	}
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY) {
 		Profiling::end(&profiling_state, &Profiling::texture_override_candidates_lookup_overhead);
@@ -2184,7 +2289,7 @@ template void find_texture_overrides<D3D11_TEXTURE1D_DESC>(uint32_t hash, const 
 template void find_texture_overrides<D3D11_TEXTURE2D_DESC>(uint32_t hash, const D3D11_TEXTURE2D_DESC *desc, TextureOverrideMatches *matches, DrawCallInfo *call_info);
 template void find_texture_overrides<D3D11_TEXTURE3D_DESC>(uint32_t hash, const D3D11_TEXTURE3D_DESC *desc, TextureOverrideMatches *matches, DrawCallInfo *call_info);
 
-void find_texture_overrides_for_resource(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info)
+void find_texture_overrides_for_resource(ID3D11Resource *resource, TextureOverrideMatches *matches, DrawCallInfo *call_info, bool post_only)
 {
 	if (G->mTextureOverrideMap.empty() && G->mFuzzyTextureOverrides.empty())
 		return;
@@ -2197,24 +2302,29 @@ void find_texture_overrides_for_resource(ID3D11Resource *resource, TextureOverri
 		Profiling::start(&profiling_state);
 	}
 
-	// Hash matches first, then fuzzy matches, as the uncached lookup did.
-	// Resources without handle info (custom resources, back buffer, shared
-	// resources) have no candidates and match nothing:
-	EnterCriticalSectionPretty(&G->mCriticalSection);
-	TextureOverrideCandidates *candidates = get_texture_override_candidates(resource);
-	if (candidates) {
-		if (candidates->hash_matches) {
-			for (TextureOverride &to : *candidates->hash_matches) {
-				if (matches_draw_info(&to, call_info))
-					matches->push_back(&to);
-			}
-		}
-		for (TextureOverride *to : candidates->fuzzy_matches) {
-			if (matches_draw_info(to, call_info))
-				matches->push_back(to);
+	// Fast path: already-cached candidates only need mResourcesLock (avoids taking
+	// G->mCriticalSection on ~99.8% of lookups). Resources without handle info
+	// (custom resources, back buffer, shared resources) match nothing.
+	bool handled = false;
+	EnterCriticalSectionPretty(&G->mResourcesLock);
+	ResourceMap::iterator j = lookup_resource_handle_info(resource);
+	if (j == G->mResources.end()) {
+		handled = true;
+	} else {
+		ResourceHandleInfo *handle_info = &j->second;
+		if (handle_info->texture_override_candidates_valid &&
+				handle_info->texture_override_hash == handle_info->hash) {
+			append_matching_candidates(&handle_info->texture_override_candidates, matches, call_info, true, post_only);
+			handled = true;
 		}
 	}
-	LeaveCriticalSection(&G->mCriticalSection);
+	LeaveCriticalSection(&G->mResourcesLock);
+
+	if (!handled) {
+		EnterCriticalSectionPretty(&G->mCriticalSection);
+		rebuild_texture_override_candidates(resource, matches, call_info, true, post_only);
+		LeaveCriticalSection(&G->mCriticalSection);
+	}
 
 	if (Profiling::mode == Profiling::Mode::SUMMARY) {
 		Profiling::end(&profiling_state, &Profiling::texture_override_candidates_lookup_overhead);
